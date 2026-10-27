@@ -1,3 +1,116 @@
+//! A company worker: owns one company's database and runs its agents.
+
+pub mod api;
 pub mod ratelimit;
 pub mod scheduler;
 pub mod store;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::adapter::claude::ClaudeCli;
+use crate::config::{Config, validate_slug};
+use crate::db::{COMPANY_MIGRATIONS, Db, open};
+use crate::uds::{self, Client};
+use scheduler::{Scheduler, SchedulerConfig};
+
+/// Variables a run may inherit from the worker's own environment. Everything else is dropped.
+const PASS_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "USER",
+    "LOGNAME",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+];
+
+pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> + Send + 'static) -> anyhow::Result<()> {
+    validate_slug(&slug)?;
+    let db = Db::new(open(&cfg.company_db(&slug), COMPANY_MIGRATIONS)?);
+    let listener = uds::bind_exclusive(&cfg.worker_socket(&slug))?;
+    let front = Client::new(cfg.front_socket());
+    let sink_front = front.clone();
+    let pause_sink: scheduler::PauseSink = Arc::new(move |account, until| {
+        let c = sink_front.clone();
+        tokio::spawn(async move {
+            let uri = format!("/internal/accounts/{account}/pause");
+            if let Err(e) = c.post_json(&uri, &serde_json::json!({ "until_ms": until })).await {
+                tracing::warn!("could not report account pause to the front: {e:#}");
+            }
+        });
+    });
+    let sched = Scheduler::new(
+        db,
+        SchedulerConfig {
+            limits: cfg.limits.clone(),
+            tasks_dir: cfg.company_dir(&slug).join("tasks"),
+            env: PASS_ENV
+                .iter()
+                .filter_map(|k| std::env::var(k).ok().map(|v| ((*k).to_owned(), v)))
+                .collect(),
+            minute: Duration::from_secs(60),
+            sigint_grace: Duration::from_secs(20),
+            sigterm_grace: Duration::from_secs(10),
+        },
+        Arc::new(ClaudeCli {
+            bin: cfg.claude_bin.clone(),
+        }),
+        pause_sink,
+    );
+    let recovered = sched.recover_on_start().await?;
+    if recovered > 0 {
+        tracing::warn!(recovered, "requeued runs interrupted by the last stop");
+    }
+    tokio::spawn(learn_account(front, slug.clone(), sched.clone()));
+    tokio::spawn(sched.clone().run_loop(Duration::from_millis(cfg.tick_ms)));
+
+    let app = api::router(Arc::new(api::WorkerState {
+        company: slug.clone(),
+        sched: sched.clone(),
+    }));
+    tracing::info!(company = %slug, "worker listening");
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async {
+        let _ = rx.await;
+    });
+    let server = tokio::spawn(async move { server.await });
+    shutdown.await;
+    tracing::info!(company = %slug, "stopping: interrupting running runs");
+    sched.shutdown().await;
+    let _ = tx.send(());
+    let _ = server.await;
+    let _ = std::fs::remove_file(cfg.worker_socket(&slug));
+    Ok(())
+}
+
+/// Asks the front which billing account this company uses and whether it is paused. Retries until
+/// the front answers; logs at most every 10 minutes while it does not.
+async fn learn_account(front: Client, slug: String, sched: Arc<Scheduler>) {
+    let mut last_log: Option<tokio::time::Instant> = None;
+    loop {
+        match front.get(&format!("/internal/companies/{slug}/account")).await {
+            Ok(r) if r.status.is_success() => {
+                if let Ok(v) = r.json::<serde_json::Value>() {
+                    sched.account.set_account(v["account_id"].as_str().map(str::to_owned));
+                    sched.account.pause_until(v["paused_until_ms"].as_i64().unwrap_or(0));
+                    sched.poke();
+                    return;
+                }
+            }
+            res => {
+                if last_log.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
+                    let why = match res {
+                        Ok(r) => format!("status {}", r.status),
+                        Err(e) => format!("{e:#}"),
+                    };
+                    tracing::warn!(company = %slug, "front not answering account lookup ({why}); retrying");
+                    last_log = Some(tokio::time::Instant::now());
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}

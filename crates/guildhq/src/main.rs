@@ -1,0 +1,78 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use clap::{Parser, Subcommand};
+use guildhq::config::Config;
+
+#[derive(Parser)]
+#[command(name = "guildhq", version, about = "A workplace for people and Claude agents")]
+struct Cli {
+    #[arg(long, global = true, default_value = "/etc/guildhq/guildhq.toml")]
+    config: PathBuf,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the front server (UI, API, health).
+    Front,
+    /// Run the worker of one company.
+    Worker {
+        #[arg(long)]
+        company: String,
+    },
+    /// Administrative commands that write the instance database.
+    Admin {
+        #[command(subcommand)]
+        cmd: AdminCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum AdminCmd {
+    /// Add a billing account (a subscription login or an API key).
+    AccountAdd {
+        id: String,
+        #[arg(long, value_parser = ["subscription", "api_key"])]
+        kind: String,
+    },
+    /// Add a company that uses an existing billing account.
+    CompanyAdd {
+        slug: String,
+        #[arg(long)]
+        account: String,
+    },
+}
+
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+    let mut int = signal(SignalKind::interrupt()).expect("SIGINT handler");
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+    let cli = Cli::parse();
+    let cfg = Config::load(&cli.config)?;
+    match cli.cmd {
+        Cmd::Front => {
+            let db = guildhq::front::open_instance(&cfg)?;
+            guildhq::front::serve(Arc::new(guildhq::front::FrontState { cfg, db }), shutdown_signal()).await
+        }
+        Cmd::Worker { company } => guildhq::worker::run(cfg, company, shutdown_signal()).await,
+        Cmd::Admin {
+            cmd: AdminCmd::AccountAdd { id, kind },
+        } => guildhq::front::add_account(&cfg, &id, &kind),
+        Cmd::Admin {
+            cmd: AdminCmd::CompanyAdd { slug, account },
+        } => guildhq::front::add_company(&cfg, &slug, &account),
+    }
+}
