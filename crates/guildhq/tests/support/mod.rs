@@ -25,7 +25,11 @@ pub fn fake_bin() -> PathBuf {
     bin
 }
 
+pub const ADMIN_EMAIL: &str = "admin@example.org";
+pub const ADMIN_PASSWORD: &str = "correct horse battery staple";
+
 pub struct Stack {
+    pub cookie: String,
     pub dir: tempfile::TempDir,
     pub config: PathBuf,
     pub port: u16,
@@ -67,7 +71,30 @@ impl Stack {
         for (slug, acc) in companies {
             admin(&config, &["company-add", slug, "--account", acc]);
         }
+        let mut add = Command::new(guildhq_bin())
+            .arg("--config")
+            .arg(&config)
+            .args(["admin", "user-add", ADMIN_EMAIL, "--name", "Admin", "--instance-admin"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            add.stdin
+                .take()
+                .unwrap()
+                .write_all(format!("{ADMIN_PASSWORD}\n").as_bytes())
+                .unwrap();
+        }
+        let out = add.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "user-add: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let mut stack = Stack {
+            cookie: String::new(),
             dir,
             config,
             port,
@@ -80,7 +107,25 @@ impl Stack {
             stack.workers.push((slug.to_string(), w));
         }
         stack.wait_healthy().await;
+        stack.cookie = stack.login(ADMIN_EMAIL, ADMIN_PASSWORD).await.expect("admin login");
         stack
+    }
+
+    /// Logs in and returns the session cookie (`name=value`).
+    pub async fn login(&self, email: &str, password: &str) -> Option<String> {
+        let (status, headers, _) = self
+            .raw_request(
+                "POST",
+                "/auth/login",
+                json!({"email": email, "password": password}),
+                None,
+            )
+            .await?;
+        if status != 200 {
+            return None;
+        }
+        let set = headers.get("set-cookie")?.to_str().ok()?;
+        Some(set.split(';').next()?.to_owned())
     }
 
     pub fn spawn(&self, args: &[&str]) -> Child {
@@ -127,32 +172,43 @@ impl Stack {
         self.front_request("GET", path, Value::Null).await
     }
 
+    /// A request through the front's public port, as the logged-in admin.
     pub async fn front_request(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
-        let Ok(stream) = tokio::net::TcpStream::connect(("127.0.0.1", self.port)).await else {
-            return (0, Value::Null);
-        };
-        let Ok((mut sender, conn)) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await else {
-            return (0, Value::Null);
-        };
+        let cookie = (!self.cookie.is_empty()).then_some(self.cookie.as_str());
+        match self.raw_request(method, path, body, cookie).await {
+            Some((status, _, v)) => (status, v),
+            None => (0, Value::Null),
+        }
+    }
+
+    pub async fn raw_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Value,
+        cookie: Option<&str>,
+    ) -> Option<(u16, hyper::HeaderMap, Value)> {
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", self.port)).await.ok()?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.ok()?;
         tokio::spawn(conn);
         let body = if body.is_null() {
             Bytes::new()
         } else {
             Bytes::from(body.to_string())
         };
-        let req = hyper::Request::builder()
+        let mut req = hyper::Request::builder()
             .method(method)
             .uri(path)
             .header("host", "localhost")
-            .header("content-type", "application/json")
-            .body(Full::new(body))
-            .unwrap();
-        let Ok(resp) = sender.send_request(req).await else {
-            return (0, Value::Null);
-        };
+            .header("content-type", "application/json");
+        if let Some(c) = cookie {
+            req = req.header("cookie", c);
+        }
+        let resp = sender.send_request(req.body(Full::new(body)).unwrap()).await.ok()?;
         let status = resp.status().as_u16();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        let headers = resp.headers().clone();
+        let bytes = resp.into_body().collect().await.ok()?.to_bytes();
+        Some((status, headers, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
     }
 
     pub async fn api(&self, company: &str, method: &str, path: &str, body: Value) -> Value {

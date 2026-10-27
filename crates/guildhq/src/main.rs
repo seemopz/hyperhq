@@ -37,6 +37,15 @@ enum AdminCmd {
         #[arg(long, value_parser = ["subscription", "api_key"])]
         kind: String,
     },
+    /// Add a local user. The password is read from the first line of stdin.
+    UserAdd {
+        email: String,
+        #[arg(long)]
+        name: String,
+        /// Instance admins administer every company.
+        #[arg(long)]
+        instance_admin: bool,
+    },
     /// Add a company that uses an existing billing account.
     CompanyAdd {
         slug: String,
@@ -71,6 +80,19 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Admin {
             cmd: AdminCmd::AccountAdd { id, kind },
         } => guildhq::front::add_account(&cfg, &id, &kind),
+        Cmd::Admin {
+            cmd:
+                AdminCmd::UserAdd {
+                    email,
+                    name,
+                    instance_admin,
+                },
+        } => {
+            let mut password = String::new();
+            std::io::stdin().read_line(&mut password)?;
+            let password = password.trim_end_matches(['\r', '\n']);
+            guildhq::front::add_user(&cfg, &email, &name, password, instance_admin)
+        }
         Cmd::Admin {
             cmd: AdminCmd::CompanyAdd { slug, account },
         } => guildhq::front::add_company(&cfg, &slug, &account),

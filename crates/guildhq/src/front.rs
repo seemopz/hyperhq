@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::Context;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
@@ -15,6 +15,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::auth::{self, User};
 use crate::config::{Config, validate_slug};
 use crate::db::{Db, INSTANCE_MIGRATIONS, now_ms, open};
 use crate::uds::{self, Client};
@@ -33,8 +34,188 @@ pub fn open_instance(cfg: &Config) -> anyhow::Result<Db> {
 pub fn public_router(st: Arc<FrontState>) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/auth/login", post(login))
+        .route("/auth/logout", post(logout))
+        .route("/auth/me", get(me))
+        .route("/api/companies", get(list_companies))
         .route("/api/companies/{slug}/{*rest}", any(proxy))
         .with_state(st)
+}
+
+fn error(status: StatusCode, msg: &str) -> Response {
+    (status, Json(json!({ "error": msg }))).into_response()
+}
+
+fn session_token(headers: &HeaderMap) -> Option<String> {
+    let header = headers.get("cookie")?.to_str().ok()?;
+    auth::cookie(header, auth::SESSION_COOKIE).map(str::to_owned)
+}
+
+async fn current_user(st: &FrontState, headers: &HeaderMap) -> Option<User> {
+    let token = session_token(headers)?;
+    st.db.call(move |c| auth::session_user(c, &token)).await.ok().flatten()
+}
+
+/// Who is calling: a logged-in person, or a company-scoped service key passed through to the worker.
+enum Caller {
+    User(User),
+    ServiceKey(String),
+}
+
+const MUTATING: &[Method] = &[Method::POST, Method::PUT, Method::PATCH, Method::DELETE];
+
+/// Cookie-authenticated writes must be JSON and, when the browser says where they come from,
+/// come from this host. Together with `SameSite=Lax` this stops cross-site request forgery.
+fn csrf_ok(method: &Method, headers: &HeaderMap) -> bool {
+    if !MUTATING.contains(method) {
+        return true;
+    }
+    let json = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+    let origin_ok = match (headers.get("origin"), headers.get("host")) {
+        (None, _) => true,
+        (Some(o), Some(h)) => {
+            let (o, h) = (o.to_str().unwrap_or(""), h.to_str().unwrap_or("-"));
+            o.split_once("://").is_some_and(|(_, rest)| rest == h)
+        }
+        (Some(_), None) => false,
+    };
+    json && origin_ok
+}
+
+async fn authenticate(st: &FrontState, method: &Method, headers: &HeaderMap, slug: &str) -> Result<Caller, Response> {
+    if let Some(bearer) = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    {
+        let prefix = format!("ghq_sk_{slug}_");
+        return if bearer.starts_with(&prefix) {
+            Ok(Caller::ServiceKey(bearer.to_owned()))
+        } else {
+            Err(error(
+                StatusCode::UNAUTHORIZED,
+                "this key does not belong to this company",
+            ))
+        };
+    }
+    let Some(user) = current_user(st, headers).await else {
+        return Err(error(StatusCode::UNAUTHORIZED, "log in first"));
+    };
+    if !csrf_ok(method, headers) {
+        return Err(error(StatusCode::FORBIDDEN, "cross-site or non-JSON write refused"));
+    }
+    Ok(Caller::User(user))
+}
+
+/// Headers the worker trusts. Built from scratch, so nothing a client sends under these names
+/// reaches the worker.
+fn identity_headers(caller: &Caller) -> Vec<(&'static str, String)> {
+    match caller {
+        Caller::User(u) => vec![
+            ("x-guildhq-user-id", u.id.clone()),
+            ("x-guildhq-user-name", u.name.clone()),
+            (
+                "x-guildhq-instance-admin",
+                if u.instance_admin { "1" } else { "0" }.to_owned(),
+            ),
+        ],
+        Caller::ServiceKey(k) => vec![("authorization", format!("Bearer {k}"))],
+    }
+}
+
+#[derive(Deserialize)]
+struct LoginBody {
+    email: String,
+    password: String,
+}
+
+async fn login(State(st): S, headers: HeaderMap, Json(b): Json<LoginBody>) -> Response {
+    if !csrf_ok(&Method::POST, &headers) {
+        return error(StatusCode::FORBIDDEN, "cross-site or non-JSON write refused");
+    }
+    let res = st.db.call(move |c| auth::login(c, b.email.trim(), &b.password)).await;
+    match res {
+        Ok(auth::Login::Ok { user, token }) => {
+            let secure = if st.cfg.front.listen.ip().is_loopback() {
+                ""
+            } else {
+                "; Secure"
+            };
+            let cookie = format!(
+                "{}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}{secure}",
+                auth::SESSION_COOKIE,
+                auth::SESSION_TTL_MS / 1000
+            );
+            let mut resp = Json(json!({ "user": user })).into_response();
+            if let Ok(v) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().insert("set-cookie", v);
+            }
+            resp
+        }
+        Ok(auth::Login::Invalid) => error(StatusCode::UNAUTHORIZED, "invalid e-mail or password"),
+        Ok(auth::Login::Throttled) => error(StatusCode::TOO_MANY_REQUESTS, "too many failed logins; try again later"),
+        Err(e) => {
+            tracing::error!("login: {e:#}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
+    }
+}
+
+async fn logout(State(st): S, headers: HeaderMap) -> Response {
+    if let Some(token) = session_token(&headers) {
+        let _ = st.db.call(move |c| auth::logout(c, &token)).await;
+    }
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    let clear = format!("{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0", auth::SESSION_COOKIE);
+    if let Ok(v) = HeaderValue::from_str(&clear) {
+        resp.headers_mut().insert("set-cookie", v);
+    }
+    resp
+}
+
+async fn me(State(st): S, headers: HeaderMap) -> Response {
+    match current_user(&st, &headers).await {
+        Some(u) => Json(json!({ "user": u })).into_response(),
+        None => error(StatusCode::UNAUTHORIZED, "log in first"),
+    }
+}
+
+/// Companies the caller belongs to (instance admins see all), with the caller's role.
+async fn list_companies(State(st): S, headers: HeaderMap) -> Response {
+    let Some(user) = current_user(&st, &headers).await else {
+        return error(StatusCode::UNAUTHORIZED, "log in first");
+    };
+    let list = match companies(&st.db).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!("companies: {e:#}");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
+    let caller = Caller::User(user);
+    let ident = identity_headers(&caller);
+    let hdrs: Vec<(&str, &str)> = ident.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let mut out = Vec::new();
+    for (slug, _) in list {
+        let r = worker(&st, &slug)
+            .request(Method::GET, "/me", &hdrs, Bytes::new())
+            .await;
+        match r {
+            Ok(r) if r.status.is_success() => {
+                let me: serde_json::Value = r.json().unwrap_or_default();
+                out.push(json!({ "slug": slug, "role": me["role"], "reachable": true }));
+            }
+            Ok(_) => {}
+            Err(_) if matches!(&caller, Caller::User(u) if u.instance_admin) => {
+                out.push(json!({ "slug": slug, "role": "admin", "reachable": false }));
+            }
+            Err(_) => {}
+        }
+    }
+    Json(out).into_response()
 }
 
 pub fn internal_router(st: Arc<FrontState>) -> Router {
@@ -146,11 +327,17 @@ async fn proxy(State(st): S, Path((slug, rest)): Path<(String, String)>, req: Re
     if !matches!(known, Ok(true)) {
         return (StatusCode::NOT_FOUND, Json(json!({"error": "unknown company"}))).into_response();
     }
+    let rest = rest.trim_start_matches('/');
+    let first = rest.split('/').next().unwrap_or("");
+    if first == "internal" || rest.split('/').any(|seg| seg == ".." || seg == ".") {
+        return error(StatusCode::NOT_FOUND, "not found");
+    }
+    let caller = match authenticate(&st, req.method(), req.headers(), &slug).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
     let uri = format!("/{rest}{query}");
-    if uri.starts_with("/internal") {
-        return (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response();
-    }
     let method: Method = req.method().clone();
     let ct = req
         .headers()
@@ -161,7 +348,11 @@ async fn proxy(State(st): S, Path((slug, rest)): Path<(String, String)>, req: Re
         Ok(b) => b,
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
-    let headers: Vec<(&str, &str)> = ct.as_deref().map(|c| vec![("content-type", c)]).unwrap_or_default();
+    let ident = identity_headers(&caller);
+    let mut headers: Vec<(&str, &str)> = ident.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    if let Some(c) = ct.as_deref() {
+        headers.push(("content-type", c));
+    }
     match worker(&st, &slug).request(method, &uri, &headers, body).await {
         Ok(r) => {
             let mut resp = Response::new(Body::from(r.body));
@@ -254,6 +445,16 @@ pub fn add_account(cfg: &Config, id: &str, kind: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn add_user(cfg: &Config, email: &str, name: &str, password: &str, instance_admin: bool) -> anyhow::Result<()> {
+    let c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
+    let u = auth::add_user(&c, email, name, password, instance_admin).context("adding user")?;
+    c.execute(
+        "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, 'system:admin-cli', 'user.add', ?2, ?3)",
+        params![now_ms(), u.id, json!({"email": u.email, "instance_admin": instance_admin}).to_string()],
+    )?;
+    Ok(())
+}
+
 pub fn add_company(cfg: &Config, slug: &str, account: &str) -> anyhow::Result<()> {
     validate_slug(slug)?;
     let c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
@@ -314,13 +515,28 @@ mod tests {
                     }
                 }),
             )
-            .route("/tasks/{id}", get(|Path(id): Path<String>| async move { Json(json!({"id": id})) }));
+            .route("/tasks/{id}", get(|Path(id): Path<String>| async move { Json(json!({"id": id})) }))
+            .route("/me", get(|| async { Json(json!({"role": "member"})) }))
+            .route(
+                "/echo",
+                any(|headers: HeaderMap| async move {
+                    let pick = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(str::to_owned);
+                    Json(json!({
+                        "user": pick("x-guildhq-user-id"),
+                        "admin": pick("x-guildhq-instance-admin"),
+                        "auth": pick("authorization"),
+                    }))
+                }),
+            );
         tokio::spawn(async move { axum::serve(listener, app).await });
         seen
     }
 
+    const PW: &str = "correct horse battery";
+
     async fn state(dir: &std::path::Path) -> Arc<FrontState> {
         let c = cfg(dir);
+        add_user(&c, "ada@example.org", "Ada", PW, false).unwrap();
         add_account(&c, "a", "subscription").unwrap();
         add_account(&c, "b", "subscription").unwrap();
         for (slug, acc) in [("one", "a"), ("two", "a"), ("three", "b")] {
@@ -331,17 +547,223 @@ mod tests {
     }
 
     async fn send(router: Router, method: &str, uri: &str, body: &str) -> (StatusCode, serde_json::Value) {
+        send_with(router, method, uri, body, &[("content-type", "application/json")])
+            .await
+            .0
+    }
+
+    async fn send_with(
+        router: Router,
+        method: &str,
+        uri: &str,
+        body: &str,
+        headers: &[(&str, &str)],
+    ) -> ((StatusCode, serde_json::Value), HeaderMap) {
         use tower::ServiceExt;
-        let req = Request::builder()
-            .method(method)
-            .uri(uri)
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_owned()))
+        let mut req = Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let resp = router
+            .oneshot(req.body(Body::from(body.to_owned())).unwrap())
+            .await
             .unwrap();
-        let resp = router.oneshot(req).await.unwrap();
         let status = resp.status();
+        let h = resp.headers().clone();
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+        ((status, serde_json::from_slice(&bytes).unwrap_or_default()), h)
+    }
+
+    /// Logs in as Ada and returns the cookie header value.
+    async fn session(st: &Arc<FrontState>) -> String {
+        let body = json!({"email": "ada@example.org", "password": PW}).to_string();
+        let ((s, _), h) = send_with(
+            public_router(st.clone()),
+            "POST",
+            "/auth/login",
+            &body,
+            &[("content-type", "application/json")],
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let set = h.get("set-cookie").unwrap().to_str().unwrap().to_owned();
+        assert!(set.contains("HttpOnly") && set.contains("SameSite=Lax"), "{set}");
+        set.split(';').next().unwrap().to_owned()
+    }
+
+    async fn authed(st: &Arc<FrontState>, method: &str, uri: &str, body: &str) -> (StatusCode, serde_json::Value) {
+        let cookie = session(st).await;
+        send_with(
+            public_router(st.clone()),
+            method,
+            uri,
+            body,
+            &[("content-type", "application/json"), ("cookie", &cookie)],
+        )
+        .await
+        .0
+    }
+
+    #[tokio::test]
+    async fn login_sets_session_cookie_and_me_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let cookie = session(&st).await;
+        let ((s, me), _) = send_with(public_router(st.clone()), "GET", "/auth/me", "", &[("cookie", &cookie)]).await;
+        assert_eq!(
+            (s, me["user"]["email"].clone()),
+            (StatusCode::OK, json!("ada@example.org"))
+        );
+        let ((s, _), _) = send_with(
+            public_router(st.clone()),
+            "POST",
+            "/auth/logout",
+            "",
+            &[("cookie", &cookie)],
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let ((s, _), _) = send_with(public_router(st), "GET", "/auth/me", "", &[("cookie", &cookie)]).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn wrong_password_and_unknown_email_look_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let a = send(
+            public_router(st.clone()),
+            "POST",
+            "/auth/login",
+            r#"{"email":"ada@example.org","password":"nope"}"#,
+        )
+        .await;
+        let b = send(
+            public_router(st),
+            "POST",
+            "/auth/login",
+            r#"{"email":"bob@example.org","password":"nope"}"#,
+        )
+        .await;
+        assert_eq!(a, b);
+        assert_eq!(a.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn api_requires_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        fake_worker(st.cfg.worker_socket("one"), true);
+        assert_eq!(
+            send(public_router(st.clone()), "GET", "/api/companies/one/tasks/t1", "")
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(public_router(st), "GET", "/api/companies", "").await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn client_identity_headers_are_stripped() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        fake_worker(st.cfg.worker_socket("one"), true);
+        let cookie = session(&st).await;
+        let ((s, v), _) = send_with(
+            public_router(st),
+            "GET",
+            "/api/companies/one/echo",
+            "",
+            &[
+                ("cookie", &cookie),
+                ("x-guildhq-user-id", "forged"),
+                ("x-guildhq-instance-admin", "1"),
+            ],
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_ne!(v["user"], "forged");
+        assert_eq!(v["admin"], "0");
+    }
+
+    #[tokio::test]
+    async fn cookie_writes_need_json_and_same_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        fake_worker(st.cfg.worker_socket("one"), true);
+        let cookie = session(&st).await;
+        let post = |hdrs: Vec<(&'static str, String)>| {
+            let st = st.clone();
+            let cookie = cookie.clone();
+            async move {
+                let mut h: Vec<(&str, &str)> = vec![("cookie", cookie.as_str())];
+                h.extend(hdrs.iter().map(|(k, v)| (*k, v.as_str())));
+                send_with(public_router(st), "POST", "/api/companies/one/echo", "{}", &h)
+                    .await
+                    .0
+                    .0
+            }
+        };
+        assert_eq!(
+            post(vec![("content-type", "text/plain".into())]).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post(vec![
+                ("content-type", "application/json".into()),
+                ("origin", "https://evil.example".into()),
+                ("host", "ghq.local".into())
+            ])
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post(vec![
+                ("content-type", "application/json".into()),
+                ("origin", "https://ghq.local".into()),
+                ("host", "ghq.local".into())
+            ])
+            .await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn bearer_key_passes_through_to_matching_company_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        fake_worker(st.cfg.worker_socket("one"), true);
+        let ((s, v), _) = send_with(
+            public_router(st.clone()),
+            "POST",
+            "/api/companies/one/echo",
+            "{}",
+            &[("authorization", "Bearer ghq_sk_one_abc")],
+        )
+        .await;
+        assert_eq!((s, v["auth"].clone()), (StatusCode::OK, json!("Bearer ghq_sk_one_abc")));
+        let ((s, _), _) = send_with(
+            public_router(st),
+            "GET",
+            "/api/companies/one/echo",
+            "",
+            &[("authorization", "Bearer ghq_sk_two_abc")],
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn companies_list_shows_memberships() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        fake_worker(st.cfg.worker_socket("one"), true);
+        let (s, v) = authed(&st, "GET", "/api/companies", "").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v, json!([{"slug": "one", "role": "member", "reachable": true}]));
     }
 
     #[tokio::test]
@@ -421,31 +843,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path()).await;
         fake_worker(st.cfg.worker_socket("one"), true);
-        let (s, v) = send(public_router(st.clone()), "GET", "/api/companies/one/tasks/t1", "").await;
+        let (s, v) = authed(&st, "GET", "/api/companies/one/tasks/t1", "").await;
         assert_eq!((s, v), (StatusCode::OK, json!({"id": "t1"})));
         assert_eq!(
-            send(public_router(st.clone()), "GET", "/api/companies/nope/tasks/t1", "")
-                .await
-                .0,
+            authed(&st, "GET", "/api/companies/nope/tasks/t1", "").await.0,
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            send(public_router(st.clone()), "GET", "/api/companies/two/tasks/t1", "")
-                .await
-                .0,
+            authed(&st, "GET", "/api/companies/two/tasks/t1", "").await.0,
             StatusCode::BAD_GATEWAY
         );
-        assert_eq!(
-            send(
-                public_router(st),
-                "POST",
-                "/api/companies/one/internal/account-pause",
-                "{}"
-            )
-            .await
-            .0,
-            StatusCode::NOT_FOUND,
-            "internal routes are not reachable from outside"
-        );
+        for path in [
+            "/api/companies/one/internal/account-pause",
+            "/api/companies/one//internal/account-pause",
+            "/api/companies/one/tasks/../internal/account-pause",
+        ] {
+            assert_eq!(authed(&st, "POST", path, "{}").await.0, StatusCode::NOT_FOUND, "{path}");
+        }
     }
 }

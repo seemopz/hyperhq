@@ -1,0 +1,267 @@
+//! Passwords, session tokens and login throttling for local users (spec §14).
+
+use argon2::Argon2;
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::db::{new_id, now_ms};
+
+pub const SESSION_COOKIE: &str = "guildhq_session";
+pub const SESSION_TTL_MS: i64 = 30 * 24 * 3_600_000;
+pub const MAX_FAILURES: i64 = 5;
+pub const FAILURE_WINDOW_MS: i64 = 15 * 60_000;
+
+/// Verified against when the e-mail is unknown, so both cases cost the same time.
+const DUMMY_HASH: &str =
+    "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$Xx2VFLNNe4IJFl0w/ZUpYUKQHhRPGQRXmpQ6LcHIzFE";
+
+pub fn hash_password(pw: &str) -> anyhow::Result<String> {
+    Ok(Argon2::default()
+        .hash_password(pw.as_bytes())
+        .map_err(|e| anyhow::anyhow!("hashing: {e}"))?
+        .to_string())
+}
+
+pub fn verify_password(hash: &str, pw: &str) -> bool {
+    PasswordHash::new(hash).is_ok_and(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok())
+}
+
+pub fn sha256_hex(s: &str) -> String {
+    Sha256::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A new random token and its hash. Only the hash is stored.
+pub fn new_token() -> (String, String) {
+    let mut bytes = [0u8; 32];
+    rand::fill(&mut bytes);
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let hash = sha256_hex(&token);
+    (token, hash)
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct User {
+    pub id: String,
+    pub email: String,
+    pub name: String,
+    pub instance_admin: bool,
+}
+
+pub fn add_user(c: &Connection, email: &str, name: &str, password: &str, instance_admin: bool) -> anyhow::Result<User> {
+    let email = email.trim();
+    if !email.contains('@') || name.trim().is_empty() {
+        anyhow::bail!("a valid e-mail and a name are required");
+    }
+    if password.chars().count() < 12 {
+        anyhow::bail!("the password must have at least 12 characters");
+    }
+    let u = User {
+        id: new_id(),
+        email: email.into(),
+        name: name.trim().into(),
+        instance_admin,
+    };
+    c.execute(
+        "INSERT INTO users(id,email,name,password_hash,instance_admin,created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![
+            u.id,
+            u.email,
+            u.name,
+            hash_password(password)?,
+            instance_admin,
+            now_ms()
+        ],
+    )?;
+    Ok(u)
+}
+
+pub enum Login {
+    Ok { user: User, token: String },
+    Invalid,
+    Throttled,
+}
+
+/// Checks the password and opens a session. Call from a blocking context: argon2 is slow on purpose.
+pub fn login(c: &Connection, email: &str, password: &str) -> anyhow::Result<Login> {
+    let now = now_ms();
+    let failures: i64 = c.query_row(
+        "SELECT COUNT(*) FROM login_failures WHERE email=?1 AND ts_ms>?2",
+        params![email, now - FAILURE_WINDOW_MS],
+        |r| r.get(0),
+    )?;
+    if failures >= MAX_FAILURES {
+        return Ok(Login::Throttled);
+    }
+    let row = c
+        .query_row(
+            "SELECT id,email,name,instance_admin,password_hash,disabled FROM users WHERE email=?1",
+            [email],
+            |r| {
+                Ok((
+                    User {
+                        id: r.get(0)?,
+                        email: r.get(1)?,
+                        name: r.get(2)?,
+                        instance_admin: r.get(3)?,
+                    },
+                    r.get::<_, String>(4)?,
+                    r.get::<_, bool>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let ok = match &row {
+        Some((_, hash, disabled)) => verify_password(hash, password) && !disabled,
+        None => {
+            verify_password(DUMMY_HASH, password);
+            false
+        }
+    };
+    if !ok {
+        c.execute(
+            "INSERT INTO login_failures(email, ts_ms) VALUES(?1, ?2)",
+            params![email, now],
+        )?;
+        c.execute("DELETE FROM login_failures WHERE ts_ms < ?1", [now - FAILURE_WINDOW_MS])?;
+        return Ok(Login::Invalid);
+    }
+    let (user, _, _) = row.expect("checked above");
+    c.execute("DELETE FROM login_failures WHERE email=?1", [email])?;
+    let (token, hash) = new_token();
+    c.execute(
+        "INSERT INTO sessions(token_hash,user_id,expires_ms,last_seen_ms) VALUES(?1,?2,?3,?4)",
+        params![hash, user.id, now + SESSION_TTL_MS, now],
+    )?;
+    Ok(Login::Ok { user, token })
+}
+
+/// The user behind a session token, if the session is live and the user enabled. Slides expiry
+/// at most once an hour.
+pub fn session_user(c: &Connection, token: &str) -> anyhow::Result<Option<User>> {
+    let now = now_ms();
+    let hash = sha256_hex(token);
+    let row = c
+        .query_row(
+            "SELECT u.id,u.email,u.name,u.instance_admin,s.last_seen_ms FROM sessions s JOIN users u ON u.id=s.user_id
+             WHERE s.token_hash=?1 AND s.expires_ms>?2 AND u.disabled=0",
+            params![hash, now],
+            |r| {
+                Ok((
+                    User {
+                        id: r.get(0)?,
+                        email: r.get(1)?,
+                        name: r.get(2)?,
+                        instance_admin: r.get(3)?,
+                    },
+                    r.get::<_, i64>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((user, last_seen)) = row else { return Ok(None) };
+    if now - last_seen > 3_600_000 {
+        c.execute(
+            "UPDATE sessions SET last_seen_ms=?2, expires_ms=?3 WHERE token_hash=?1",
+            params![hash, now, now + SESSION_TTL_MS],
+        )?;
+    }
+    Ok(Some(user))
+}
+
+pub fn logout(c: &Connection, token: &str) -> anyhow::Result<()> {
+    c.execute("DELETE FROM sessions WHERE token_hash=?1", [sha256_hex(token)])?;
+    Ok(())
+}
+
+/// Reads one cookie value from a `Cookie` header.
+pub fn cookie<'a>(header: &'a str, name: &str) -> Option<&'a str> {
+    header
+        .split(';')
+        .map(str::trim)
+        .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{INSTANCE_MIGRATIONS, open_memory};
+
+    fn db() -> Connection {
+        open_memory(INSTANCE_MIGRATIONS).unwrap()
+    }
+
+    #[test]
+    fn dummy_hash_is_valid_phc() {
+        assert!(PasswordHash::new(DUMMY_HASH).is_ok());
+    }
+
+    #[test]
+    fn login_and_session() {
+        let c = db();
+        let u = add_user(&c, "ada@example.org", "Ada", "correct horse battery", true).unwrap();
+        let Login::Ok { token, .. } = login(&c, "ADA@example.org", "correct horse battery").unwrap() else {
+            panic!()
+        };
+        assert_eq!(session_user(&c, &token).unwrap(), Some(u));
+        logout(&c, &token).unwrap();
+        assert_eq!(session_user(&c, &token).unwrap(), None);
+    }
+
+    #[test]
+    fn throttled_after_five_failures() {
+        let c = db();
+        add_user(&c, "ada@example.org", "Ada", "correct horse battery", false).unwrap();
+        for _ in 0..5 {
+            assert!(matches!(login(&c, "ada@example.org", "wrong").unwrap(), Login::Invalid));
+        }
+        assert!(matches!(
+            login(&c, "ada@example.org", "correct horse battery").unwrap(),
+            Login::Throttled
+        ));
+    }
+
+    #[test]
+    fn disabled_and_unknown_users_cannot_log_in() {
+        let c = db();
+        add_user(&c, "ada@example.org", "Ada", "correct horse battery", false).unwrap();
+        c.execute("UPDATE users SET disabled=1", []).unwrap();
+        assert!(matches!(
+            login(&c, "ada@example.org", "correct horse battery").unwrap(),
+            Login::Invalid
+        ));
+        assert!(matches!(
+            login(&c, "bob@example.org", "whatever").unwrap(),
+            Login::Invalid
+        ));
+    }
+
+    #[test]
+    fn expired_session_rejected() {
+        let c = db();
+        add_user(&c, "ada@example.org", "Ada", "correct horse battery", false).unwrap();
+        let Login::Ok { token, .. } = login(&c, "ada@example.org", "correct horse battery").unwrap() else {
+            panic!()
+        };
+        c.execute("UPDATE sessions SET expires_ms=1", []).unwrap();
+        assert_eq!(session_user(&c, &token).unwrap(), None);
+    }
+
+    #[test]
+    fn weak_input_rejected() {
+        let c = db();
+        assert!(add_user(&c, "ada@example.org", "Ada", "short", false).is_err());
+        assert!(add_user(&c, "nope", "Ada", "correct horse battery", false).is_err());
+    }
+
+    #[test]
+    fn cookie_parsing() {
+        assert_eq!(cookie("a=1; guildhq_session=abc; b=2", SESSION_COOKIE), Some("abc"));
+        assert_eq!(cookie("guildhq_sessionx=abc", SESSION_COOKIE), None);
+    }
+}
