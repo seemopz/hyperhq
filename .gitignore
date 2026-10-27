@@ -1,3 +1,5 @@
 /target
 /web/node_modules
 /web/dist
+# Records the fake CLI writes into its working directory during tests.
+.fake-claude/

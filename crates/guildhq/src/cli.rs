@@ -25,7 +25,10 @@ pub fn active(c: &Connection) -> anyhow::Result<Option<String>> {
 
 /// One `-p` run that must end with a successful `result` event.
 pub async fn probe(bin: &std::path::Path, model: &str) -> anyhow::Result<()> {
+    // Run in the install directory, never wherever the admin happens to stand.
+    let cwd = bin.parent().and_then(|p| p.parent()).unwrap_or(std::path::Path::new("/"));
     let mut child = tokio::process::Command::new(bin)
+        .current_dir(cwd)
         .args(["-p", "--output-format", "stream-json", "--verbose", "--model", model])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
