@@ -48,6 +48,11 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | M4 4.2: encrypted secrets (XChaCha20-Poly1305), only listed secrets per run, removed after | `fc5ac02` |
 | M4 4.4: per-agent auto-memory directory + API | `e01cf81` |
 | M4 4.3: git worktree per task, folder links, results kept, cleanup after 14 days | `54ea414` |
+| M4 4.1: bubblewrap per run (Linux, `sandbox = "bwrap"`), MCP-only worker socket | `c1f132a` |
+| M4 4.5/4.6: pinned CLI with probe and rollback; systemd units, tmpfiles, install script, runbook | `9166f46` |
+| M4 review (subagent): all 11 findings fixed | `9271d92` |
+| M5 plan; front serves the web app | `ae7871a`, `78202d1` |
+| M5 web UI (React): login, inbox, board, task thread with live run protocol, agents with org chart and AGENT.md editor, company page; checked in the browser at desktop and 375 px | `f898ece` |
 
 ## Decisions and questions
 
@@ -65,11 +70,18 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 
 ## Blocked
 
+- **Linux verification (needs the owner):** `ops/spikes/sandbox-check.sh` on `vm-agents` (or another Debian 13 host). Until then bwrap behaviour, the systemd unit properties and SIGINT through bwrap are reasoned from documentation only.
+- **Member management in the UI:** adding people to a company needs their user id; the front has no user list/invite API yet (planned with people as workers, M7).
+
 ## Findings
 
 M2 review (subagent), all fixed in `094ba7c` and `f4b27aa`. The serious one: **workers trusted identity headers from anyone who could reach their socket**, and agent runs share the worker's OS user. Now the front proves itself with a secret only its OS user can read (`data_dir/front.secret`); workers learn only its hash. Others: mention retries lost, comments starting tasks that wait on dependencies, cancelled dependencies blocking forever, legacy agents not exportable, coarse service-key scopes, sub-tasks escaping project rights, argon2 holding the DB lock, stop audit before effect, non-atomic run start, company names visible anonymously.
 
 M3 review (subagent), all fixed in `08368e6`. The two serious ones: **an agent with `may_edit_agents` could widen its own or a report's rights** (secrets, connectors, budget, limits were not compared) — now every widening goes to a person; and **run tokens lay in the task folder shared by runs on the same task** — now in a private per-run directory. Also: approvals were keyed by task only and never expired; mentioned agents could block or close someone else's task; agent comments woke tasks waiting for a person.
+
+M4 review (subagent), all fixed in `9271d92`. Serious ones: **pinned CLIs and project repositories were not mounted into the sandbox** (every sandboxed run would have failed); **the memory API followed symlinks an agent planted** (an agent could have made a person overwrite the company's secret key); **cleanup copied a symlinked `results/`** (secrets into the results folder, and a copy loop); **bwrap swallowed SIGINT**; **`instance.db` could be created world-readable** under sudo; the front's internal socket did not check who was asking. Linux-only behaviour (bwrap, systemd properties) is reasoned from documentation and still needs the host check.
+
+**Test records with session environment were committed and are purged.** The fake CLI writes its invocation (including its full environment) into its working directory; one test ran it in the crate directory, and 12 such files landed in commits `15632b4`/`d3a1e94`. They contained this Claude session's environment (e-mail, account and organisation UUIDs, a messaging token). Nothing was pushed. The files were removed from the local history with `git filter-branch` over the unpushed commits from `15632b4` on, the backup ref deleted, `.fake-claude/` ignored, and the test fixed. The old objects remain only in the local reflog until git expires them. Recommendation: let them expire (or `git reflog expire --expire=now --all && git gc --prune=now`) before the first push.
 
 **Real-CLI finding (M3):** `claude` refuses to start when the `--permission-prompt-tool` names a tool the MCP server does not list. The smoke test caught it; `approve` now exists (denies until the inbox flow lands in Task 3.4).
 
