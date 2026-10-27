@@ -31,6 +31,9 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | M1 1.7/1.9: durable queue, limits, coalescing, rate-limit pause, restart recovery | `3959946` |
 | M1 1.10/1.11: worker API over Unix socket, front with proxy, /health, pause fan-out | `4e65c26` |
 | M1 1.12: e2e suite with real processes; real-CLI smoke test passed once | `ab481f4` |
+| M2 detailed plan | `8772dd5` |
+| M2 2.1/2.2: local users, sessions, login throttling, authenticated proxy, CSRF rule | `528b638`, `8a709de` |
+| M1 review (subagent): 11 of 12 findings fixed, 105 tests green | `a22b98e` |
 
 ## Decisions and questions
 
@@ -48,5 +51,19 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 ## Blocked
 
 ## Findings
+
+M1 review by a fresh subagent (read-only). Fixed in `a22b98e`:
+1. Run setup errors (CLI missing, folder not writable) stalled tasks silently → now a crash with retry and inbox item.
+2. Queued runs ignored reassignment, cancellation and blocking → skipped as `stopped`; reassigning or closing a task stops the running run.
+3. A CLI orphaned by a worker crash could give one agent two runs → recovery kills the recorded process group first.
+4. Any process on the front socket could pause an account forever → pauses capped at 8 days; `guildhq admin account-unpause` added. **Still open:** binding the caller to its own account (SO_PEERCRED), planned with the per-company OS users in M4.
+5. `notify_after: 0` made retries silent → treated as 1.
+6. `/health` stayed green while every tick failed → tick time only moves on success; repeated tick errors logged once a minute.
+7. Finishing a run was several autocommits → one transaction; `synchronous=FULL`.
+8. A rate-limit reset time in the past caused an instant requeue loop → pause at least one minute.
+9. The failure streak never reset after a person stepped in → a human-caused wake starts a new streak.
+10. Shutdown raced a running tick → shutdown takes the tick lock.
+11. `--strict-mcp-config` was missing → added.
+12. Daemonised tools escape the process group → stderr reader no longer leaks; real fix is a cgroup per run (M4).
 
 ## Next
