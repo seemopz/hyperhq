@@ -1,0 +1,54 @@
+use std::path::PathBuf;
+
+use super::{RunSpec, RuntimeAdapter};
+
+/// Runs `claude -p` with stream-json output (flags verified in docs/spikes/claude-cli.md).
+pub struct ClaudeCli {
+    pub bin: PathBuf,
+}
+
+impl RuntimeAdapter for ClaudeCli {
+    fn command(&self, spec: &RunSpec) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(&self.bin);
+        cmd.arg("-p")
+            .args(["--output-format", "stream-json", "--verbose"])
+            .args(["--model", &spec.model])
+            .args(["--effort", &spec.effort])
+            .args(["--permission-mode", "auto"])
+            .args(["--setting-sources", "project"])
+            .arg("--append-system-prompt-file")
+            .arg(&spec.prompt_file)
+            .current_dir(&spec.workdir);
+        cmd
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_goes_through_a_file_not_argv() {
+        let spec = RunSpec {
+            run_id: "r".into(),
+            workdir: "/w".into(),
+            briefing: vec![],
+            model: "m".into(),
+            effort: "medium".into(),
+            prompt_file: "/w/.guildhq/prompt.md".into(),
+            env: vec![],
+        };
+        let cmd = ClaudeCli { bin: "claude".into() }.command(&spec);
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--append-system-prompt-file", "/w/.guildhq/prompt.md"])
+        );
+        assert!(!args.iter().any(|a| a == "--append-system-prompt"));
+        assert!(args.windows(2).any(|w| w == ["--permission-mode", "auto"]));
+    }
+}

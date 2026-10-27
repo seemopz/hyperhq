@@ -6,10 +6,17 @@ use serde_json::Value;
 
 fn fake(dir: &Path, scenario: &str) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_fake-claude"));
-    c.args(["-p", "--output-format", "stream-json", "--verbose", "--model", &format!("fake:{scenario}")])
-        .current_dir(dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
+    c.args([
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        &format!("fake:{scenario}"),
+    ])
+    .current_dir(dir)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped());
     c
 }
 
@@ -30,7 +37,12 @@ fn success_records_invocation_and_emits_result() {
     child.stdin.take().unwrap().write_all(b"brief").unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
-    let last = String::from_utf8(out.stdout).unwrap().lines().last().unwrap().to_owned();
+    let last = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .to_owned();
     assert_eq!(serde_json::from_str::<Value>(&last).unwrap()["type"], "result");
     let rec = only_record(dir.path());
     assert_eq!(rec["stdin_bytes"], 5);
@@ -45,7 +57,11 @@ fn sigterm_default_exits_143() {
     drop(child.stdin.take());
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     lines.next().unwrap().unwrap();
-    nix::sys::signal::kill(nix::unistd::Pid::from_raw(child.id() as i32), nix::sys::signal::Signal::SIGTERM).unwrap();
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id() as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
     let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(143), "{:?}", status.signal());
 }

@@ -1,0 +1,121 @@
+//! The run's briefing: what the agent needs to start, capped in size. More is fetched on demand
+//! through GuildHQ's MCP tools (spec §6.2).
+
+pub const BRIEFING_CAP: usize = 32 * 1024;
+pub const COMMENT_CAP: usize = 4 * 1024;
+pub const LAST_COMMENTS: usize = 10;
+pub const TRUNCATED: &str = "[truncated: use the get_comments tool for the full history]";
+
+pub struct TaskView {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+}
+
+pub struct CommentView {
+    pub author: String,
+    pub body: String,
+    pub created_ms: i64,
+}
+
+fn cut(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// `comments` must be in chronological order; only the last `LAST_COMMENTS` are used.
+pub fn build(task: &TaskView, comments: &[CommentView], cap: usize) -> String {
+    let mut out = format!("# Task\n\nTask id: {}\n\n## {}\n\n", task.id, task.title);
+    let reserve = TRUNCATED.len() + 2;
+    let desc_room = cap.saturating_sub(out.len() + reserve) / 2;
+    let desc = cut(&task.description, desc_room);
+    out.push_str(desc);
+    let mut truncated = desc.len() < task.description.len() || comments.len() > LAST_COMMENTS;
+    out.push_str("\n\n");
+
+    if !comments.is_empty() {
+        out.push_str("## Recent comments (newest last)\n\n");
+        let recent = &comments[comments.len().saturating_sub(LAST_COMMENTS)..];
+        // Newest comments matter most: fit from the end, then emit in chronological order.
+        let mut room = cap.saturating_sub(out.len() + reserve);
+        let mut kept = Vec::new();
+        for c in recent.iter().rev() {
+            let body = cut(&c.body, COMMENT_CAP);
+            let block = format!("### {} ({})\n\n{}\n\n", c.author, c.created_ms, body);
+            if block.len() > room {
+                truncated = true;
+                break;
+            }
+            truncated |= body.len() < c.body.len();
+            room -= block.len();
+            kept.push(block);
+        }
+        for block in kept.iter().rev() {
+            out.push_str(block);
+        }
+    }
+    if truncated {
+        out.push_str(TRUNCATED);
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(title: &str, desc: &str) -> TaskView {
+        TaskView {
+            id: "t1".into(),
+            title: title.into(),
+            description: desc.into(),
+        }
+    }
+
+    fn c(body: &str, i: i64) -> CommentView {
+        CommentView {
+            author: format!("a{i}"),
+            body: body.into(),
+            created_ms: i,
+        }
+    }
+
+    #[test]
+    fn huge_history_fits_cap() {
+        let comments: Vec<_> = (0..500).map(|i| c(&"x".repeat(2_000), i)).collect();
+        let b = build(&t("Title", &"d".repeat(100_000)), &comments, BRIEFING_CAP);
+        assert!(b.len() <= BRIEFING_CAP, "{}", b.len());
+        assert!(b.contains(TRUNCATED));
+        assert!(b.contains("# Task") && b.contains("## Title"));
+        assert!(b.contains("### a499"), "newest comment kept");
+    }
+
+    #[test]
+    fn keeps_newest_comments_last() {
+        let comments: Vec<_> = (0..12).map(|i| c(&format!("body{i}"), i)).collect();
+        let b = build(&t("T", "D"), &comments, BRIEFING_CAP);
+        assert!(!b.contains("body1\n"));
+        assert!(b.find("body2").unwrap() < b.find("body11").unwrap());
+        assert!(b.contains(TRUNCATED), "older comments exist");
+    }
+
+    #[test]
+    fn small_task_is_not_marked_truncated() {
+        let b = build(&t("T", "D"), &[c("hello", 1)], BRIEFING_CAP);
+        assert!(!b.contains(TRUNCATED));
+    }
+
+    #[test]
+    fn truncates_on_char_boundary() {
+        let b = build(&t("T", &"ü".repeat(40_000)), &[c(&"€".repeat(5_000), 1)], BRIEFING_CAP);
+        assert!(b.len() <= BRIEFING_CAP);
+        assert!(std::str::from_utf8(b.as_bytes()).is_ok());
+    }
+}

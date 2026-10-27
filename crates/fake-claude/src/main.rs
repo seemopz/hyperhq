@@ -84,7 +84,10 @@ fn emit(line: &str) {
 }
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
-    args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned()
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
 }
 
 fn record(args: &[String], stdin: &[u8]) -> std::io::Result<()> {
@@ -161,7 +164,12 @@ async fn main() {
         } else if step.get("crash").is_some() {
             std::process::abort();
         } else if step.get("spawn_grandchild").is_some() {
-            let child = std::process::Command::new("sleep").arg("3600").spawn().expect("spawn sleep");
+            // Deliberately left running: the test checks that the supervisor kills it.
+            #[allow(clippy::zombie_processes)]
+            let child = std::process::Command::new("sleep")
+                .arg("3600")
+                .spawn()
+                .expect("spawn sleep");
             std::fs::write(".fake-claude/grandchild.pid", child.id().to_string()).expect("write pid");
         } else if let Some(a) = step.get("on_sigint") {
             handlers.lock().unwrap().0 = OnSignal::parse(a);

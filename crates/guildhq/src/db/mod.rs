@@ -35,7 +35,10 @@ fn migrate(conn: &mut Connection, migrations: &[&str]) -> anyhow::Result<()> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let current = current as usize;
     if current > migrations.len() {
-        anyhow::bail!("database schema version {current} is newer than this binary ({})", migrations.len());
+        anyhow::bail!(
+            "database schema version {current} is newer than this binary ({})",
+            migrations.len()
+        );
     }
     for (i, sql) in migrations.iter().enumerate().skip(current) {
         let tx = conn.transaction()?;

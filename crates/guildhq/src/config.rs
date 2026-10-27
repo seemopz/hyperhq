@@ -29,7 +29,9 @@ pub struct FrontConfig {
 
 impl Default for FrontConfig {
     fn default() -> Self {
-        Self { listen: SocketAddr::from(([127, 0, 0, 1], 8470)) }
+        Self {
+            listen: SocketAddr::from(([127, 0, 0, 1], 8470)),
+        }
     }
 }
 
@@ -44,7 +46,11 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { per_agent: 1, global_tasks: 4, chat_pool: 2 }
+        Self {
+            per_agent: 1,
+            global_tasks: 4,
+            chat_pool: 2,
+        }
     }
 }
 

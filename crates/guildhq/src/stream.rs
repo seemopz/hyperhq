@@ -10,13 +10,24 @@ pub const MAX_EVENT_BYTES: usize = 1 << 20;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
-    Init { session_id: Option<String>, model: Option<String> },
+    Init {
+        session_id: Option<String>,
+        model: Option<String>,
+    },
     /// `tool_uses`: ids of tool_use blocks opened; `api_error`: the top-level `error` field
     /// (e.g. `authentication_failed`, `rate_limit`).
-    Assistant { tool_uses: Vec<String>, api_error: Option<String> },
+    Assistant {
+        tool_uses: Vec<String>,
+        api_error: Option<String>,
+    },
     /// Ids of tool_result blocks, each closing a tool_use.
-    User { tool_results: Vec<String> },
-    RateLimit { limited: bool, resets_at_ms: Option<i64> },
+    User {
+        tool_results: Vec<String>,
+    },
+    RateLimit {
+        limited: bool,
+        resets_at_ms: Option<i64>,
+    },
     Result(ResultEvent),
     Unknown,
 }
@@ -63,27 +74,39 @@ pub fn parse_line(line: &[u8]) -> StreamEvent {
     let Ok(v) = serde_json::from_slice::<Value>(line) else {
         return StreamEvent::Unknown;
     };
-    match (v.get("type").and_then(Value::as_str), v.get("subtype").and_then(Value::as_str)) {
-        (Some("system"), Some("init")) => {
-            StreamEvent::Init { session_id: str_field(&v, "session_id"), model: str_field(&v, "model") }
-        }
+    match (
+        v.get("type").and_then(Value::as_str),
+        v.get("subtype").and_then(Value::as_str),
+    ) {
+        (Some("system"), Some("init")) => StreamEvent::Init {
+            session_id: str_field(&v, "session_id"),
+            model: str_field(&v, "model"),
+        },
         (Some("system"), Some("api_retry")) => StreamEvent::RateLimit {
             limited: v.get("error").and_then(Value::as_str) == Some("rate_limit"),
             resets_at_ms: None,
         },
         (Some("rate_limit_event"), _) => {
             let info = v.get("rate_limit_info");
-            let status = info.and_then(|i| i.get("status")).and_then(Value::as_str).unwrap_or("allowed");
+            let status = info
+                .and_then(|i| i.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("allowed");
             StreamEvent::RateLimit {
                 limited: !matches!(status, "allowed" | "allowed_warning"),
-                resets_at_ms: info.and_then(|i| i.get("resetsAt")).and_then(Value::as_i64).map(|s| s * 1000),
+                resets_at_ms: info
+                    .and_then(|i| i.get("resetsAt"))
+                    .and_then(Value::as_i64)
+                    .map(|s| s * 1000),
             }
         }
         (Some("assistant"), _) => StreamEvent::Assistant {
             tool_uses: content_ids(&v, "tool_use", "id"),
             api_error: str_field(&v, "error"),
         },
-        (Some("user"), _) => StreamEvent::User { tool_results: content_ids(&v, "tool_result", "tool_use_id") },
+        (Some("user"), _) => StreamEvent::User {
+            tool_results: content_ids(&v, "tool_result", "tool_use_id"),
+        },
         (Some("result"), _) => StreamEvent::Result(ResultEvent {
             subtype: str_field(&v, "subtype").unwrap_or_default(),
             is_error: v.get("is_error").and_then(Value::as_bool).unwrap_or(true),
@@ -124,7 +147,10 @@ mod tests {
         assert!(r.usage.is_some());
         assert!(r.total_cost_usd.unwrap() > 0.0);
         // The real stream carries an informational rate_limit_event with status "allowed".
-        assert!(evs.contains(&StreamEvent::RateLimit { limited: false, resets_at_ms: Some(1_793_147_400_000) }));
+        assert!(evs.contains(&StreamEvent::RateLimit {
+            limited: false,
+            resets_at_ms: Some(1_793_147_400_000)
+        }));
     }
 
     #[test]
@@ -160,7 +186,9 @@ mod tests {
 
     #[test]
     fn real_sigint_midturn_result_is_error_during_execution() {
-        let r = last_result(&events(include_str!("../../fake-claude/fixtures/real/sigint_midturn.jsonl")));
+        let r = last_result(&events(include_str!(
+            "../../fake-claude/fixtures/real/sigint_midturn.jsonl"
+        )));
         assert_eq!(r.subtype, "error_during_execution");
         assert!(r.is_error);
     }
@@ -170,7 +198,12 @@ mod tests {
         let ev = parse_line(
             br#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"please log in"}]}}"#,
         );
-        assert_eq!(ev, StreamEvent::User { tool_results: vec!["t1".into()] });
+        assert_eq!(
+            ev,
+            StreamEvent::User {
+                tool_results: vec!["t1".into()]
+            }
+        );
     }
 
     #[test]
@@ -184,11 +217,30 @@ mod tests {
 
     #[test]
     fn rate_limit_rejected_is_detected() {
-        let ev = parse_line(br#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1700000000}}"#);
-        assert_eq!(ev, StreamEvent::RateLimit { limited: true, resets_at_ms: Some(1_700_000_000_000) });
+        let ev =
+            parse_line(br#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1700000000}}"#);
+        assert_eq!(
+            ev,
+            StreamEvent::RateLimit {
+                limited: true,
+                resets_at_ms: Some(1_700_000_000_000)
+            }
+        );
         let ev = parse_line(br#"{"type":"system","subtype":"api_retry","error":"rate_limit","error_status":429}"#);
-        assert_eq!(ev, StreamEvent::RateLimit { limited: true, resets_at_ms: None });
+        assert_eq!(
+            ev,
+            StreamEvent::RateLimit {
+                limited: true,
+                resets_at_ms: None
+            }
+        );
         let ev = parse_line(br#"{"type":"system","subtype":"api_retry","error":"server_error"}"#);
-        assert_eq!(ev, StreamEvent::RateLimit { limited: false, resets_at_ms: None });
+        assert_eq!(
+            ev,
+            StreamEvent::RateLimit {
+                limited: false,
+                resets_at_ms: None
+            }
+        );
     }
 }

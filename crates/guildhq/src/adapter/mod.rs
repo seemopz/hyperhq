@@ -1,0 +1,25 @@
+//! The narrow runtime-adapter interface (spec §6.1). Only the Claude CLI adapter ships.
+
+use std::path::PathBuf;
+
+pub mod claude;
+
+/// Everything an adapter needs to start one run.
+#[derive(Debug, Clone)]
+pub struct RunSpec {
+    pub run_id: String,
+    pub workdir: PathBuf,
+    /// Piped to stdin, never passed through the environment (Linux caps one variable at 128 KiB).
+    pub briefing: Vec<u8>,
+    pub model: String,
+    pub effort: String,
+    /// The agent prompt, appended to the CLI's default system prompt.
+    pub prompt_file: PathBuf,
+    /// The complete environment of the run; the supervisor clears everything else.
+    pub env: Vec<(String, String)>,
+}
+
+pub trait RuntimeAdapter: Send + Sync {
+    /// The command to spawn. Stdio, environment and process group are set by the supervisor.
+    fn command(&self, spec: &RunSpec) -> tokio::process::Command;
+}

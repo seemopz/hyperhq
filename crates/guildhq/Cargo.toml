@@ -27,4 +27,5 @@ uuid = { version = "1.29.0", features = ["v7"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["full", "test-util"] }
 tower = { version = "0.5.3", features = ["util"] }
