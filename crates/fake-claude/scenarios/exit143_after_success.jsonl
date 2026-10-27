@@ -1,0 +1,4 @@
+{"emit":{"type":"system","subtype":"init","session_id":"fake-session","model":"fake","permissionMode":"auto","apiKeySource":"none"}}
+{"emit":{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Working on it."}]},"session_id":"fake-session"}}
+{"emit":{"type":"result","subtype":"success","is_error":false,"result":"Done.","num_turns":1,"total_cost_usd":0.001,"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"session_id":"fake-session","terminal_reason":"completed"}}
+{"exit":143}

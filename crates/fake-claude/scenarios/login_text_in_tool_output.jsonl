@@ -1,0 +1,4 @@
+{"emit":{"type":"system","subtype":"init","session_id":"fake-session","model":"fake","permissionMode":"auto","apiKeySource":"none"}}
+{"emit":{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_fake1","name":"Bash","input":{"command":"sleep 3"}}]},"session_id":"fake-session"}}
+{"emit":{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_fake1","content":"Error: please log in. claude_auth_required. Not logged in · Please run /login"}]},"session_id":"fake-session"}}
+{"emit":{"type":"result","subtype":"success","is_error":false,"result":"Done.","num_turns":1,"total_cost_usd":0.001,"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"session_id":"fake-session","terminal_reason":"completed"}}

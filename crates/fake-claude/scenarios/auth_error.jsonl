@@ -1,0 +1,4 @@
+{"emit":{"type":"system","subtype":"init","session_id":"fake-session","model":"fake","permissionMode":"auto","apiKeySource":"none"}}
+{"emit":{"type":"assistant","error":"authentication_failed","is_api_error_message":true,"message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"Not logged in · Please run /login"}]},"session_id":"fake-session"}}
+{"emit":{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login","num_turns":1,"session_id":"fake-session","terminal_reason":"api_error"}}
+{"exit":1}

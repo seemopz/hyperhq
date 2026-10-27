@@ -1,0 +1,4 @@
+{"on_sigint":{"emit_then_exit":[{"type":"result","subtype":"error_during_execution","is_error":true,"result":null,"num_turns":1,"session_id":"fake-session","terminal_reason":"aborted_streaming"},0]}}
+{"emit":{"type":"system","subtype":"init","session_id":"fake-session","model":"fake","permissionMode":"auto","apiKeySource":"none"}}
+{"emit":{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":4102444800,"rateLimitType":"five_hour"},"session_id":"fake-session"}}
+{"hang":true}

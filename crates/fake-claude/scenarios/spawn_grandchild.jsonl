@@ -1,0 +1,3 @@
+{"emit":{"type":"system","subtype":"init","session_id":"fake-session","model":"fake","permissionMode":"auto","apiKeySource":"none"}}
+{"spawn_grandchild":true}
+{"hang":true}
