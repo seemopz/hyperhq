@@ -90,7 +90,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.cmd {
         Cmd::Front => {
             let db = guildhq::front::open_instance(&cfg)?;
-            guildhq::front::serve(Arc::new(guildhq::front::FrontState { cfg, db }), shutdown_signal()).await
+            guildhq::front::serve(Arc::new(guildhq::front::FrontState::new(cfg, db)?), shutdown_signal()).await
         }
         Cmd::Worker { company } => guildhq::worker::run(cfg, company, shutdown_signal()).await,
         Cmd::McpStdio { .. } => unreachable!("handled above"),

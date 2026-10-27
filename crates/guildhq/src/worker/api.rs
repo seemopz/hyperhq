@@ -28,6 +28,32 @@ use crate::run::outcome::StopReason;
 pub struct WorkerState {
     pub company: String,
     pub sched: Arc<Scheduler>,
+    /// sha256 of the front's secret, learned from the front; identity headers need the secret.
+    pub front_hash: std::sync::RwLock<Option<String>>,
+}
+
+impl WorkerState {
+    pub fn new(company: impl Into<String>, sched: Arc<Scheduler>) -> Self {
+        WorkerState {
+            company: company.into(),
+            sched,
+            front_hash: std::sync::RwLock::new(None),
+        }
+    }
+
+    pub fn set_front_hash(&self, hash: Option<String>) {
+        *self.front_hash.write().unwrap_or_else(|p| p.into_inner()) = hash;
+    }
+
+    /// True if `secret` is the front's. Agents share the worker's OS user and can reach this
+    /// socket, so a bare `x-guildhq-user-id` header proves nothing.
+    fn from_front(&self, secret: Option<&str>) -> bool {
+        let expected = self.front_hash.read().unwrap_or_else(|p| p.into_inner()).clone();
+        match (expected, secret) {
+            (Some(h), Some(s)) => crate::auth::sha256_hex(s) == h,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -120,6 +146,9 @@ impl FromRequestParts<Arc<WorkerState>> for Actor {
         let Some(user_id) = header("x-guildhq-user-id") else {
             return Err(ApiError::Unauthorized);
         };
+        if !st.from_front(header("x-guildhq-front").as_deref()) {
+            return Err(ApiError::Unauthorized);
+        }
         let name = header("x-guildhq-user-name").unwrap_or_default();
         let instance_admin = header("x-guildhq-instance-admin").as_deref() == Some("1");
         let uid = user_id.clone();
@@ -210,6 +239,7 @@ async fn health(State(st): S) -> ApiResult<Json<serde_json::Value>> {
         "queued": queued,
         "running": running,
         "paused_until_ms": st.sched.account.paused_until(),
+        "front_linked": st.front_hash.read().map(|h| h.is_some()).unwrap_or(false),
     })))
 }
 
@@ -1227,6 +1257,7 @@ mod tests {
     use tower::ServiceExt;
 
     const ADMIN: &str = "u-admin";
+    const FRONT: &str = "front-secret-for-tests";
 
     fn app() -> (Router, Arc<WorkerState>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -1247,10 +1278,8 @@ mod tests {
             }),
             Arc::new(|_, _| {}),
         );
-        let st = Arc::new(WorkerState {
-            company: "lab".into(),
-            sched,
-        });
+        let st = Arc::new(WorkerState::new("lab", sched));
+        st.set_front_hash(Some(crate::auth::sha256_hex(FRONT)));
         (router(st.clone()), st, dir)
     }
 
@@ -1267,6 +1296,7 @@ mod tests {
             .header("content-type", "application/json");
         if let Some((id, admin)) = user {
             req = req
+                .header("x-guildhq-front", FRONT)
                 .header("x-guildhq-user-id", id)
                 .header("x-guildhq-user-name", id)
                 .header("x-guildhq-instance-admin", if admin { "1" } else { "0" });
@@ -1882,5 +1912,28 @@ mod tests {
             runs.contains(&(owner, "comment".into())),
             "the assignee wakes on the comment itself"
         );
+    }
+
+    #[tokio::test]
+    async fn forged_identity_without_front_secret_is_401() {
+        let (app, _st, _d) = app();
+        let req = Request::builder()
+            .uri("/tasks")
+            .header("x-guildhq-user-id", ADMIN)
+            .header("x-guildhq-instance-admin", "1")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let req = Request::builder()
+            .uri("/tasks")
+            .header("x-guildhq-front", "guessed")
+            .header("x-guildhq-user-id", ADMIN)
+            .header("x-guildhq-instance-admin", "1")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
     }
 }

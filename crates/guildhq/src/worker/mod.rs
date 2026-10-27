@@ -73,13 +73,11 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
     if recovered > 0 {
         tracing::warn!(recovered, "requeued runs interrupted by the last stop");
     }
-    tokio::spawn(learn_account(front, slug.clone(), sched.clone()));
+    let state = Arc::new(api::WorkerState::new(slug.clone(), sched.clone()));
+    tokio::spawn(learn_account(front, slug.clone(), state.clone()));
     tokio::spawn(sched.clone().run_loop(Duration::from_millis(cfg.tick_ms)));
 
-    let app = api::router(Arc::new(api::WorkerState {
-        company: slug.clone(),
-        sched: sched.clone(),
-    }));
+    let app = api::router(state);
     tracing::info!(company = %slug, "worker listening");
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let server = axum::serve(listener, app).with_graceful_shutdown(async {
@@ -97,7 +95,8 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
 
 /// Asks the front which billing account this company uses and whether it is paused. Retries until
 /// the front answers; logs at most every 10 minutes while it does not.
-async fn learn_account(front: Client, slug: String, sched: Arc<Scheduler>) {
+async fn learn_account(front: Client, slug: String, state: Arc<api::WorkerState>) {
+    let sched = state.sched.clone();
     let mut last_log: Option<tokio::time::Instant> = None;
     loop {
         match front.get(&format!("/internal/companies/{slug}/account")).await {
@@ -105,6 +104,7 @@ async fn learn_account(front: Client, slug: String, sched: Arc<Scheduler>) {
                 if let Ok(v) = r.json::<serde_json::Value>() {
                     sched.account.set_account(v["account_id"].as_str().map(str::to_owned));
                     sched.account.pause_until(v["paused_until_ms"].as_i64().unwrap_or(0));
+                    state.set_front_hash(v["front_auth_hash"].as_str().map(str::to_owned));
                     sched.poke();
                     return;
                 }
@@ -120,6 +120,6 @@ async fn learn_account(front: Client, slug: String, sched: Arc<Scheduler>) {
                 }
             }
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }

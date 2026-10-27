@@ -307,10 +307,7 @@ mod tests {
             }),
             Arc::new(|_, _| {}),
         );
-        let st = Arc::new(WorkerState {
-            company: "lab".into(),
-            sched,
-        });
+        let st = Arc::new(WorkerState::new("lab", sched));
         let (token, hash) = crate::auth::new_token();
         let (task, run, other_task) = st
             .sched

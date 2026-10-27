@@ -23,6 +23,40 @@ use crate::uds::{self, Client};
 pub struct FrontState {
     pub cfg: Config,
     pub db: Db,
+    /// Proves to workers that identity headers come from the front (spec §7: agent runs share the
+    /// worker's OS user and could otherwise reach its socket and claim to be anyone).
+    pub secret: String,
+}
+
+impl FrontState {
+    pub fn new(cfg: Config, db: Db) -> anyhow::Result<Self> {
+        let secret = load_or_create_secret(&cfg.data_dir.join("front.secret"))?;
+        Ok(FrontState { cfg, db, secret })
+    }
+}
+
+/// The front's secret lives in a file only the front's OS user can read; workers only learn its hash.
+fn load_or_create_secret(path: &std::path::Path) -> anyhow::Result<String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Ok(s) = std::fs::read_to_string(path) {
+        let s = s.trim().to_owned();
+        if s.len() >= 32 {
+            return Ok(s);
+        }
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let (secret, _) = auth::new_token();
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(secret.as_bytes())?;
+    Ok(secret)
 }
 
 type S = State<Arc<FrontState>>;
@@ -120,9 +154,10 @@ async fn authenticate(
 
 /// Headers the worker trusts. Built from scratch, so nothing a client sends under these names
 /// reaches the worker.
-fn identity_headers(caller: &Caller) -> Vec<(&'static str, String)> {
+fn identity_headers(st: &FrontState, caller: &Caller) -> Vec<(&'static str, String)> {
     match caller {
         Caller::User(u) => vec![
+            ("x-guildhq-front", st.secret.clone()),
             ("x-guildhq-user-id", u.id.clone()),
             ("x-guildhq-user-name", u.name.clone()),
             (
@@ -204,7 +239,7 @@ async fn list_companies(State(st): S, headers: HeaderMap) -> Response {
         }
     };
     let caller = Caller::User(user);
-    let ident = identity_headers(&caller);
+    let ident = identity_headers(&st, &caller);
     let hdrs: Vec<(&str, &str)> = ident.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let mut out = Vec::new();
     for (slug, _) in list {
@@ -292,7 +327,9 @@ async fn health(State(st): S) -> Response {
             Ok(Ok(r)) if r.status.is_success() => {
                 let v: serde_json::Value = r.json().unwrap_or_default();
                 let tick_age = now_ms() - v["last_tick_ms"].as_i64().unwrap_or(0);
-                if tick_age > stale_after {
+                // A worker that has not learned the front's key refuses every person's request.
+                let linked = v["front_linked"].as_bool().unwrap_or(false);
+                if tick_age > stale_after || !linked {
                     ok = false;
                 }
                 json!({
@@ -356,7 +393,7 @@ async fn proxy(State(st): S, Path((slug, rest)): Path<(String, String)>, req: Re
         Ok(b) => b,
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
-    let ident = identity_headers(&caller);
+    let ident = identity_headers(&st, &caller);
     let mut headers: Vec<(&str, &str)> = ident.iter().map(|(k, v)| (*k, v.as_str())).collect();
     if let Some(c) = ct.as_deref() {
         headers.push(("content-type", c));
@@ -395,7 +432,12 @@ async fn company_account(State(st): S, Path(slug): Path<String>) -> Response {
         })
         .await;
     match res {
-        Ok(Some((id, until))) => Json(json!({"account_id": id, "paused_until_ms": until})).into_response(),
+        Ok(Some((id, until))) => Json(json!({
+            "account_id": id,
+            "paused_until_ms": until,
+            "front_auth_hash": auth::sha256_hex(&st.secret),
+        }))
+        .into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
             tracing::error!("account lookup: {e:#}");
@@ -525,7 +567,7 @@ mod tests {
         let mut c = cfg(dir.path());
         c.front.listen = taken.local_addr().unwrap();
         let db = open_instance(&c).unwrap();
-        let err = serve(Arc::new(FrontState { cfg: c, db }), std::future::pending())
+        let err = serve(Arc::new(FrontState::new(c, db).unwrap()), std::future::pending())
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("busy"), "{err:#}");
@@ -540,7 +582,7 @@ mod tests {
             .route(
                 "/health",
                 get(move || async move {
-                    Json(json!({"company":"x","last_tick_ms": if healthy { now_ms() } else { 1 },"queued":0,"running":0,"paused_until_ms":0}))
+                    Json(json!({"company":"x","last_tick_ms": if healthy { now_ms() } else { 1 },"queued":0,"running":0,"paused_until_ms":0,"front_linked":true}))
                 }),
             )
             .route(
@@ -581,7 +623,7 @@ mod tests {
             add_company(&c, slug, acc).unwrap();
         }
         let db = open_instance(&c).unwrap();
-        Arc::new(FrontState { cfg: c, db })
+        Arc::new(FrontState::new(c, db).unwrap())
     }
 
     async fn send(router: Router, method: &str, uri: &str, body: &str) -> (StatusCode, serde_json::Value) {
@@ -830,7 +872,8 @@ mod tests {
             "",
         )
         .await;
-        assert_eq!(acc, json!({"account_id": "a", "paused_until_ms": 123}));
+        assert_eq!((acc["account_id"].clone(), acc["paused_until_ms"].clone()), (json!("a"), json!(123)));
+        assert_eq!(acc["front_auth_hash"], json!(auth::sha256_hex(&st.secret)), "workers learn only the hash");
         // Extend-only.
         send(
             internal_router(st.clone()),
