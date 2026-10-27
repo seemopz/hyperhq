@@ -36,6 +36,14 @@ pub struct SchedulerConfig {
     pub sigterm_grace: Duration,
     /// How runs reach GuildHQ's tools; `None` runs without them (unit tests).
     pub mcp: Option<McpSetup>,
+    /// Encrypted secrets and where a run's secret files go; `None` gives runs no secrets.
+    pub secrets: Option<SecretSetup>,
+}
+
+pub struct SecretSetup {
+    pub vault: Arc<super::secrets::Vault>,
+    /// Private (0700) directory holding one sub-directory per running run.
+    pub root: PathBuf,
 }
 
 /// The `guildhq` binary and the worker socket the `mcp-stdio` bridge connects to.
@@ -85,6 +93,10 @@ impl Scheduler {
         &self.db
     }
 
+    pub fn vault(&self) -> Option<&Arc<super::secrets::Vault>> {
+        self.cfg.secrets.as_ref().map(|s| &s.vault)
+    }
+
     pub fn last_tick_ms(&self) -> i64 {
         self.last_tick_ms.load(Ordering::SeqCst)
     }
@@ -108,6 +120,14 @@ impl Scheduler {
     /// The attempt number is kept: an interruption is not the agent's failure. A CLI that survived
     /// the worker (it runs in its own process group) is killed first, so an agent never has two runs.
     pub async fn recover_on_start(&self) -> anyhow::Result<usize> {
+        // Secret files of runs that died with the last worker must not stay on disk.
+        if let Some(setup) = &self.cfg.secrets
+            && let Ok(mut rd) = tokio::fs::read_dir(&setup.root).await
+        {
+            while let Ok(Some(e)) = rd.next_entry().await {
+                let _ = tokio::fs::remove_dir_all(e.path()).await;
+            }
+        }
         self.db
             .call(|c| {
                 let stale = store::running_runs(c)?;
@@ -308,8 +328,56 @@ impl Scheduler {
         };
         let brief = briefing::build(&tv, &views, BRIEFING_CAP);
         tokio::fs::write(meta.join(format!("briefing-{}.md", run.id)), &brief).await?;
+        // The agent's document: its rights become permission rules, its `secrets:` list decides
+        // which secrets this run receives (spec §7).
+        let aid = agent.id.clone();
+        let front = self
+            .db
+            .call(move |c| Ok(super::agents::doc_of(c, &aid)?.map(|d| d.front)))
+            .await?;
+        let (perms, secret_names) = front.map(|f| (f.permissions, f.secrets)).unwrap_or_default();
+        let mut env = self.cfg.env.clone();
+        let mut prompt = agent.prompt.clone();
+        let secret_dir = match (&self.cfg.secrets, secret_names.is_empty()) {
+            (Some(setup), false) => {
+                let dir = setup.root.join(&run.id);
+                let (vault, d, names, aid) = (setup.vault.clone(), dir.clone(), secret_names.clone(), agent.id.clone());
+                let (secret_env, missing) = self
+                    .db
+                    .call(move |c| {
+                        super::secrets::materialize(
+                            &vault,
+                            c,
+                            &names,
+                            &d,
+                            Who {
+                                kind: "agent",
+                                id: &aid,
+                            },
+                        )
+                    })
+                    .await?;
+                env.extend(secret_env);
+                let files: Vec<&String> = secret_names
+                    .iter()
+                    .filter(|n| !super::secrets::ENV_SECRETS.contains(&n.as_str()) && !missing.contains(n))
+                    .collect();
+                if !files.is_empty() {
+                    prompt.push_str(&format!(
+                        "\n\nYour secrets are files in {} ({}). Read them only when a task needs them and never print them.",
+                        dir.display(),
+                        files.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                    ));
+                }
+                if !missing.is_empty() {
+                    tracing::warn!(run = %run.id, ?missing, "agent lists secrets that do not exist");
+                }
+                Some(dir)
+            }
+            _ => None,
+        };
         let prompt_file = meta.join(format!("prompt-{}.md", run.id));
-        tokio::fs::write(&prompt_file, &agent.prompt).await?;
+        tokio::fs::write(&prompt_file, &prompt).await?;
 
         // The run's own token for GuildHQ's tools; it is only valid while the run is running.
         let mut run_files = vec![prompt_file.clone()];
@@ -340,15 +408,6 @@ impl Scheduler {
             None => None,
         };
         // Permission rules from the agent's rights (spec §7).
-        let aid = agent.id.clone();
-        let perms = self
-            .db
-            .call(move |c| {
-                Ok(super::agents::doc_of(c, &aid)?
-                    .map(|d| d.front.permissions)
-                    .unwrap_or_default())
-            })
-            .await?;
         let settings_file = meta.join(format!("settings-{}.json", run.id));
         tokio::fs::write(&settings_file, super::agents::permission_rules(&perms).to_string()).await?;
         run_files.push(settings_file.clone());
@@ -359,7 +418,7 @@ impl Scheduler {
             model: agent.model.clone(),
             effort: agent.effort.clone(),
             prompt_file,
-            env: self.cfg.env.clone(),
+            env,
             mcp_config,
             settings_file: Some(settings_file),
         };
@@ -417,6 +476,9 @@ impl Scheduler {
         let _ = writer.await;
         for f in run_files {
             let _ = tokio::fs::remove_file(f).await;
+        }
+        if let Some(dir) = secret_dir {
+            let _ = tokio::fs::remove_dir_all(dir).await;
         }
         let report = report?;
 
@@ -687,6 +749,10 @@ mod tests {
             sigint_grace: Duration::from_millis(300),
             sigterm_grace: Duration::from_millis(300),
             mcp: None,
+            secrets: Some(SecretSetup {
+                vault: Arc::new(crate::worker::secrets::Vault::open(&dir.path().join("secret.key")).unwrap()),
+                root: dir.path().join("run-secrets"),
+            }),
         };
         let s = Scheduler::new(
             db,
@@ -1098,5 +1164,61 @@ mod tests {
         assert_eq!(f.s.stop_task_runs(&t, Some("someone-else")).await, 1);
         wait_idle(&f.s).await;
         assert_eq!(runs(&f.s, &t).await[0].outcome.as_deref(), Some("stopped"));
+    }
+
+    #[tokio::test]
+    async fn run_gets_only_listed_secrets_and_they_vanish() {
+        let f = fixture(Limits::default());
+        let md = "---\nname: ops\nmodel: fake:success\nsecrets: [github:token, CLAUDE_CODE_OAUTH_TOKEN]\n---\np";
+        let vault = f.s.vault().unwrap().clone();
+        let a =
+            f.s.db
+                .call(move |c| {
+                    vault.put(c, "github:token", "ghp", Who::SYSTEM)?;
+                    vault.put(c, "mail:password", "pw", Who::SYSTEM)?;
+                    vault.put(c, "CLAUDE_CODE_OAUTH_TOKEN", "sk-oauth", Who::SYSTEM)?;
+                    let doc = crate::worker::agents::parse(md).map_err(|e| anyhow::anyhow!(e))?;
+                    Ok(crate::worker::agents::save(c, None, &doc, Who::SYSTEM)
+                        .map_err(|e| anyhow::anyhow!("{e:?}"))?
+                        .id)
+                })
+                .await
+                .unwrap();
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        assert_eq!(runs(&f.s, &t).await[0].outcome.as_deref(), Some("success"));
+        let dir = f.s.cfg.tasks_dir.join(&t).join(".fake-claude");
+        let rec: serde_json::Value = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .map(|e| serde_json::from_slice(&std::fs::read(e.path()).unwrap()).unwrap())
+            .unwrap();
+        assert_eq!(
+            rec["env"]["CLAUDE_CODE_OAUTH_TOKEN"], "sk-oauth",
+            "the CLI credential comes through the environment"
+        );
+        let root = f.s.cfg.secrets.as_ref().unwrap().root.clone();
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "secret files are removed when the run ends"
+        );
+        let reads: Vec<String> = f
+            .s
+            .db
+            .call(|c| {
+                let mut q = c.prepare("SELECT target FROM audit WHERE action='secret.read' AND actor_kind='agent'")?;
+                Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(reads.len(), 2);
+        assert!(
+            !reads.contains(&"mail:password".to_owned()),
+            "unlisted secrets are never read"
+        );
     }
 }

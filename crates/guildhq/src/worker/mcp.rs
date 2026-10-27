@@ -486,6 +486,7 @@ mod tests {
             sigint_grace: Duration::from_millis(100),
             sigterm_grace: Duration::from_millis(100),
             mcp: None,
+            secrets: None,
         };
         let sched = Scheduler::new(
             Db::new(open_memory(COMPANY_MIGRATIONS).unwrap()),

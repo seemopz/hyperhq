@@ -8,6 +8,7 @@ pub mod domain;
 pub mod mcp;
 pub mod ratelimit;
 pub mod scheduler;
+pub mod secrets;
 pub mod store;
 
 use std::sync::Arc;
@@ -59,6 +60,15 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
             minute: Duration::from_millis(cfg.limit_minute_ms),
             sigint_grace: Duration::from_secs(20),
             sigterm_grace: Duration::from_secs(10),
+            secrets: Some(scheduler::SecretSetup {
+                vault: Arc::new(secrets::Vault::open(&cfg.company_dir(&slug).join("secret.key"))?),
+                root: {
+                    use std::os::unix::fs::DirBuilderExt;
+                    let root = cfg.company_dir(&slug).join("run-secrets");
+                    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root)?;
+                    root
+                },
+            }),
             mcp: Some(scheduler::McpSetup {
                 exe: std::env::current_exe()?,
                 socket: cfg.worker_socket(&slug),

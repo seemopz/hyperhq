@@ -281,6 +281,8 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/proposals", get(list_proposals))
         .route("/proposals/{id}/decide", post(decide_proposal))
         .route("/audit", get(audit_log))
+        .route("/secrets", get(list_secrets))
+        .route("/secrets/{name}", put(put_secret).delete(delete_secret))
         .route("/service-keys", get(list_keys).post(create_key))
         .route("/service-keys/{id}/revoke", post(revoke_key))
         .route("/mcp/tools", get(super::mcp::list_tools))
@@ -1381,6 +1383,62 @@ async fn decide_proposal(
     .await
 }
 
+// ---- secrets (spec §9): values go in, never come out ----------------------------------------------
+
+fn vault(st: &WorkerState) -> ApiResult<Arc<super::secrets::Vault>> {
+    st.sched
+        .vault()
+        .cloned()
+        .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("this worker has no secret store")))
+}
+
+async fn list_secrets(State(st): S, actor: Actor) -> ApiResult<Json<Vec<super::secrets::SecretInfo>>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        Ok(Json(super::secrets::list(c)?))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretBody {
+    value: String,
+}
+
+async fn put_secret(
+    State(st): S,
+    actor: Actor,
+    Path(name): Path<String>,
+    Json(b): Json<SecretBody>,
+) -> ApiResult<StatusCode> {
+    if !super::secrets::valid_name(&name) {
+        return Err(bad("secret names use letters, digits and _ - . :"));
+    }
+    let v = vault(&st)?;
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let tx = c.transaction()?;
+        v.put(&tx, &name, &b.value, actor.who())?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn delete_secret(State(st): S, actor: Actor, Path(name): Path<String>) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let tx = c.transaction()?;
+        if !super::secrets::delete(&tx, &name, actor.who())? {
+            return Err(ApiError::NotFound(format!("secret {name}")));
+        }
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
 // ---- service keys (spec §8) ---------------------------------------------------------------------
 
 pub const KEY_SCOPES: &[&str] = &[
@@ -1512,6 +1570,10 @@ mod tests {
 
     fn app() -> (Router, Arc<WorkerState>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
+        let secrets = Some(crate::worker::scheduler::SecretSetup {
+            vault: Arc::new(crate::worker::secrets::Vault::open(&dir.path().join("secret.key")).unwrap()),
+            root: dir.path().join("run-secrets"),
+        });
         let cfg = SchedulerConfig {
             limits: Limits::default(),
             tasks_dir: dir.path().join("tasks"),
@@ -1520,6 +1582,7 @@ mod tests {
             sigint_grace: Duration::from_millis(100),
             sigterm_grace: Duration::from_millis(100),
             mcp: None,
+            secrets,
         };
         let sched = Scheduler::new(
             Db::new(open_memory(COMPANY_MIGRATIONS).unwrap()),
@@ -2199,5 +2262,43 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn secrets_go_in_but_never_come_out() {
+        let (app, _st, _d) = app();
+        member(&app, "m", "member").await;
+        let put = json!({"value": "ghp_supersecret"});
+        assert_eq!(
+            call(&app, "PUT", "/secrets/github:token", put.clone()).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call_as(&app, Some(("m", false)), "PUT", "/secrets/x", put.clone())
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "PUT", "/secrets/..%2Fx", put).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let (s, list) = call(&app, "GET", "/secrets", json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(list[0]["name"], "github:token");
+        assert!(
+            !list.to_string().contains("ghp_supersecret"),
+            "values are never returned"
+        );
+        let (_, log) = call(&app, "GET", "/audit", json!(null)).await;
+        assert!(!log.to_string().contains("ghp_supersecret"), "nor audited");
+        assert_eq!(
+            call(&app, "DELETE", "/secrets/github:token", json!(null)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(&app, "DELETE", "/secrets/github:token", json!(null)).await.0,
+            StatusCode::NOT_FOUND
+        );
     }
 }
