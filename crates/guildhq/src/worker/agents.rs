@@ -64,6 +64,9 @@ pub struct Front {
     pub ask_human: AskHuman,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<Budget>,
+    /// `fresh` (default) or `resume` (spec §6.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -104,6 +107,7 @@ pub fn front_from(name: &str, model: &str, effort: Option<&str>, config: &AgentC
         retry: config.retry,
         ask_human: config.ask_human.clone(),
         budget: None,
+        session: None,
     }
 }
 
@@ -153,6 +157,11 @@ pub fn validate(doc: &AgentDoc) -> Result<(), String> {
         && !ROLES.contains(&r.as_str())
     {
         return Err(format!("role must be one of {}", ROLES.join(", ")));
+    }
+    if let Some(s) = &f.session
+        && !matches!(s.as_str(), "fresh" | "resume")
+    {
+        return Err("session must be fresh or resume".into());
     }
     if let Some(k) = f.permissions.keys().find(|k| !PERMISSIONS.contains(&k.as_str())) {
         return Err(format!("unknown permission {k:?}; known: {}", PERMISSIONS.join(", ")));

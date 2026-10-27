@@ -229,6 +229,7 @@ impl Scheduler {
             mcp_config: None,
             settings_file: None,
             chat: true,
+            resume: None,
             sandbox: None,
         };
         let (tx, rx) = mpsc::channel::<Vec<u8>>(16);

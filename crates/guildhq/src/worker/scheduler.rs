@@ -452,7 +452,19 @@ impl Scheduler {
             .db
             .call(move |c| Ok(super::agents::doc_of(c, &aid)?.map(|d| d.front)))
             .await?;
-        let (perms, secret_names) = front.map(|f| (f.permissions, f.secrets)).unwrap_or_default();
+        let (perms, secret_names, session_mode) =
+            front.map(|f| (f.permissions, f.secrets, f.session)).unwrap_or_default();
+        let (aid, tid, trig, rid) = (agent.id.clone(), task.id.clone(), run.trigger.clone(), run.id.clone());
+        let resume = self
+            .db
+            .call(move |c| {
+                let s = crate::run::resume::session_to_resume(c, session_mode.as_deref(), &aid, &tid, &trig)?;
+                if let Some(s) = &s {
+                    c.execute("UPDATE runs SET resumed_from=?2 WHERE id=?1", rusqlite::params![rid, s])?;
+                }
+                Ok(s)
+            })
+            .await?;
         let mut env = self.cfg.env.clone();
         let mut prompt = agent.prompt.clone();
         let secret_dir = match &self.cfg.secrets {
@@ -564,6 +576,7 @@ impl Scheduler {
             mcp_config,
             settings_file: Some(settings_file),
             chat: false,
+            resume,
             sandbox: self.cfg.sandbox.as_ref().map(|sb| crate::run::sandbox::SandboxPlan {
                 bwrap: sb.bwrap.clone(),
                 task_dir: task_dir.clone(),
@@ -701,8 +714,8 @@ impl Scheduler {
                 // Usage counts whatever the outcome: a failed run cost tokens too (spec §13).
                 if let Some(r) = &report.result {
                     tx.execute(
-                        "UPDATE runs SET tokens=?2, cost_usd=?3, model=?4 WHERE id=?1",
-                        rusqlite::params![run.id, r.budget_tokens(), r.total_cost_usd, r.main_model()],
+                        "UPDATE runs SET tokens=?2, cost_usd=?3, model=?4, session_id=?5 WHERE id=?1",
+                        rusqlite::params![run.id, r.budget_tokens(), r.total_cost_usd, r.main_model(), r.session_id],
                     )?;
                     super::usage::warn_if_close(&tx, &run.agent_id, tid, now_ms())?;
                 }
@@ -731,6 +744,9 @@ impl Scheduler {
                     }
                     // The tool that asked the person already blocked the task and filed the inbox item.
                     Outcome::Stopped | Outcome::WaitingHuman => {}
+                    failed if crate::run::resume::fall_back(&tx, &run.id, &run.agent_id, tid, run.attempt)? => {
+                        let _ = failed;
+                    }
                     failed => {
                         let n = store::consecutive_failures(&tx, &run.agent_id, tid)?;
                         let why = failed.as_str();
@@ -1577,5 +1593,44 @@ mod tests {
             Err(crate::worker::chat::ChatError::Busy)
         ));
         assert!(f.s.chat_close(&c1.id).await);
+    }
+
+    #[tokio::test]
+    async fn resume_passes_last_session_and_falls_back_on_error() {
+        let f = fixture(Limits::default());
+        let md = "---\nname: r\nmodel: fake:resume_breaks\nsession: resume\n---\np";
+        let a =
+            f.s.db
+                .call(move |c| {
+                    let doc = crate::worker::agents::parse(md).map_err(|e| anyhow::anyhow!(e))?;
+                    Ok(crate::worker::agents::save(c, None, &doc, Who::SYSTEM)
+                        .map_err(|e| anyhow::anyhow!("{e:?}"))?
+                        .id)
+                })
+                .await
+                .unwrap();
+        let t = task(&f.s, &a).await;
+        // First run: nothing to resume, succeeds and records its session.
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        // Second run resumes it; the fake fails on --resume, so a fresh run follows at once.
+        f.s.enqueue(&a, &t, "comment").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let rs = runs(&f.s, &t).await;
+        let outcomes: Vec<_> = rs.iter().map(|r| (r.trigger.as_str(), r.outcome.as_deref())).collect();
+        assert_eq!(
+            outcomes,
+            [
+                ("assignment", Some("success")),
+                ("comment", Some("resume_failed")),
+                ("resume_fallback", Some("success"))
+            ]
+        );
+        let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
+        assert!(items.is_empty(), "a resume failure is not a run failure");
     }
 }

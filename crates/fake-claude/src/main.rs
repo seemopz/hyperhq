@@ -196,6 +196,20 @@ async fn main() {
         eprintln!("fake-claude: --model must be fake:<scenario>, got {model:?}");
         std::process::exit(2);
     };
+    // Fails whenever asked to resume a session; otherwise behaves like `success`.
+    let name = if name == "resume_breaks" {
+        if args.iter().any(|a| a == "--resume") {
+            emit(
+                &json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+                         "result": "No conversation found with session ID", "session_id": "gone"})
+                .to_string(),
+            );
+            std::process::exit(1);
+        }
+        "success"
+    } else {
+        name
+    };
     let Some(script) = scenario(name) else {
         eprintln!("fake-claude: unknown scenario {name:?}");
         std::process::exit(2);

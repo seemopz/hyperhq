@@ -344,6 +344,7 @@ pub(crate) mod tests {
             settings_file: None,
             sandbox: None,
             chat: false,
+            resume: None,
         }
     }
 

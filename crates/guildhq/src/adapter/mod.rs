@@ -23,6 +23,8 @@ pub struct RunSpec {
     pub settings_file: Option<PathBuf>,
     /// Live chat: stdin carries stream-json user messages (`--input-format stream-json`).
     pub chat: bool,
+    /// Continue this session instead of starting fresh (`run::resume`).
+    pub resume: Option<String>,
     /// Run inside bubblewrap with this plan.
     pub sandbox: Option<crate::run::sandbox::SandboxPlan>,
 }
