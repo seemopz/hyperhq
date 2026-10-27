@@ -1,0 +1,302 @@
+//! Company structure: projects, the mission and goals (spec §4).
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use crate::db::{new_id, now_ms};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub repo_url: Option<String>,
+    pub folder: Option<String>,
+    pub created_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectFields {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub repo_url: Option<String>,
+    pub folder: Option<String>,
+}
+
+fn project_row(r: &rusqlite::Row) -> rusqlite::Result<Project> {
+    Ok(Project {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        description: r.get(2)?,
+        repo_url: r.get(3)?,
+        folder: r.get(4)?,
+        created_ms: r.get(5)?,
+    })
+}
+
+pub fn insert_project(c: &Connection, f: &ProjectFields) -> anyhow::Result<Project> {
+    let name = f.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+    let name = name.ok_or_else(|| anyhow::anyhow!("name is required"))?;
+    let id = new_id();
+    c.execute(
+        "INSERT INTO projects(id,name,description,repo_url,folder,created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![
+            id,
+            name,
+            f.description.as_deref().unwrap_or(""),
+            f.repo_url,
+            f.folder,
+            now_ms()
+        ],
+    )?;
+    Ok(get_project(c, &id)?.expect("just inserted"))
+}
+
+pub fn update_project(c: &Connection, id: &str, f: &ProjectFields) -> anyhow::Result<Option<Project>> {
+    if get_project(c, id)?.is_none() {
+        return Ok(None);
+    }
+    if let Some(n) = f.name.as_deref().map(str::trim) {
+        anyhow::ensure!(!n.is_empty(), "name must not be empty");
+        c.execute("UPDATE projects SET name=?2 WHERE id=?1", params![id, n])?;
+    }
+    if let Some(d) = &f.description {
+        c.execute("UPDATE projects SET description=?2 WHERE id=?1", params![id, d])?;
+    }
+    if let Some(r) = &f.repo_url {
+        c.execute("UPDATE projects SET repo_url=NULLIF(?2,'') WHERE id=?1", params![id, r])?;
+    }
+    if let Some(r) = &f.folder {
+        c.execute("UPDATE projects SET folder=NULLIF(?2,'') WHERE id=?1", params![id, r])?;
+    }
+    get_project(c, id)
+}
+
+pub fn get_project(c: &Connection, id: &str) -> anyhow::Result<Option<Project>> {
+    Ok(c.query_row(
+        "SELECT id,name,description,repo_url,folder,created_ms FROM projects WHERE id=?1",
+        [id],
+        project_row,
+    )
+    .optional()?)
+}
+
+pub fn list_projects(c: &Connection) -> anyhow::Result<Vec<Project>> {
+    let mut st = c.prepare("SELECT id,name,description,repo_url,folder,created_ms FROM projects ORDER BY name")?;
+    Ok(st.query_map([], project_row)?.collect::<Result<_, _>>()?)
+}
+
+pub fn set_mission(c: &Connection, text: &str) -> anyhow::Result<()> {
+    c.execute(
+        "INSERT INTO mission(id,text,updated_ms) VALUES(1,?1,?2) ON CONFLICT(id) DO UPDATE SET text=?1, updated_ms=?2",
+        params![text, now_ms()],
+    )?;
+    Ok(())
+}
+
+pub fn mission(c: &Connection) -> anyhow::Result<Option<String>> {
+    Ok(c.query_row("SELECT text FROM mission WHERE id=1", [], |r| r.get(0))
+        .optional()?)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Goal {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub parent_goal_id: Option<String>,
+    pub status: String,
+    pub created_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalFields {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    /// `Some("")` removes the parent.
+    pub parent_goal_id: Option<String>,
+    pub status: Option<String>,
+}
+
+fn goal_row(r: &rusqlite::Row) -> rusqlite::Result<Goal> {
+    Ok(Goal {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        description: r.get(2)?,
+        parent_goal_id: r.get(3)?,
+        status: r.get(4)?,
+        created_ms: r.get(5)?,
+    })
+}
+
+pub fn get_goal(c: &Connection, id: &str) -> anyhow::Result<Option<Goal>> {
+    Ok(c.query_row(
+        "SELECT id,title,description,parent_goal_id,status,created_ms FROM goals WHERE id=?1",
+        [id],
+        goal_row,
+    )
+    .optional()?)
+}
+
+pub fn list_goals(c: &Connection) -> anyhow::Result<Vec<Goal>> {
+    let mut st =
+        c.prepare("SELECT id,title,description,parent_goal_id,status,created_ms FROM goals ORDER BY created_ms")?;
+    Ok(st.query_map([], goal_row)?.collect::<Result<_, _>>()?)
+}
+
+/// The goal and its ancestors, root first. Stops at a cycle instead of looping.
+pub fn goal_chain(c: &Connection, id: &str) -> anyhow::Result<Vec<Goal>> {
+    let mut chain = Vec::new();
+    let mut next = Some(id.to_owned());
+    while let Some(g) = next {
+        if chain.iter().any(|x: &Goal| x.id == g) || chain.len() > 64 {
+            break;
+        }
+        let Some(goal) = get_goal(c, &g)? else { break };
+        next = goal.parent_goal_id.clone();
+        chain.push(goal);
+    }
+    chain.reverse();
+    Ok(chain)
+}
+
+/// Sets `goal`'s parent unless that would create a cycle.
+fn set_goal_parent(c: &Connection, goal: &str, parent: Option<&str>) -> anyhow::Result<()> {
+    if let Some(p) = parent {
+        anyhow::ensure!(get_goal(c, p)?.is_some(), "unknown parent goal");
+        anyhow::ensure!(
+            !goal_chain(c, p)?.iter().any(|g| g.id == goal),
+            "this parent would create a cycle"
+        );
+    }
+    c.execute("UPDATE goals SET parent_goal_id=?2 WHERE id=?1", params![goal, parent])?;
+    Ok(())
+}
+
+pub fn insert_goal(c: &Connection, f: &GoalFields) -> anyhow::Result<Goal> {
+    let title = f.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let title = title.ok_or_else(|| anyhow::anyhow!("title is required"))?;
+    let id = new_id();
+    c.execute(
+        "INSERT INTO goals(id,title,description,created_ms) VALUES(?1,?2,?3,?4)",
+        params![id, title, f.description.as_deref().unwrap_or(""), now_ms()],
+    )?;
+    if let Some(p) = f.parent_goal_id.as_deref().filter(|p| !p.is_empty()) {
+        set_goal_parent(c, &id, Some(p))?;
+    }
+    Ok(get_goal(c, &id)?.expect("just inserted"))
+}
+
+pub fn update_goal(c: &Connection, id: &str, f: &GoalFields) -> anyhow::Result<Option<Goal>> {
+    if get_goal(c, id)?.is_none() {
+        return Ok(None);
+    }
+    if let Some(t) = f.title.as_deref().map(str::trim) {
+        anyhow::ensure!(!t.is_empty(), "title must not be empty");
+        c.execute("UPDATE goals SET title=?2 WHERE id=?1", params![id, t])?;
+    }
+    if let Some(d) = &f.description {
+        c.execute("UPDATE goals SET description=?2 WHERE id=?1", params![id, d])?;
+    }
+    if let Some(s) = &f.status {
+        anyhow::ensure!(
+            matches!(s.as_str(), "active" | "achieved" | "dropped"),
+            "unknown goal status"
+        );
+        c.execute("UPDATE goals SET status=?2 WHERE id=?1", params![id, s])?;
+    }
+    if let Some(p) = &f.parent_goal_id {
+        set_goal_parent(c, id, Some(p.as_str()).filter(|p| !p.is_empty()))?;
+    }
+    get_goal(c, id)
+}
+
+/// The "why" of a task for its briefing: mission, then its goal chain (spec §4).
+pub fn why(c: &Connection, goal_id: Option<&str>) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    if let Some(m) = mission(c)?.filter(|m| !m.trim().is_empty()) {
+        out.push(format!("Mission: {m}"));
+    }
+    if let Some(g) = goal_id {
+        for goal in goal_chain(c, g)? {
+            out.push(format!("Goal: {}", goal.title));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{COMPANY_MIGRATIONS, open_memory};
+
+    fn goal(c: &Connection, title: &str, parent: Option<&str>) -> String {
+        insert_goal(
+            c,
+            &GoalFields {
+                title: Some(title.into()),
+                parent_goal_id: parent.map(str::to_owned),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id
+    }
+
+    #[test]
+    fn goal_parent_cycle_rejected() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let a = goal(&c, "a", None);
+        let b = goal(&c, "b", Some(&a));
+        let cc = goal(&c, "c", Some(&b));
+        let f = GoalFields {
+            parent_goal_id: Some(cc.clone()),
+            ..Default::default()
+        };
+        assert!(update_goal(&c, &a, &f).is_err());
+        let f = GoalFields {
+            parent_goal_id: Some(a.clone()),
+            ..Default::default()
+        };
+        assert!(update_goal(&c, &a, &f).is_err(), "a goal is not its own parent");
+        assert_eq!(
+            goal_chain(&c, &cc)
+                .unwrap()
+                .iter()
+                .map(|g| g.title.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+    }
+
+    #[test]
+    fn why_lists_mission_then_goals() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        assert!(why(&c, None).unwrap().is_empty());
+        set_mission(&c, "Run the homelab reliably").unwrap();
+        let a = goal(&c, "Backups", None);
+        let b = goal(&c, "Offsite copy", Some(&a));
+        assert_eq!(
+            why(&c, Some(&b)).unwrap(),
+            [
+                "Mission: Run the homelab reliably",
+                "Goal: Backups",
+                "Goal: Offsite copy"
+            ]
+        );
+    }
+
+    #[test]
+    fn project_requires_unique_name() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let f = ProjectFields {
+            name: Some("infra".into()),
+            ..Default::default()
+        };
+        insert_project(&c, &f).unwrap();
+        assert!(insert_project(&c, &f).is_err());
+        assert!(insert_project(&c, &ProjectFields::default()).is_err());
+    }
+}

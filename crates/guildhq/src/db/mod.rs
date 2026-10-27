@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex};
 use anyhow::Context;
 use rusqlite::Connection;
 
-pub const COMPANY_MIGRATIONS: &[&str] = &[include_str!("migrations/company/001_init.sql")];
+pub const COMPANY_MIGRATIONS: &[&str] = &[
+    include_str!("migrations/company/001_init.sql"),
+    include_str!("migrations/company/002_domain.sql"),
+];
 pub const INSTANCE_MIGRATIONS: &[&str] = &[
     include_str!("migrations/instance/001_init.sql"),
     include_str!("migrations/instance/002_users.sql"),

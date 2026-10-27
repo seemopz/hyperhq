@@ -10,6 +10,8 @@ pub struct TaskView {
     pub id: String,
     pub title: String,
     pub description: String,
+    /// Mission and goal chain, root first: the agent's "why" (spec §4).
+    pub why: Vec<String>,
 }
 
 pub struct CommentView {
@@ -31,7 +33,16 @@ fn cut(s: &str, max: usize) -> &str {
 
 /// `comments` must be in chronological order; only the last `LAST_COMMENTS` are used.
 pub fn build(task: &TaskView, comments: &[CommentView], cap: usize) -> String {
-    let mut out = format!("# Task\n\nTask id: {}\n\n## {}\n\n", task.id, task.title);
+    let mut out = String::new();
+    if !task.why.is_empty() {
+        out.push_str("# Why\n\n");
+        for line in &task.why {
+            out.push_str(cut(line, 1024));
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out.push_str(&format!("# Task\n\nTask id: {}\n\n## {}\n\n", task.id, task.title));
     let reserve = TRUNCATED.len() + 2;
     let desc_room = cap.saturating_sub(out.len() + reserve) / 2;
     let desc = cut(&task.description, desc_room);
@@ -76,6 +87,7 @@ mod tests {
             id: "t1".into(),
             title: title.into(),
             description: desc.into(),
+            why: vec![],
         }
     }
 
@@ -104,6 +116,14 @@ mod tests {
         assert!(!b.contains("body1\n"));
         assert!(b.find("body2").unwrap() < b.find("body11").unwrap());
         assert!(b.contains(TRUNCATED), "older comments exist");
+    }
+
+    #[test]
+    fn why_comes_first() {
+        let mut task = t("T", "D");
+        task.why = vec!["Mission: M".into(), "Goal: G".into()];
+        let b = build(&task, &[], BRIEFING_CAP);
+        assert!(b.starts_with("# Why\n\nMission: M\nGoal: G\n\n# Task"), "{b}");
     }
 
     #[test]

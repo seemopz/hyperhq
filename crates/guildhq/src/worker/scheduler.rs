@@ -9,6 +9,8 @@ use std::time::Duration;
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
+use super::audit::Who;
+use super::domain;
 use super::ratelimit::{AccountState, DEFAULT_PAUSE_MS, MAX_PAUSE_MS, MIN_PAUSE_MS};
 use super::store::{self, Finish, Run};
 use crate::adapter::{RunSpec, RuntimeAdapter};
@@ -251,14 +253,15 @@ impl Scheduler {
                     return Ok(None);
                 }
                 if matches!(task.status.as_str(), "open" | "blocked") {
-                    store::set_task_status(c, &tid, "in_progress")?;
+                    store::set_task_status(c, Who::SYSTEM, &tid, "in_progress")?;
                 }
                 // One more than shown, so the briefing knows when older comments exist.
                 let comments = store::recent_comments(c, &tid, LAST_COMMENTS + 1)?;
-                Ok(Some((agent, task, comments)))
+                let why = domain::why(c, task.goal_id.as_deref())?;
+                Ok(Some((agent, task, comments, why)))
             })
             .await?;
-        let Some((agent, task, comments)) = ready else {
+        let Some((agent, task, comments, why)) = ready else {
             return Ok(());
         };
 
@@ -280,6 +283,7 @@ impl Scheduler {
             id: task.id.clone(),
             title: task.title.clone(),
             description: task.description.clone(),
+            why,
         };
         let brief = briefing::build(&tv, &views, BRIEFING_CAP);
         tokio::fs::write(meta.join(format!("briefing-{}.md", run.id)), &brief).await?;
@@ -409,7 +413,7 @@ impl Scheduler {
                         }
                     }
                     Outcome::AuthFailure => {
-                        store::set_task_status(&tx, tid, "blocked")?;
+                        store::set_task_status(&tx, Who::SYSTEM, tid, "blocked")?;
                         store::upsert_inbox(
                             &tx,
                             "auth_failure",
@@ -437,7 +441,7 @@ impl Scheduler {
                                 }
                             }
                             Next::Block => {
-                                store::set_task_status(&tx, tid, "blocked")?;
+                                store::set_task_status(&tx, Who::SYSTEM, tid, "blocked")?;
                                 let msg = format!("Run failed {n} times (last: {why}); the task is blocked.");
                                 store::upsert_inbox(&tx, "run_failed", Some(tid), Some(&run.id), &msg)?;
                             }
@@ -601,7 +605,7 @@ mod tests {
 
     async fn task(s: &Scheduler, agent: &str) -> String {
         let agent = agent.to_owned();
-        s.db.call(move |c| Ok(store::insert_task(c, "t", "d", Some(&agent))?.id))
+        s.db.call(move |c| Ok(store::insert_simple_task(c, "t", "d", Some(&agent))?.id))
             .await
             .unwrap()
     }

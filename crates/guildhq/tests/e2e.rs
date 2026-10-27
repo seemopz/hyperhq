@@ -47,16 +47,9 @@ async fn oversized_history_runs_via_stdin() {
     let s = Stack::start(ONE, "").await;
     let a = s.agent("lab", "worker", "fake:success", Value::Null).await;
     let t = s.task("lab", None).await;
-    let w = s.worker("lab");
     for i in 0..600 {
-        let body = json!({"author_kind": "human", "body": format!("{i}: {}", "x".repeat(1000))});
-        assert!(
-            w.post_json(&format!("/tasks/{t}/comments"), &body)
-                .await
-                .unwrap()
-                .status
-                .is_success()
-        );
+        let body = json!({"body": format!("{i}: {}", "x".repeat(1000))});
+        s.api("lab", "POST", &format!("/tasks/{t}/comments"), body).await;
     }
     s.api("lab", "PATCH", &format!("/tasks/{t}"), json!({"assignee_agent_id": a}))
         .await;

@@ -1,6 +1,9 @@
 //! A company worker: owns one company's database and runs its agents.
 
 pub mod api;
+pub mod audit;
+pub mod authz;
+pub mod domain;
 pub mod ratelimit;
 pub mod scheduler;
 pub mod store;

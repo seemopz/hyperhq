@@ -1,18 +1,26 @@
 //! The company worker's HTTP API, served on its Unix socket and reached through the front.
+//!
+//! The front authenticates; this API authorises (roles and project rights live in the company
+//! database) and writes the audit log in the same transaction as each change.
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::StatusCode;
+use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::json;
 
+use super::audit;
+use super::authz::{self, Actor, ActorKind, Permission, ProjectRight, Role};
+use super::domain::{self, GoalFields, ProjectFields};
 use super::ratelimit::MAX_PAUSE_MS;
 use super::scheduler::Scheduler;
-use super::store::{self, AgentConfig};
+use super::store::{self, AgentConfig, NewTask, PRIORITIES};
 use crate::db::now_ms;
 use crate::run::outcome::StopReason;
 
@@ -21,7 +29,10 @@ pub struct WorkerState {
     pub sched: Arc<Scheduler>,
 }
 
+#[derive(Debug)]
 pub enum ApiError {
+    Unauthorized,
+    Forbidden,
     NotFound(String),
     BadRequest(String),
     Internal(anyhow::Error),
@@ -33,9 +44,17 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
+impl From<rusqlite::Error> for ApiError {
+    fn from(e: rusqlite::Error) -> Self {
+        ApiError::Internal(e.into())
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, msg) = match self {
+            ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "who is asking? (missing identity)".to_owned()),
+            ApiError::Forbidden => (StatusCode::FORBIDDEN, "not allowed".to_owned()),
             ApiError::NotFound(m) => (StatusCode::NOT_FOUND, m),
             ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
             ApiError::Internal(e) => {
@@ -50,11 +69,76 @@ impl IntoResponse for ApiError {
 type ApiResult<T> = Result<T, ApiError>;
 type S = State<Arc<WorkerState>>;
 
+fn bad(msg: impl Into<String>) -> ApiError {
+    ApiError::BadRequest(msg.into())
+}
+
+/// Runs `f` on the database (blocking pool) and flattens the two error layers.
+async fn db<T: Send + 'static>(
+    st: &WorkerState,
+    f: impl FnOnce(&mut Connection) -> ApiResult<T> + Send + 'static,
+) -> ApiResult<T> {
+    st.sched.db().call(move |c| Ok(f(c))).await?
+}
+
+/// The caller, from the identity headers the front sets. Only the front can reach this socket.
+impl FromRequestParts<Arc<WorkerState>> for Actor {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, st: &Arc<WorkerState>) -> Result<Self, Self::Rejection> {
+        let header = |k: &str| parts.headers.get(k).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let Some(user_id) = header("x-guildhq-user-id") else {
+            return Err(ApiError::Unauthorized);
+        };
+        let name = header("x-guildhq-user-name").unwrap_or_default();
+        let instance_admin = header("x-guildhq-instance-admin").as_deref() == Some("1");
+        let uid = user_id.clone();
+        let role = db(st, move |c| Ok(authz::member_role(c, &uid)?)).await?;
+        let role = if instance_admin { Some(Role::Admin) } else { role };
+        Ok(Actor {
+            kind: ActorKind::Human,
+            id: user_id,
+            name,
+            role,
+            scopes: vec![],
+        })
+    }
+}
+
+/// Checks `p` for the actor, using the actor's right on `project` when given.
+fn check(c: &Connection, actor: &Actor, p: Permission, project: Option<&str>) -> ApiResult<()> {
+    let right: Option<ProjectRight> = match (actor.kind, project) {
+        (ActorKind::Human, Some(pid)) => authz::project_right(c, &actor.id, pid)?,
+        _ => None,
+    };
+    if actor.can(p, right) {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden)
+    }
+}
+
+fn task_or_404(c: &Connection, id: &str) -> ApiResult<store::Task> {
+    store::get_task(c, id)?.ok_or_else(|| ApiError::NotFound(format!("task {id}")))
+}
+
 pub fn router(state: Arc<WorkerState>) -> Router {
     Router::new()
         .route("/health", get(health))
-        .route("/agents", post(create_agent))
-        .route("/tasks", post(create_task))
+        .route("/me", get(me))
+        .route("/members", get(list_members))
+        .route("/members/{user_id}", put(set_member).delete(remove_member))
+        .route("/projects", get(list_projects).post(create_project))
+        .route("/projects/{id}", get(get_project).patch(update_project))
+        .route(
+            "/projects/{id}/rights/{user_id}",
+            put(set_project_right).delete(remove_project_right),
+        )
+        .route("/mission", get(get_mission).put(set_mission))
+        .route("/goals", get(list_goals).post(create_goal))
+        .route("/goals/{id}", axum::routing::patch(update_goal))
+        .route("/agents", get(list_agents).post(create_agent))
+        .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/{id}", get(get_task).patch(update_task))
         .route("/tasks/{id}/comments", post(create_comment))
         .route("/tasks/{id}/runs", get(task_runs))
@@ -62,22 +146,20 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/runs/{id}/events", get(run_events))
         .route("/runs/{id}/stop", post(stop_run))
         .route("/inbox", get(inbox))
+        .route("/audit", get(audit_log))
         .route("/internal/account-pause", post(account_pause))
         .route("/internal/account-unpause", post(account_unpause))
         .with_state(state)
 }
 
 async fn health(State(st): S) -> ApiResult<Json<serde_json::Value>> {
-    let (queued, running) = st
-        .sched
-        .db()
-        .call(|c| {
-            Ok((
-                store::count_by_status(c, "queued")?,
-                store::count_by_status(c, "running")?,
-            ))
-        })
-        .await?;
+    let (queued, running) = db(&st, |c| {
+        Ok((
+            store::count_by_status(c, "queued")?,
+            store::count_by_status(c, "running")?,
+        ))
+    })
+    .await?;
     Ok(Json(json!({
         "company": st.company,
         "last_tick_ms": st.sched.last_tick_ms(),
@@ -86,6 +168,284 @@ async fn health(State(st): S) -> ApiResult<Json<serde_json::Value>> {
         "paused_until_ms": st.sched.account.paused_until(),
     })))
 }
+
+async fn me(actor: Actor) -> ApiResult<Json<serde_json::Value>> {
+    let role = actor.role.ok_or(ApiError::Forbidden)?;
+    Ok(Json(json!({ "user_id": actor.id, "name": actor.name, "role": role })))
+}
+
+// ---- members and rights -------------------------------------------------------------------
+
+async fn list_members(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::Value>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        let mut s = c.prepare("SELECT user_id, name, role FROM members ORDER BY name")?;
+        let rows: Vec<serde_json::Value> = s
+            .query_map([], |r| {
+                Ok(json!({"user_id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "role": r.get::<_, String>(2)?}))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(Json(json!(rows)))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemberBody {
+    name: String,
+    role: Role,
+}
+
+async fn set_member(
+    State(st): S,
+    actor: Actor,
+    Path(user_id): Path<String>,
+    Json(b): Json<MemberBody>,
+) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let role = serde_json::to_value(b.role).map_err(anyhow::Error::from)?;
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO members(user_id, name, role, created_ms) VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(user_id) DO UPDATE SET name=?2, role=?3",
+            params![user_id, b.name, role.as_str(), now_ms()],
+        )?;
+        audit::record(
+            &tx,
+            actor.who(),
+            "member.set",
+            &user_id,
+            &json!({"name": b.name, "role": role}),
+        )?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn remove_member(State(st): S, actor: Actor, Path(user_id): Path<String>) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let tx = c.transaction()?;
+        let n = tx.execute("DELETE FROM members WHERE user_id=?1", [&user_id])?;
+        tx.execute("DELETE FROM project_rights WHERE user_id=?1", [&user_id])?;
+        if n == 0 {
+            return Err(ApiError::NotFound(format!("member {user_id}")));
+        }
+        audit::record(&tx, actor.who(), "member.remove", &user_id, &json!({}))?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+// ---- projects, mission, goals ---------------------------------------------------------------
+
+async fn list_projects(State(st): S, actor: Actor) -> ApiResult<Json<Vec<domain::Project>>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        Ok(Json(domain::list_projects(c)?))
+    })
+    .await
+}
+
+async fn get_project(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<domain::Project>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, Some(&id))?;
+        domain::get_project(c, &id)?
+            .map(Json)
+            .ok_or(ApiError::NotFound(format!("project {id}")))
+    })
+    .await
+}
+
+async fn create_project(
+    State(st): S,
+    actor: Actor,
+    Json(f): Json<ProjectFields>,
+) -> ApiResult<(StatusCode, Json<domain::Project>)> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let tx = c.transaction()?;
+        let p = domain::insert_project(&tx, &f).map_err(|e| bad(format!("{e:#}")))?;
+        audit::record(&tx, actor.who(), "project.create", &p.id, &json!({"name": p.name}))?;
+        tx.commit()?;
+        Ok((StatusCode::CREATED, Json(p)))
+    })
+    .await
+}
+
+async fn update_project(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(f): Json<ProjectFields>,
+) -> ApiResult<Json<domain::Project>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageProject, Some(&id))?;
+        let tx = c.transaction()?;
+        let p = domain::update_project(&tx, &id, &f)
+            .map_err(|e| bad(format!("{e:#}")))?
+            .ok_or_else(|| ApiError::NotFound(format!("project {id}")))?;
+        audit::record(
+            &tx,
+            actor.who(),
+            "project.update",
+            &id,
+            &json!({"name": f.name, "description": f.description, "repo_url": f.repo_url, "folder": f.folder}),
+        )?;
+        tx.commit()?;
+        Ok(Json(p))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RightBody {
+    right: ProjectRight,
+}
+
+async fn set_project_right(
+    State(st): S,
+    actor: Actor,
+    Path((id, user_id)): Path<(String, String)>,
+    Json(b): Json<RightBody>,
+) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageProject, Some(&id))?;
+        if domain::get_project(c, &id)?.is_none() {
+            return Err(ApiError::NotFound(format!("project {id}")));
+        }
+        let right = serde_json::to_value(b.right).map_err(anyhow::Error::from)?;
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO project_rights(user_id, project_id, right) VALUES(?1, ?2, ?3)
+             ON CONFLICT(user_id, project_id) DO UPDATE SET right=?3",
+            params![user_id, id, right.as_str()],
+        )?;
+        audit::record(
+            &tx,
+            actor.who(),
+            "project_right.set",
+            &id,
+            &json!({"user_id": user_id, "right": right}),
+        )?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn remove_project_right(
+    State(st): S,
+    actor: Actor,
+    Path((id, user_id)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageProject, Some(&id))?;
+        let tx = c.transaction()?;
+        tx.execute(
+            "DELETE FROM project_rights WHERE user_id=?1 AND project_id=?2",
+            params![user_id, id],
+        )?;
+        audit::record(
+            &tx,
+            actor.who(),
+            "project_right.remove",
+            &id,
+            &json!({"user_id": user_id}),
+        )?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn get_mission(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::Value>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        Ok(Json(json!({ "text": domain::mission(c)? })))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MissionBody {
+    text: String,
+}
+
+async fn set_mission(State(st): S, actor: Actor, Json(b): Json<MissionBody>) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let tx = c.transaction()?;
+        domain::set_mission(&tx, &b.text)?;
+        audit::record(&tx, actor.who(), "mission.set", "mission", &json!({"text": b.text}))?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn list_goals(State(st): S, actor: Actor) -> ApiResult<Json<Vec<domain::Goal>>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        Ok(Json(domain::list_goals(c)?))
+    })
+    .await
+}
+
+async fn create_goal(
+    State(st): S,
+    actor: Actor,
+    Json(f): Json<GoalFields>,
+) -> ApiResult<(StatusCode, Json<domain::Goal>)> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let tx = c.transaction()?;
+        let g = domain::insert_goal(&tx, &f).map_err(|e| bad(format!("{e:#}")))?;
+        audit::record(
+            &tx,
+            actor.who(),
+            "goal.create",
+            &g.id,
+            &json!({"title": g.title, "parent": g.parent_goal_id}),
+        )?;
+        tx.commit()?;
+        Ok((StatusCode::CREATED, Json(g)))
+    })
+    .await
+}
+
+async fn update_goal(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(f): Json<GoalFields>,
+) -> ApiResult<Json<domain::Goal>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let tx = c.transaction()?;
+        let g = domain::update_goal(&tx, &id, &f)
+            .map_err(|e| bad(format!("{e:#}")))?
+            .ok_or_else(|| ApiError::NotFound(format!("goal {id}")))?;
+        audit::record(
+            &tx,
+            actor.who(),
+            "goal.update",
+            &id,
+            &json!({"title": f.title, "status": f.status, "parent": f.parent_goal_id}),
+        )?;
+        tx.commit()?;
+        Ok(Json(g))
+    })
+    .await
+}
+
+// ---- agents -----------------------------------------------------------------------------------
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,128 +457,227 @@ struct NewAgent {
     config: Option<AgentConfig>,
 }
 
-async fn create_agent(State(st): S, Json(a): Json<NewAgent>) -> ApiResult<(StatusCode, Json<store::Agent>)> {
+const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+async fn list_agents(State(st): S, actor: Actor) -> ApiResult<Json<Vec<store::Agent>>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        Ok(Json(store::list_agents(c)?))
+    })
+    .await
+}
+
+async fn create_agent(
+    State(st): S,
+    actor: Actor,
+    Json(a): Json<NewAgent>,
+) -> ApiResult<(StatusCode, Json<store::Agent>)> {
     if a.name.trim().is_empty() || a.model.trim().is_empty() {
-        return Err(ApiError::BadRequest("name and model are required".into()));
+        return Err(bad("name and model are required"));
     }
     let effort = a.effort.unwrap_or_else(|| "medium".into());
-    if !matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
-        return Err(ApiError::BadRequest(format!("unknown effort {effort:?}")));
+    if !EFFORTS.contains(&effort.as_str()) {
+        return Err(bad(format!("unknown effort {effort:?}")));
     }
-    let agent = st
-        .sched
-        .db()
-        .call(move |c| store::insert_agent(c, &a.name, &a.model, &effort, &a.prompt, &a.config.unwrap_or_default()))
-        .await
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageAgents, None)?;
+        let tx = c.transaction()?;
+        let agent = store::insert_agent(
+            &tx,
+            &a.name,
+            &a.model,
+            &effort,
+            &a.prompt,
+            &a.config.unwrap_or_default(),
+        )
         .map_err(|e| {
             if format!("{e:#}").contains("UNIQUE") {
-                ApiError::BadRequest("an agent with this name exists".into())
+                bad("an agent with this name exists")
             } else {
                 ApiError::Internal(e)
             }
         })?;
-    Ok((StatusCode::CREATED, Json(agent)))
+        audit::record(
+            &tx,
+            actor.who(),
+            "agent.create",
+            &agent.id,
+            &json!({"name": agent.name, "model": agent.model}),
+        )?;
+        tx.commit()?;
+        Ok((StatusCode::CREATED, Json(agent)))
+    })
+    .await
+}
+
+// ---- tasks ------------------------------------------------------------------------------------
+
+fn validate_refs(c: &Connection, n: &NewTask) -> ApiResult<()> {
+    if let Some(a) = &n.assignee_agent_id
+        && store::get_agent(c, a)?.is_none()
+    {
+        return Err(bad("unknown assignee"));
+    }
+    if let Some(p) = &n.project_id
+        && domain::get_project(c, p)?.is_none()
+    {
+        return Err(bad("unknown project"));
+    }
+    if let Some(g) = &n.goal_id
+        && domain::get_goal(c, g)?.is_none()
+    {
+        return Err(bad("unknown goal"));
+    }
+    if let Some(t) = &n.parent_task_id
+        && store::get_task(c, t)?.is_none()
+    {
+        return Err(bad("unknown parent task"));
+    }
+    if let Some(p) = &n.priority
+        && !PRIORITIES.contains(&p.as_str())
+    {
+        return Err(bad(format!("priority must be one of {}", PRIORITIES.join(", "))));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NewTask {
-    title: String,
-    #[serde(default)]
-    description: String,
-    assignee_agent_id: Option<String>,
+struct TaskQuery {
+    project_id: Option<String>,
 }
 
-async fn create_task(State(st): S, Json(t): Json<NewTask>) -> ApiResult<(StatusCode, Json<store::Task>)> {
-    if t.title.trim().is_empty() {
-        return Err(ApiError::BadRequest("title is required".into()));
+async fn list_tasks(State(st): S, actor: Actor, Query(q): Query<TaskQuery>) -> ApiResult<Json<Vec<store::Task>>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, q.project_id.as_deref())?;
+        Ok(Json(store::list_tasks(c, q.project_id.as_deref())?))
+    })
+    .await
+}
+
+async fn create_task(State(st): S, actor: Actor, Json(n): Json<NewTask>) -> ApiResult<(StatusCode, Json<store::Task>)> {
+    if n.title.trim().is_empty() {
+        return Err(bad("title is required"));
     }
-    let assignee = t.assignee_agent_id.clone();
-    let task = st
-        .sched
-        .db()
-        .call(move |c| {
-            if let Some(a) = &t.assignee_agent_id
-                && store::get_agent(c, a)?.is_none()
-            {
-                return Ok(None);
-            }
-            Ok(Some(store::insert_task(
-                c,
-                &t.title,
-                &t.description,
-                t.assignee_agent_id.as_deref(),
-            )?))
-        })
-        .await?
-        .ok_or_else(|| ApiError::BadRequest("unknown assignee".into()))?;
-    if let Some(a) = assignee {
-        st.sched.enqueue(&a, &task.id, "assignment").await?;
+    let task = db(&st, move |c| {
+        check(c, &actor, Permission::WriteTasks, n.project_id.as_deref())?;
+        validate_refs(c, &n)?;
+        let tx = c.transaction()?;
+        let t = store::insert_task(&tx, &n)?;
+        audit::record(
+            &tx,
+            actor.who(),
+            "task.create",
+            &t.id,
+            &json!({"title": t.title, "assignee": t.assignee_agent_id, "project": t.project_id}),
+        )?;
+        tx.commit()?;
+        Ok(t)
+    })
+    .await?;
+    if let Some(a) = &task.assignee_agent_id {
+        st.sched.enqueue(a, &task.id, "assignment").await?;
     }
     Ok((StatusCode::CREATED, Json(task)))
 }
 
-async fn get_task(State(st): S, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
-    let i = id.clone();
-    let (task, comments) = st
-        .sched
-        .db()
-        .call(move |c| Ok((store::get_task(c, &i)?, store::recent_comments(c, &i, 1000)?)))
-        .await?;
-    let task = task.ok_or_else(|| ApiError::NotFound(format!("task {id}")))?;
-    Ok(Json(json!({ "task": task, "comments": comments })))
+async fn get_task(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+    db(&st, move |c| {
+        let task = task_or_404(c, &id)?;
+        check(c, &actor, Permission::Read, task.project_id.as_deref())?;
+        let comments = store::recent_comments(c, &id, 1000)?;
+        Ok(Json(json!({ "task": task, "comments": comments })))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TaskUpdate {
+    title: Option<String>,
+    description: Option<String>,
     status: Option<String>,
     assignee_agent_id: Option<String>,
+    project_id: Option<String>,
+    goal_id: Option<String>,
+    labels: Option<Vec<String>>,
+    priority: Option<String>,
+    due_ms: Option<i64>,
 }
 
 const STATUSES: &[&str] = &["open", "in_progress", "in_review", "done", "blocked", "cancelled"];
 
-/// Changing the assignee, or moving a task back to `open`, wakes the assignee.
-async fn update_task(State(st): S, Path(id): Path<String>, Json(u): Json<TaskUpdate>) -> ApiResult<Json<store::Task>> {
+/// Changing the assignee, or moving a task back to `open`, wakes the assignee. Reassigning or
+/// closing a task stops whoever is still working on it.
+async fn update_task(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(u): Json<TaskUpdate>,
+) -> ApiResult<Json<store::Task>> {
     if let Some(s) = &u.status
         && !STATUSES.contains(&s.as_str())
     {
-        return Err(ApiError::BadRequest(format!(
-            "status must be one of {}",
-            STATUSES.join(", ")
-        )));
+        return Err(bad(format!("status must be one of {}", STATUSES.join(", "))));
     }
-    let i = id.clone();
-    let res = st
-        .sched
-        .db()
-        .call(move |c| {
-            let Some(before) = store::get_task(c, &i)? else {
-                return Ok(Err(format!("task {i}")));
-            };
-            if let Some(a) = &u.assignee_agent_id {
-                if store::get_agent(c, a)?.is_none() {
-                    return Ok(Err("unknown assignee".to_owned()));
-                }
-                c.execute(
-                    "UPDATE tasks SET assignee_agent_id=?2, updated_ms=?3 WHERE id=?1",
-                    rusqlite::params![i, a, now_ms()],
-                )?;
+    let (before, after) = db(&st, move |c| {
+        let before = task_or_404(c, &id)?;
+        check(c, &actor, Permission::WriteTasks, before.project_id.as_deref())?;
+        if let Some(p) = u.project_id.as_deref().filter(|p| !p.is_empty()) {
+            // Moving a task into a project needs write access there too.
+            check(c, &actor, Permission::WriteTasks, Some(p))?;
+        }
+        let refs = NewTask {
+            assignee_agent_id: u.assignee_agent_id.clone(),
+            project_id: u.project_id.clone().filter(|p| !p.is_empty()),
+            goal_id: u.goal_id.clone().filter(|g| !g.is_empty()),
+            priority: u.priority.clone(),
+            ..Default::default()
+        };
+        validate_refs(c, &refs)?;
+        let tx = c.transaction()?;
+        let now = now_ms();
+        if let Some(t) = &u.title {
+            if t.trim().is_empty() {
+                return Err(bad("title must not be empty"));
             }
-            if let Some(s) = &u.status {
-                store::set_task_status(c, &i, s)?;
-            }
-            let after = store::get_task(c, &i)?.expect("task exists");
-            Ok(Ok((before, after)))
-        })
-        .await?;
-    let (before, after) = match res {
-        Ok(v) => v,
-        Err(m) if m.starts_with("task ") => return Err(ApiError::NotFound(m)),
-        Err(m) => return Err(ApiError::BadRequest(m)),
-    };
+            tx.execute("UPDATE tasks SET title=?2, updated_ms=?3 WHERE id=?1", params![id, t, now])?;
+        }
+        if let Some(d) = &u.description {
+            tx.execute("UPDATE tasks SET description=?2, updated_ms=?3 WHERE id=?1", params![id, d, now])?;
+        }
+        if let Some(a) = &u.assignee_agent_id {
+            tx.execute("UPDATE tasks SET assignee_agent_id=?2, updated_ms=?3 WHERE id=?1", params![id, a, now])?;
+        }
+        if let Some(p) = &u.project_id {
+            tx.execute("UPDATE tasks SET project_id=NULLIF(?2,''), updated_ms=?3 WHERE id=?1", params![id, p, now])?;
+        }
+        if let Some(g) = &u.goal_id {
+            tx.execute("UPDATE tasks SET goal_id=NULLIF(?2,''), updated_ms=?3 WHERE id=?1", params![id, g, now])?;
+        }
+        if let Some(l) = &u.labels {
+            let labels = serde_json::to_string(l).map_err(anyhow::Error::from)?;
+            tx.execute("UPDATE tasks SET labels=?2, updated_ms=?3 WHERE id=?1", params![id, labels, now])?;
+        }
+        if let Some(p) = &u.priority {
+            tx.execute("UPDATE tasks SET priority=?2, updated_ms=?3 WHERE id=?1", params![id, p, now])?;
+        }
+        if let Some(d) = u.due_ms {
+            tx.execute("UPDATE tasks SET due_ms=?2, updated_ms=?3 WHERE id=?1", params![id, d, now])?;
+        }
+        if let Some(s) = &u.status {
+            store::set_task_status(&tx, actor.who(), &id, s)?;
+        }
+        let detail = json!({
+            "title": u.title, "assignee": u.assignee_agent_id, "project": u.project_id, "goal": u.goal_id,
+            "labels": u.labels, "priority": u.priority, "due_ms": u.due_ms, "description_changed": u.description.is_some(),
+        });
+        audit::record(&tx, actor.who(), "task.update", &id, &detail)?;
+        tx.commit()?;
+        let after = task_or_404(c, &id)?;
+        Ok((before, after))
+    })
+    .await?;
     let reassigned = after.assignee_agent_id.is_some() && after.assignee_agent_id != before.assignee_agent_id;
-    // Nobody keeps working on a task that was taken away or closed.
     if reassigned {
         st.sched
             .stop_task_runs(&after.id, after.assignee_agent_id.as_deref())
@@ -239,36 +698,35 @@ async fn update_task(State(st): S, Path(id): Path<String>, Json(u): Json<TaskUpd
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewComment {
-    author_kind: String,
-    author_id: Option<String>,
     body: String,
 }
 
 async fn create_comment(
     State(st): S,
+    actor: Actor,
     Path(id): Path<String>,
     Json(n): Json<NewComment>,
 ) -> ApiResult<(StatusCode, Json<store::Comment>)> {
-    if !matches!(n.author_kind.as_str(), "human" | "agent" | "system") {
-        return Err(ApiError::BadRequest(
-            "author_kind must be human, agent or system".into(),
-        ));
+    if n.body.trim().is_empty() {
+        return Err(bad("body is required"));
     }
-    let i = id.clone();
-    let (task, comment) = st
-        .sched
-        .db()
-        .call(move |c| {
-            let Some(task) = store::get_task(c, &i)? else {
-                return Ok((None, None));
-            };
-            let comment = store::insert_comment(c, &i, &n.author_kind, n.author_id.as_deref(), &n.body)?;
-            Ok((Some(task), Some(comment)))
-        })
-        .await?;
-    let (Some(task), Some(comment)) = (task, comment) else {
-        return Err(ApiError::NotFound(format!("task {id}")));
-    };
+    let (task, comment) = db(&st, move |c| {
+        let task = task_or_404(c, &id)?;
+        check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
+        // The author is whoever is calling; clients cannot claim to be someone else.
+        let (kind, author) = match actor.kind {
+            ActorKind::Human => ("human", actor.id.clone()),
+            ActorKind::Agent => ("agent", actor.id.clone()),
+            ActorKind::ServiceKey => ("system", format!("key:{}", actor.id)),
+            ActorKind::System => ("system", actor.id.clone()),
+        };
+        let tx = c.transaction()?;
+        let comment = store::insert_comment(&tx, &id, kind, Some(&author), &n.body)?;
+        audit::record(&tx, actor.who(), "comment.create", &id, &json!({"comment": comment.id}))?;
+        tx.commit()?;
+        Ok((task, comment))
+    })
+    .await?;
     // A new comment wakes the assignee, unless the assignee wrote it (spec §6.2).
     if let Some(a) = &task.assignee_agent_id {
         let own = comment.author_kind == "agent" && comment.author_id.as_deref() == Some(a.as_str());
@@ -279,18 +737,34 @@ async fn create_comment(
     Ok((StatusCode::CREATED, Json(comment)))
 }
 
-async fn task_runs(State(st): S, Path(id): Path<String>) -> ApiResult<Json<Vec<store::Run>>> {
-    Ok(Json(st.sched.db().call(move |c| store::runs_for_task(c, &id)).await?))
+// ---- runs, inbox, audit -------------------------------------------------------------------------
+
+/// The project a run's task belongs to, for permission checks.
+fn run_project(c: &Connection, run_id: &str) -> ApiResult<(store::Run, Option<String>)> {
+    let run = store::get_run(c, run_id)?.ok_or_else(|| ApiError::NotFound(format!("run {run_id}")))?;
+    let project = match &run.task_id {
+        Some(t) => store::get_task(c, t)?.and_then(|t| t.project_id),
+        None => None,
+    };
+    Ok((run, project))
 }
 
-async fn get_run(State(st): S, Path(id): Path<String>) -> ApiResult<Json<store::Run>> {
-    let i = id.clone();
-    st.sched
-        .db()
-        .call(move |c| store::get_run(c, &i))
-        .await?
-        .map(Json)
-        .ok_or(ApiError::NotFound(format!("run {id}")))
+async fn task_runs(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<Vec<store::Run>>> {
+    db(&st, move |c| {
+        let task = task_or_404(c, &id)?;
+        check(c, &actor, Permission::Read, task.project_id.as_deref())?;
+        Ok(Json(store::runs_for_task(c, &id)?))
+    })
+    .await
+}
+
+async fn get_run(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<store::Run>> {
+    db(&st, move |c| {
+        let (run, project) = run_project(c, &id)?;
+        check(c, &actor, Permission::Read, project.as_deref())?;
+        Ok(Json(run))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -301,19 +775,28 @@ struct EventsQuery {
 
 async fn run_events(
     State(st): S,
+    actor: Actor,
     Path(id): Path<String>,
     Query(q): Query<EventsQuery>,
 ) -> ApiResult<Json<Vec<store::RunEvent>>> {
     let (after, limit) = (q.after.unwrap_or(-1), q.limit.unwrap_or(500).clamp(1, 5000));
-    Ok(Json(
-        st.sched
-            .db()
-            .call(move |c| store::events_after(c, &id, after, limit))
-            .await?,
-    ))
+    db(&st, move |c| {
+        let (_, project) = run_project(c, &id)?;
+        check(c, &actor, Permission::Read, project.as_deref())?;
+        Ok(Json(store::events_after(c, &id, after, limit)?))
+    })
+    .await
 }
 
-async fn stop_run(State(st): S, Path(id): Path<String>) -> ApiResult<StatusCode> {
+async fn stop_run(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    let rid = id.clone();
+    db(&st, move |c| {
+        let (_, project) = run_project(c, &rid)?;
+        check(c, &actor, Permission::WriteTasks, project.as_deref())?;
+        audit::record(c, actor.who(), "run.stop", &rid, &json!({}))?;
+        Ok(())
+    })
+    .await?;
     if st.sched.stop_run(&id, StopReason::User).await {
         Ok(StatusCode::ACCEPTED)
     } else {
@@ -321,9 +804,28 @@ async fn stop_run(State(st): S, Path(id): Path<String>) -> ApiResult<StatusCode>
     }
 }
 
-async fn inbox(State(st): S) -> ApiResult<Json<Vec<store::InboxItem>>> {
-    Ok(Json(st.sched.db().call(|c| store::open_inbox(c)).await?))
+async fn inbox(State(st): S, actor: Actor) -> ApiResult<Json<Vec<store::InboxItem>>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        Ok(Json(store::open_inbox(c)?))
+    })
+    .await
 }
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    after: Option<i64>,
+}
+
+async fn audit_log(State(st): S, actor: Actor, Query(q): Query<AuditQuery>) -> ApiResult<Json<Vec<audit::Entry>>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        Ok(Json(audit::after(c, q.after.unwrap_or(0), 1000)?))
+    })
+    .await
+}
+
+// ---- internal (front only) ---------------------------------------------------------------------
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -358,6 +860,8 @@ mod tests {
     use std::time::Duration;
     use tower::ServiceExt;
 
+    const ADMIN: &str = "u-admin";
+
     fn app() -> (Router, Arc<WorkerState>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let cfg = SchedulerConfig {
@@ -383,24 +887,51 @@ mod tests {
         (router(st.clone()), st, dir)
     }
 
-    async fn call(app: &Router, method: &str, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
-        let req = Request::builder()
+    async fn call_as(
+        app: &Router,
+        user: Option<(&str, bool)>,
+        method: &str,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder()
             .method(method)
             .uri(uri)
-            .header("content-type", "application/json")
-            .body(if method == "GET" {
-                Body::empty()
-            } else {
-                Body::from(body.to_string())
-            })
-            .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
+            .header("content-type", "application/json");
+        if let Some((id, admin)) = user {
+            req = req
+                .header("x-guildhq-user-id", id)
+                .header("x-guildhq-user-name", id)
+                .header("x-guildhq-instance-admin", if admin { "1" } else { "0" });
+        }
+        let body = if body.is_null() {
+            Body::empty()
+        } else {
+            Body::from(body.to_string())
+        };
+        let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         (
             status,
             serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
         )
+    }
+
+    /// As the instance admin.
+    async fn call(app: &Router, method: &str, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        call_as(app, Some((ADMIN, true)), method, uri, body).await
+    }
+
+    async fn member(app: &Router, user: &str, role: &str) {
+        let (s, _) = call(
+            app,
+            "PUT",
+            &format!("/members/{user}"),
+            json!({"name": user, "role": role}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
     }
 
     async fn queued(st: &WorkerState) -> i64 {
@@ -411,24 +942,23 @@ mod tests {
             .unwrap()
     }
 
-    #[tokio::test]
-    async fn create_task_with_assignee_enqueues_run() {
-        let (app, st, _d) = app();
-        let (s, agent) = call(
-            &app,
+    async fn agent_id(app: &Router, name: &str) -> String {
+        let (s, a) = call(
+            app,
             "POST",
             "/agents",
-            json!({"name":"a","model":"fake:success","prompt":"p"}),
+            json!({"name": name, "model": "m", "prompt": "p"}),
         )
         .await;
         assert_eq!(s, StatusCode::CREATED);
-        let (s, task) = call(
-            &app,
-            "POST",
-            "/tasks",
-            json!({"title":"t","assignee_agent_id": agent["id"]}),
-        )
-        .await;
+        a["id"].as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn create_task_with_assignee_enqueues_run() {
+        let (app, st, _d) = app();
+        let a = agent_id(&app, "a").await;
+        let (s, task) = call(&app, "POST", "/tasks", json!({"title":"t","assignee_agent_id": a})).await;
         assert_eq!(s, StatusCode::CREATED);
         assert_eq!(task["status"], "open");
         assert_eq!(queued(&st).await, 1);
@@ -437,17 +967,158 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn comment_by_assignee_does_not_wake_itself() {
+    async fn missing_identity_is_401_and_non_member_403() {
+        let (app, _st, _d) = app();
+        assert_eq!(
+            call_as(&app, None, "GET", "/tasks", json!(null)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call_as(&app, Some(("stranger", false)), "GET", "/tasks", json!(null))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call_as(&app, Some(("stranger", false)), "GET", "/me", json!(null))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let (s, me) = call(&app, "GET", "/me", json!(null)).await;
+        assert_eq!((s, me["role"].clone()), (StatusCode::OK, json!("admin")));
+    }
+
+    #[tokio::test]
+    async fn viewer_cannot_create_task() {
+        let (app, _st, _d) = app();
+        member(&app, "v", "viewer").await;
+        assert_eq!(
+            call_as(&app, Some(("v", false)), "GET", "/tasks", json!(null)).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call_as(&app, Some(("v", false)), "POST", "/tasks", json!({"title": "t"}))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn member_can_create_task_but_not_agent() {
+        let (app, _st, _d) = app();
+        member(&app, "m", "member").await;
+        assert_eq!(
+            call_as(&app, Some(("m", false)), "POST", "/tasks", json!({"title": "t"}))
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            call_as(
+                &app,
+                Some(("m", false)),
+                "POST",
+                "/agents",
+                json!({"name":"x","model":"m","prompt":"p"})
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call_as(&app, Some(("m", false)), "GET", "/audit", json!(null)).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn project_right_overrides_company_role() {
+        let (app, _st, _d) = app();
+        member(&app, "v", "viewer").await;
+        member(&app, "m", "member").await;
+        let (_, p) = call(&app, "POST", "/projects", json!({"name": "infra"})).await;
+        let pid = p["id"].as_str().unwrap().to_owned();
+        call(
+            &app,
+            "PUT",
+            &format!("/projects/{pid}/rights/v"),
+            json!({"right": "write"}),
+        )
+        .await;
+        call(
+            &app,
+            "PUT",
+            &format!("/projects/{pid}/rights/m"),
+            json!({"right": "read"}),
+        )
+        .await;
+        let in_project = json!({"title": "t", "project_id": pid});
+        assert_eq!(
+            call_as(&app, Some(("v", false)), "POST", "/tasks", in_project.clone())
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            call_as(&app, Some(("m", false)), "POST", "/tasks", in_project).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call_as(&app, Some(("m", false)), "POST", "/tasks", json!({"title": "t"}))
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+    }
+
+    #[tokio::test]
+    async fn every_mutation_writes_audit() {
         let (app, st, _d) = app();
-        let (_, agent) = call(&app, "POST", "/agents", json!({"name":"a","model":"m","prompt":"p"})).await;
-        let (_, task) = call(&app, "POST", "/tasks", json!({"title":"t"})).await;
-        let id = agent["id"].as_str().unwrap();
+        let count = || async { st.sched.db().call(|c| audit::count(c)).await.unwrap() };
+        let a = agent_id(&app, "a").await;
+        assert_eq!(count().await, 1);
+        let (_, p) = call(&app, "POST", "/projects", json!({"name": "infra"})).await;
+        let pid = p["id"].as_str().unwrap().to_owned();
+        let (_, g) = call(&app, "POST", "/goals", json!({"title": "g"})).await;
+        let gid = g["id"].as_str().unwrap().to_owned();
+        let (_, t) = call(&app, "POST", "/tasks", json!({"title": "t"})).await;
+        let tid = t["id"].as_str().unwrap().to_owned();
+        let steps: Vec<(&str, String, serde_json::Value)> = vec![
+            ("PUT", "/members/x".into(), json!({"name": "x", "role": "member"})),
+            ("PATCH", format!("/projects/{pid}"), json!({"description": "d"})),
+            ("PUT", format!("/projects/{pid}/rights/x"), json!({"right": "read"})),
+            ("DELETE", format!("/projects/{pid}/rights/x"), json!(null)),
+            ("PUT", "/mission".into(), json!({"text": "m"})),
+            ("PATCH", format!("/goals/{gid}"), json!({"title": "g2"})),
+            ("PATCH", format!("/tasks/{tid}"), json!({"labels": ["x"]})),
+            ("POST", format!("/tasks/{tid}/comments"), json!({"body": "hi"})),
+            ("DELETE", "/members/x".into(), json!(null)),
+        ];
+        let base = count().await;
+        for (i, (m, uri, body)) in steps.iter().enumerate() {
+            let (s, v) = call(&app, m, uri, body.clone()).await;
+            assert!(s.is_success(), "{m} {uri}: {s} {v}");
+            assert_eq!(
+                count().await,
+                base + i as i64 + 1,
+                "{m} {uri} wrote exactly one audit row"
+            );
+        }
+        let (_, log) = call(&app, "GET", "/audit", json!(null)).await;
+        assert!(log.as_array().unwrap().iter().all(|e| e["actor_id"] == ADMIN));
+        let _ = a;
+    }
+
+    #[tokio::test]
+    async fn comment_author_comes_from_caller() {
+        let (app, st, _d) = app();
+        let a = agent_id(&app, "a").await;
+        let (_, task) = call(&app, "POST", "/tasks", json!({"title":"t","assignee_agent_id": a})).await;
         st.sched
             .db()
-            .call({
-                let (t, a) = (task["id"].as_str().unwrap().to_owned(), id.to_owned());
-                move |c| Ok(c.execute("UPDATE tasks SET assignee_agent_id=?2 WHERE id=?1", [t, a])?)
-            })
+            .call(|c| Ok(c.execute("UPDATE runs SET status='finished'", [])?))
             .await
             .unwrap();
         let uri = format!("/tasks/{}/comments", task["id"].as_str().unwrap());
@@ -455,19 +1126,22 @@ mod tests {
             &app,
             "POST",
             &uri,
-            json!({"author_kind":"agent","author_id":id,"body":"progress"}),
+            json!({"author_kind":"agent","author_id": a,"body":"forged"}),
         )
         .await;
-        assert_eq!(s, StatusCode::CREATED);
-        assert_eq!(queued(&st).await, 0);
-        call(&app, "POST", &uri, json!({"author_kind":"human","body":"please also"})).await;
-        assert_eq!(queued(&st).await, 1);
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "clients cannot set the author");
+        let (s, c) = call(&app, "POST", &uri, json!({"body":"please also"})).await;
+        assert_eq!(
+            (s, c["author_kind"].clone(), c["author_id"].clone()),
+            (StatusCode::CREATED, json!("human"), json!(ADMIN))
+        );
+        assert_eq!(queued(&st).await, 1, "a person's comment wakes the assignee");
     }
 
     #[tokio::test]
     async fn update_assigns_and_reopens() {
         let (app, st, _d) = app();
-        let (_, agent) = call(&app, "POST", "/agents", json!({"name":"a","model":"m","prompt":"p"})).await;
+        let a = agent_id(&app, "a").await;
         let (_, task) = call(&app, "POST", "/tasks", json!({"title":"t"})).await;
         let uri = format!("/tasks/{}", task["id"].as_str().unwrap());
         assert_eq!(
@@ -479,13 +1153,24 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
+            call(&app, "PATCH", &uri, json!({"priority":"asap"})).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
             call(&app, "PATCH", "/tasks/nope", json!({"status":"open"})).await.0,
             StatusCode::NOT_FOUND
         );
-        let (s, t) = call(&app, "PATCH", &uri, json!({"assignee_agent_id": agent["id"]})).await;
+        let (s, t) = call(
+            &app,
+            "PATCH",
+            &uri,
+            json!({"assignee_agent_id": a, "labels": ["waiting for Torwart"], "priority": "high"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
         assert_eq!(
-            (s, t["assignee_agent_id"].clone()),
-            (StatusCode::OK, agent["id"].clone())
+            (t["labels"].clone(), t["priority"].clone()),
+            (json!(["waiting for Torwart"]), json!("high"))
         );
         assert_eq!(queued(&st).await, 1);
         st.sched
@@ -507,14 +1192,7 @@ mod tests {
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            call(
-                &app,
-                "POST",
-                "/tasks/nope/comments",
-                json!({"author_kind":"human","body":"x"})
-            )
-            .await
-            .0,
+            call(&app, "POST", "/tasks/nope/comments", json!({"body":"x"})).await.0,
             StatusCode::NOT_FOUND
         );
         assert_eq!(
@@ -543,7 +1221,7 @@ mod tests {
             .0,
             StatusCode::BAD_REQUEST
         );
-        call(&app, "POST", "/agents", json!({"name":"a","model":"m","prompt":"p"})).await;
+        agent_id(&app, "a").await;
         assert_eq!(
             call(&app, "POST", "/agents", json!({"name":"a","model":"m","prompt":"p"}))
                 .await
@@ -554,6 +1232,12 @@ mod tests {
             call(&app, "POST", "/tasks", json!({"title":"t","extra":1})).await.0,
             StatusCode::UNPROCESSABLE_ENTITY
         );
+        assert_eq!(
+            call(&app, "POST", "/tasks", json!({"title":"t","project_id":"nope"}))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]
@@ -561,15 +1245,23 @@ mod tests {
         let (app, st, _d) = app();
         let until = now_ms() + 60_000;
         assert_eq!(
-            call(&app, "POST", "/internal/account-pause", json!({"until_ms": until}))
-                .await
-                .0,
+            call_as(
+                &app,
+                None,
+                "POST",
+                "/internal/account-pause",
+                json!({"until_ms": until})
+            )
+            .await
+            .0,
             StatusCode::NO_CONTENT
         );
-        let (s, h) = call(&app, "GET", "/health", json!(null)).await;
+        let (s, h) = call_as(&app, None, "GET", "/health", json!(null)).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(h["company"], "lab");
         assert_eq!(h["paused_until_ms"], until);
         assert!(st.sched.account.is_paused(now_ms()));
+        call_as(&app, None, "POST", "/internal/account-unpause", json!({})).await;
+        assert!(!st.sched.account.is_paused(now_ms()));
     }
 }

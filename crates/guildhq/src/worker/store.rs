@@ -3,6 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use super::audit::{self, Who};
 use crate::db::{new_id, now_ms};
 use crate::run::retry::RetryPolicy;
 
@@ -58,9 +59,34 @@ pub struct Task {
     pub description: String,
     pub status: String,
     pub assignee_agent_id: Option<String>,
+    pub project_id: Option<String>,
+    pub goal_id: Option<String>,
+    pub parent_task_id: Option<String>,
+    pub labels: Vec<String>,
+    pub priority: String,
+    pub due_ms: Option<i64>,
     pub created_ms: i64,
     pub updated_ms: i64,
 }
+
+/// Fields of a new task; everything but the title is optional.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewTask {
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub assignee_agent_id: Option<String>,
+    pub project_id: Option<String>,
+    pub goal_id: Option<String>,
+    pub parent_task_id: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    pub priority: Option<String>,
+    pub due_ms: Option<i64>,
+}
+
+pub const PRIORITIES: &[&str] = &["low", "normal", "high", "urgent"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Comment {
@@ -172,47 +198,109 @@ pub fn get_agent(c: &Connection, id: &str) -> anyhow::Result<Option<Agent>> {
     .transpose()
 }
 
-pub fn insert_task(c: &Connection, title: &str, description: &str, assignee: Option<&str>) -> anyhow::Result<Task> {
+pub fn list_agents(c: &Connection) -> anyhow::Result<Vec<Agent>> {
+    let ids: Vec<String> = c
+        .prepare("SELECT id FROM agents ORDER BY name")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    ids.iter().filter_map(|id| get_agent(c, id).transpose()).collect()
+}
+
+pub fn insert_task(c: &Connection, n: &NewTask) -> anyhow::Result<Task> {
     let now = now_ms();
-    let t = Task {
-        id: new_id(),
-        title: title.into(),
-        description: description.into(),
-        status: "open".into(),
-        assignee_agent_id: assignee.map(str::to_owned),
-        created_ms: now,
-        updated_ms: now,
-    };
+    let id = new_id();
     c.execute(
-        "INSERT INTO tasks(id,title,description,status,assignee_agent_id,created_ms,updated_ms) VALUES(?1,?2,?3,?4,?5,?6,?6)",
-        params![t.id, t.title, t.description, t.status, t.assignee_agent_id, now],
+        "INSERT INTO tasks(id,title,description,status,assignee_agent_id,project_id,goal_id,parent_task_id,labels,
+                           priority,due_ms,created_ms,updated_ms)
+         VALUES(?1,?2,?3,'open',?4,?5,?6,?7,?8,?9,?10,?11,?11)",
+        params![
+            id,
+            n.title,
+            n.description,
+            n.assignee_agent_id,
+            n.project_id,
+            n.goal_id,
+            n.parent_task_id,
+            serde_json::to_string(&n.labels)?,
+            n.priority.as_deref().unwrap_or("normal"),
+            n.due_ms,
+            now
+        ],
     )?;
-    Ok(t)
+    Ok(get_task(c, &id)?.expect("just inserted"))
+}
+
+/// Shorthand used by tests and internal callers.
+pub fn insert_simple_task(
+    c: &Connection,
+    title: &str,
+    description: &str,
+    assignee: Option<&str>,
+) -> anyhow::Result<Task> {
+    insert_task(
+        c,
+        &NewTask {
+            title: title.into(),
+            description: description.into(),
+            assignee_agent_id: assignee.map(str::to_owned),
+            ..Default::default()
+        },
+    )
+}
+
+const TASK_COLS: &str = "id,title,description,status,assignee_agent_id,project_id,goal_id,parent_task_id,labels,\
+priority,due_ms,created_ms,updated_ms";
+
+fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
+    Ok(Task {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        description: r.get(2)?,
+        status: r.get(3)?,
+        assignee_agent_id: r.get(4)?,
+        project_id: r.get(5)?,
+        goal_id: r.get(6)?,
+        parent_task_id: r.get(7)?,
+        labels: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
+        priority: r.get(9)?,
+        due_ms: r.get(10)?,
+        created_ms: r.get(11)?,
+        updated_ms: r.get(12)?,
+    })
 }
 
 pub fn get_task(c: &Connection, id: &str) -> anyhow::Result<Option<Task>> {
-    Ok(c.query_row(
-        "SELECT id,title,description,status,assignee_agent_id,created_ms,updated_ms FROM tasks WHERE id=?1",
-        [id],
-        |r| {
-            Ok(Task {
-                id: r.get(0)?,
-                title: r.get(1)?,
-                description: r.get(2)?,
-                status: r.get(3)?,
-                assignee_agent_id: r.get(4)?,
-                created_ms: r.get(5)?,
-                updated_ms: r.get(6)?,
-            })
-        },
+    Ok(
+        c.query_row(&format!("SELECT {TASK_COLS} FROM tasks WHERE id=?1"), [id], task_row)
+            .optional()?,
     )
-    .optional()?)
 }
 
-pub fn set_task_status(c: &Connection, id: &str, status: &str) -> anyhow::Result<()> {
+pub fn list_tasks(c: &Connection, project_id: Option<&str>) -> anyhow::Result<Vec<Task>> {
+    let mut st = c.prepare(&format!(
+        "SELECT {TASK_COLS} FROM tasks WHERE (?1 IS NULL OR project_id=?1) ORDER BY created_ms DESC LIMIT 1000"
+    ))?;
+    Ok(st.query_map([project_id], task_row)?.collect::<Result<_, _>>()?)
+}
+
+/// Sets a task's status and records the change in the audit log.
+pub fn set_task_status(c: &Connection, who: Who, id: &str, status: &str) -> anyhow::Result<()> {
+    let old: Option<String> = c
+        .query_row("SELECT status FROM tasks WHERE id=?1", [id], |r| r.get(0))
+        .optional()?;
+    if old.as_deref() == Some(status) {
+        return Ok(());
+    }
     c.execute(
         "UPDATE tasks SET status=?2, updated_ms=?3 WHERE id=?1",
         params![id, status, now_ms()],
+    )?;
+    audit::record(
+        c,
+        who,
+        "task.status",
+        id,
+        &serde_json::json!({"from": old, "to": status}),
     )?;
     Ok(())
 }
@@ -501,7 +589,7 @@ mod tests {
     fn setup() -> (Connection, Agent, Task) {
         let c = open_memory(COMPANY_MIGRATIONS).unwrap();
         let a = insert_agent(&c, "a", "fake:success", "medium", "p", &AgentConfig::default()).unwrap();
-        let t = insert_task(&c, "t", "d", Some(&a.id)).unwrap();
+        let t = insert_simple_task(&c, "t", "d", Some(&a.id)).unwrap();
         (c, a, t)
     }
 
