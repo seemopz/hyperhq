@@ -4,6 +4,7 @@ pub mod agents;
 pub mod api;
 pub mod audit;
 pub mod authz;
+pub mod chat;
 pub mod domain;
 pub mod mcp;
 pub mod ratelimit;
@@ -76,6 +77,7 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
                     root
                 },
             }),
+            chat_idle: Duration::from_secs(600),
             mcp: Some(scheduler::McpSetup {
                 exe: exe.clone(),
                 socket: cfg.worker_mcp_socket(&slug),

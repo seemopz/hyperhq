@@ -553,6 +553,7 @@ mod tests {
             minute: Duration::from_secs(60),
             sigint_grace: Duration::from_millis(100),
             sigterm_grace: Duration::from_millis(100),
+            chat_idle: Duration::from_secs(600),
             mcp: None,
             sandbox: None,
             secrets: None,

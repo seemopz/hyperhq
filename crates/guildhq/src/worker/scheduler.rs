@@ -34,6 +34,8 @@ pub struct SchedulerConfig {
     pub minute: Duration,
     pub sigint_grace: Duration,
     pub sigterm_grace: Duration,
+    /// A live chat without messages for this long ends (spec §6.8).
+    pub chat_idle: Duration,
     /// How runs reach GuildHQ's tools; `None` runs without them (unit tests).
     pub mcp: Option<McpSetup>,
     /// Encrypted secrets and where a run's secret files go; `None` gives runs no secrets.
@@ -62,7 +64,7 @@ pub struct McpSetup {
     pub socket: PathBuf,
 }
 
-struct Running {
+pub(super) struct Running {
     stop: watch::Sender<Option<StopReason>>,
     handle: JoinHandle<()>,
     agent_id: String,
@@ -71,12 +73,13 @@ struct Running {
 
 pub struct Scheduler {
     db: Db,
-    cfg: SchedulerConfig,
-    adapter: Arc<dyn RuntimeAdapter>,
+    pub(super) cfg: SchedulerConfig,
+    pub(super) adapter: Arc<dyn RuntimeAdapter>,
     pub account: Arc<AccountState>,
     pause_sink: PauseSink,
     notify: Arc<Notify>,
     running: Mutex<HashMap<String, Running>>,
+    pub(super) chats: Mutex<HashMap<String, super::chat::ChatSession>>,
     tick_lock: Mutex<()>,
     shutting_down: AtomicBool,
     last_tick_ms: AtomicI64,
@@ -92,6 +95,7 @@ impl Scheduler {
             pause_sink,
             notify: Arc::new(Notify::new()),
             running: Mutex::new(HashMap::new()),
+            chats: Mutex::new(HashMap::new()),
             tick_lock: Mutex::new(()),
             shutting_down: AtomicBool::new(false),
             last_tick_ms: AtomicI64::new(0),
@@ -559,6 +563,7 @@ impl Scheduler {
             env,
             mcp_config,
             settings_file: Some(settings_file),
+            chat: false,
             sandbox: self.cfg.sandbox.as_ref().map(|sb| crate::run::sandbox::SandboxPlan {
                 bwrap: sb.bwrap.clone(),
                 task_dir: task_dir.clone(),
@@ -799,6 +804,8 @@ impl Scheduler {
         let guard = self.tick_lock.lock().await;
         self.shutting_down.store(true, Ordering::SeqCst);
         drop(guard);
+        // Live chats end by closing their stdin; the CLI finishes its answer and exits.
+        self.chats.lock().await.clear();
         let handles: Vec<JoinHandle<()>> = {
             let mut map = self.running.lock().await;
             for r in map.values() {
@@ -928,6 +935,7 @@ mod tests {
             minute: Duration::from_millis(500),
             sigint_grace: Duration::from_millis(300),
             sigterm_grace: Duration::from_millis(300),
+            chat_idle: Duration::from_millis(800),
             mcp: None,
             sandbox: None,
             secrets: Some(SecretSetup {
@@ -1474,5 +1482,100 @@ mod tests {
         assert_eq!(rs.last().unwrap().status, "queued", "waiting, not failed");
         let inbox = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
         assert!(inbox.iter().any(|i| i.kind.starts_with("budget_exhausted:company")));
+    }
+
+    async fn chat_messages(s: &Scheduler, chat: &str) -> Vec<(String, String)> {
+        let c = chat.to_owned();
+        s.db.call(move |db| {
+            Ok(crate::worker::chat::messages(db, &c)?
+                .into_iter()
+                .map(|m| (m.role, m.body))
+                .collect())
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn wait_for_reply(s: &Scheduler, chat: &str, n: usize) -> Vec<(String, String)> {
+        for _ in 0..200 {
+            let m = chat_messages(s, chat).await;
+            if m.iter().filter(|(r, _)| r == "agent").count() >= n {
+                return m;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no reply: {:?}", chat_messages(s, chat).await);
+    }
+
+    async fn chat_runs(s: &Scheduler) -> Vec<(String, Option<String>)> {
+        s.db.call(|c| {
+            let mut q = c.prepare("SELECT status, outcome FROM runs WHERE kind='chat' ORDER BY created_ms")?;
+            Ok(q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?)
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn chat_keeps_process_then_closes_and_restarts_with_history() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let aa = a.clone();
+        let chat =
+            f.s.db
+                .call(move |c| crate::worker::chat::create(c, &aa, "u1"))
+                .await
+                .unwrap();
+        f.s.chat_send(&chat.id, "u1", "hello").await.unwrap();
+        wait_for_reply(&f.s, &chat.id, 1).await;
+        f.s.chat_send(&chat.id, "u1", "second").await.unwrap();
+        let m = wait_for_reply(&f.s, &chat.id, 2).await;
+        assert_eq!(m.last().unwrap(), &("agent".to_owned(), "You said: second".to_owned()));
+        assert_eq!(chat_runs(&f.s).await.len(), 1, "one process for both messages");
+        // Quiet for longer than chat_idle (800 ms): the chat closes and its run finishes.
+        for _ in 0..100 {
+            if !f.s.chat_is_live(&chat.id).await && chat_runs(&f.s).await[0].0 == "finished" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!f.s.chat_is_live(&chat.id).await);
+        assert_eq!(
+            chat_runs(&f.s).await[0],
+            ("finished".to_owned(), Some("success".to_owned()))
+        );
+        // The next message starts a fresh process whose first message carries the history.
+        f.s.chat_send(&chat.id, "u1", "third").await.unwrap();
+        let m = wait_for_reply(&f.s, &chat.id, 3).await;
+        assert_eq!(m.last().unwrap().1, "You said: third");
+        assert_eq!(chat_runs(&f.s).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn chat_pool_limit() {
+        let f = fixture(Limits {
+            per_agent: 1,
+            global_tasks: 4,
+            chat_pool: 1,
+        });
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let (a1, a2) = (a.clone(), a.clone());
+        let c1 =
+            f.s.db
+                .call(move |c| crate::worker::chat::create(c, &a1, "u"))
+                .await
+                .unwrap();
+        let c2 =
+            f.s.db
+                .call(move |c| crate::worker::chat::create(c, &a2, "u"))
+                .await
+                .unwrap();
+        f.s.chat_send(&c1.id, "u", "hi").await.unwrap();
+        assert!(matches!(
+            f.s.chat_send(&c2.id, "u", "hi").await,
+            Err(crate::worker::chat::ChatError::Busy)
+        ));
+        assert!(f.s.chat_close(&c1.id).await);
     }
 }

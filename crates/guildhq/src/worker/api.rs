@@ -292,6 +292,11 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/proposals/{id}/decide", post(decide_proposal))
         .route("/audit", get(audit_log))
         .route("/usage", get(usage_report))
+        .route("/chats", get(list_chats).post(create_chat))
+        .route("/chats/{id}", get(get_chat))
+        .route("/chats/{id}/messages", post(post_chat_message))
+        .route("/chats/{id}/close", post(close_chat))
+        .route("/chats/{id}/task", post(chat_task))
         .route("/routines", get(list_routines).post(create_routine))
         .route(
             "/routines/{id}",
@@ -1259,6 +1264,94 @@ async fn audit_log(State(st): S, actor: Actor, Query(q): Query<AuditQuery>) -> A
     .await
 }
 
+// ---- live chat (spec §6.8) ---------------------------------------------------------------------
+
+use super::chat::{self, ChatError};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewChat {
+    agent_id: String,
+}
+
+async fn create_chat(State(st): S, actor: Actor, Json(b): Json<NewChat>) -> ApiResult<(StatusCode, Json<chat::Chat>)> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::WriteTasks, None)?;
+        let chat = chat::create(c, &b.agent_id, &actor.id).map_err(|e| bad(format!("{e:#}")))?;
+        Ok((StatusCode::CREATED, Json(chat)))
+    })
+    .await
+}
+
+async fn list_chats(State(st): S, actor: Actor) -> ApiResult<Json<Vec<chat::Chat>>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        Ok(Json(chat::list(c)?))
+    })
+    .await
+}
+
+async fn get_chat(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+    let i = id.clone();
+    let (c, msgs) = db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        let chat = chat::get(c, &i)?.ok_or_else(|| ApiError::NotFound(format!("chat {i}")))?;
+        Ok((chat, chat::messages(c, &i)?))
+    })
+    .await?;
+    let live = st.sched.chat_is_live(&id).await;
+    Ok(Json(json!({ "chat": c, "messages": msgs, "live": live })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatMessage {
+    body: String,
+}
+
+async fn post_chat_message(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(b): Json<ChatMessage>,
+) -> ApiResult<StatusCode> {
+    if b.body.trim().is_empty() {
+        return Err(bad("body is required"));
+    }
+    let a = actor.clone();
+    db(&st, move |c| check(c, &a, Permission::WriteTasks, None)).await?;
+    match st.sched.chat_send(&id, &actor.id, &b.body).await {
+        Ok(()) => Ok(StatusCode::ACCEPTED),
+        Err(ChatError::Busy) => Err(bad("all chat slots are busy; try again in a moment")),
+        Err(ChatError::NotFound) => Err(ApiError::NotFound(format!("chat {id}"))),
+        Err(ChatError::Other(e)) => Err(ApiError::Internal(e)),
+    }
+}
+
+async fn close_chat(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    db(&st, move |c| check(c, &actor, Permission::WriteTasks, None)).await?;
+    st.sched.chat_close(&id).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Turns a chat into a task for its agent (spec §6.8).
+async fn chat_task(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<(StatusCode, Json<store::Task>)> {
+    let i = id.clone();
+    let fields = db(&st, move |c| {
+        let chat = chat::get(c, &i)?.ok_or_else(|| ApiError::NotFound(format!("chat {i}")))?;
+        Ok(chat::to_task_fields(&chat, &chat::messages(c, &i)?))
+    })
+    .await?;
+    let task = create_task_as(&st, actor, fields).await?;
+    let (tid, cid) = (task.id.clone(), id);
+    db(&st, move |c| {
+        c.execute("UPDATE chats SET task_id=?2 WHERE id=?1", params![cid, tid])?;
+        Ok(())
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(task)))
+}
+
 // ---- routines (spec §6.6) ----------------------------------------------------------------------
 
 use super::routines::{self, Fired, RoutineFields};
@@ -1985,6 +2078,7 @@ mod tests {
             minute: Duration::from_secs(60),
             sigint_grace: Duration::from_millis(100),
             sigterm_grace: Duration::from_millis(100),
+            chat_idle: Duration::from_secs(600),
             mcp: None,
             sandbox: None,
             secrets,

@@ -21,6 +21,9 @@ impl RuntimeAdapter for ClaudeCli {
             .arg("--append-system-prompt-file")
             .arg(&spec.prompt_file)
             .current_dir(&spec.workdir);
+        if spec.chat {
+            cmd.args(["--input-format", "stream-json"]);
+        }
         if let Some(settings) = &spec.settings_file {
             cmd.arg("--settings").arg(settings);
         }
@@ -84,6 +87,7 @@ mod tests {
             mcp_config: Some("/w/.guildhq/mcp.json".into()),
             settings_file: Some("/w/.guildhq/settings.json".into()),
             sandbox: None,
+            chat: false,
         };
         let cmd = ClaudeCli { bin: "claude".into() }.command(&spec);
         let args: Vec<_> = cmd

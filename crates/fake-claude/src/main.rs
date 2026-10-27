@@ -87,6 +87,37 @@ fn emit(line: &str) {
     let _ = out.flush();
 }
 
+/// Live-chat mode: one answer per user message on stdin, until stdin closes.
+fn chat(args: &[String]) -> ! {
+    use std::io::BufRead;
+    let mut seen = Vec::new();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let text = msg
+            .pointer("/message/content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        seen.push(text.clone());
+        emit(&json!({"type": "system", "subtype": "init", "session_id": "fake-chat", "model": "fake"}).to_string());
+        // The last line is the newest message; earlier lines are the history briefing.
+        let last = text.lines().last().unwrap_or("").to_owned();
+        let reply = format!("You said: {last}");
+        emit(&json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}, "session_id": "fake-chat"}).to_string());
+        emit(&json!({"type": "result", "subtype": "success", "is_error": false, "result": reply, "session_id": "fake-chat",
+                     "total_cost_usd": 0.001, "usage": {"input_tokens": 3, "output_tokens": 2}}).to_string());
+    }
+    let _ = std::fs::create_dir_all(".fake-claude");
+    let _ = std::fs::write(
+        format!(".fake-claude/{}-chat.json", std::process::id()),
+        json!({"argv": args, "messages": seen}).to_string(),
+    );
+    std::process::exit(0);
+}
+
 fn emit_tool_pair(name: &str, result: &str) {
     let id = format!("toolu_fake_{name}");
     emit(&json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": name, "input": {}}]}, "session_id": "fake-session"}).to_string());
@@ -170,6 +201,9 @@ async fn main() {
         std::process::exit(2);
     };
 
+    if arg_value(&args, "--input-format").as_deref() == Some("stream-json") {
+        chat(&args);
+    }
     let mut stdin = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut stdin);
     if let Err(e) = record(&args, &stdin) {

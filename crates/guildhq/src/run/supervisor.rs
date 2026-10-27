@@ -115,7 +115,21 @@ pub async fn supervise(
     adapter: &dyn RuntimeAdapter,
     spec: &RunSpec,
     t: Timeouts,
+    stop_rx: watch::Receiver<Option<StopReason>>,
+    on_start: impl FnOnce(u32) + Send,
+    on_event: impl FnMut(u64, &[u8], &StreamEvent) + Send,
+) -> anyhow::Result<RunReport> {
+    supervise_with_input(adapter, spec, t, stop_rx, None, on_start, on_event).await
+}
+
+/// Like `supervise`, but keeps stdin open after the briefing and forwards everything `input`
+/// sends (live chat, spec §6.8). Dropping the sender closes stdin, and the CLI finishes.
+pub async fn supervise_with_input(
+    adapter: &dyn RuntimeAdapter,
+    spec: &RunSpec,
+    t: Timeouts,
     mut stop_rx: watch::Receiver<Option<StopReason>>,
+    input: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
     on_start: impl FnOnce(u32) + Send,
     mut on_event: impl FnMut(u64, &[u8], &StreamEvent) + Send,
 ) -> anyhow::Result<RunReport> {
@@ -148,7 +162,16 @@ pub async fn supervise(
     let briefing = spec.briefing.clone();
     tokio::spawn(async move {
         // A CLI that exits without reading its stdin is reported through its stream, not here.
-        let _ = stdin.write_all(&briefing).await;
+        if stdin.write_all(&briefing).await.is_err() {
+            return;
+        }
+        if let Some(mut input) = input {
+            while let Some(msg) = input.recv().await {
+                if stdin.write_all(&msg).await.is_err() || stdin.flush().await.is_err() {
+                    break;
+                }
+            }
+        }
     });
     let mut stderr = child.stderr.take().expect("piped stderr");
     let stderr_task = tokio::spawn(async move {
@@ -320,6 +343,7 @@ pub(crate) mod tests {
             mcp_config: None,
             settings_file: None,
             sandbox: None,
+            chat: false,
         }
     }
 
