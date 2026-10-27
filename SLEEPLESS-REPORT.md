@@ -34,6 +34,13 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | M2 detailed plan | `8772dd5` |
 | M2 2.1/2.2: local users, sessions, login throttling, authenticated proxy, CSRF rule | `528b638`, `8a709de` |
 | M1 review (subagent): 11 of 12 findings fixed, 105 tests green | `a22b98e` |
+| M2 2.3/2.4: roles, project rights, append-only audit, projects, mission, goals, goal chain in briefing | `b4b109a` |
+| M2 2.5: sub-tasks, dependencies with cycle check, automatic wakes | `815e6a1` |
+| M2 2.6: agents as AGENT.md with revisions, restore, reporting lines, pause | `f58d4bd` |
+| M2 2.7/2.8: scoped service keys, @mention wakes | `735f71e` |
+| M3 plan | `e9c98b9` |
+| M3 3.1/3.2: per-run token, MCP tools on the worker socket, `guildhq mcp-stdio` bridge; real-CLI smoke passes with the MCP server | `82cbe86` |
+| M2 review (subagent): all 11 findings fixed, 140 tests green | `094ba7c`, `f4b27aa` |
 
 ## Decisions and questions
 
@@ -46,11 +53,17 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 - **Dropped `rusqlite_migration`** (needs an older rusqlite); migrations are ten lines on `PRAGMA user_version`.
 - **No license field** in Cargo.toml: choosing a license is the owner's decision (open question).
 - **Real CLI used for fixtures and one smoke test** on the owner's subscription (about ten tiny Haiku runs, cents of API-equivalent usage).
+- **Separate MCP socket for sandboxed runs (planned, M4):** today the bridge reaches the worker's main socket. In M4 only an MCP-only socket is mounted into the sandbox, so a run cannot even try the people API.
 - **Spike finding that changed the design:** the CLI can emit a `result` and keep running while background tasks finish; SIGTERM then gives exit 143 after a success result. The outcome is the last `result`; runs end at process exit.
 
 ## Blocked
 
 ## Findings
+
+M2 review (subagent), all fixed in `094ba7c` and `f4b27aa`. The serious one: **workers trusted identity headers from anyone who could reach their socket**, and agent runs share the worker's OS user. Now the front proves itself with a secret only its OS user can read (`data_dir/front.secret`); workers learn only its hash. Others: mention retries lost, comments starting tasks that wait on dependencies, cancelled dependencies blocking forever, legacy agents not exportable, coarse service-key scopes, sub-tasks escaping project rights, argon2 holding the DB lock, stop audit before effect, non-atomic run start, company names visible anonymously.
+
+**Real-CLI finding (M3):** `claude` refuses to start when the `--permission-prompt-tool` names a tool the MCP server does not list. The smoke test caught it; `approve` now exists (denies until the inbox flow lands in Task 3.4).
+
 
 M1 review by a fresh subagent (read-only). Fixed in `a22b98e`:
 1. Run setup errors (CLI missing, folder not writable) stalled tasks silently → now a crash with retry and inbox item.
