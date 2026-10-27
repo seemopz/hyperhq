@@ -1,0 +1,48 @@
+import { useEffect, useState } from "react";
+
+// Hash routes: #/c/<slug>/<view>[/<id>]
+export type Route =
+  | { view: "home" }
+  | { view: "inbox" | "board" | "agents" | "company"; slug: string }
+  | { view: "task" | "agent"; slug: string; id: string };
+
+export function parse(hash: string): Route {
+  const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
+  if (parts[0] !== "c" || !parts[1]) return { view: "home" };
+  const slug = parts[1];
+  switch (parts[2]) {
+    case "tasks":
+      return parts[3] ? { view: "task", slug, id: parts[3] } : { view: "board", slug };
+    case "agents":
+      return parts[3] ? { view: "agent", slug, id: parts[3] } : { view: "agents", slug };
+    case "board":
+    case "company":
+    case "inbox":
+      return { view: parts[2], slug };
+    default:
+      return { view: "inbox", slug };
+  }
+}
+
+export function href(route: Route): string {
+  if (route.view === "home") return "#/";
+  const base = `#/c/${encodeURIComponent(route.slug)}`;
+  switch (route.view) {
+    case "task":
+      return `${base}/tasks/${encodeURIComponent(route.id)}`;
+    case "agent":
+      return `${base}/agents/${encodeURIComponent(route.id)}`;
+    default:
+      return `${base}/${route.view}`;
+  }
+}
+
+export function useRoute(): Route {
+  const [route, setRoute] = useState(() => parse(location.hash));
+  useEffect(() => {
+    const on = () => setRoute(parse(location.hash));
+    addEventListener("hashchange", on);
+    return () => removeEventListener("hashchange", on);
+  }, []);
+  return route;
+}

@@ -1,0 +1,163 @@
+import { useEffect, useRef, useState } from "react";
+import { co, type Agent, type Comment, type Run, type Task } from "../api";
+import { label } from "../board";
+import { describe, type Line } from "../events";
+import { href } from "../router";
+import { usePoll } from "../poll";
+import { STATUSES } from "./Board";
+import { Badge, ErrorLine, useAction, when } from "./common";
+
+interface TaskDetail {
+  task: Task;
+  comments: Comment[];
+  depends_on: string[];
+  children: string[];
+}
+
+export function TaskView({ slug, id }: { slug: string; id: string }) {
+  const call = co(slug);
+  const { data, error, reload } = usePoll(
+    async () => {
+      const [detail, runs, agents, members] = await Promise.all([
+        call("GET", `/tasks/${id}`) as Promise<TaskDetail>,
+        call("GET", `/tasks/${id}/runs`) as Promise<Run[]>,
+        call("GET", "/agents") as Promise<Agent[]>,
+        (call("GET", "/members") as Promise<{ user_id: string; name: string }[]>).catch(() => []),
+      ]);
+      return { ...detail, runs, agents, members };
+    },
+    5_000,
+    [slug, id],
+  );
+  const act = useAction();
+  if (!data) return <ErrorLine error={error} />;
+  const { task, comments, runs, agents } = data;
+  const names = new Map(agents.map((a) => [a.id, a.name]));
+  const people = new Map(data.members.map((m) => [m.user_id, m.name]));
+  const update = (patch: Record<string, unknown>) => act.run(() => call("PATCH", `/tasks/${id}`, patch), reload);
+  const author = (c: Comment) =>
+    c.author_kind === "agent"
+      ? `@${names.get(c.author_id ?? "") ?? "agent"}`
+      : c.author_kind === "human"
+        ? people.get(c.author_id ?? "") ?? "a person"
+        : "system";
+  return (
+    <section>
+      <p><a href={href({ view: "board", slug })}>← Board</a></p>
+      <h2>{task.title}</h2>
+      <div className="row wrap">
+        <label>Status
+          <select value={task.status} onChange={(e) => update({ status: e.target.value })}>
+            {STATUSES.map((s) => <option key={s} value={s}>{label(s)}</option>)}
+          </select>
+        </label>
+        <label>Assignee
+          <select value={task.assignee_agent_id ?? ""} onChange={(e) => e.target.value && update({ assignee_agent_id: e.target.value })}>
+            <option value="">nobody</option>
+            {agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+          </select>
+        </label>
+        <span className="badge">{task.priority}</span>
+        {task.labels.map((l) => <span key={l} className="badge label">{l}</span>)}
+      </div>
+      <ErrorLine error={error ?? act.error} />
+      {task.description && <p className="pre">{task.description}</p>}
+      {(data.depends_on.length > 0 || data.children.length > 0 || task.parent_task_id) && (
+        <div className="small">
+          {task.parent_task_id && <p>Part of <a href={href({ view: "task", slug, id: task.parent_task_id })}>parent task</a></p>}
+          {data.depends_on.length > 0 && <p>Waits for: {data.depends_on.map((d) => <a key={d} href={href({ view: "task", slug, id: d })}> {d.slice(-6)}</a>)}</p>}
+          {data.children.length > 0 && <p>Sub-tasks: {data.children.map((d) => <a key={d} href={href({ view: "task", slug, id: d })}> {d.slice(-6)}</a>)}</p>}
+        </div>
+      )}
+      <h3>Thread</h3>
+      <ol className="thread">
+        {comments.map((c) => (
+          <li key={c.id} className={`comment a-${c.author_kind}`}>
+            <div className="muted small">{author(c)} · {when(c.created_ms)}</div>
+            <div className="pre">{c.body}</div>
+          </li>
+        ))}
+      </ol>
+      <CommentBox slug={slug} id={id} done={reload} />
+      <h3>Runs</h3>
+      {runs.length === 0 && <p className="muted">No runs yet.</p>}
+      <ol className="runs">
+        {[...runs].reverse().map((r) => <RunItem key={r.id} slug={slug} run={r} agent={names.get(r.agent_id)} done={reload} />)}
+      </ol>
+    </section>
+  );
+}
+
+function CommentBox({ slug, id, done }: { slug: string; id: string; done: () => void }) {
+  const [body, setBody] = useState("");
+  const act = useAction();
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    act.run(() => co(slug)("POST", `/tasks/${id}/comments`, { body }), () => {
+      setBody("");
+      done();
+    });
+  };
+  return (
+    <form onSubmit={submit} className="form">
+      <label className="sr-only" htmlFor="comment">Comment</label>
+      <textarea id="comment" value={body} onChange={(e) => setBody(e.target.value)} rows={3} placeholder="Write a comment; @name wakes that agent" required />
+      <ErrorLine error={act.error} />
+      <button type="submit" disabled={act.busy}>Comment</button>
+    </form>
+  );
+}
+
+function RunItem({ slug, run, agent, done }: { slug: string; run: Run; agent?: string; done: () => void }) {
+  const [open, setOpen] = useState(run.status === "running");
+  const act = useAction();
+  const stop = () => act.run(() => co(slug)("POST", `/runs/${run.id}/stop`), done);
+  return (
+    <li className="card">
+      <div className="row wrap">
+        <strong>@{agent ?? "agent"}</strong>
+        <Badge value={run.status === "finished" ? run.outcome : run.status} />
+        <span className="muted small">{run.trigger} · {when(run.started_ms ?? run.created_ms)}</span>
+        <span className="spacer" />
+        {run.status === "running" && <button className="danger" onClick={stop} disabled={act.busy}>Stop</button>}
+        {run.status !== "queued" && <button className="link" onClick={() => setOpen(!open)} aria-expanded={open}>{open ? "Hide" : "Show"} protocol</button>}
+      </div>
+      {run.outcome_detail && <p className="small muted pre">{run.outcome_detail.slice(0, 500)}</p>}
+      <ErrorLine error={act.error} />
+      {open && <Protocol slug={slug} run={run} />}
+    </li>
+  );
+}
+
+/// The run's stream, polled every second while it runs (spec §15: live view).
+function Protocol({ slug, run }: { slug: string; run: Run }) {
+  const [lines, setLines] = useState<Line[]>([]);
+  const after = useRef(-1);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    let alive = true;
+    after.current = -1;
+    setLines([]);
+    const load = async () => {
+      const evs: { seq: number; event: string }[] = await co(slug)("GET", `/runs/${run.id}/events?after=${after.current}&limit=500`);
+      if (!alive || evs.length === 0) return;
+      after.current = evs[evs.length - 1].seq;
+      setLines((l) => [...l, ...evs.flatMap((e) => describe(e.event))]);
+    };
+    load();
+    const t = run.status === "running" ? setInterval(() => !document.hidden && load(), 1000) : undefined;
+    return () => {
+      alive = false;
+      if (t) clearInterval(t);
+    };
+  }, [slug, run.id, run.status]);
+  useEffect(() => {
+    box.current?.scrollTo({ top: box.current.scrollHeight });
+  }, [lines]);
+  return (
+    <div className="protocol" ref={box} aria-live="polite">
+      {lines.length === 0 && <span className="muted">No output yet.</span>}
+      {lines.map((l, i) => <div key={i} className={`l-${l.kind}`}>{l.text}</div>)}
+    </div>
+  );
+}

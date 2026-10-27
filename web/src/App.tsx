@@ -1,0 +1,113 @@
+import { useEffect, useState } from "react";
+import { api, ApiError, type Company, type User } from "./api";
+import { href, useRoute } from "./router";
+import { Inbox } from "./views/Inbox";
+import { Board } from "./views/Board";
+import { TaskView } from "./views/Task";
+import { Agents, AgentView } from "./views/Agents";
+import { CompanyView } from "./views/Company";
+
+export function App() {
+  const [user, setUser] = useState<User | null | undefined>(undefined);
+  useEffect(() => {
+    api<{ user: User }>("GET", "/auth/me")
+      .then((r) => setUser(r.user))
+      .catch(() => setUser(null));
+  }, []);
+  if (user === undefined) return <p className="center muted">Loading…</p>;
+  if (user === null) return <Login onLogin={setUser} />;
+  return <Shell user={user} onLogout={() => setUser(null)} />;
+}
+
+function Login({ onLogin }: { onLogin: (u: User) => void }) {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const r = await api<{ user: User }>("POST", "/auth/login", { email, password });
+      onLogin(r.user);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "login failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <main className="login">
+      <form onSubmit={submit} className="card">
+        <h1>GuildHQ</h1>
+        <label>
+          E-mail
+          <input type="email" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} required />
+        </label>
+        <label>
+          Password
+          <input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+        </label>
+        {error && <p className="error" role="alert">{error}</p>}
+        <button type="submit" disabled={busy}>Log in</button>
+      </form>
+    </main>
+  );
+}
+
+function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
+  const route = useRoute();
+  const [companies, setCompanies] = useState<Company[] | null>(null);
+  useEffect(() => {
+    api<Company[]>("GET", "/api/companies").then(setCompanies).catch(() => setCompanies([]));
+  }, []);
+  useEffect(() => {
+    if (route.view === "home" && companies && companies.length > 0) location.hash = href({ view: "inbox", slug: companies[0].slug });
+  }, [route, companies]);
+  const logout = async () => {
+    await api("POST", "/auth/logout").catch(() => undefined);
+    onLogout();
+  };
+  const slug = route.view === "home" ? null : route.slug;
+  const nav = slug
+    ? ([
+        ["inbox", "Inbox"],
+        ["board", "Board"],
+        ["agents", "Agents"],
+        ["company", "Company"],
+      ] as const)
+    : [];
+  const current = route.view === "task" ? "board" : route.view === "agent" ? "agents" : route.view;
+  return (
+    <>
+      <header className="top">
+        <strong className="brand">GuildHQ</strong>
+        {companies && companies.length > 1 && slug && (
+          <select aria-label="Company" value={slug} onChange={(e) => (location.hash = href({ view: "inbox", slug: e.target.value }))}>
+            {companies.map((c) => (
+              <option key={c.slug} value={c.slug}>{c.slug}</option>
+            ))}
+          </select>
+        )}
+        {companies && companies.length === 1 && <span className="muted">{companies[0].slug}</span>}
+        <nav>
+          {nav.map(([view, text]) => (
+            <a key={view} href={href({ view, slug: slug! })} aria-current={current === view ? "page" : undefined}>{text}</a>
+          ))}
+        </nav>
+        <span className="spacer" />
+        <span className="muted small">{user.name}</span>
+        <button className="link" onClick={logout}>Log out</button>
+      </header>
+      <main className="page">
+        {companies && companies.length === 0 && <p className="muted">You are not a member of any company yet. An admin can add you.</p>}
+        {route.view === "inbox" && <Inbox slug={route.slug} />}
+        {route.view === "board" && <Board slug={route.slug} />}
+        {route.view === "task" && <TaskView slug={route.slug} id={route.id} />}
+        {route.view === "agents" && <Agents slug={route.slug} />}
+        {route.view === "agent" && <AgentView slug={route.slug} id={route.id} />}
+        {route.view === "company" && <CompanyView slug={route.slug} />}
+      </main>
+    </>
+  );
+}
