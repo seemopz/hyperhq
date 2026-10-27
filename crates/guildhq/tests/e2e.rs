@@ -359,3 +359,96 @@ async fn unauthenticated_and_non_member_access_is_refused() {
         .unwrap();
     assert_eq!(status, 403);
 }
+
+/// An agent delegates through GuildHQ's MCP tools; the helper is woken on the sub-task.
+#[tokio::test]
+async fn agent_delegates_through_mcp() {
+    let s = Stack::start(ONE, "").await;
+    let lead = s.agent("lab", "lead", "fake:delegate", Value::Null).await;
+    s.agent("lab", "helper", "fake:success", Value::Null).await;
+    let t = s.task("lab", Some(&lead)).await;
+    let run = s.wait_run_outcome("lab", &t).await;
+    assert_eq!(run["outcome"], "success", "{run}");
+    let view = s.api("lab", "GET", &format!("/tasks/{t}"), Value::Null).await;
+    let sub = view["children"][0].as_str().expect("a sub-task was created").to_owned();
+    assert!(
+        view["comments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["body"] == "Delegated to helper.")
+    );
+    assert_eq!(
+        s.wait_run_outcome("lab", &sub).await["outcome"],
+        "success",
+        "the helper ran"
+    );
+}
+
+/// Spec §6.9: a question ends the run (no slot held); the answer wakes a fresh run.
+#[tokio::test]
+async fn question_ends_run_and_answer_wakes_agent() {
+    let s = Stack::start(ONE, "").await;
+    let a = s.agent("lab", "asker", "fake:ask_then_finish", Value::Null).await;
+    let t = s.task("lab", Some(&a)).await;
+    let run = s.wait_run_outcome("lab", &t).await;
+    assert_eq!(run["outcome"], "waiting_human", "{run}");
+    let view = s.api("lab", "GET", &format!("/tasks/{t}"), Value::Null).await;
+    assert_eq!(view["task"]["status"], "blocked");
+    assert_eq!(s.api("lab", "GET", "/inbox", Value::Null).await[0]["kind"], "question");
+    // The agent will finish next time; then a person answers.
+    s.api(
+        "lab",
+        "PUT",
+        &format!("/agents/{a}/agent.md"),
+        json!({"agent_md": "---\nname: asker\nmodel: fake:success\n---\nx"}),
+    )
+    .await;
+    s.api(
+        "lab",
+        "POST",
+        &format!("/tasks/{t}/comments"),
+        json!({"body": "Use sdb."}),
+    )
+    .await;
+    let me = &s;
+    let tr = &t;
+    wait_for("second run succeeds", || async move {
+        me.runs("lab", tr)
+            .await
+            .iter()
+            .any(|r| r["outcome"] == "success")
+            .then_some(())
+    })
+    .await;
+}
+
+/// Spec §7: an action that needs a person waits in the inbox; once allowed, the next run passes.
+#[tokio::test]
+async fn approval_waits_for_a_person_then_passes() {
+    let s = Stack::start(ONE, "").await;
+    let a = s.agent("lab", "ops", "fake:approval_then_finish", Value::Null).await;
+    let t = s.task("lab", Some(&a)).await;
+    let run = s.wait_run_outcome("lab", &t).await;
+    assert_eq!(run["outcome"], "waiting_human", "{run}");
+    let approvals = s.api("lab", "GET", "/approvals", Value::Null).await;
+    assert_eq!(approvals[0]["input"]["command"], "systemctl restart jellyfin");
+    let id = approvals[0]["id"].as_str().unwrap().to_owned();
+    s.api(
+        "lab",
+        "POST",
+        &format!("/approvals/{id}/decide"),
+        json!({"allow": true}),
+    )
+    .await;
+    let me = &s;
+    let tr = &t;
+    wait_for("run after approval succeeds", || async move {
+        me.runs("lab", tr)
+            .await
+            .iter()
+            .any(|r| r["outcome"] == "success")
+            .then_some(())
+    })
+    .await;
+}

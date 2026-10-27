@@ -1,0 +1,4 @@
+{"on_sigint":{"emit_then_exit":[{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"fake-session"},0]}}
+{"emit":{"type":"system","subtype":"init","session_id":"fake-session","model":"fake"}}
+{"permission":{"tool_name":"Bash","input":{"command":"systemctl restart jellyfin"}}}
+{"emit":{"type":"result","subtype":"success","is_error":false,"result":"Done.","num_turns":1,"session_id":"fake-session"}}

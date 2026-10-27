@@ -41,6 +41,9 @@ scenarios!(
     "garbage_lines",
     "spawn_grandchild",
     "result_then_linger",
+    "delegate",
+    "ask_then_finish",
+    "approval_then_finish",
 );
 
 /// What to do when a signal arrives.
@@ -82,6 +85,55 @@ fn emit(line: &str) {
     let _ = out.write_all(line.as_bytes());
     let _ = out.write_all(b"\n");
     let _ = out.flush();
+}
+
+fn emit_tool_pair(name: &str, result: &str) {
+    let id = format!("toolu_fake_{name}");
+    emit(&json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": name, "input": {}}]}, "session_id": "fake-session"}).to_string());
+    emit(&json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": result}]}, "session_id": "fake-session"}).to_string());
+}
+
+/// Starts the `guildhq` MCP server from `--mcp-config` and calls one tool, like the CLI does.
+fn mcp_call(args: &[String], name: &str, arguments: Value) -> String {
+    use std::io::BufRead;
+    let Some(path) = arg_value(args, "--mcp-config") else {
+        return "no --mcp-config".into();
+    };
+    let cfg: Value = serde_json::from_slice(&std::fs::read(&path).expect("mcp config")).expect("mcp json");
+    let server = &cfg["mcpServers"]["guildhq"];
+    let mut child = std::process::Command::new(server["command"].as_str().expect("command"))
+        .args(
+            server["args"]
+                .as_array()
+                .expect("args")
+                .iter()
+                .map(|a| a.as_str().unwrap_or("").to_owned()),
+        )
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("start MCP server");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut send = |v: Value| {
+        stdin.write_all(format!("{v}\n").as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    };
+    send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}));
+    let _init = out.next();
+    send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": arguments}}));
+    let reply: Value = out
+        .next()
+        .and_then(Result::ok)
+        .and_then(|l| serde_json::from_str(&l).ok())
+        .unwrap_or(Value::Null);
+    drop(stdin);
+    let _ = child.wait();
+    reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("no reply")
+        .to_owned()
 }
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
@@ -176,6 +228,19 @@ async fn main() {
             handlers.lock().unwrap().0 = OnSignal::parse(a);
         } else if let Some(a) = step.get("on_sigterm") {
             handlers.lock().unwrap().1 = OnSignal::parse(a);
+        } else if let Some(call) = step.get("mcp_call") {
+            let text = mcp_call(&args, call["name"].as_str().unwrap_or(""), call["arguments"].clone());
+            emit_tool_pair(call["name"].as_str().unwrap_or(""), &text);
+        } else if let Some(req) = step.get("permission") {
+            // What the CLI does before a tool call no rule decided: ask the permission-prompt tool.
+            let tool = arg_value(&args, "--permission-prompt-tool").unwrap_or_default();
+            let name = tool.rsplit("__").next().unwrap_or("").to_owned();
+            let text = mcp_call(&args, &name, req.clone());
+            let decision: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            emit_tool_pair("permission", &text);
+            if decision["behavior"] != "allow" {
+                std::future::pending::<()>().await;
+            }
         } else if step.get("comment").is_none() {
             panic!("unknown scenario step: {line}");
         }
