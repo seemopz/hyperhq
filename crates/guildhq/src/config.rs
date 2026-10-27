@@ -1,0 +1,130 @@
+//! Instance configuration, read from one TOML file shared by the front and all workers.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, bail};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub data_dir: PathBuf,
+    pub run_dir: PathBuf,
+    #[serde(default)]
+    pub front: FrontConfig,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default = "default_claude_bin")]
+    pub claude_bin: PathBuf,
+    #[serde(default = "default_tick_ms")]
+    pub tick_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FrontConfig {
+    pub listen: SocketAddr,
+}
+
+impl Default for FrontConfig {
+    fn default() -> Self {
+        Self { listen: SocketAddr::from(([127, 0, 0, 1], 8470)) }
+    }
+}
+
+/// Concurrency limits (spec §6.2): one run per agent, 4 task runs, 2 chats.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Limits {
+    pub per_agent: u32,
+    pub global_tasks: u32,
+    pub chat_pool: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { per_agent: 1, global_tasks: 4, chat_pool: 2 }
+    }
+}
+
+fn default_claude_bin() -> PathBuf {
+    PathBuf::from("claude")
+}
+
+fn default_tick_ms() -> u64 {
+    1000
+}
+
+impl Config {
+    pub fn load(path: &Path) -> anyhow::Result<Config> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    pub fn instance_db(&self) -> PathBuf {
+        self.data_dir.join("instance.db")
+    }
+
+    pub fn company_dir(&self, slug: &str) -> PathBuf {
+        self.data_dir.join("companies").join(slug)
+    }
+
+    pub fn company_db(&self, slug: &str) -> PathBuf {
+        self.company_dir(slug).join("company.db")
+    }
+
+    pub fn task_dir(&self, slug: &str, task_id: &str) -> PathBuf {
+        self.company_dir(slug).join("tasks").join(task_id)
+    }
+
+    pub fn worker_socket(&self, slug: &str) -> PathBuf {
+        self.run_dir.join(format!("{slug}.sock"))
+    }
+
+    pub fn front_socket(&self) -> PathBuf {
+        self.run_dir.join("front.sock")
+    }
+}
+
+/// Company slugs become paths and OS user names, so they are kept strict.
+pub fn validate_slug(slug: &str) -> anyhow::Result<()> {
+    let mut chars = slug.chars();
+    let ok = slug.len() <= 32
+        && chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !ok {
+        bail!("invalid slug {slug:?}: use a-z, 0-9 and '-', start with a letter, at most 32 characters");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_spec() {
+        let c: Config = toml::from_str("data_dir = \"/d\"\nrun_dir = \"/r\"").unwrap();
+        assert_eq!(c.limits.per_agent, 1);
+        assert_eq!(c.limits.global_tasks, 4);
+        assert_eq!(c.limits.chat_pool, 2);
+        assert_eq!(c.front.listen.to_string(), "127.0.0.1:8470");
+        assert_eq!(c.company_db("home"), PathBuf::from("/d/companies/home/company.db"));
+        assert_eq!(c.worker_socket("home"), PathBuf::from("/r/home.sock"));
+    }
+
+    #[test]
+    fn rejects_unknown_keys() {
+        assert!(toml::from_str::<Config>("data_dir='/d'\nrun_dir='/r'\nlisten_port=1").is_err());
+    }
+
+    #[test]
+    fn slug_rules() {
+        assert!(validate_slug("home").is_ok());
+        assert!(validate_slug("team-2").is_ok());
+        for bad in ["", "Home", "1home", "a/b", "../x", &"a".repeat(33)] {
+            assert!(validate_slug(bad).is_err(), "{bad}");
+        }
+    }
+}
