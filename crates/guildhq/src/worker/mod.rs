@@ -85,10 +85,15 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
                 }
                 SandboxMode::Bwrap => Some(scheduler::SandboxSetup {
                     bwrap: cfg.bwrap_path.clone(),
-                    ro_paths: [Some(exe.clone()), cli_install_dir(&cfg.claude_bin)]
-                        .into_iter()
-                        .flatten()
-                        .collect(),
+                    // Pinned CLI versions live under data_dir/cli; the fallback may live elsewhere.
+                    ro_paths: [
+                        Some(exe.clone()),
+                        Some(cfg.data_dir.join("cli")),
+                        cli_install_dir(&cfg.claude_bin),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
                 }),
             },
         },

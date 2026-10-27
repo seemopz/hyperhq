@@ -27,13 +27,12 @@ LockPersonality=yes
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
-ProtectKernelTunables=yes
 ProtectKernelModules=yes
-ProtectControlGroups=yes
 ProtectProc=invisible
 SystemCallArchitectures=native
-# Not set on purpose: RestrictNamespaces= and PrivateUsers= would break bubblewrap
-# (docs/spikes/sandbox.md).
+# Not set on purpose: RestrictNamespaces= and PrivateUsers= break bubblewrap, and
+# ProtectKernelTunables=/ProtectControlGroups= put read-only overmounts on /proc and /sys that make
+# the kernel refuse bwrap's fresh /proc in a user namespace (docs/spikes/sandbox.md).
 ReadWritePaths=/var/lib/guildhq/companies/%i /run/guildhq
 InaccessiblePaths=-/var/lib/guildhq/instance.db -/var/lib/guildhq/front.secret
 LimitCORE=0

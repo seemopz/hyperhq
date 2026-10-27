@@ -90,7 +90,9 @@ fn default_web_dir() -> PathBuf {
 }
 
 fn default_cli_installer() -> String {
-    "npm install --prefix {dir} --ignore-scripts @anthropic-ai/claude-code@{version}".into()
+    // -g puts the binary at {dir}/bin/claude. Scripts are allowed: the package may fetch its native
+    // binary in a postinstall step.
+    "npm install -g --prefix {dir} @anthropic-ai/claude-code@{version}".into()
 }
 
 fn default_probe_model() -> String {

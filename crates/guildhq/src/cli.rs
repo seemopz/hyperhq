@@ -12,7 +12,9 @@ use crate::db::{INSTANCE_MIGRATIONS, now_ms, open};
 use crate::stream::{StreamEvent, parse_line};
 
 fn valid_version(v: &str) -> bool {
-    !v.is_empty() && v.len() <= 40 && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    v.len() <= 40
+        && v.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
 }
 
 /// The active CLI, if one was installed and probed.
@@ -26,7 +28,10 @@ pub fn active(c: &Connection) -> anyhow::Result<Option<String>> {
 /// One `-p` run that must end with a successful `result` event.
 pub async fn probe(bin: &std::path::Path, model: &str) -> anyhow::Result<()> {
     // Run in the install directory, never wherever the admin happens to stand.
-    let cwd = bin.parent().and_then(|p| p.parent()).unwrap_or(std::path::Path::new("/"));
+    let cwd = bin
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(std::path::Path::new("/"));
     let mut child = tokio::process::Command::new(bin)
         .current_dir(cwd)
         .args(["-p", "--output-format", "stream-json", "--verbose", "--model", model])
@@ -63,18 +68,36 @@ pub async fn install(cfg: &Config, version: &str) -> anyhow::Result<String> {
     if !valid_version(version) {
         bail!("invalid version {version:?}");
     }
+    let c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
+    let status: Option<String> = c
+        .query_row("SELECT status FROM cli_versions WHERE version=?1", [version], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if matches!(status.as_deref(), Some("active" | "previous")) {
+        bail!(
+            "{version} is {} already; installing it again would change a CLI in use",
+            status.unwrap_or_default()
+        );
+    }
+    // Install into a fresh directory and move it into place only when the installer succeeded,
+    // so a live directory is never half-overwritten.
     let dir = cfg.cli_dir(version);
-    std::fs::create_dir_all(&dir)?;
+    let staging = dir.with_extension("installing");
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)?;
     let cmd = cfg
         .cli_installer
-        .replace("{dir}", &dir.display().to_string())
+        .replace("{dir}", &staging.display().to_string())
         .replace("{version}", version);
-    let status = tokio::process::Command::new("sh").args(["-c", &cmd]).status().await?;
-    if !status.success() {
-        bail!("installer failed ({status}): {cmd}");
+    let st = tokio::process::Command::new("sh").args(["-c", &cmd]).status().await?;
+    if !st.success() {
+        let _ = std::fs::remove_dir_all(&staging);
+        bail!("installer failed ({st}): {cmd}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::rename(&staging, &dir)?;
     let bin = dir.join("bin").join("claude");
-    let c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
     c.execute(
         "INSERT INTO cli_versions(version, path, status, installed_ms) VALUES(?1, ?2, 'candidate', ?3)
          ON CONFLICT(version) DO UPDATE SET path=?2, status='candidate', installed_ms=?3",
@@ -164,5 +187,10 @@ mod tests {
         assert_eq!(rollback(&good).unwrap(), "1.0.0");
         assert_eq!(active(&c).unwrap(), Some(p1));
         assert!(install(&good, "../x").await.is_err());
+        assert!(install(&good, "..").await.is_err());
+        assert!(
+            install(&good, "1.0.0").await.is_err(),
+            "an active or previous version is never reinstalled"
+        );
     }
 }

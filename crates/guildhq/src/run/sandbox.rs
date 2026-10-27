@@ -26,6 +26,8 @@ pub struct SandboxPlan {
     pub mcp_socket: Option<PathBuf>,
     /// Extra read-only paths, e.g. the CLI's install directory and the guildhq binary.
     pub ro_paths: Vec<PathBuf>,
+    /// Extra writable paths: the project's bare repository (worktrees write into it) or folder.
+    pub rw_paths: Vec<PathBuf>,
     pub workdir: PathBuf,
 }
 
@@ -52,7 +54,9 @@ pub fn bwrap_args(plan: &SandboxPlan, program: &Path, program_args: &[OsString])
     let mut a: Vec<OsString> = Vec::new();
     push(
         &mut a,
-        &[&"--unshare-all", &"--share-net", &"--die-with-parent", &"--new-session"],
+        // No --new-session: the CLI must stay in the process group the supervisor signals, so
+        // SIGINT reaches it directly (bwrap does not forward signals). Runs have no terminal.
+        &[&"--unshare-all", &"--share-net", &"--die-with-parent"],
     );
     for p in SYSTEM_RO {
         push(&mut a, &[&"--ro-bind-try", p, p]);
@@ -70,7 +74,10 @@ pub fn bwrap_args(plan: &SandboxPlan, program: &Path, program_args: &[OsString])
     for p in &plan.ro_paths {
         push(&mut a, &[&"--ro-bind-try", p, p]);
     }
-    for p in [&plan.task_dir, &plan.memory_dir, &plan.private_dir] {
+    for p in [&plan.task_dir, &plan.memory_dir, &plan.private_dir]
+        .into_iter()
+        .chain(&plan.rw_paths)
+    {
         push(&mut a, &[&"--bind", p, p]);
     }
     if let Some(sock) = &plan.mcp_socket {
@@ -94,6 +101,7 @@ mod tests {
             private_dir: "/var/lib/gh/companies/home/run-secrets/r1".into(),
             mcp_socket: Some("/run/guildhq/home.mcp.sock".into()),
             ro_paths: vec!["/opt/claude/2.1.312".into()],
+            rw_paths: vec![],
             workdir: "/var/lib/gh/companies/home/tasks/t1/repo".into(),
         }
     }
@@ -126,6 +134,10 @@ mod tests {
         );
         assert!(ro.contains(&"/opt/claude/2.1.312".to_owned()));
         assert!(args.contains(&"--unshare-all".into()) && args.contains(&"--die-with-parent".into()));
+        assert!(
+            !args.contains(&"--new-session".into()),
+            "the CLI must stay in the signalled process group"
+        );
         let sep = args.iter().position(|a| a == "--").unwrap();
         assert_eq!(args[sep + 1], "/opt/claude/2.1.312/bin/claude");
         assert_eq!(args[sep + 2], "-p");

@@ -35,7 +35,18 @@ fn project_row(r: &rusqlite::Row) -> rusqlite::Result<Project> {
     })
 }
 
+fn check_repo_url(f: &ProjectFields) -> anyhow::Result<()> {
+    if let Some(u) = f.repo_url.as_deref().filter(|u| !u.is_empty()) {
+        anyhow::ensure!(
+            super::workspace::allowed_repo_url(u),
+            "repo_url must be https://, ssh:// or user@host:path"
+        );
+    }
+    Ok(())
+}
+
 pub fn insert_project(c: &Connection, f: &ProjectFields) -> anyhow::Result<Project> {
+    check_repo_url(f)?;
     let name = f.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
     let name = name.ok_or_else(|| anyhow::anyhow!("name is required"))?;
     let id = new_id();
@@ -54,6 +65,7 @@ pub fn insert_project(c: &Connection, f: &ProjectFields) -> anyhow::Result<Proje
 }
 
 pub fn update_project(c: &Connection, id: &str, f: &ProjectFields) -> anyhow::Result<Option<Project>> {
+    check_repo_url(f)?;
     if get_project(c, id)?.is_none() {
         return Ok(None);
     }

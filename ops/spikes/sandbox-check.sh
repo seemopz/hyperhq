@@ -21,12 +21,15 @@ task=$(mktemp -d /tmp/ghq-sbx.XXXXXX)
 chown "$user" "$task"
 trap 'rm -rf "$task"' EXIT
 
-# The same hardening the worker unit will carry; RestrictNamespaces/PrivateUsers are deliberately absent.
+# Exactly the hardening of ops/systemd/guildhq-worker@.service, so a pass here means the real
+# unit works too. RestrictNamespaces, PrivateUsers, ProtectKernelTunables and ProtectControlGroups
+# are deliberately absent there.
 if systemd-run --quiet --wait --pipe --collect \
     -p User="$user" -p NoNewPrivileges=yes -p ProtectSystem=strict -p ReadWritePaths="$task" \
-    -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes -p PrivateTmp=no -p ProtectProc=invisible \
-    -p ProtectHome=read-only -p LockPersonality=yes \
-    bwrap --unshare-all --share-net --die-with-parent --new-session \
+    -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes -p PrivateTmp=yes -p ProtectProc=invisible \
+    -p ProtectHome=read-only -p LockPersonality=yes -p ProtectKernelModules=yes \
+    -p SystemCallArchitectures=native -p UMask=0077 \
+    bwrap --unshare-all --share-net --die-with-parent \
       --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
       --ro-bind /etc/resolv.conf /etc/resolv.conf --ro-bind /etc/ssl /etc/ssl \
       --proc /proc --dev /dev --tmpfs /tmp --bind "$task" /work --chdir /work \

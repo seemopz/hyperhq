@@ -27,6 +27,16 @@ pub fn open(path: &Path, migrations: &[&str]) -> anyhow::Result<Connection> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
+    // Create the file 0600 ourselves: SQLite would use the umask (0644 under sudo), and it gives
+    // the WAL and shared-memory files the database file's mode.
+    if !path.exists() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path);
+    }
     let mut conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
     conn.pragma_update(None, "journal_mode", "wal")?;
     conn.pragma_update(None, "foreign_keys", "on")?;
@@ -117,6 +127,20 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn database_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("i.db");
+        let c = open(&p, INSTANCE_MIGRATIONS).unwrap();
+        c.execute("INSERT INTO accounts(id, kind) VALUES('a', 'subscription')", [])
+            .unwrap();
+        for f in ["i.db", "i.db-wal"] {
+            let mode = std::fs::metadata(dir.path().join(f)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{f}");
+        }
     }
 
     #[test]

@@ -45,6 +45,19 @@ impl Layout {
         self.company_dir.join("repos").join(format!("{project_id}.git"))
     }
 
+    /// What a run on a task of this project must reach besides its task folder: the bare
+    /// repository its worktree belongs to, or the project folder its `project` link points at.
+    pub fn project_paths(&self, p: &Project) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if p.repo_url.as_deref().is_some_and(|u| !u.is_empty()) {
+            out.push(self.bare_repo(&p.id));
+        }
+        if let Some(f) = p.folder.as_deref().filter(|f| !f.is_empty()) {
+            out.push(PathBuf::from(f));
+        }
+        out
+    }
+
     pub fn project_results(&self, project_id: &str) -> PathBuf {
         self.company_dir.join("projects").join(project_id).join("results")
     }
@@ -59,6 +72,9 @@ impl Layout {
             let work = dir.join("repo");
             if work.join(".git").exists() {
                 return Ok(work);
+            }
+            if !allowed_repo_url(url) && !cfg!(test) {
+                bail!("repository URL must be https://, ssh:// or user@host:path, got {url:?}");
             }
             let bare = self.bare_repo(&p.id);
             if bare.exists() {
@@ -106,7 +122,9 @@ impl Layout {
             return Ok(());
         }
         let results = dir.join("results");
-        if has_entries(&results).await {
+        // An agent can replace `results` with a link; only a real directory is copied.
+        let real_dir = tokio::fs::symlink_metadata(&results).await.is_ok_and(|m| m.is_dir());
+        if real_dir && has_entries(&results).await {
             let target = self
                 .project_results(project.map_or("_none", |p| p.id.as_str()))
                 .join(task_id);
@@ -133,6 +151,12 @@ impl Layout {
         tokio::fs::remove_dir_all(&dir).await?;
         Ok(())
     }
+}
+
+/// Remote repositories only: a local path or `file://` would let one project read another's clone.
+pub fn allowed_repo_url(url: &str) -> bool {
+    let scp_like = url.contains('@') && url.contains(':') && !url.contains("://") && !url.starts_with('-');
+    (url.starts_with("https://") || url.starts_with("ssh://") || scp_like) && !url.chars().any(char::is_whitespace)
 }
 
 async fn has_entries(dir: &Path) -> bool {
@@ -251,6 +275,46 @@ mod tests {
         );
         layout.clean("t4", None).await.unwrap();
         assert!(!plain.exists());
+    }
+
+    #[test]
+    fn repo_urls_must_be_remote() {
+        for ok in [
+            "https://github.com/a/b.git",
+            "ssh://git@host/x.git",
+            "git@github.com:a/b.git",
+        ] {
+            assert!(allowed_repo_url(ok), "{ok}");
+        }
+        for bad in [
+            "/var/lib/guildhq/companies/home/repos/p.git",
+            "file:///etc",
+            "../x",
+            "--upload-pack=x",
+            "https://a b",
+        ] {
+            assert!(!allowed_repo_url(bad), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn symlinked_results_are_not_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            company_dir: dir.path().join("co"),
+        };
+        layout.prepare("t9", None).await.unwrap();
+        let secret = dir.path().join("secret.key");
+        std::fs::write(&secret, "k").unwrap();
+        let results = layout.task_dir("t9").join("results");
+        std::fs::remove_dir(&results).unwrap();
+        std::os::unix::fs::symlink(dir.path(), &results).unwrap();
+        layout.clean("t9", None).await.unwrap();
+        assert!(
+            !layout.project_results("_none").join("t9").exists(),
+            "a linked results dir is ignored"
+        );
+        assert!(secret.exists());
     }
 
     #[tokio::test]

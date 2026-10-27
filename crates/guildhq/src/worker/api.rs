@@ -1430,6 +1430,33 @@ async fn agent_exists(st: &WorkerState, actor: Actor, id: &str, p: Permission) -
     .await
 }
 
+/// Writes a file without following a symlink at its name (O_NOFOLLOW): the agent owns the
+/// directory and could point a name at the company's key or database.
+async fn write_no_follow(path: &std::path::Path, data: Vec<u8>) -> ApiResult<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&path)?;
+        f.write_all(&data)
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map_err(|e| bad(format!("cannot write this memory file: {e}")))
+}
+
 async fn list_memory(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<Vec<serde_json::Value>>> {
     agent_exists(&st, actor, &id, Permission::Read).await?;
     let mut out = Vec::new();
@@ -1448,9 +1475,16 @@ async fn list_memory(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiR
 async fn read_memory(State(st): S, actor: Actor, Path((id, file)): Path<(String, String)>) -> ApiResult<Response> {
     agent_exists(&st, actor, &id, Permission::Read).await?;
     let path = memory_file(&st, &id, &file)?;
-    match tokio::fs::read_to_string(&path).await {
-        Ok(text) => Ok(([("content-type", "text/markdown; charset=utf-8")], text).into_response()),
-        Err(_) => Err(ApiError::NotFound(format!("memory file {file}"))),
+    // The agent can write this directory: never follow a link it planted.
+    let real = tokio::fs::symlink_metadata(&path).await.is_ok_and(|m| m.is_file());
+    let text = if real {
+        tokio::fs::read_to_string(&path).await.ok()
+    } else {
+        None
+    };
+    match text {
+        Some(text) => Ok(([("content-type", "text/markdown; charset=utf-8")], text).into_response()),
+        None => Err(ApiError::NotFound(format!("memory file {file}"))),
     }
 }
 
@@ -1472,7 +1506,7 @@ async fn write_memory(
     tokio::fs::create_dir_all(st.sched.agent_memory_dir(&id))
         .await
         .map_err(anyhow::Error::from)?;
-    tokio::fs::write(&path, b.text).await.map_err(anyhow::Error::from)?;
+    write_no_follow(&path, b.text.into_bytes()).await?;
     let target = format!("{id}/{file}");
     db(&st, move |c| {
         audit::record(
@@ -2457,5 +2491,27 @@ mod tests {
                 "{uri}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn memory_api_never_follows_planted_links() {
+        let (app, st, d) = app();
+        let a = agent_id(&app, "a").await;
+        let mem = st.sched.agent_memory_dir(&a);
+        std::fs::create_dir_all(&mem).unwrap();
+        let key = d.path().join("secret.key");
+        std::fs::write(&key, "KEY").unwrap();
+        std::os::unix::fs::symlink(&key, mem.join("MEMORY.md")).unwrap();
+        let (s, _) = call(&app, "GET", &format!("/agents/{a}/memory/MEMORY.md"), json!(null)).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "a link is not read");
+        let (s, _) = call(
+            &app,
+            "PUT",
+            &format!("/agents/{a}/memory/MEMORY.md"),
+            json!({"text": "overwrite"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "nor written through");
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "KEY");
     }
 }

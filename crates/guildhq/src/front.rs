@@ -319,7 +319,11 @@ pub async fn serve(st: Arc<FrontState>, shutdown: impl Future<Output = ()> + Sen
     let wait = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
         let _ = rx.wait_for(|v| *v).await;
     };
-    let internal_srv = axum::serve(internal, internal_router(st.clone())).with_graceful_shutdown(wait(rx.clone()));
+    let internal_srv = axum::serve(
+        internal,
+        internal_router(st.clone()).into_make_service_with_connect_info::<Peer>(),
+    )
+    .with_graceful_shutdown(wait(rx.clone()));
     let public_srv = axum::serve(tcp, public_router(st.clone())).with_graceful_shutdown(wait(rx));
     tracing::info!(%addr, "front listening");
     let (a, b) = tokio::join!(public_srv, internal_srv);
@@ -463,7 +467,41 @@ async fn proxy(State(st): S, Path((slug, rest)): Path<(String, String)>, req: Re
     }
 }
 
-async fn company_account(State(st): S, Path(slug): Path<String>) -> Response {
+/// The OS user on the other end of the internal socket.
+#[derive(Clone, Copy, Debug)]
+pub struct Peer {
+    pub uid: u32,
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::UnixListener>> for Peer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
+        Peer {
+            uid: stream.io().peer_cred().map(|c| c.uid()).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+/// Companies a caller may speak for: all of them for root or the front's own user (single-user
+/// setups, admin tools), else only the one whose worker user it is (`wb-<slug>`).
+fn speaks_for(peer: Peer, slug: &str) -> bool {
+    let me = nix::unistd::getuid().as_raw();
+    if peer.uid == 0 || peer.uid == me {
+        return true;
+    }
+    nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(peer.uid))
+        .ok()
+        .flatten()
+        .is_some_and(|u| u.name == format!("wb-{slug}"))
+}
+
+async fn company_account(
+    State(st): S,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<Peer>,
+    Path(slug): Path<String>,
+) -> Response {
+    if !speaks_for(peer, &slug) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let res = st
         .db
         .call(move |c| {
@@ -504,9 +542,25 @@ struct Pause {
 }
 
 /// Persists the pause (extend-only) and tells every worker of a company on that account.
-async fn pause_account(State(st): S, Path(id): Path<String>, Json(p): Json<Pause>) -> StatusCode {
-    // shortcut: any process that can reach front.sock may pause any account (bounded to 8 days);
-    // bind callers to their own account via SO_PEERCRED when workers run as their own users (M4).
+async fn pause_account(
+    State(st): S,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<Peer>,
+    Path(id): Path<String>,
+    Json(p): Json<Pause>,
+) -> StatusCode {
+    // Only a worker of a company on this account may pause it.
+    let i = id.clone();
+    let slugs: Vec<String> = st
+        .db
+        .call(move |c| {
+            let mut q = c.prepare("SELECT slug FROM companies WHERE account_id=?1")?;
+            Ok(q.query_map([i], |r| r.get(0))?.collect::<Result<_, _>>()?)
+        })
+        .await
+        .unwrap_or_default();
+    if !slugs.iter().any(|s| speaks_for(peer, s)) {
+        return StatusCode::FORBIDDEN;
+    }
     let p = Pause {
         until_ms: p.until_ms.min(now_ms() + crate::worker::ratelimit::MAX_PAUSE_MS),
     };
@@ -697,6 +751,25 @@ mod tests {
         }
         let db = open_instance(&c).unwrap();
         Arc::new(FrontState::new(c, db).unwrap())
+    }
+
+    /// The internal router as the front's own OS user would reach it.
+    fn internal(st: Arc<FrontState>) -> Router {
+        internal_router(st).layer(axum::extract::connect_info::MockConnectInfo(Peer {
+            uid: nix::unistd::getuid().as_raw(),
+        }))
+    }
+
+    #[tokio::test]
+    async fn other_os_users_cannot_speak_for_other_companies() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        // uid 1 is `daemon` on macOS and Debian: neither root, nor us, nor a wb-* user.
+        let stranger = internal_router(st).layer(axum::extract::connect_info::MockConnectInfo(Peer { uid: 1 }));
+        let (s, _) = send(stranger.clone(), "GET", "/internal/companies/one/account", "").await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s, _) = send(stranger, "POST", "/internal/accounts/a/pause", r#"{"until_ms":123}"#).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
     }
 
     async fn send(router: Router, method: &str, uri: &str, body: &str) -> (StatusCode, serde_json::Value) {
@@ -927,7 +1000,7 @@ mod tests {
         let two = fake_worker(st.cfg.worker_socket("two"), true);
         let three = fake_worker(st.cfg.worker_socket("three"), true);
         let (s, _) = send(
-            internal_router(st.clone()),
+            internal(st.clone()),
             "POST",
             "/internal/accounts/a/pause",
             r#"{"until_ms":123}"#,
@@ -938,13 +1011,7 @@ mod tests {
         assert_eq!(one.lock().unwrap().len(), 1);
         assert_eq!(two.lock().unwrap().len(), 1);
         assert!(three.lock().unwrap().is_empty());
-        let (_, acc) = send(
-            internal_router(st.clone()),
-            "GET",
-            "/internal/companies/two/account",
-            "",
-        )
-        .await;
+        let (_, acc) = send(internal(st.clone()), "GET", "/internal/companies/two/account", "").await;
         assert_eq!(
             (acc["account_id"].clone(), acc["paused_until_ms"].clone()),
             (json!("a"), json!(123))
@@ -956,13 +1023,13 @@ mod tests {
         );
         // Extend-only.
         send(
-            internal_router(st.clone()),
+            internal(st.clone()),
             "POST",
             "/internal/accounts/a/pause",
             r#"{"until_ms":5}"#,
         )
         .await;
-        let (_, acc) = send(internal_router(st), "GET", "/internal/companies/one/account", "").await;
+        let (_, acc) = send(internal(st), "GET", "/internal/companies/one/account", "").await;
         assert_eq!(acc["paused_until_ms"], 123);
     }
 

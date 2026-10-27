@@ -553,6 +553,10 @@ impl Scheduler {
                 private_dir: private.clone(),
                 mcp_socket: self.cfg.mcp.as_ref().map(|m| m.socket.clone()),
                 ro_paths: sb.ro_paths.clone(),
+                rw_paths: project
+                    .as_ref()
+                    .map(|p| self.layout().project_paths(p))
+                    .unwrap_or_default(),
                 workdir: workdir.clone(),
             }),
         };
