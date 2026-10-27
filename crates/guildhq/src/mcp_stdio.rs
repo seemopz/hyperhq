@@ -1,0 +1,162 @@
+//! `guildhq mcp-stdio`: the MCP server the claude CLI starts for each run. It speaks JSON-RPC 2.0
+//! over stdio and forwards tool listing and tool calls to the company worker's socket, carrying
+//! the run's token. All tool logic lives in the worker (`worker::mcp`).
+
+use std::path::Path;
+
+use hyper::Method;
+use hyper::body::Bytes;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+use crate::uds::Client;
+
+/// Used when the client sends no protocol version.
+const DEFAULT_PROTOCOL: &str = "2025-06-18";
+
+pub async fn run(socket: &Path, token_file: &Path) -> anyhow::Result<()> {
+    let token = tokio::fs::read_to_string(token_file).await?.trim().to_owned();
+    let worker = Client::new(socket);
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut out = tokio::io::stdout();
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some(reply) = handle(&worker, &token, &line).await else {
+            continue;
+        };
+        out.write_all(reply.to_string().as_bytes()).await?;
+        out.write_all(b"\n").await?;
+        out.flush().await?;
+    }
+    Ok(())
+}
+
+fn error(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+fn tool_error(text: &str) -> Value {
+    json!({ "content": [{ "type": "text", "text": text }], "isError": true })
+}
+
+/// One JSON-RPC message in, at most one reply out (notifications get none).
+pub async fn handle(worker: &Client, token: &str, line: &str) -> Option<Value> {
+    let Ok(msg) = serde_json::from_str::<Value>(line) else {
+        return Some(error(Value::Null, -32700, "parse error"));
+    };
+    let id = msg.get("id").cloned()?;
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let auth = format!("Run {token}");
+    let headers = [("authorization", auth.as_str()), ("content-type", "application/json")];
+    let result = match method {
+        "initialize" => {
+            let version = msg
+                .pointer("/params/protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(DEFAULT_PROTOCOL);
+            json!({
+                "protocolVersion": version,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "guildhq", "version": env!("CARGO_PKG_VERSION") },
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" => match worker.request(Method::GET, "/mcp/tools", &headers, Bytes::new()).await {
+            Ok(r) if r.status.is_success() => json!({ "tools": r.json::<Value>().unwrap_or(json!([])) }),
+            Ok(r) => return Some(error(id, -32000, &format!("GuildHQ refused: {}", r.status))),
+            Err(e) => return Some(error(id, -32000, &format!("GuildHQ is not reachable: {e}"))),
+        },
+        "tools/call" => {
+            let body = json!({
+                "name": msg.pointer("/params/name").cloned().unwrap_or(Value::Null),
+                "arguments": msg.pointer("/params/arguments").cloned().unwrap_or(json!({})),
+            });
+            match worker
+                .request(Method::POST, "/mcp/call", &headers, Bytes::from(body.to_string()))
+                .await
+            {
+                Ok(r) if r.status.is_success() => r
+                    .json::<Value>()
+                    .unwrap_or_else(|_| tool_error("bad reply from GuildHQ")),
+                Ok(r) if r.status == hyper::StatusCode::UNAUTHORIZED => tool_error("This run is not active any more."),
+                Ok(r) => tool_error(&format!("GuildHQ refused the call: {}", r.status)),
+                Err(e) => tool_error(&format!("GuildHQ is not reachable: {e}")),
+            }
+        }
+        _ => return Some(error(id, -32601, "method not found")),
+    };
+    Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+
+    fn worker(dir: &Path) -> Client {
+        let path = dir.join("w.sock");
+        let listener = crate::uds::bind_exclusive(&path).unwrap();
+        let app = Router::new()
+            .route(
+                "/mcp/tools",
+                get(|h: axum::http::HeaderMap| async move {
+                    let ok = h.get("authorization").and_then(|v| v.to_str().ok()) == Some("Run t0k");
+                    if ok { Ok(Json(json!([{"name": "get_task"}]))) } else { Err(axum::http::StatusCode::UNAUTHORIZED) }
+                }),
+            )
+            .route(
+                "/mcp/call",
+                post(|Json(b): Json<Value>| async move {
+                    Json(json!({"content": [{"type": "text", "text": format!("called {}", b["name"])}], "isError": false}))
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Client::new(path)
+    }
+
+    #[tokio::test]
+    async fn speaks_jsonrpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = worker(dir.path());
+        let init = handle(
+            &w,
+            "t0k",
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2099-01-01");
+        assert!(
+            handle(&w, "t0k", r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .await
+                .is_none()
+        );
+        let list = handle(&w, "t0k", r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+            .await
+            .unwrap();
+        assert_eq!(list["result"]["tools"][0]["name"], "get_task");
+        let call = handle(
+            &w,
+            "t0k",
+            r#"{"jsonrpc":"2.0","id":"x","method":"tools/call","params":{"name":"get_task","arguments":{}}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (call["id"].clone(), call["result"]["content"][0]["text"].clone()),
+            (json!("x"), json!("called \"get_task\""))
+        );
+        let bad = handle(&w, "t0k", r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#)
+            .await
+            .unwrap();
+        assert_eq!(bad["error"]["code"], -32601);
+        let denied = handle(&w, "wrong", r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#)
+            .await
+            .unwrap();
+        assert_eq!(denied["error"]["code"], -32000);
+        assert_eq!(handle(&w, "t0k", "garbage").await.unwrap()["error"]["code"], -32700);
+    }
+}

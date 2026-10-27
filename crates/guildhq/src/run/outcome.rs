@@ -9,6 +9,8 @@ pub enum StopReason {
     User,
     Shutdown,
     RateLimited,
+    /// The agent asked a person (question or approval); the run ends so it holds no slot.
+    WaitingHuman,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -36,11 +38,15 @@ pub enum Outcome {
     Stopped,
     Interrupted,
     RateLimited,
+    WaitingHuman,
 }
 
 pub fn decide(r: &RunReport) -> Outcome {
     if r.api_error.as_deref() == Some("authentication_failed") {
         return Outcome::AuthFailure;
+    }
+    if r.stop == Some(StopReason::WaitingHuman) {
+        return Outcome::WaitingHuman;
     }
     let success = r.result.as_ref().is_some_and(ResultEvent::is_success);
     if let Some(stop) = r.stop
@@ -52,6 +58,7 @@ pub fn decide(r: &RunReport) -> Outcome {
             StopReason::User => Outcome::Stopped,
             StopReason::Shutdown => Outcome::Interrupted,
             StopReason::RateLimited => Outcome::RateLimited,
+            StopReason::WaitingHuman => Outcome::WaitingHuman,
         };
     }
     if r.rate_limit.is_some() && !success {
@@ -87,6 +94,7 @@ impl Outcome {
             Outcome::Stopped => "stopped",
             Outcome::Interrupted => "interrupted",
             Outcome::RateLimited => "rate_limited",
+            Outcome::WaitingHuman => "waiting_human",
         }
     }
 }

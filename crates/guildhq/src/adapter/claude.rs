@@ -21,6 +21,11 @@ impl RuntimeAdapter for ClaudeCli {
             .arg("--append-system-prompt-file")
             .arg(&spec.prompt_file)
             .current_dir(&spec.workdir);
+        if let Some(mcp) = &spec.mcp_config {
+            cmd.arg("--mcp-config")
+                .arg(mcp)
+                .args(["--permission-prompt-tool", "mcp__guildhq__approve"]);
+        }
         cmd
     }
 }
@@ -39,6 +44,7 @@ mod tests {
             effort: "medium".into(),
             prompt_file: "/w/.guildhq/prompt.md".into(),
             env: vec![],
+            mcp_config: Some("/w/.guildhq/mcp.json".into()),
         };
         let cmd = ClaudeCli { bin: "claude".into() }.command(&spec);
         let args: Vec<_> = cmd
@@ -52,5 +58,10 @@ mod tests {
         );
         assert!(!args.iter().any(|a| a == "--append-system-prompt"));
         assert!(args.windows(2).any(|w| w == ["--permission-mode", "auto"]));
+        assert!(args.windows(2).any(|w| w == ["--mcp-config", "/w/.guildhq/mcp.json"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--permission-prompt-tool", "mcp__guildhq__approve"])
+        );
     }
 }

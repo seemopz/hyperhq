@@ -282,7 +282,16 @@ async fn smoke_real_claude_success() {
         )
         .await;
     let t = s.task("lab", Some(&a)).await;
-    assert_eq!(s.wait_run_outcome("lab", &t).await["outcome"], "success");
+    let run = s.wait_run_outcome("lab", &t).await;
+    let events = s
+        .api(
+            "lab",
+            "GET",
+            &format!("/runs/{}/events", run["id"].as_str().unwrap()),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(run["outcome"], "success", "{run}\n{events}");
 }
 
 /// Paperclip: a timer could not write with an agent key, so a 30-day board key was used.

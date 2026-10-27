@@ -17,6 +17,8 @@ pub struct RunSpec {
     pub prompt_file: PathBuf,
     /// The complete environment of the run; the supervisor clears everything else.
     pub env: Vec<(String, String)>,
+    /// MCP server config giving the run GuildHQ's tools (and the permission-prompt tool).
+    pub mcp_config: Option<PathBuf>,
 }
 
 pub trait RuntimeAdapter: Send + Sync {

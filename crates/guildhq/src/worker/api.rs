@@ -67,7 +67,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-type ApiResult<T> = Result<T, ApiError>;
+pub(crate) type ApiResult<T> = Result<T, ApiError>;
 type S = State<Arc<WorkerState>>;
 
 fn bad(msg: impl Into<String>) -> ApiError {
@@ -75,7 +75,7 @@ fn bad(msg: impl Into<String>) -> ApiError {
 }
 
 /// Runs `f` on the database (blocking pool) and flattens the two error layers.
-async fn db<T: Send + 'static>(
+pub(crate) async fn db<T: Send + 'static>(
     st: &WorkerState,
     f: impl FnOnce(&mut Connection) -> ApiResult<T> + Send + 'static,
 ) -> ApiResult<T> {
@@ -148,7 +148,7 @@ fn check(c: &Connection, actor: &Actor, p: Permission, project: Option<&str>) ->
     }
 }
 
-fn task_or_404(c: &Connection, id: &str) -> ApiResult<store::Task> {
+pub(crate) fn task_or_404(c: &Connection, id: &str) -> ApiResult<store::Task> {
     store::get_task(c, id)?.ok_or_else(|| ApiError::NotFound(format!("task {id}")))
 }
 
@@ -189,6 +189,8 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/audit", get(audit_log))
         .route("/service-keys", get(list_keys).post(create_key))
         .route("/service-keys/{id}/revoke", post(revoke_key))
+        .route("/mcp/tools", get(super::mcp::list_tools))
+        .route("/mcp/call", post(super::mcp::call_tool))
         .route("/internal/account-pause", post(account_pause))
         .route("/internal/account-unpause", post(account_unpause))
         .with_state(state)
@@ -697,10 +699,17 @@ async fn list_tasks(State(st): S, actor: Actor, Query(q): Query<TaskQuery>) -> A
 }
 
 async fn create_task(State(st): S, actor: Actor, Json(n): Json<NewTask>) -> ApiResult<(StatusCode, Json<store::Task>)> {
+    create_task_as(&st, actor, n)
+        .await
+        .map(|t| (StatusCode::CREATED, Json(t)))
+}
+
+/// Creates a task as `actor`; shared by the HTTP API and the agents' MCP tools.
+pub(crate) async fn create_task_as(st: &WorkerState, actor: Actor, n: NewTask) -> ApiResult<store::Task> {
     if n.title.trim().is_empty() {
         return Err(bad("title is required"));
     }
-    let (task, waiting) = db(&st, move |c| {
+    let (task, waiting) = db(st, move |c| {
         check(c, &actor, Permission::WriteTasks, n.project_id.as_deref())?;
         validate_refs(c, &n)?;
         for d in &n.depends_on {
@@ -708,6 +717,10 @@ async fn create_task(State(st): S, actor: Actor, Json(n): Json<NewTask>) -> ApiR
         }
         let tx = c.transaction()?;
         let t = store::insert_task(&tx, &n)?;
+        tx.execute(
+            "UPDATE tasks SET created_by_kind=?2, created_by_id=?3 WHERE id=?1",
+            params![t.id, actor.kind.as_str(), actor.id],
+        )?;
         for d in &n.depends_on {
             domain::add_dependency(&tx, &t.id, d).map_err(|e| bad(format!("{e:#}")))?;
         }
@@ -727,7 +740,7 @@ async fn create_task(State(st): S, actor: Actor, Json(n): Json<NewTask>) -> ApiR
     if let Some(a) = task.assignee_agent_id.as_deref().filter(|_| !waiting) {
         st.sched.enqueue(a, &task.id, "assignment").await?;
     }
-    Ok((StatusCode::CREATED, Json(task)))
+    Ok(task)
 }
 
 async fn get_task(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
@@ -810,18 +823,18 @@ async fn remove_dependency(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-struct TaskUpdate {
-    title: Option<String>,
-    description: Option<String>,
-    status: Option<String>,
-    assignee_agent_id: Option<String>,
-    project_id: Option<String>,
-    goal_id: Option<String>,
-    labels: Option<Vec<String>>,
-    priority: Option<String>,
-    due_ms: Option<i64>,
+pub(crate) struct TaskUpdate {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub status: Option<String>,
+    pub assignee_agent_id: Option<String>,
+    pub project_id: Option<String>,
+    pub goal_id: Option<String>,
+    pub labels: Option<Vec<String>>,
+    pub priority: Option<String>,
+    pub due_ms: Option<i64>,
 }
 
 const STATUSES: &[&str] = &["open", "in_progress", "in_review", "done", "blocked", "cancelled"];
@@ -834,12 +847,21 @@ async fn update_task(
     Path(id): Path<String>,
     Json(u): Json<TaskUpdate>,
 ) -> ApiResult<Json<store::Task>> {
+    update_task_as(&st, actor, id, u).await.map(Json)
+}
+
+pub(crate) async fn update_task_as(
+    st: &WorkerState,
+    actor: Actor,
+    id: String,
+    u: TaskUpdate,
+) -> ApiResult<store::Task> {
     if let Some(s) = &u.status
         && !STATUSES.contains(&s.as_str())
     {
         return Err(bad(format!("status must be one of {}", STATUSES.join(", "))));
     }
-    let (before, after, wakes, waiting) = db(&st, move |c| {
+    let (before, after, wakes, waiting) = db(st, move |c| {
         let before = task_or_404(c, &id)?;
         check(c, &actor, Permission::WriteTasks, before.project_id.as_deref())?;
         if let Some(p) = u.project_id.as_deref().filter(|p| !p.is_empty()) {
@@ -922,7 +944,7 @@ async fn update_task(
     for w in wakes {
         st.sched.enqueue(&w.agent_id, &w.task_id, w.trigger).await?;
     }
-    Ok(Json(after))
+    Ok(after)
 }
 
 #[derive(Deserialize)]
@@ -937,10 +959,16 @@ async fn create_comment(
     Path(id): Path<String>,
     Json(n): Json<NewComment>,
 ) -> ApiResult<(StatusCode, Json<store::Comment>)> {
-    if n.body.trim().is_empty() {
+    comment_as(&st, actor, id, n.body)
+        .await
+        .map(|c| (StatusCode::CREATED, Json(c)))
+}
+
+pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body: String) -> ApiResult<store::Comment> {
+    if body.trim().is_empty() {
         return Err(bad("body is required"));
     }
-    let (task, comment) = db(&st, move |c| {
+    let (task, comment) = db(st, move |c| {
         let task = task_or_404(c, &id)?;
         check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
         // The author is whoever is calling; clients cannot claim to be someone else.
@@ -951,14 +979,14 @@ async fn create_comment(
             ActorKind::System => ("system", actor.id.clone()),
         };
         let tx = c.transaction()?;
-        let comment = store::insert_comment(&tx, &id, kind, Some(&author), &n.body)?;
+        let comment = store::insert_comment(&tx, &id, kind, Some(&author), &body)?;
         audit::record(&tx, actor.who(), "comment.create", &id, &json!({"comment": comment.id}))?;
         tx.commit()?;
         Ok((task, comment))
     })
     .await?;
     if matches!(task.status.as_str(), "done" | "cancelled") {
-        return Ok((StatusCode::CREATED, Json(comment)));
+        return Ok(comment);
     }
     let wrote = |agent: &str| comment.author_kind == "agent" && comment.author_id.as_deref() == Some(agent);
     // A new comment wakes the assignee, unless the assignee wrote it (spec §6.2).
@@ -968,7 +996,7 @@ async fn create_comment(
     // @mentions wake the agents they name on this task.
     let names = domain::mentions(&comment.body);
     if !names.is_empty() {
-        let mentioned = db(&st, move |c| {
+        let mentioned = db(st, move |c| {
             let mut ids = Vec::new();
             for n in names {
                 if let Some(id) = c
@@ -987,7 +1015,7 @@ async fn create_comment(
             }
         }
     }
-    Ok((StatusCode::CREATED, Json(comment)))
+    Ok(comment)
 }
 
 // ---- runs, inbox, audit -------------------------------------------------------------------------
@@ -1209,6 +1237,7 @@ mod tests {
             minute: Duration::from_secs(60),
             sigint_grace: Duration::from_millis(100),
             sigterm_grace: Duration::from_millis(100),
+            mcp: None,
         };
         let sched = Scheduler::new(
             Db::new(open_memory(COMPANY_MIGRATIONS).unwrap()),

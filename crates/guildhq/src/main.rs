@@ -22,6 +22,13 @@ enum Cmd {
         #[arg(long)]
         company: String,
     },
+    /// The MCP server the claude CLI starts for each run (stdio, bridged to the worker socket).
+    McpStdio {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        token_file: PathBuf,
+    },
     /// Administrative commands that write the instance database.
     Admin {
         #[command(subcommand)]
@@ -69,10 +76,16 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Logs go to stderr: stdout is the JSON-RPC channel of `mcp-stdio`.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let cli = Cli::parse();
+    // The bridge runs inside agent runs and needs no config file.
+    if let Cmd::McpStdio { socket, token_file } = &cli.cmd {
+        return guildhq::mcp_stdio::run(socket, token_file).await;
+    }
     let cfg = Config::load(&cli.config)?;
     match cli.cmd {
         Cmd::Front => {
@@ -80,6 +93,7 @@ async fn main() -> anyhow::Result<()> {
             guildhq::front::serve(Arc::new(guildhq::front::FrontState { cfg, db }), shutdown_signal()).await
         }
         Cmd::Worker { company } => guildhq::worker::run(cfg, company, shutdown_signal()).await,
+        Cmd::McpStdio { .. } => unreachable!("handled above"),
         Cmd::Admin {
             cmd: AdminCmd::AccountAdd { id, kind },
         } => guildhq::front::add_account(&cfg, &id, &kind),

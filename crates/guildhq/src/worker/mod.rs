@@ -5,6 +5,7 @@ pub mod api;
 pub mod audit;
 pub mod authz;
 pub mod domain;
+pub mod mcp;
 pub mod ratelimit;
 pub mod scheduler;
 pub mod store;
@@ -58,6 +59,10 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
             minute: Duration::from_millis(cfg.limit_minute_ms),
             sigint_grace: Duration::from_secs(20),
             sigterm_grace: Duration::from_secs(10),
+            mcp: Some(scheduler::McpSetup {
+                exe: std::env::current_exe()?,
+                socket: cfg.worker_socket(&slug),
+            }),
         },
         Arc::new(ClaudeCli {
             bin: cfg.claude_bin.clone(),

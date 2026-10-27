@@ -34,6 +34,15 @@ pub struct SchedulerConfig {
     pub minute: Duration,
     pub sigint_grace: Duration,
     pub sigterm_grace: Duration,
+    /// How runs reach GuildHQ's tools; `None` runs without them (unit tests).
+    pub mcp: Option<McpSetup>,
+}
+
+/// The `guildhq` binary and the worker socket the `mcp-stdio` bridge connects to.
+#[derive(Debug, Clone)]
+pub struct McpSetup {
+    pub exe: PathBuf,
+    pub socket: PathBuf,
 }
 
 struct Running {
@@ -291,6 +300,34 @@ impl Scheduler {
         let prompt_file = meta.join(format!("prompt-{}.md", run.id));
         tokio::fs::write(&prompt_file, &agent.prompt).await?;
 
+        // The run's own token for GuildHQ's tools; it is only valid while the run is running.
+        let mut run_files = vec![prompt_file.clone()];
+        let mcp_config = match &self.cfg.mcp {
+            Some(setup) => {
+                let (token, hash) = crate::auth::new_token();
+                let token_file = meta.join(format!("token-{}", run.id));
+                write_private(&token_file, token.as_bytes()).await?;
+                let config_file = meta.join(format!("mcp-{}.json", run.id));
+                let config = serde_json::json!({ "mcpServers": { "guildhq": {
+                    "type": "stdio",
+                    "command": setup.exe,
+                    "args": ["mcp-stdio", "--socket", setup.socket, "--token-file", token_file],
+                }}});
+                tokio::fs::write(&config_file, config.to_string()).await?;
+                run_files.extend([token_file, config_file.clone()]);
+                let rid = run.id.clone();
+                self.db
+                    .call(move |c| {
+                        Ok(c.execute(
+                            "UPDATE runs SET token_hash=?2 WHERE id=?1",
+                            rusqlite::params![rid, hash],
+                        )?)
+                    })
+                    .await?;
+                Some(config_file)
+            }
+            None => None,
+        };
         let spec = RunSpec {
             run_id: run.id.clone(),
             workdir,
@@ -299,6 +336,7 @@ impl Scheduler {
             effort: agent.effort.clone(),
             prompt_file,
             env: self.cfg.env.clone(),
+            mcp_config,
         };
         let minutes = |m: u32| (m > 0).then(|| self.cfg.minute * m);
         let timeouts = Timeouts {
@@ -352,6 +390,9 @@ impl Scheduler {
         .await;
         drop(ev_tx);
         let _ = writer.await;
+        for f in run_files {
+            let _ = tokio::fs::remove_file(f).await;
+        }
         let report = report?;
 
         let outcome = decide(&report);
@@ -391,7 +432,10 @@ impl Scheduler {
                     Outcome::Crashed if !report.stderr_tail.is_empty() => Some(report.stderr_tail.clone()),
                     _ => None,
                 };
-                let text = report.result.as_ref().and_then(|r| r.text.clone());
+                // A report the agent set with the `report` tool wins over its last message.
+                let chosen: Option<String> =
+                    c.query_row("SELECT agent_report FROM runs WHERE id=?1", [&run.id], |r| r.get(0))?;
+                let text = chosen.or_else(|| report.result.as_ref().and_then(|r| r.text.clone()));
                 let f = Finish {
                     outcome: outcome.as_str(),
                     detail: detail.as_deref(),
@@ -401,6 +445,7 @@ impl Scheduler {
                     report: text.as_deref(),
                 };
                 let tx = c.transaction()?;
+                tx.execute("UPDATE runs SET token_hash=NULL WHERE id=?1", [&run.id])?;
                 if !store::finish_run(&tx, &run.id, &f)? {
                     // Already finished (e.g. skipped as not runnable); never overwrite an outcome.
                     return Ok(());
@@ -429,7 +474,8 @@ impl Scheduler {
                     Outcome::Interrupted => {
                         store::enqueue_run(&tx, &run.agent_id, tid, "resume_after_shutdown", run.attempt, now_ms())?;
                     }
-                    Outcome::Stopped => {}
+                    // The tool that asked the person already blocked the task and filed the inbox item.
+                    Outcome::Stopped | Outcome::WaitingHuman => {}
                     failed => {
                         let n = store::consecutive_failures(&tx, &run.agent_id, tid)?;
                         let why = failed.as_str();
@@ -540,6 +586,23 @@ fn not_runnable(task: &store::Task, agent_id: &str, trigger: &str, waiting_on_de
     None
 }
 
+/// Writes a file only the owner can read (run tokens).
+async fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let (path, data) = (path.to_owned(), data.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(&data)
+    })
+    .await?
+}
+
 /// Kills the process group of a CLI that outlived its worker.
 fn kill_orphan(pid: i32) {
     use nix::unistd::{Pid, getpgid};
@@ -582,6 +645,7 @@ mod tests {
             minute: Duration::from_millis(500),
             sigint_grace: Duration::from_millis(300),
             sigterm_grace: Duration::from_millis(300),
+            mcp: None,
         };
         let s = Scheduler::new(
             db,
@@ -748,8 +812,8 @@ mod tests {
         let dir = f.s.cfg.tasks_dir.join(&t);
         assert!(dir.join(".fake-claude").is_dir(), "the CLI ran inside the task folder");
         assert!(
-            std::fs::read_dir(dir.join(".guildhq")).unwrap().count() >= 2,
-            "briefing and prompt files"
+            std::fs::read_dir(dir.join(".guildhq")).unwrap().count() == 1,
+            "the briefing stays for debugging; prompt, token and MCP config are removed"
         );
     }
 

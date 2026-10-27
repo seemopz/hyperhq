@@ -302,6 +302,7 @@ pub(crate) mod tests {
             effort: "medium".into(),
             prompt_file: dir.join("prompt.md"),
             env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            mcp_config: None,
         }
     }
 
