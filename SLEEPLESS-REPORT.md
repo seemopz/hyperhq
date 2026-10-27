@@ -53,6 +53,11 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | M4 review (subagent): all 11 findings fixed | `9271d92` |
 | M5 plan; front serves the web app | `ae7871a`, `78202d1` |
 | M5 web UI (React): login, inbox, board, task thread with live run protocol, agents with org chart and AGENT.md editor, company page; checked in the browser at desktop and 375 px | `f898ece` |
+| M6 plan | `8b91e49` |
+| M6: tokens and cost per run, monthly budgets (warn 80 %, hold at 100 %), cost dashboard | `c203e0c`, `a2d19b7` |
+| M6: routines (cron once per slot, manual, webhook via the front; overlap skip/queue/parallel) | `4c13bf2` |
+| M6: live chat (pooled process, auto-close, fresh restart with history, chat → task), UI checked in the browser | `e73aa39`, `5c6767b` |
+| M6: optional resume mode with fallback, in one removable module | `ef3b002` |
 
 ## Decisions and questions
 
@@ -65,6 +70,9 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 - **Dropped `rusqlite_migration`** (needs an older rusqlite); migrations are ten lines on `PRAGMA user_version`.
 - **No license field** in Cargo.toml: choosing a license is the owner's decision (open question).
 - **Real CLI used for fixtures and one smoke test** on the owner's subscription (about ten tiny Haiku runs, cents of API-equivalent usage).
+- **Budget tokens = input + output + cache writes**, over every model of a run (subagents included); cache reads are left out because they would dominate every budget at a tenth of the price. Cost is the CLI's own `total_cost_usd` estimate, so there is no price table to maintain.
+- **Chat runs have no GuildHQ tools** (a run token is scoped to a task); "Turn into task" gives the agent its tools. Chats do not count against the per-agent run limit, only against the chat pool.
+- **UI polls instead of streaming** (1 s for a running run, 10 s for boards); SSE only if that proves too slow.
 - **Separate MCP socket for sandboxed runs (planned, M4):** today the bridge reaches the worker's main socket. In M4 only an MCP-only socket is mounted into the sandbox, so a run cannot even try the people API.
 - **Spike finding that changed the design:** the CLI can emit a `result` and keep running while background tasks finish; SIGTERM then gives exit 143 after a success result. The outcome is the last `result`; runs end at process exit.
 
