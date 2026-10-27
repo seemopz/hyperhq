@@ -452,3 +452,49 @@ async fn approval_waits_for_a_person_then_passes() {
     })
     .await;
 }
+
+/// A routine fires through its webhook on the front, with no session, only its token.
+#[tokio::test]
+async fn routine_webhook_through_front() {
+    let s = Stack::start(ONE, "").await;
+    let a = s.agent("lab", "heimdall", "fake:success", Value::Null).await;
+    let r = s
+        .api(
+            "lab",
+            "POST",
+            "/routines",
+            json!({"name": "check", "task_title": "Check the media server", "assignee_agent_id": a}),
+        )
+        .await;
+    let id = r["id"].as_str().unwrap().to_owned();
+    let hook = s
+        .api("lab", "POST", &format!("/routines/{id}/webhook"), Value::Null)
+        .await;
+    let (path, token) = (
+        hook["url_path"].as_str().unwrap().to_owned(),
+        hook["token"].as_str().unwrap().to_owned(),
+    );
+    let call = |tok: String| {
+        let (port, path) = (s.port, path.clone());
+        async move {
+            let stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                .await
+                .unwrap();
+            tokio::spawn(conn);
+            let req = hyper::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("host", "localhost")
+                .header("x-guildhq-token", tok)
+                .body(http_body_util::Full::new(hyper::body::Bytes::new()))
+                .unwrap();
+            sender.send_request(req).await.unwrap().status().as_u16()
+        }
+    };
+    assert_eq!(call("wrong".into()).await, 401);
+    assert_eq!(call(token).await, 200);
+    let tasks = s.api("lab", "GET", "/tasks", Value::Null).await;
+    let t = tasks[0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(s.wait_run_outcome("lab", &t).await["outcome"], "success");
+}

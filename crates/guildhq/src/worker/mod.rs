@@ -7,6 +7,7 @@ pub mod authz;
 pub mod domain;
 pub mod mcp;
 pub mod ratelimit;
+pub mod routines;
 pub mod scheduler;
 pub mod secrets;
 pub mod store;

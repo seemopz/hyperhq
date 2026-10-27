@@ -73,12 +73,43 @@ pub fn public_router(st: Arc<FrontState>) -> Router {
         .route("/auth/me", get(me))
         .route("/api/companies", get(list_companies))
         .route("/api/companies/{slug}/{*rest}", any(proxy))
+        .route("/hooks/{slug}/{routine}", post(routine_hook))
         .route(
             "/api/{*rest}",
             any(|| async { error(StatusCode::NOT_FOUND, "not found") }),
         )
         .fallback_service(web_app(&st.cfg.web_dir))
         .with_state(st)
+}
+
+/// A routine's webhook (spec §6.6, off unless enabled). No session: the routine's token, checked by
+/// the worker, is the credential.
+async fn routine_hook(State(st): S, Path((slug, routine)): Path<(String, String)>, headers: HeaderMap) -> Response {
+    let token = headers
+        .get("x-guildhq-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    if validate_slug(&slug).is_err() || token.is_empty() || routine.contains('/') {
+        return error(StatusCode::UNAUTHORIZED, "token required");
+    }
+    let hdrs = [("x-guildhq-token", token.as_str())];
+    match worker(&st, &slug)
+        .request(
+            Method::POST,
+            &format!("/internal/routines/{routine}/webhook"),
+            &hdrs,
+            Bytes::new(),
+        )
+        .await
+    {
+        Ok(r) => {
+            let mut resp = Response::new(Body::from(r.body));
+            *resp.status_mut() = r.status;
+            resp
+        }
+        Err(_) => error(StatusCode::BAD_GATEWAY, "company worker unreachable"),
+    }
 }
 
 /// The single-page app: real files from `web_dir`, `index.html` for every other path (client-side

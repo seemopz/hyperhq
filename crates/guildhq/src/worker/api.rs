@@ -292,6 +292,14 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/proposals/{id}/decide", post(decide_proposal))
         .route("/audit", get(audit_log))
         .route("/usage", get(usage_report))
+        .route("/routines", get(list_routines).post(create_routine))
+        .route(
+            "/routines/{id}",
+            axum::routing::patch(update_routine).delete(delete_routine),
+        )
+        .route("/routines/{id}/fire", post(fire_routine))
+        .route("/routines/{id}/webhook", post(enable_webhook).delete(disable_webhook))
+        .route("/internal/routines/{id}/webhook", post(webhook_fire))
         .route("/budgets/{scope}/{id}", put(set_budget).delete(delete_budget))
         .route("/secrets", get(list_secrets))
         .route("/secrets/{name}", put(put_secret).delete(delete_secret))
@@ -1249,6 +1257,173 @@ async fn audit_log(State(st): S, actor: Actor, Query(q): Query<AuditQuery>) -> A
         Ok(Json(audit::after(c, q.after.unwrap_or(0), 1000)?))
     })
     .await
+}
+
+// ---- routines (spec §6.6) ----------------------------------------------------------------------
+
+use super::routines::{self, Fired, RoutineFields};
+
+async fn list_routines(State(st): S, actor: Actor) -> ApiResult<Json<Vec<routines::Routine>>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        Ok(Json(routines::list(c)?))
+    })
+    .await
+}
+
+async fn create_routine(
+    State(st): S,
+    actor: Actor,
+    Json(f): Json<RoutineFields>,
+) -> ApiResult<(StatusCode, Json<routines::Routine>)> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let tx = c.transaction()?;
+        let r = routines::save(&tx, None, &f).map_err(|e| bad(format!("{e:#}")))?;
+        audit::record(
+            &tx,
+            actor.who(),
+            "routine.create",
+            &r.id,
+            &json!({"name": r.name, "cron": r.cron}),
+        )?;
+        tx.commit()?;
+        Ok((StatusCode::CREATED, Json(r)))
+    })
+    .await
+}
+
+async fn update_routine(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(f): Json<RoutineFields>,
+) -> ApiResult<Json<routines::Routine>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let tx = c.transaction()?;
+        let r = routines::save(&tx, Some(&id), &f).map_err(|e| bad(format!("{e:#}")))?;
+        audit::record(
+            &tx,
+            actor.who(),
+            "routine.update",
+            &id,
+            &json!({"cron": f.cron, "enabled": f.enabled, "overlap": f.overlap}),
+        )?;
+        tx.commit()?;
+        Ok(Json(r))
+    })
+    .await
+}
+
+async fn delete_routine(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let tx = c.transaction()?;
+        // Tasks keep existing; they only lose the link to the routine.
+        tx.execute("UPDATE tasks SET routine_id=NULL WHERE routine_id=?1", [&id])?;
+        if tx.execute("DELETE FROM routines WHERE id=?1", [&id])? == 0 {
+            return Err(ApiError::NotFound(format!("routine {id}")));
+        }
+        audit::record(&tx, actor.who(), "routine.delete", &id, &json!({}))?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn fire_and_wake(
+    st: &WorkerState,
+    id: String,
+    how: &'static str,
+    actor: Option<Actor>,
+) -> ApiResult<serde_json::Value> {
+    let fired = db(st, move |c| {
+        let r = routines::get(c, &id)?.ok_or_else(|| ApiError::NotFound(format!("routine {id}")))?;
+        if let Some(a) = &actor {
+            check(c, a, Permission::WriteTasks, r.project_id.as_deref())?;
+        }
+        let tx = c.transaction()?;
+        let f = routines::fire(&tx, &r, how)?;
+        tx.commit()?;
+        Ok(f)
+    })
+    .await?;
+    Ok(match fired {
+        Fired::Created { task_id, wake } => {
+            if let Some(agent) = wake {
+                st.sched.enqueue(&agent, &task_id, "routine").await?;
+            }
+            json!({"task_id": task_id})
+        }
+        Fired::Skipped { open_task } => json!({"skipped": true, "open_task": open_task}),
+    })
+}
+
+async fn fire_routine(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+    fire_and_wake(&st, id, "manual", Some(actor)).await.map(Json)
+}
+
+/// Turns the webhook on and returns its token once; calling again replaces the token.
+async fn enable_webhook(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+    let (token, hash) = crate::auth::new_token();
+    let rid = id.clone();
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let tx = c.transaction()?;
+        if tx.execute("UPDATE routines SET webhook_hash=?2 WHERE id=?1", params![rid, hash])? == 0 {
+            return Err(ApiError::NotFound(format!("routine {rid}")));
+        }
+        audit::record(&tx, actor.who(), "routine.webhook.enable", &rid, &json!({}))?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await?;
+    let path = format!("/hooks/{}/{id}", st.company);
+    Ok(Json(
+        json!({"url_path": path, "token": token, "header": "X-GuildHQ-Token"}),
+    ))
+}
+
+async fn disable_webhook(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let tx = c.transaction()?;
+        tx.execute("UPDATE routines SET webhook_hash=NULL WHERE id=?1", [&id])?;
+        audit::record(&tx, actor.who(), "routine.webhook.disable", &id, &json!({}))?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+/// Reached only through the front's `/hooks/<slug>/<id>`; the token proves the caller.
+async fn webhook_fire(
+    State(st): S,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    let token = headers
+        .get("x-guildhq-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let (rid, hash) = (id.clone(), crate::auth::sha256_hex(&token));
+    let ok = db(&st, move |c| {
+        let stored: Option<Option<String>> = c
+            .query_row(
+                "SELECT webhook_hash FROM routines WHERE id=?1 AND enabled=1",
+                [&rid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(matches!(stored, Some(Some(h)) if !token.is_empty() && h == hash))
+    })
+    .await?;
+    if !ok {
+        return Err(ApiError::Unauthorized);
+    }
+    fire_and_wake(&st, id, "webhook", None).await.map(Json)
 }
 
 // ---- usage and budgets (spec §13) ----------------------------------------------------------------
@@ -2649,5 +2824,52 @@ mod tests {
             call(&app, "DELETE", "/budgets/company/company", json!(null)).await.0,
             StatusCode::NO_CONTENT
         );
+    }
+
+    #[tokio::test]
+    async fn routines_api_with_webhook() {
+        let (app, st, _d) = app();
+        let a = agent_id(&app, "heimdall").await;
+        let (s, r) = call(&app, "POST", "/routines", json!({"name": "check", "cron": "0 7 * * *", "task_title": "Check the media server", "assignee_agent_id": a})).await;
+        assert_eq!(s, StatusCode::CREATED, "{r}");
+        let id = r["id"].as_str().unwrap().to_owned();
+        assert_eq!(r["webhook"], false, "webhooks are off by default");
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/routines",
+                json!({"name": "x", "cron": "nope", "task_title": "t"})
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        let (s, fired) = call(&app, "POST", &format!("/routines/{id}/fire"), json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(fired["task_id"].is_string());
+        assert_eq!(queued(&st).await, 1);
+        let hook = |token: &str| {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("/internal/routines/{id}/webhook"))
+                .header("x-guildhq-token", token)
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+        assert_eq!(
+            hook("anything").await.unwrap().status(),
+            StatusCode::UNAUTHORIZED,
+            "no webhook yet"
+        );
+        let (_, w) = call(&app, "POST", &format!("/routines/{id}/webhook"), json!(null)).await;
+        let token = w["token"].as_str().unwrap().to_owned();
+        assert_eq!(hook("wrong").await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let resp = hook(&token).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["skipped"], true, "overlap skip: the first task is still open");
     }
 }

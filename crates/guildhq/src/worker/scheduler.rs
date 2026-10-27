@@ -771,6 +771,15 @@ impl Scheduler {
         n
     }
 
+    /// Creates the tasks of routines whose time has come and wakes their agents.
+    pub async fn fire_routines(&self) -> anyhow::Result<usize> {
+        let wakes = self.db.call(|c| super::routines::fire_due(c, now_ms())).await?;
+        for (agent, task) in &wakes {
+            self.enqueue(agent, task, "routine").await?;
+        }
+        Ok(wakes.len())
+    }
+
     /// Stops a run shortly after the current tool call has answered, so the CLI receives the reply.
     pub fn stop_run_soon(self: &Arc<Self>, run_id: String, why: StopReason) {
         let this = self.clone();
@@ -807,6 +816,9 @@ impl Scheduler {
         let mut last_log: Option<tokio::time::Instant> = None;
         let mut suppressed = 0u64;
         while !self.shutting_down.load(Ordering::SeqCst) {
+            if let Err(e) = self.fire_routines().await {
+                tracing::warn!("firing routines failed: {e:#}");
+            }
             if let Err(e) = self.tick().await {
                 if last_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
                     tracing::error!(suppressed, "scheduler tick failed: {e:#}");
