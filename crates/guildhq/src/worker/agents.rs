@@ -173,10 +173,17 @@ pub fn doc_of(c: &Connection, agent_id: &str) -> anyhow::Result<Option<AgentDoc>
         })
         .optional()?;
     let Some((front, prompt)) = row else { return Ok(None) };
-    Ok(Some(AgentDoc {
-        front: serde_json::from_str(&front)?,
-        prompt,
-    }))
+    if let Ok(front) = serde_json::from_str::<Front>(&front) {
+        return Ok(Some(AgentDoc { front, prompt }));
+    }
+    // Agents saved before AGENT.md storage have `front = '{}'`: rebuild it from their columns.
+    let agent = store::get_agent(c, agent_id)?.ok_or_else(|| anyhow::anyhow!("agent {agent_id} vanished"))?;
+    let mut front = front_from(&agent.name, &agent.model, Some(&agent.effort), &agent.config);
+    front.description = agent.description;
+    front.title = agent.title;
+    front.role = agent.role;
+    front.reports_to = agent.reports_to;
+    Ok(Some(AgentDoc { front, prompt }))
 }
 
 /// Rejects a `reports_to` that names nobody or closes a loop of agents.
@@ -256,6 +263,7 @@ pub fn save(c: &Connection, id: Option<&str>, doc: &AgentDoc, who: Who) -> Resul
     };
     let config_json = serde_json::to_string(&config).map_err(anyhow::Error::from)?;
     let front_json = serde_json::to_string(f).map_err(anyhow::Error::from)?;
+    let created = id.is_none();
     let id = match id {
         Some(id) => {
             let n = c.execute(
@@ -313,7 +321,7 @@ pub fn save(c: &Connection, id: Option<&str>, doc: &AgentDoc, who: Who) -> Resul
         "INSERT INTO agent_revisions(agent_id, rev, body, actor_kind, actor_id, ts_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
         params![id, rev, render(doc), who.kind, who.id, now_ms()],
     )?;
-    let action = if rev == 1 { "agent.create" } else { "agent.update" };
+    let action = if created { "agent.create" } else { "agent.update" };
     audit::record(c, who, action, &id, &serde_json::json!({"name": f.name, "rev": rev}))?;
     Ok(store::get_agent(c, &id)?.expect("just saved"))
 }
@@ -451,6 +459,10 @@ You are Heimdall, the server operator… (job description = prompt)
         changed.prompt = "New job".into();
         save(&c, Some(&h.id), &changed, who).unwrap();
         assert_eq!(revisions(&c, &h.id).unwrap().len(), 2);
+        // An agent stored before AGENT.md storage (front = '{}') still exports.
+        c.execute("UPDATE agents SET front='{}' WHERE id=?1", [&sapi.id])
+            .unwrap();
+        assert_eq!(doc_of(&c, &sapi.id).unwrap().unwrap().front.name, "sapi");
         assert!(
             revision_body(&c, &h.id, 1)
                 .unwrap()

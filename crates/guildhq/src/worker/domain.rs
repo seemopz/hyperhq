@@ -319,6 +319,30 @@ pub fn remove_dependency(c: &Connection, task: &str, depends_on: &str) -> anyhow
     )? == 1)
 }
 
+/// A cancelled dependency means its dependents can never start as planned: block them and tell a
+/// person instead of letting them wait forever. Returns the blocked task ids.
+pub fn block_dependents_of_cancelled(
+    c: &Connection,
+    who: super::audit::Who,
+    task: &str,
+) -> anyhow::Result<Vec<String>> {
+    let mut st = c.prepare(&format!(
+        "SELECT t.id FROM task_deps d JOIN tasks t ON t.id=d.task_id WHERE d.depends_on=?1 AND t.status NOT IN {FINISHED}"
+    ))?;
+    let ids: Vec<String> = st.query_map([task], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    for id in &ids {
+        super::store::set_task_status(c, who, id, "blocked")?;
+        super::store::upsert_inbox(
+            c,
+            "dependency_cancelled",
+            Some(id),
+            None,
+            "A task this one depends on was cancelled. Decide whether to drop the dependency or cancel this task.",
+        )?;
+    }
+    Ok(ids)
+}
+
 /// Wakes caused by `task` reaching `status`: dependents whose dependencies are now all done, and a
 /// parent whose children are now all finished (woken once, when the last one finishes).
 pub fn wakes_after_status(c: &Connection, task: &str, status: &str) -> anyhow::Result<Vec<Wake>> {
@@ -503,6 +527,27 @@ mod tests {
             "cancelled counts as finished"
         );
         assert_eq!(children(&c, &p).unwrap(), [k1, k2]);
+    }
+
+    #[test]
+    fn cancelled_dependency_blocks_dependents_with_inbox_item() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let (a, b) = (task(&c, None, None), task(&c, None, None));
+        add_dependency(&c, &b, &a).unwrap();
+        c.execute("UPDATE tasks SET status='cancelled' WHERE id=?1", [&a])
+            .unwrap();
+        assert_eq!(
+            block_dependents_of_cancelled(&c, super::super::audit::Who::SYSTEM, &a).unwrap(),
+            std::slice::from_ref(&b)
+        );
+        assert_eq!(
+            crate::worker::store::get_task(&c, &b).unwrap().unwrap().status,
+            "blocked"
+        );
+        assert_eq!(
+            crate::worker::store::open_inbox(&c).unwrap()[0].kind,
+            "dependency_cancelled"
+        );
     }
 
     #[test]

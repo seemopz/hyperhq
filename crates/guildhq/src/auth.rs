@@ -87,16 +87,23 @@ pub enum Login {
     Throttled,
 }
 
-/// Checks the password and opens a session. Call from a blocking context: argon2 is slow on purpose.
-pub fn login(c: &Connection, email: &str, password: &str) -> anyhow::Result<Login> {
-    let now = now_ms();
+/// A user row with its password hash and disabled flag, as read for a login.
+pub type Candidate = Option<(User, String, bool)>;
+
+pub enum Lookup {
+    Throttled,
+    Candidate(Candidate),
+}
+
+/// Step 1 of a login (fast, needs the database).
+pub fn login_lookup(c: &Connection, email: &str) -> anyhow::Result<Lookup> {
     let failures: i64 = c.query_row(
         "SELECT COUNT(*) FROM login_failures WHERE email=?1 AND ts_ms>?2",
-        params![email, now - FAILURE_WINDOW_MS],
+        params![email, now_ms() - FAILURE_WINDOW_MS],
         |r| r.get(0),
     )?;
     if failures >= MAX_FAILURES {
-        return Ok(Login::Throttled);
+        return Ok(Lookup::Throttled);
     }
     let row = c
         .query_row(
@@ -116,22 +123,32 @@ pub fn login(c: &Connection, email: &str, password: &str) -> anyhow::Result<Logi
             },
         )
         .optional()?;
-    let ok = match &row {
-        Some((_, hash, disabled)) => verify_password(hash, password) && !disabled,
+    Ok(Lookup::Candidate(row))
+}
+
+/// Step 2 (slow on purpose, needs no database): the user if the password is right.
+/// Unknown e-mails cost the same time as known ones.
+pub fn login_check(candidate: Candidate, password: &str) -> Option<User> {
+    match candidate {
+        Some((user, hash, disabled)) => (verify_password(&hash, password) && !disabled).then_some(user),
         None => {
             verify_password(DUMMY_HASH, password);
-            false
+            None
         }
-    };
-    if !ok {
+    }
+}
+
+/// Step 3 (fast, needs the database): open a session, or count the failure.
+pub fn login_record(c: &Connection, email: &str, user: Option<User>) -> anyhow::Result<Login> {
+    let now = now_ms();
+    let Some(user) = user else {
         c.execute(
             "INSERT INTO login_failures(email, ts_ms) VALUES(?1, ?2)",
             params![email, now],
         )?;
         c.execute("DELETE FROM login_failures WHERE ts_ms < ?1", [now - FAILURE_WINDOW_MS])?;
         return Ok(Login::Invalid);
-    }
-    let (user, _, _) = row.expect("checked above");
+    };
     c.execute("DELETE FROM login_failures WHERE email=?1", [email])?;
     let (token, hash) = new_token();
     c.execute(
@@ -139,6 +156,15 @@ pub fn login(c: &Connection, email: &str, password: &str) -> anyhow::Result<Logi
         params![hash, user.id, now + SESSION_TTL_MS, now],
     )?;
     Ok(Login::Ok { user, token })
+}
+
+/// All three steps on one connection (tests and tools; the front splits them so argon2 never
+/// runs while the database is locked).
+pub fn login(c: &Connection, email: &str, password: &str) -> anyhow::Result<Login> {
+    match login_lookup(c, email)? {
+        Lookup::Throttled => Ok(Login::Throttled),
+        Lookup::Candidate(cand) => login_record(c, email, login_check(cand, password)),
+    }
 }
 
 /// The user behind a session token, if the session is live and the user enabled. Slides expiry

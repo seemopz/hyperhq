@@ -179,7 +179,18 @@ async fn login(State(st): S, headers: HeaderMap, Json(b): Json<LoginBody>) -> Re
     if !csrf_ok(&Method::POST, &headers) {
         return error(StatusCode::FORBIDDEN, "cross-site or non-JSON write refused");
     }
-    let res = st.db.call(move |c| auth::login(c, b.email.trim(), &b.password)).await;
+    let email = b.email.trim().to_owned();
+    let e1 = email.clone();
+    let res = async {
+        match st.db.call(move |c| auth::login_lookup(c, &e1)).await? {
+            auth::Lookup::Throttled => Ok(auth::Login::Throttled),
+            auth::Lookup::Candidate(cand) => {
+                let user = tokio::task::spawn_blocking(move || auth::login_check(cand, &b.password)).await?;
+                st.db.call(move |c| auth::login_record(c, &email, user)).await
+            }
+        }
+    }
+    .await;
     match res {
         Ok(auth::Login::Ok { user, token }) => {
             let secure = if st.cfg.front.listen.ip().is_loopback() {
@@ -306,7 +317,10 @@ async fn companies(db: &Db) -> anyhow::Result<Vec<(String, String)>> {
     .await
 }
 
-async fn health(State(st): S) -> Response {
+/// For an external monitor: overall status and per-worker state. Company names are shown only to a
+/// logged-in instance admin.
+async fn health(State(st): S, headers: HeaderMap) -> Response {
+    let show_names = current_user(&st, &headers).await.is_some_and(|u| u.instance_admin);
     let list = match companies(&st.db).await {
         Ok(l) => l,
         Err(e) => {
@@ -342,6 +356,10 @@ async fn health(State(st): S) -> Response {
                 json!({"company": slug, "reachable": false})
             }
         };
+        let mut entry = entry;
+        if !show_names && let Some(o) = entry.as_object_mut() {
+            o.remove("company");
+        }
         workers.push(entry);
     }
     let status = if ok {
@@ -357,30 +375,31 @@ async fn health(State(st): S) -> Response {
 }
 
 async fn proxy(State(st): S, Path((slug, rest)): Path<(String, String)>, req: Request) -> Response {
-    if validate_slug(&slug).is_err() {
-        return (StatusCode::NOT_FOUND, Json(json!({"error": "unknown company"}))).into_response();
-    }
-    let s = slug.clone();
-    let known = st
-        .db
-        .call(move |c| {
-            Ok(c.query_row("SELECT 1 FROM companies WHERE slug=?1", [s], |_| Ok(()))
-                .optional()?
-                .is_some())
-        })
-        .await;
-    if !matches!(known, Ok(true)) {
-        return (StatusCode::NOT_FOUND, Json(json!({"error": "unknown company"}))).into_response();
-    }
-    let rest = rest.trim_start_matches('/');
-    let first = rest.split('/').next().unwrap_or("");
-    if first == "internal" || rest.split('/').any(|seg| seg == ".." || seg == ".") {
-        return error(StatusCode::NOT_FOUND, "not found");
-    }
+    // Authenticate first, so company names cannot be probed without logging in.
     let caller = match authenticate(&st, req.method(), req.headers(), &slug).await {
         Ok(c) => c,
         Err(resp) => return *resp,
     };
+    let s = slug.clone();
+    let known = validate_slug(&slug).is_ok()
+        && matches!(
+            st.db
+                .call(move |c| Ok(c
+                    .query_row("SELECT 1 FROM companies WHERE slug=?1", [s], |_| Ok(()))
+                    .optional()?
+                    .is_some()))
+                .await,
+            Ok(true)
+        );
+    if !known {
+        return error(StatusCode::NOT_FOUND, "unknown company");
+    }
+    let rest = rest.trim_start_matches('/');
+    let first = rest.split('/').next().unwrap_or("");
+    // Worker-internal routes, its unauthenticated health and agents' MCP endpoint stay off the API.
+    if matches!(first, "internal" | "health" | "mcp") || rest.split('/').any(|seg| seg == ".." || seg == ".") {
+        return error(StatusCode::NOT_FOUND, "not found");
+    }
     let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
     let uri = format!("/{rest}{query}");
     let method: Method = req.method().clone();
@@ -872,8 +891,15 @@ mod tests {
             "",
         )
         .await;
-        assert_eq!((acc["account_id"].clone(), acc["paused_until_ms"].clone()), (json!("a"), json!(123)));
-        assert_eq!(acc["front_auth_hash"], json!(auth::sha256_hex(&st.secret)), "workers learn only the hash");
+        assert_eq!(
+            (acc["account_id"].clone(), acc["paused_until_ms"].clone()),
+            (json!("a"), json!(123))
+        );
+        assert_eq!(
+            acc["front_auth_hash"],
+            json!(auth::sha256_hex(&st.secret)),
+            "workers learn only the hash"
+        );
         // Extend-only.
         send(
             internal_router(st.clone()),

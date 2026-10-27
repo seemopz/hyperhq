@@ -47,7 +47,7 @@ impl WorkerState {
 
     /// True if `secret` is the front's. Agents share the worker's OS user and can reach this
     /// socket, so a bare `x-guildhq-user-id` header proves nothing.
-    fn from_front(&self, secret: Option<&str>) -> bool {
+    fn is_front_secret(&self, secret: Option<&str>) -> bool {
         let expected = self.front_hash.read().unwrap_or_else(|p| p.into_inner()).clone();
         match (expected, secret) {
             (Some(h), Some(s)) => crate::auth::sha256_hex(s) == h,
@@ -146,7 +146,7 @@ impl FromRequestParts<Arc<WorkerState>> for Actor {
         let Some(user_id) = header("x-guildhq-user-id") else {
             return Err(ApiError::Unauthorized);
         };
-        if !st.from_front(header("x-guildhq-front").as_deref()) {
+        if !st.is_front_secret(header("x-guildhq-front").as_deref()) {
             return Err(ApiError::Unauthorized);
         }
         let name = header("x-guildhq-user-name").unwrap_or_default();
@@ -179,6 +179,67 @@ fn check(c: &Connection, actor: &Actor, p: Permission, project: Option<&str>) ->
 
 pub(crate) fn task_or_404(c: &Connection, id: &str) -> ApiResult<store::Task> {
     store::get_task(c, id)?.ok_or_else(|| ApiError::NotFound(format!("task {id}")))
+}
+
+/// Routes a service key may use, with the scope each needs. Every other route is people-only.
+const KEY_ROUTES: &[(&str, &str, &str)] = &[
+    ("GET", "/tasks", "tasks:read"),
+    ("GET", "/tasks/{id}", "tasks:read"),
+    ("GET", "/projects", "tasks:read"),
+    ("POST", "/tasks", "tasks:write"),
+    ("PATCH", "/tasks/{id}", "tasks:write"),
+    ("POST", "/tasks/{id}/comments", "comments:write"),
+    ("GET", "/agents", "agents:read"),
+    ("GET", "/tasks/{id}/runs", "runs:read"),
+    ("GET", "/runs/{id}", "runs:read"),
+    ("GET", "/runs/{id}/events", "runs:read"),
+];
+
+async fn key_scopes(
+    State(st): S,
+    matched: axum::extract::MatchedPath,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some(token) = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_owned)
+    else {
+        return next.run(req).await;
+    };
+    let need = KEY_ROUTES
+        .iter()
+        .find(|(m, p, _)| *m == req.method().as_str() && *p == matched.as_str())
+        .map(|(_, _, scope)| *scope);
+    let Some(need) = need else {
+        return ApiError::Forbidden.into_response();
+    };
+    let hash = crate::auth::sha256_hex(&token);
+    let scopes = db(&st, move |c| {
+        Ok(c.query_row(
+            "SELECT scopes FROM service_keys WHERE token_hash=?1 AND revoked_ms IS NULL",
+            [hash],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?)
+    })
+    .await;
+    match scopes {
+        Ok(Some(s))
+            if serde_json::from_str::<Vec<String>>(&s)
+                .unwrap_or_default()
+                .iter()
+                .any(|x| x == need) =>
+        {
+            next.run(req).await
+        }
+        Ok(Some(_)) => ApiError::Forbidden.into_response(),
+        Ok(None) => ApiError::Unauthorized.into_response(),
+        Err(e) => e.into_response(),
+    }
 }
 
 pub fn router(state: Arc<WorkerState>) -> Router {
@@ -222,6 +283,7 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/mcp/call", post(super::mcp::call_tool))
         .route("/internal/account-pause", post(account_pause))
         .route("/internal/account-unpause", post(account_unpause))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), key_scopes))
         .with_state(state)
 }
 
@@ -735,11 +797,19 @@ async fn create_task(State(st): S, actor: Actor, Json(n): Json<NewTask>) -> ApiR
 }
 
 /// Creates a task as `actor`; shared by the HTTP API and the agents' MCP tools.
-pub(crate) async fn create_task_as(st: &WorkerState, actor: Actor, n: NewTask) -> ApiResult<store::Task> {
+pub(crate) async fn create_task_as(st: &WorkerState, actor: Actor, mut n: NewTask) -> ApiResult<store::Task> {
     if n.title.trim().is_empty() {
         return Err(bad("title is required"));
     }
     let (task, waiting) = db(st, move |c| {
+        // A sub-task belongs to its parent's project, and creating one needs write access there.
+        if let Some(pid) = n.parent_task_id.clone() {
+            let parent = store::get_task(c, &pid)?.ok_or_else(|| bad("unknown parent task"))?;
+            check(c, &actor, Permission::WriteTasks, parent.project_id.as_deref())?;
+            if n.project_id.is_none() {
+                n.project_id = parent.project_id;
+            }
+        }
         check(c, &actor, Permission::WriteTasks, n.project_id.as_deref())?;
         validate_refs(c, &n)?;
         for d in &n.depends_on {
@@ -940,6 +1010,9 @@ pub(crate) async fn update_task_as(
         if let Some(s) = u.status.as_deref().filter(|s| *s != before.status) {
             store::set_task_status(&tx, actor.who(), &id, s)?;
             wakes = domain::wakes_after_status(&tx, &id, s)?;
+            if s == "cancelled" {
+                domain::block_dependents_of_cancelled(&tx, actor.who(), &id)?;
+            }
         }
         let detail = json!({
             "title": u.title, "assignee": u.assignee_agent_id, "project": u.project_id, "goal": u.goal_id,
@@ -1101,18 +1174,25 @@ async fn run_events(
 
 async fn stop_run(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
     let rid = id.clone();
+    let who = (actor.kind, actor.id.clone());
     db(&st, move |c| {
         let (_, project) = run_project(c, &rid)?;
-        check(c, &actor, Permission::WriteTasks, project.as_deref())?;
-        audit::record(c, actor.who(), "run.stop", &rid, &json!({}))?;
-        Ok(())
+        check(c, &actor, Permission::WriteTasks, project.as_deref())
     })
     .await?;
-    if st.sched.stop_run(&id, StopReason::User).await {
-        Ok(StatusCode::ACCEPTED)
-    } else {
-        Err(ApiError::NotFound(format!("no running run {id}")))
+    if !st.sched.stop_run(&id, StopReason::User).await {
+        return Err(ApiError::NotFound(format!("no running run {id}")));
     }
+    // Recorded only once the stop was actually sent.
+    db(&st, move |c| {
+        let w = audit::Who {
+            kind: who.0.as_str(),
+            id: &who.1,
+        };
+        audit::record(c, w, "run.stop", &id, &json!({}))?;
+        Ok(StatusCode::ACCEPTED)
+    })
+    .await
 }
 
 async fn inbox(State(st): S, actor: Actor) -> ApiResult<Json<Vec<store::InboxItem>>> {
@@ -1138,7 +1218,13 @@ async fn audit_log(State(st): S, actor: Actor, Query(q): Query<AuditQuery>) -> A
 
 // ---- service keys (spec §8) ---------------------------------------------------------------------
 
-pub const KEY_SCOPES: &[&str] = &["read", "tasks:write"];
+pub const KEY_SCOPES: &[&str] = &[
+    "tasks:read",
+    "tasks:write",
+    "comments:write",
+    "agents:read",
+    "runs:read",
+];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1803,7 +1889,7 @@ mod tests {
             &app,
             "POST",
             "/service-keys",
-            json!({"name": "deck-sync", "scopes": ["read"]}),
+            json!({"name": "deck-sync", "scopes": ["tasks:read"]}),
         )
         .await;
         assert_eq!(s, StatusCode::CREATED);
@@ -1817,6 +1903,19 @@ mod tests {
             call_bearer(&app, &token, "POST", "/tasks", json!({"title": "t"})).await,
             StatusCode::FORBIDDEN
         );
+        for (m, uri) in [
+            ("GET", "/members"),
+            ("GET", "/inbox"),
+            ("GET", "/agents"),
+            ("GET", "/service-keys"),
+            ("GET", "/mission"),
+        ] {
+            assert_eq!(
+                call_bearer(&app, &token, m, uri, json!(null)).await,
+                StatusCode::FORBIDDEN,
+                "{uri}"
+            );
+        }
         assert_eq!(
             call_bearer(&app, &token, "GET", "/audit", json!(null)).await,
             StatusCode::FORBIDDEN
@@ -1834,7 +1933,7 @@ mod tests {
             &app,
             "POST",
             "/service-keys",
-            json!({"name": "writer", "scopes": ["read", "tasks:write"]}),
+            json!({"name": "writer", "scopes": ["tasks:read", "tasks:write"]}),
         )
         .await;
         let writer = w["token"].as_str().unwrap().to_owned();

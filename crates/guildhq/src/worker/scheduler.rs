@@ -128,7 +128,14 @@ impl Scheduler {
                     };
                     store::finish_run(&tx, &r.id, &f)?;
                     if let Some(task) = &r.task_id {
-                        store::enqueue_run(&tx, &r.agent_id, task, "recovered", r.attempt, now_ms())?;
+                        store::enqueue_run(
+                            &tx,
+                            &r.agent_id,
+                            task,
+                            requeue_trigger(&r.trigger, "recovered"),
+                            r.attempt,
+                            now_ms(),
+                        )?;
                     }
                 }
                 tx.commit()?;
@@ -249,7 +256,8 @@ impl Scheduler {
                 let agent =
                     store::get_agent(c, &agent_id)?.ok_or_else(|| anyhow::anyhow!("agent {agent_id} missing"))?;
                 let task = store::get_task(c, &tid)?.ok_or_else(|| anyhow::anyhow!("task {tid} missing"))?;
-                let waiting = domain::has_open_dependencies(c, &tid)?;
+                let tx = c.transaction()?;
+                let waiting = domain::has_open_dependencies(&tx, &tid)?;
                 if let Some(why) = not_runnable(&task, &agent_id, &trigger, waiting) {
                     let f = Finish {
                         outcome: Outcome::Stopped.as_str(),
@@ -259,12 +267,15 @@ impl Scheduler {
                         usage: None,
                         report: None,
                     };
-                    store::finish_run(c, &rid, &f)?;
+                    store::finish_run(&tx, &rid, &f)?;
+                    tx.commit()?;
                     return Ok(None);
                 }
-                if matches!(task.status.as_str(), "open" | "blocked") {
-                    store::set_task_status(c, Who::SYSTEM, &tid, "in_progress")?;
+                // A task waiting for dependencies has not started, even if someone talks to its agent.
+                if matches!(task.status.as_str(), "open" | "blocked") && !waiting {
+                    store::set_task_status(&tx, Who::SYSTEM, &tid, "in_progress")?;
                 }
+                tx.commit()?;
                 // One more than shown, so the briefing knows when older comments exist.
                 let comments = store::recent_comments(c, &tid, LAST_COMMENTS + 1)?;
                 let why = domain::why(c, task.goal_id.as_deref())?;
@@ -469,10 +480,10 @@ impl Scheduler {
                         )?;
                     }
                     Outcome::RateLimited => {
-                        store::enqueue_run(&tx, &run.agent_id, tid, "rate_limit_resume", run.attempt, paused_until)?;
+                        store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(&run.trigger, "rate_limit_resume"), run.attempt, paused_until)?;
                     }
                     Outcome::Interrupted => {
-                        store::enqueue_run(&tx, &run.agent_id, tid, "resume_after_shutdown", run.attempt, now_ms())?;
+                        store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(&run.trigger, "resume_after_shutdown"), run.attempt, now_ms())?;
                     }
                     // The tool that asked the person already blocked the task and filed the inbox item.
                     Outcome::Stopped | Outcome::WaitingHuman => {}
@@ -481,7 +492,7 @@ impl Scheduler {
                         let why = failed.as_str();
                         match retry::next(&policy, n, now_ms()) {
                             Next::RetryAt(at) => {
-                                store::enqueue_run(&tx, &run.agent_id, tid, "retry", run.attempt + 1, at)?;
+                                store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(&run.trigger, "retry"), run.attempt + 1, at)?;
                                 if retry::should_notify(&policy, n) {
                                     let msg = format!("Run failed {n} times in a row (last: {why}); retries continue.");
                                     store::upsert_inbox(&tx, "run_failing", Some(tid), Some(&run.id), &msg)?;
@@ -580,10 +591,17 @@ fn not_runnable(task: &store::Task, agent_id: &str, trigger: &str, waiting_on_de
     if task.status == "blocked" && !HUMAN_WAKES.contains(&trigger) {
         return Some("task is blocked; waiting for a person");
     }
-    if waiting_on_deps && trigger == "assignment" {
+    // While dependencies are open only a direct word from someone (comment, mention) gets an answer.
+    if waiting_on_deps && !matches!(trigger, "comment" | "mention") {
         return Some("task waits for its dependencies");
     }
     None
+}
+
+/// A run started by an @mention keeps that trigger when it is queued again, so the retry is still
+/// allowed on a task assigned to someone else.
+fn requeue_trigger<'a>(original: &str, default: &'a str) -> &'a str {
+    if original == "mention" { "mention" } else { default }
 }
 
 /// Writes a file only the owner can read (run tokens).

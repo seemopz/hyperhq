@@ -303,7 +303,7 @@ async fn scoped_service_key_works_through_front() {
             "lab",
             "POST",
             "/service-keys",
-            json!({"name": "deck-sync", "scopes": ["read", "tasks:write"]}),
+            json!({"name": "deck-sync", "scopes": ["tasks:read", "tasks:write"]}),
         )
         .await;
     let token = key["token"].as_str().unwrap().to_owned();

@@ -90,11 +90,8 @@ impl Actor {
     pub fn can(&self, p: Permission, project_right: Option<ProjectRight>) -> bool {
         match self.kind {
             ActorKind::System => true,
-            ActorKind::ServiceKey => match p {
-                Permission::Read => self.scopes.iter().any(|s| s == "read"),
-                Permission::WriteTasks => self.scopes.iter().any(|s| s == "tasks:write"),
-                _ => false,
-            },
+            // Which routes and scopes a key reaches is decided per route (`api::KEY_ROUTES`).
+            ActorKind::ServiceKey => matches!(p, Permission::Read | Permission::WriteTasks),
             // Agents act through run tokens (M3), limited to their own task there.
             ActorKind::Agent => matches!(p, Permission::Read | Permission::WriteTasks),
             ActorKind::Human => match (self.role, project_right) {
@@ -164,16 +161,16 @@ mod tests {
     }
 
     #[test]
-    fn service_key_scopes() {
+    fn service_keys_never_administer() {
         let key = Actor {
             kind: ActorKind::ServiceKey,
             id: "k".into(),
             name: "deck-sync".into(),
             role: None,
-            scopes: vec!["read".into()],
+            scopes: vec![],
         };
         assert!(key.can(Permission::Read, None));
-        assert!(!key.can(Permission::WriteTasks, None));
         assert!(!key.can(Permission::ManageCompany, None));
+        assert!(!key.can(Permission::ManageAgents, None));
     }
 }
