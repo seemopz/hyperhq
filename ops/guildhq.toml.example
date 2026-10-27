@@ -1,0 +1,21 @@
+# /etc/guildhq/guildhq.toml
+data_dir = "/var/lib/guildhq"
+run_dir = "/run/guildhq"
+# The pinned CLI (guildhq admin cli-install) takes precedence over this fallback.
+claude_bin = "/usr/local/bin/claude"
+# off on hosts without unprivileged user namespaces; then agents of one company are not isolated.
+sandbox = "bwrap"
+bwrap_path = "/usr/bin/bwrap"
+task_cleanup_days = 14
+# Workers run as other OS users and reach the front's internal socket through this group.
+front_socket_group = "guildhq-sock"
+
+[front]
+# Loopback only; publish with `tailscale serve`.
+listen = "127.0.0.1:8470"
+
+[limits]
+per_agent = 1
+# 2 while GuildHQ runs next to Paperclip on the same subscription (spec §19), 4 afterwards.
+global_tasks = 2
+chat_pool = 2

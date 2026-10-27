@@ -1,0 +1,65 @@
+# Running GuildHQ
+
+Target: a Debian 13 host with systemd, no Docker. One front unit, one worker unit per company, each worker under its own OS user (`wb-<company>`), runs sandboxed with bubblewrap.
+
+## Layout
+
+| Path | Owner | What |
+|---|---|---|
+| `/usr/local/bin/guildhq` | root | the binary (front, worker, admin, `mcp-stdio`) |
+| `/etc/guildhq/guildhq.toml` | root:guildhq-sock 0640 | configuration ([example](guildhq.toml.example)) |
+| `/var/lib/guildhq/instance.db`, `front.secret` | guildhq | users, sessions, accounts, companies; the front's secret |
+| `/var/lib/guildhq/companies/<slug>/` | wb-<slug> 0700 | company DB, secret key, task folders, repos, agent memory, run-private dirs |
+| `/run/guildhq/` | root:guildhq-sock 1770 | sockets: `front.sock`, `<slug>.sock`, `<slug>.mcp.sock` |
+
+Who can reach what: the front reaches each worker through the worker's own group (`guildhq` is a member of `wb-<slug>`); workers reach `front.sock` through `guildhq-sock`; agent runs see only `<slug>.mcp.sock` inside the sandbox. Workers accept person identities only with the front's secret, which only the `guildhq` user can read.
+
+## Install
+
+```bash
+cargo build --release -p guildhq
+sudo sh ops/install.sh --binary target/release/guildhq --company home
+```
+
+Then, once:
+
+1. Check the sandbox: `sudo sh ops/spikes/sandbox-check.sh wb-home` (must print `RESULT: sandbox feasible`; otherwise set `sandbox = "off"` and know that agents of a company are not isolated from each other).
+2. Copy the nftables rules of the matching Paperclip user (`pc-home` → `wb-home`) and reload with `systemctl reload nftables`.
+3. Install the CLI: `sudo -u guildhq guildhq --config /etc/guildhq/guildhq.toml admin cli-install <version>` (or point `claude_bin` at an existing install).
+
+## First start
+
+```bash
+sudo -u guildhq guildhq --config /etc/guildhq/guildhq.toml admin account-add main --kind subscription
+sudo -u guildhq guildhq --config /etc/guildhq/guildhq.toml admin company-add home --account main
+sudo -u guildhq guildhq --config /etc/guildhq/guildhq.toml admin user-add you@example.org --name "You" --instance-admin   # password on stdin
+sudo systemctl enable --now guildhq-front guildhq-worker@home
+curl -s localhost:8470/health
+sudo tailscale serve --bg https / http://127.0.0.1:8470
+```
+
+There is no claim URL: the first admin exists before the first start.
+
+### Subscription login for agent runs
+
+Runs authenticate with a long-lived token, not with a shared login file (see `docs/spikes/claude-cli.md`):
+
+1. On any machine with a browser: `claude setup-token` (one year, model requests only).
+2. Store it as the company secret `CLAUDE_CODE_OAUTH_TOKEN`: `PUT /api/companies/home/secrets/CLAUDE_CODE_OAUTH_TOKEN` with `{"value": "…"}` (instance admin). Every run of the company receives it in its environment; nothing else does.
+3. For an API-key company, store `ANTHROPIC_API_KEY` instead.
+
+Sharing one subscription across a team is not allowed; team members bring their own seat or the company uses an API key.
+
+## Acceptance checklist
+
+- [ ] `curl -s localhost:8470/health` → 200, every worker `reachable`, `front_linked: true`, `sandbox: "bwrap"`.
+- [ ] Wrong password five times → the sixth login answers 429.
+- [ ] A test agent with `model: claude-haiku-5-5` finishes a task "Reply with: ok"; its report is in the thread.
+- [ ] As `wb-home`, `ls /var/lib/guildhq` lists nothing readable beyond `companies/`; as `guildhq`, `ls /var/lib/guildhq/companies/home` is denied.
+- [ ] Inside a run (ask the agent to run `ls /var/lib/guildhq/companies/home`): only its task folder is visible.
+- [ ] `systemctl restart guildhq-worker@home` during a run → the run ends `interrupted` and is requeued; nothing counts as failed.
+- [ ] `systemctl stop guildhq-front` → `/health` monitor alarms; workers keep running their queues.
+
+## Updates
+
+`guildhq` is one binary: stop the units, replace `/usr/local/bin/guildhq`, start them. Migrations run on start; a database from a newer binary is refused rather than downgraded. Built-in snapshots and an `update` command with rollback come in M9.

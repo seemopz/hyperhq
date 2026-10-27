@@ -286,6 +286,12 @@ pub async fn serve(st: Arc<FrontState>, shutdown: impl Future<Output = ()> + Sen
         .await
         .with_context(|| format!("port {} busy or not bindable", addr))?;
     let internal = uds::bind_exclusive(&st.cfg.front_socket())?;
+    if let Some(name) = &st.cfg.front_socket_group {
+        let group = nix::unistd::Group::from_name(name)?
+            .with_context(|| format!("front_socket_group {name:?} does not exist"))?;
+        std::os::unix::fs::chown(st.cfg.front_socket(), None, Some(group.gid.as_raw()))
+            .with_context(|| format!("giving the front socket to group {name}"))?;
+    }
     let (tx, rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         shutdown.await;
@@ -442,20 +448,26 @@ async fn company_account(State(st): S, Path(slug): Path<String>) -> Response {
     let res = st
         .db
         .call(move |c| {
-            Ok(c.query_row(
-                "SELECT a.id, COALESCE(a.paused_until_ms, 0) FROM companies c JOIN accounts a ON a.id=c.account_id
-                 WHERE c.slug=?1",
-                [slug],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-            )
-            .optional()?)
+            let row = c
+                .query_row(
+                    "SELECT a.id, COALESCE(a.paused_until_ms, 0) FROM companies c JOIN accounts a ON a.id=c.account_id
+                     WHERE c.slug=?1",
+                    [slug],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()?;
+            match row {
+                Some((id, until)) => Ok(Some((id, until, crate::cli::active(c)?))),
+                None => Ok(None),
+            }
         })
         .await;
     match res {
-        Ok(Some((id, until))) => Json(json!({
+        Ok(Some((id, until, cli))) => Json(json!({
             "account_id": id,
             "paused_until_ms": until,
             "front_auth_hash": auth::sha256_hex(&st.secret),
+            "cli_path": cli,
         }))
         .into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),

@@ -1,0 +1,42 @@
+[Unit]
+Description=GuildHQ worker for company %i
+Documentation=https://github.com/seemopz/guildhq/blob/main/ops/README.md
+After=network-online.target guildhq-front.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=wb-%i
+Group=wb-%i
+SupplementaryGroups=guildhq-sock
+ExecStart=/usr/local/bin/guildhq --config /etc/guildhq/guildhq.toml worker --company %i
+# Optional: CLAUDE_CODE_OAUTH_TOKEN etc. are better stored as company secrets (ops/README.md).
+EnvironmentFile=-/etc/guildhq/worker-%i.env
+Restart=on-failure
+RestartSec=5
+UMask=0077
+# SIGTERM goes to the worker only; it interrupts its runs with SIGINT first and requeues them.
+# Whatever is left after TimeoutStopSec is killed with the whole cgroup.
+KillMode=mixed
+TimeoutStopSec=60
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+SystemCallArchitectures=native
+# Not set on purpose: RestrictNamespaces= and PrivateUsers= would break bubblewrap
+# (docs/spikes/sandbox.md).
+ReadWritePaths=/var/lib/guildhq/companies/%i /run/guildhq
+InaccessiblePaths=-/var/lib/guildhq/instance.db -/var/lib/guildhq/front.secret
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

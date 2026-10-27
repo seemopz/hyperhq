@@ -47,6 +47,10 @@ enum AdminCmd {
     },
     /// End a rate-limit pause of a billing account now.
     AccountUnpause { id: String },
+    /// Install a claude CLI version, probe it, and activate it if the probe passes.
+    CliInstall { version: String },
+    /// Re-activate the previous claude CLI version.
+    CliRollback,
     /// Add a local user. The password is read from the first line of stdin.
     UserAdd {
         email: String,
@@ -97,6 +101,20 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Admin {
             cmd: AdminCmd::AccountAdd { id, kind },
         } => guildhq::front::add_account(&cfg, &id, &kind),
+        Cmd::Admin {
+            cmd: AdminCmd::CliInstall { version },
+        } => {
+            let path = guildhq::cli::install(&cfg, &version).await?;
+            println!("active: {version} ({path}); workers switch within a minute");
+            Ok(())
+        }
+        Cmd::Admin {
+            cmd: AdminCmd::CliRollback,
+        } => {
+            let v = guildhq::cli::rollback(&cfg)?;
+            println!("active again: {v}; workers switch within a minute");
+            Ok(())
+        }
         Cmd::Admin {
             cmd: AdminCmd::AccountUnpause { id },
         } => guildhq::front::unpause_account(&cfg, &id).await,

@@ -15,7 +15,7 @@ pub mod workspace;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::adapter::claude::ClaudeCli;
+use crate::adapter::claude::PinnedCli;
 use crate::config::{Config, validate_slug};
 use crate::db::{COMPANY_MIGRATIONS, Db, open};
 use crate::run::sandbox::SandboxMode;
@@ -52,6 +52,7 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
             }
         });
     });
+    let cli = Arc::new(PinnedCli::new(cfg.claude_bin.clone()));
     let sched = Scheduler::new(
         db,
         SchedulerConfig {
@@ -91,9 +92,7 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
                 }),
             },
         },
-        Arc::new(ClaudeCli {
-            bin: cfg.claude_bin.clone(),
-        }),
+        cli.clone(),
         pause_sink,
     );
     let recovered = sched.recover_on_start().await?;
@@ -101,7 +100,7 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
         tracing::warn!(recovered, "requeued runs interrupted by the last stop");
     }
     let state = Arc::new(api::WorkerState::new(slug.clone(), sched.clone()));
-    tokio::spawn(learn_account(front, slug.clone(), state.clone()));
+    tokio::spawn(learn_account(front, slug.clone(), state.clone(), cli));
     tokio::spawn(sched.clone().run_loop(Duration::from_millis(cfg.tick_ms)));
     let (cleaner, days) = (sched.clone(), cfg.task_cleanup_days);
     tokio::spawn(async move {
@@ -143,9 +142,10 @@ fn cli_install_dir(bin: &std::path::Path) -> Option<std::path::PathBuf> {
     path.parent()?.parent().map(|p| p.to_owned())
 }
 
-/// Asks the front which billing account this company uses and whether it is paused. Retries until
-/// the front answers; logs at most every 10 minutes while it does not.
-async fn learn_account(front: Client, slug: String, state: Arc<api::WorkerState>) {
+/// Learns from the front which billing account this company uses, whether it is paused, the
+/// front's key hash and the active CLI; refreshes every minute. Logs at most every 10 minutes
+/// while the front does not answer.
+async fn learn_account(front: Client, slug: String, state: Arc<api::WorkerState>, cli: Arc<PinnedCli>) {
     let sched = state.sched.clone();
     let mut last_log: Option<tokio::time::Instant> = None;
     loop {
@@ -155,8 +155,11 @@ async fn learn_account(front: Client, slug: String, state: Arc<api::WorkerState>
                     sched.account.set_account(v["account_id"].as_str().map(str::to_owned));
                     sched.account.pause_until(v["paused_until_ms"].as_i64().unwrap_or(0));
                     state.set_front_hash(v["front_auth_hash"].as_str().map(str::to_owned));
+                    cli.set_active(v["cli_path"].as_str().map(std::path::PathBuf::from));
                     sched.poke();
-                    return;
+                    // Keep in step with the front (CLI activations, restarts) without hammering it.
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    continue;
                 }
             }
             res => {

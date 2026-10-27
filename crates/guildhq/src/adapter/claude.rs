@@ -33,6 +33,40 @@ impl RuntimeAdapter for ClaudeCli {
     }
 }
 
+/// The company's pinned CLI (spec §6.10): the version the front reports as active, else the
+/// configured fallback. Changes apply to runs started afterwards.
+pub struct PinnedCli {
+    fallback: PathBuf,
+    active: std::sync::RwLock<Option<PathBuf>>,
+}
+
+impl PinnedCli {
+    pub fn new(fallback: PathBuf) -> Self {
+        PinnedCli {
+            fallback,
+            active: std::sync::RwLock::new(None),
+        }
+    }
+
+    pub fn set_active(&self, path: Option<PathBuf>) {
+        *self.active.write().unwrap_or_else(|p| p.into_inner()) = path;
+    }
+
+    pub fn bin(&self) -> PathBuf {
+        self.active
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .unwrap_or_else(|| self.fallback.clone())
+    }
+}
+
+impl RuntimeAdapter for PinnedCli {
+    fn command(&self, spec: &RunSpec) -> tokio::process::Command {
+        ClaudeCli { bin: self.bin() }.command(spec)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

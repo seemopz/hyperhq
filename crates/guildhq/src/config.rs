@@ -30,6 +30,15 @@ pub struct Config {
     pub sandbox: crate::run::sandbox::SandboxMode,
     #[serde(default = "default_bwrap")]
     pub bwrap_path: PathBuf,
+    /// Group of the front's internal socket, so workers (other OS users) can reach it.
+    #[serde(default)]
+    pub front_socket_group: Option<String>,
+    /// Shell command installing a CLI version; `{dir}` and `{version}` are replaced.
+    #[serde(default = "default_cli_installer")]
+    pub cli_installer: String,
+    /// Model of the probe run that must pass before a CLI version is activated.
+    #[serde(default = "default_probe_model")]
+    pub cli_probe_model: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -73,6 +82,14 @@ fn default_tick_ms() -> u64 {
     1000
 }
 
+fn default_cli_installer() -> String {
+    "npm install --prefix {dir} --ignore-scripts @anthropic-ai/claude-code@{version}".into()
+}
+
+fn default_probe_model() -> String {
+    "claude-haiku-5-5".into()
+}
+
 fn default_bwrap() -> PathBuf {
     PathBuf::from("/usr/bin/bwrap")
 }
@@ -114,6 +131,10 @@ impl Config {
     /// The socket agents' MCP bridges use; the only GuildHQ socket inside the sandbox.
     pub fn worker_mcp_socket(&self, slug: &str) -> PathBuf {
         self.run_dir.join(format!("{slug}.mcp.sock"))
+    }
+
+    pub fn cli_dir(&self, version: &str) -> PathBuf {
+        self.data_dir.join("cli").join(version)
     }
 
     pub fn front_socket(&self) -> PathBuf {
