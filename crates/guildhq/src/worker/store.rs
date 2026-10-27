@@ -321,16 +321,16 @@ pub fn count_by_status(c: &Connection, status: &str) -> anyhow::Result<i64> {
 }
 
 /// Inserts a queued run unless one is already queued for the same agent and task (wakes coalesce).
+/// Callers that combine it with other writes wrap it in their transaction.
 pub fn enqueue_run(
-    c: &mut Connection,
+    c: &Connection,
     agent_id: &str,
     task_id: &str,
     trigger: &str,
     attempt: i64,
     not_before_ms: i64,
 ) -> anyhow::Result<Option<String>> {
-    let tx = c.transaction()?;
-    let exists: bool = tx.query_row(
+    let exists: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM runs WHERE agent_id=?1 AND task_id=?2 AND status='queued')",
         params![agent_id, task_id],
         |r| r.get(0),
@@ -339,12 +339,11 @@ pub fn enqueue_run(
         return Ok(None);
     }
     let id = new_id();
-    tx.execute(
+    c.execute(
         "INSERT INTO runs(id,agent_id,task_id,kind,trigger,status,attempt,not_before_ms,created_ms)
          VALUES(?1,?2,?3,'task',?4,'queued',?5,?6,?7)",
         params![id, agent_id, task_id, trigger, attempt, not_before_ms, now_ms()],
     )?;
-    tx.commit()?;
     Ok(Some(id))
 }
 
@@ -373,10 +372,11 @@ pub struct Finish<'a> {
     pub report: Option<&'a str>,
 }
 
-pub fn finish_run(c: &Connection, run_id: &str, f: &Finish) -> anyhow::Result<()> {
-    c.execute(
+/// Finishes a run that is still `running`. Returns false if it was already finished.
+pub fn finish_run(c: &Connection, run_id: &str, f: &Finish) -> anyhow::Result<bool> {
+    let n = c.execute(
         "UPDATE runs SET status='finished', ended_ms=?2, outcome=?3, outcome_detail=?4, exit_code=?5, signal=?6,
-         usage=?7, report=?8 WHERE id=?1",
+         usage=?7, report=?8 WHERE id=?1 AND status='running'",
         params![
             run_id,
             now_ms(),
@@ -388,25 +388,32 @@ pub fn finish_run(c: &Connection, run_id: &str, f: &Finish) -> anyhow::Result<()
             f.report
         ],
     )?;
-    Ok(())
+    Ok(n == 1)
 }
 
 pub const FAILURE_OUTCOMES: &[&str] = &["error", "crashed", "timeout_silence", "timeout_max_runtime"];
 
 /// Failed runs in a row, counted back from the newest finished run of this agent on this task.
 /// Runs that neither failed nor succeeded (stops, shutdowns, rate limits) do not break the streak.
+/// A run a person caused (assignment, comment, mention, reopening) starts a new streak.
 pub fn consecutive_failures(c: &Connection, agent_id: &str, task_id: &str) -> anyhow::Result<u32> {
     let mut st = c.prepare(
-        "SELECT outcome FROM runs WHERE agent_id=?1 AND task_id=?2 AND status='finished'
+        "SELECT outcome, trigger FROM runs WHERE agent_id=?1 AND task_id=?2 AND status='finished'
          ORDER BY ended_ms DESC, id DESC",
     )?;
-    let outcomes = st.query_map(params![agent_id, task_id], |r| r.get::<_, Option<String>>(0))?;
+    let rows = st.query_map(params![agent_id, task_id], |r| {
+        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+    })?;
     let mut n = 0;
-    for o in outcomes {
-        match o?.as_deref() {
+    for row in rows {
+        let (outcome, trigger) = row?;
+        match outcome.as_deref() {
             Some(o) if FAILURE_OUTCOMES.contains(&o) => n += 1,
             Some("stopped" | "interrupted" | "rate_limited") => {}
             _ => break,
+        }
+        if matches!(trigger.as_str(), "assignment" | "comment" | "mention" | "reopened") {
+            break;
         }
     }
     Ok(n)
@@ -500,16 +507,16 @@ mod tests {
 
     #[test]
     fn enqueue_coalesces() {
-        let (mut c, a, t) = setup();
-        assert!(enqueue_run(&mut c, &a.id, &t.id, "assignment", 1, 0).unwrap().is_some());
-        assert!(enqueue_run(&mut c, &a.id, &t.id, "comment", 1, 0).unwrap().is_none());
+        let (c, a, t) = setup();
+        assert!(enqueue_run(&c, &a.id, &t.id, "assignment", 1, 0).unwrap().is_some());
+        assert!(enqueue_run(&c, &a.id, &t.id, "comment", 1, 0).unwrap().is_none());
     }
 
     #[test]
     fn streak_skips_neutral_outcomes() {
-        let (mut c, a, t) = setup();
+        let (c, a, t) = setup();
         for outcome in ["success", "crashed", "rate_limited", "error"] {
-            let id = enqueue_run(&mut c, &a.id, &t.id, "x", 1, 0).unwrap().unwrap();
+            let id = enqueue_run(&c, &a.id, &t.id, "x", 1, 0).unwrap().unwrap();
             mark_running(&c, &id).unwrap();
             let f = Finish {
                 outcome,
@@ -520,6 +527,30 @@ mod tests {
                 report: None,
             };
             finish_run(&c, &id, &f).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(consecutive_failures(&c, &a.id, &t.id).unwrap(), 2);
+    }
+
+    #[test]
+    fn human_wake_starts_new_streak() {
+        let (c, a, t) = setup();
+        for trigger in ["assignment", "retry", "retry", "comment", "retry"] {
+            let id = enqueue_run(&c, &a.id, &t.id, trigger, 1, 0).unwrap().unwrap();
+            mark_running(&c, &id).unwrap();
+            let f = Finish {
+                outcome: "crashed",
+                detail: None,
+                exit_code: None,
+                signal: None,
+                usage: None,
+                report: None,
+            };
+            assert!(finish_run(&c, &id, &f).unwrap());
+            assert!(
+                !finish_run(&c, &id, &f).unwrap(),
+                "a finished run is never finished twice"
+            );
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert_eq!(consecutive_failures(&c, &a.id, &t.id).unwrap(), 2);

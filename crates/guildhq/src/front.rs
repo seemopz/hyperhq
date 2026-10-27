@@ -412,6 +412,11 @@ struct Pause {
 
 /// Persists the pause (extend-only) and tells every worker of a company on that account.
 async fn pause_account(State(st): S, Path(id): Path<String>, Json(p): Json<Pause>) -> StatusCode {
+    // shortcut: any process that can reach front.sock may pause any account (bounded to 8 days);
+    // bind callers to their own account via SO_PEERCRED when workers run as their own users (M4).
+    let p = Pause {
+        until_ms: p.until_ms.min(now_ms() + crate::worker::ratelimit::MAX_PAUSE_MS),
+    };
     let i = id.clone();
     let res = st
         .db
@@ -460,6 +465,31 @@ pub fn add_user(cfg: &Config, email: &str, name: &str, password: &str, instance_
         "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, 'system:admin-cli', 'user.add', ?2, ?3)",
         params![now_ms(), u.id, json!({"email": u.email, "instance_admin": instance_admin}).to_string()],
     )?;
+    Ok(())
+}
+
+/// Ends a rate-limit pause now, in the instance DB and in every running worker on the account.
+pub async fn unpause_account(cfg: &Config, id: &str) -> anyhow::Result<()> {
+    let c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
+    let n = c.execute("UPDATE accounts SET paused_until_ms=NULL WHERE id=?1", [id])?;
+    if n == 0 {
+        anyhow::bail!("no account {id}");
+    }
+    c.execute(
+        "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, 'system:admin-cli', 'account.unpause', ?2, '{}')",
+        params![now_ms(), id],
+    )?;
+    let mut s = c.prepare("SELECT slug FROM companies WHERE account_id=?1")?;
+    let slugs: Vec<String> = s.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    for slug in slugs {
+        let res = Client::new(cfg.worker_socket(&slug))
+            .post_json("/internal/account-unpause", &json!({}))
+            .await;
+        match res {
+            Ok(r) if r.status.is_success() => println!("{slug}: resumed"),
+            _ => println!("{slug}: worker not reachable; it resumes on its next start"),
+        }
+    }
     Ok(())
 }
 

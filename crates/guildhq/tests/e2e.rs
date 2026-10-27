@@ -143,9 +143,12 @@ async fn rate_limit_pauses_other_company_on_same_account() {
                 .iter()
                 .find(|w| w["company"] == c)
                 .unwrap()["paused_until_ms"]
-                .clone()
+                .as_i64()
+                .unwrap_or(0)
         };
-        (paused("two") == json!(4_102_444_800_000i64)).then_some(h)
+        // The fake's reset time lies in 2100; pauses are capped at 8 days.
+        let week = 7 * 24 * 3_600_000;
+        (paused("two") > guildhq::db::now_ms() + week).then_some(h)
     })
     .await;
     let three = health["workers"]

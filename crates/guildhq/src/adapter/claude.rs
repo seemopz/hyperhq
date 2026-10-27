@@ -16,6 +16,8 @@ impl RuntimeAdapter for ClaudeCli {
             .args(["--effort", &spec.effort])
             .args(["--permission-mode", "auto"])
             .args(["--setting-sources", "project"])
+            // Only MCP servers GuildHQ configures; never the OS user's own.
+            .arg("--strict-mcp-config")
             .arg("--append-system-prompt-file")
             .arg(&spec.prompt_file)
             .current_dir(&spec.workdir);

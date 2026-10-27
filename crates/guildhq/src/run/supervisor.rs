@@ -261,11 +261,15 @@ pub async fn supervise(
     use std::os::unix::process::ExitStatusExt;
     report.exit_code = status.code();
     report.signal = status.signal();
-    report.stderr_tail = tokio::time::timeout(Duration::from_secs(2), stderr_task)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+    // A daemonised tool can hold stderr open forever; do not wait for it, and do not leak the reader.
+    let mut stderr_task = stderr_task;
+    report.stderr_tail = match tokio::time::timeout(Duration::from_secs(2), &mut stderr_task).await {
+        Ok(Ok(tail)) => tail,
+        _ => {
+            stderr_task.abort();
+            String::new()
+        }
+    };
     Ok(report)
 }
 

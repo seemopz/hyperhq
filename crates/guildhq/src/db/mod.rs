@@ -21,7 +21,8 @@ pub fn open(path: &Path, migrations: &[&str]) -> anyhow::Result<Connection> {
     let mut conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
     conn.pragma_update(None, "journal_mode", "wal")?;
     conn.pragma_update(None, "foreign_keys", "on")?;
-    conn.pragma_update(None, "synchronous", "normal")?;
+    // FULL: an acknowledged enqueue survives a power loss (spec: queued work is never lost).
+    conn.pragma_update(None, "synchronous", "full")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     migrate(&mut conn, migrations).with_context(|| format!("migrating {}", path.display()))?;
     Ok(conn)

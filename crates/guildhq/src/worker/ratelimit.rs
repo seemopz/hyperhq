@@ -5,6 +5,10 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 /// Used when the stream signals a limit without a reset time.
 pub const DEFAULT_PAUSE_MS: i64 = 15 * 60_000;
+/// Shortest pause, so a reset time in the past cannot cause a requeue loop.
+pub const MIN_PAUSE_MS: i64 = 60_000;
+/// Longest pause anyone can set (the weekly subscription window is 7 days).
+pub const MAX_PAUSE_MS: i64 = 8 * 24 * 3_600_000;
 
 #[derive(Default)]
 pub struct AccountState {
@@ -24,6 +28,11 @@ impl AccountState {
     /// Extends the pause; never shortens it. Returns true if the deadline moved.
     pub fn pause_until(&self, until_ms: i64) -> bool {
         self.paused_until_ms.fetch_max(until_ms, Ordering::SeqCst) < until_ms
+    }
+
+    /// Ends the pause now (admin unpause).
+    pub fn clear(&self) {
+        self.paused_until_ms.store(0, Ordering::SeqCst);
     }
 
     pub fn paused_until(&self) -> i64 {

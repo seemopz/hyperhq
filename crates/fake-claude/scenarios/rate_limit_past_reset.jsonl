@@ -1,0 +1,4 @@
+{"on_sigint":{"exit":0}}
+{"emit":{"type":"system","subtype":"init","session_id":"fake-session","model":"fake"}}
+{"emit":{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1000000000,"rateLimitType":"five_hour"},"session_id":"fake-session"}}
+{"hang":true}

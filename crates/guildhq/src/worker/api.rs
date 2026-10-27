@@ -10,6 +10,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
+use super::ratelimit::MAX_PAUSE_MS;
 use super::scheduler::Scheduler;
 use super::store::{self, AgentConfig};
 use crate::db::now_ms;
@@ -62,6 +63,7 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/runs/{id}/stop", post(stop_run))
         .route("/inbox", get(inbox))
         .route("/internal/account-pause", post(account_pause))
+        .route("/internal/account-unpause", post(account_unpause))
         .with_state(state)
 }
 
@@ -216,6 +218,15 @@ async fn update_task(State(st): S, Path(id): Path<String>, Json(u): Json<TaskUpd
         Err(m) => return Err(ApiError::BadRequest(m)),
     };
     let reassigned = after.assignee_agent_id.is_some() && after.assignee_agent_id != before.assignee_agent_id;
+    // Nobody keeps working on a task that was taken away or closed.
+    if reassigned {
+        st.sched
+            .stop_task_runs(&after.id, after.assignee_agent_id.as_deref())
+            .await;
+    }
+    if matches!(after.status.as_str(), "done" | "cancelled") && after.status != before.status {
+        st.sched.stop_task_runs(&after.id, None).await;
+    }
     let reopened = after.status == "open" && before.status != "open";
     if let Some(a) = after.assignee_agent_id.as_deref().filter(|_| reassigned || reopened) {
         st.sched
@@ -321,9 +332,16 @@ struct Pause {
 }
 
 async fn account_pause(State(st): S, Json(p): Json<Pause>) -> StatusCode {
-    if p.until_ms > now_ms() {
-        st.sched.account.pause_until(p.until_ms);
+    let now = now_ms();
+    if p.until_ms > now {
+        st.sched.account.pause_until(p.until_ms.min(now + MAX_PAUSE_MS));
     }
+    StatusCode::NO_CONTENT
+}
+
+async fn account_unpause(State(st): S) -> StatusCode {
+    st.sched.account.clear();
+    st.sched.poke();
     StatusCode::NO_CONTENT
 }
 

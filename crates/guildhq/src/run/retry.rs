@@ -50,9 +50,7 @@ pub fn next(policy: &RetryPolicy, consecutive_failures: u32, now_ms: i64) -> Nex
 
 pub fn should_notify(policy: &RetryPolicy, consecutive_failures: u32) -> bool {
     match policy {
-        RetryPolicy::Backoff { notify_after } => {
-            *notify_after > 0 && consecutive_failures.is_multiple_of(*notify_after)
-        }
+        RetryPolicy::Backoff { notify_after } => consecutive_failures.is_multiple_of((*notify_after).max(1)),
         RetryPolicy::Fixed { .. } => false,
     }
 }
@@ -85,6 +83,8 @@ mod tests {
         assert!(should_notify(&b(), 3));
         assert!(!should_notify(&b(), 4));
         assert!(should_notify(&b(), 6));
+        // 0 must not mean "never tell anyone" (spec §6.3).
+        assert!(should_notify(&RetryPolicy::Backoff { notify_after: 0 }, 1));
     }
 
     #[test]

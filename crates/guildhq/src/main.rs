@@ -38,6 +38,8 @@ enum AdminCmd {
         #[arg(long, value_parser = ["subscription", "api_key"])]
         kind: String,
     },
+    /// End a rate-limit pause of a billing account now.
+    AccountUnpause { id: String },
     /// Add a local user. The password is read from the first line of stdin.
     UserAdd {
         email: String,
@@ -81,6 +83,9 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Admin {
             cmd: AdminCmd::AccountAdd { id, kind },
         } => guildhq::front::add_account(&cfg, &id, &kind),
+        Cmd::Admin {
+            cmd: AdminCmd::AccountUnpause { id },
+        } => guildhq::front::unpause_account(&cfg, &id).await,
         Cmd::Admin {
             cmd:
                 AdminCmd::UserAdd {
