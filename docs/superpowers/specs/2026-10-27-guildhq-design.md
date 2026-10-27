@@ -1,8 +1,21 @@
-# Workbench — Design
+# GuildHQ — Design
 
 Status: draft for review · Date: 2026-10-27 · Owner: Simon
 
-Workbench is a self-hosted orchestrator for teams of Claude agents, organised like a company. It replaces the owner's Paperclip installation (paperclipai/paperclip) with a smaller, sturdier tool tuned for Claude Opus 5.5 and Sonnet 5.5.
+GuildHQ is a self-hosted workplace for mixed teams of **people and Claude agents**, organised like a company:
+- Anyone can assign work to anyone: a person to an agent, an agent to a person, a team lead to their staff.
+- Work is documented in the same place it is done.
+- It is tuned for Claude Opus 5.5 and Sonnet 5.5.
+
+It has two purposes:
+1. Replace the owner's Paperclip installation (paperclipai/paperclip) with a smaller, sturdier tool.
+2. Be a product that could be released one day.
+
+**Product principle:** GuildHQ is built as if it had nothing to do with the owner.
+- The core is neutral.
+- Everything specific to the owner's setup is an optional integration that can be switched off in settings: Telegram, LLDAP, Vaultwarden, Nextcloud, Torwart.
+- The owner's homelab is simply the first customer.
+- Target audience for a release: self-hosters and small teams.
 
 This document is the result of a 100-question requirements session. Decisions the owner made are stated plainly. Decisions made by the author on the owner's behalf are marked **(author's call)**. Section 20 lists what is left to the builder.
 
@@ -18,7 +31,7 @@ The owner runs Paperclip on a dedicated VM (`vm-agents`) for two organisations: 
 
 Concrete Paperclip failures recorded in the owner's ops wiki (`~/repos/0x7f-workbench/wiki/31-Erkenntnisse.md`, `28-Agent-Host.md`) are listed in section 18. Every one of them is a design input.
 
-**What success looks like:** the homelab company runs on Workbench, agents never sit stuck without someone being told, the owner understands every concept in the UI, and costs or subscription limits never surprise anyone.
+**What success looks like:** the homelab company runs on GuildHQ, agents never sit stuck without someone being told, the owner understands every concept in the UI, and costs or subscription limits never surprise anyone.
 
 ## 2. Goals, non-goals, anti-goals
 
@@ -27,6 +40,8 @@ Concrete Paperclip failures recorded in the owner's ops wiki (`~/repos/0x7f-work
 - Work of any kind: software engineering, research, writing and ops. It is not limited to code.
 - Built first for Claude Code CLI with a Claude subscription, then API keys, with a narrow adapter interface for other providers later.
 - Multi-user with login from day one; several companies in one instance, cleanly separable.
+- **People are first-class workers** next to agents. They receive, do and document tasks, and can own small personal agents (section 4, "People").
+- A built-in task board and documents/wiki, mirrored to Nextcloud when wanted. Both can be switched off per company.
 - Agents can do "everything" (SSH, git, connectors). Dangerous actions are gated and configurable per agent.
 
 ### Non-goals (do not build)
@@ -34,7 +49,11 @@ Concrete Paperclip failures recorded in the owner's ops wiki (`~/repos/0x7f-work
 - Evals or agent performance reviews.
 - Full company templates. Only agent templates are in scope (section 11).
 - Multiple LLM providers on day one (the interface exists; only the Claude adapter ships).
-- A Workbench-internal approval gate for server access: the owner's existing "Torwart" gate stays external.
+- A built-in approval gate for privileged server access.
+  - GuildHQ defines a generic **approval-gate interface** (section 7).
+  - Torwart, the owner's gate, becomes a separate product and is its first native implementation.
+- File storage and calendars. Nextcloud does these; GuildHQ links or mirrors.
+- Enterprise features for a release: OIDC/SSO, Postgres, Docker image.
 - German UI. The UI is English only.
 
 ### Anti-goals (failure even if it technically works)
@@ -55,7 +74,7 @@ All four were chosen by the owner and must never be traded away:
   - Sharing one subscription across a team is not allowed. Team members bring their own seat or the company uses an API key.
 - **Existing infra to integrate with:** LLDAP, Vaultwarden (`bw`), Nextcloud (Deck/Files), Telegram, Proxmox Backup Server, Tailscale.
 - **Repo and process:**
-  - Repo: `~/repos/Workbench`, remote `seemopz/workbench` (private; to be created only after the owner OKs it).
+  - Repo: `~/repos/Workbench`, remote `seemopz/guildhq` (private; to be created only after the owner OKs it).
   - Branch + PR workflow, Conventional Commits, release-please.
   - Code and docs are in English.
 
@@ -73,6 +92,30 @@ All four were chosen by the owner and must never be traded away:
 | **Chat** | A live conversation with one agent (see 6.8). |
 | **Run** | One execution of the `claude` CLI for one agent on one task or chat. |
 
+### People
+A person is a member of a company. They are a local user or come from LDAP, e.g. "Legal & Compliance".
+
+**Who assigns work to them:** the owner, their team lead (via the org chart), other people, or agents.
+- Tasks for people carry a **due date, priority and reminders** (notification before and at the due date). Agents' tasks may use the same fields.
+
+**Review of agent ↔ person work** (two independent settings per company/project):
+1. **Before delivery:** a task an agent creates for a person is held until a human approves it, either the person's team lead or the human who owns the agent. **Default on.** It stops agents from flooding people.
+2. **After completion:** when a person finishes a task an agent created, the agent reviews the result right away and comments or reopens it. **Default off.**
+
+**Personal agents:**
+- A person can create small agents of their own from **admin-approved templates**.
+- Their budget, connectors and rights stay inside limits the admin sets.
+- A later setting may allow free-form personal agents within budget. Design the rights model so this needs no rework.
+
+### Documents
+- **Built-in task board** (Deck-like): people and agents on the same board.
+- **Documents/wiki:** pages with revisions and passage comments. Pages can be attached to tasks and are readable/writable by agents via MCP. This replaces "company knowledge pages" (section 10).
+- **Source of truth is always GuildHQ.**
+  - The optional Nextcloud integration mirrors board cards (Deck) and documents/files in both directions.
+  - Agents never depend on Nextcloud being up.
+  - Conflict handling is the builder's call, but it must never lose an edit silently.
+- Each of the board, the documents and the Nextcloud mirror can be switched off per company.
+
 ### Task statuses (fixed list)
 `open → in_progress → in_review → done`, plus `blocked` and `cancelled`. Labels are free-form on top (author's call, needed to show "waiting for Torwart" without new statuses).
 
@@ -87,7 +130,7 @@ All four were chosen by the owner and must never be traded away:
 
 ## 5. Agent definition
 
-The format is compatible with Claude Code subagent files (`.claude/agents/*.md`, YAML frontmatter + Markdown body) plus Workbench fields. Example:
+The format is compatible with Claude Code subagent files (`.claude/agents/*.md`, YAML frontmatter + Markdown body) plus GuildHQ fields. Example:
 
 ```markdown
 ---
@@ -95,7 +138,7 @@ name: heimdall
 description: Server operator for the homelab
 model: claude-sonnet-5-5
 effort: medium
-# Workbench fields
+# GuildHQ fields
 title: Server Operator
 reports_to: sapi
 connectors: [github, nextcloud]
@@ -114,7 +157,7 @@ You are Heimdall, the server operator… (job description = prompt)
 ```
 
 **Storage:**
-- The database is the source of truth **(owner: "file or database", author's call: database)**, because Workbench is a web server.
+- The database is the source of truth **(owner: "file or database", author's call: database)**, because GuildHQ is a web server.
 - Every change creates a revision, so any revision can be restored.
 - Agents can be imported and exported as `AGENT.md`, and the UI is the editor.
 
@@ -135,7 +178,7 @@ You are Heimdall, the server operator… (job description = prompt)
   - Uses `--input-format stream-json` where messages must be sent into a running process (chat, interrupts).
   - Works with the subscription (OAuth login of the company's OS user) or with `ANTHROPIC_API_KEY`.
 - **Phase 2: "SDK-level" control.**
-  - The Agent SDK only exists for TypeScript and Python, and Workbench is Rust.
+  - The Agent SDK only exists for TypeScript and Python, and GuildHQ is Rust.
   - Phase 2 therefore means speaking the same control protocol the SDK uses (permission callbacks, interrupts) directly from Rust, for API-key companies.
   - If that proves fragile, an optional small TypeScript sidecar running the official SDK is the fallback. Decide when phase 2 starts.
 
@@ -156,7 +199,7 @@ You are Heimdall, the server operator… (job description = prompt)
 **Context ("briefing"):**
 - Passed via file or stdin, **never via environment variables**. Paperclip's E2BIG: env vars are capped at 128 KB on Linux.
 - Contents: the goal chain, the task description, a short summary and the last few comments.
-- More can be fetched on demand through Workbench MCP tools.
+- More can be fetched on demand through GuildHQ MCP tools.
 
 **Stopping a run:**
 - Send **SIGINT** (or the protocol interrupt) first, and SIGTERM/SIGKILL only after a grace period.
@@ -235,7 +278,7 @@ Waiting for a person must never hold a run slot or trip the silence timeout.
 **Baseline per run:**
 - Claude Code permission mode `auto`: a classifier reviews actions.
 - Plus per-agent allow/deny rules, e.g. `may_push` and `may_merge`.
-- Anything left unresolved goes to a human through Workbench (UI or notification). Implementation: a permission-prompt tool served by Workbench's MCP server.
+- Anything left unresolved goes to a human through GuildHQ (UI or notification). Implementation: a permission-prompt tool served by GuildHQ's MCP server.
 - Agents set to `ask_human: assume` record the assumption and continue.
 
 **How auto mode behaves in `-p` runs** (verified against the Claude Code docs, 2026-10-27):
@@ -249,14 +292,16 @@ So "ask a human" must come from explicit `ask` rules for the dangerous patterns,
 - They need confirmation by default: deleting data, pushing to protected branches, sending mail, restarting servers.
 - Each one can be freed per agent.
 
-**Torwart gate stays external:**
-- Server access with elevated rights keeps using the owner's existing gate (Wächter review → Telegram tap → short-lived SSH certificate).
-- Workbench only shows that a task is waiting on it (label + status).
+**Approval-gate interface (Torwart as first implementation):**
+- GuildHQ defines a small, versioned interface for external approval gates. Operations: submit a request, report its state, receive the decision, and optionally hand over a short-lived credential.
+- Gate requests show up in the GuildHQ inbox. Where the gate allows it, they can be approved there as well as through the gate's own channel (Torwart: Telegram tap).
+- Torwart is the owner's gate: Wächter review → Telegram tap → short-lived SSH certificate. It will be published as its own repo and integrates natively through this interface.
+- GuildHQ works fully without any gate.
 
 **Isolation between companies — one process per company (owner's decision):**
 - The binary runs in two roles:
-  - a **company worker** per company (e.g. `workbench worker --company home`) under that company's OS user (`wb-home`, `wb-vakium`). It owns that company's database file, runs its agents, and serves its MCP endpoint.
-  - one **front server** under its own user, `workbench`. It hosts the UI, auth and the API, and talks to the workers.
+  - a **company worker** per company (e.g. `guildhq worker --company home`) under that company's OS user (`wb-home`, `wb-vakium`). It owns that company's database file, runs its agents, and serves its MCP endpoint.
+  - one **front server** under its own user, `guildhq`. It hosts the UI, auth and the API, and talks to the workers.
 - No component needs root or `CAP_SETUID`. Existing nftables rules per user keep working.
 - Moving a company to its own server means moving its worker and its folder.
 - The protocol between front and workers is the builder's call. It must survive a worker restart without losing queued work.
@@ -267,7 +312,7 @@ So "ask a human" must come from explicit `ask` rules for the dangerous patterns,
   - its agent's memory directory;
   - its own secrets;
   - the paths its tools need (e.g. a read-only toolchain).
-- Secrets are stored encrypted in Workbench. A run receives only the secrets listed in its agent definition, mounted as temporary files, and they are deleted when the run ends.
+- Secrets are stored encrypted in GuildHQ. A run receives only the secrets listed in its agent definition, mounted as temporary files, and they are deleted when the run ends.
 - **Reason:** agents that read untrusted input (mail, web, issues) can be manipulated. Without a sandbox, such an agent could read the keys of every other agent of the company.
 - The Claude login token must stay readable inside the sandbox, because `claude` needs it. Accepted residual risk.
 - The builder verifies that unprivileged user namespaces work on `vm-agents` (Debian 13).
@@ -285,10 +330,10 @@ So "ask a human" must come from explicit `ask` rules for the dangerous patterns,
 - Both local (stdio, runs code on the server) and remote (HTTP) MCP servers are allowed.
 - Only admins can add connectors.
 
-## 8. Agent ↔ Workbench interface
+## 8. Agent ↔ GuildHQ interface
 
 **Agent tools:**
-- Every run automatically gets Workbench's own MCP server, with tools such as `get_task`, `get_comments(range)`, `comment`, `set_status`, `create_subtask`, `ask_human`, `propose_agent_change` and `read_knowledge` / `write_knowledge`.
+- Every run automatically gets GuildHQ's own MCP server, with tools such as `get_task`, `get_comments(range)`, `comment`, `set_status`, `create_subtask`, `ask_human`, `propose_agent_change` and `read_knowledge` / `write_knowledge`.
 - Each run gets a short-lived run token. The server checks every call against the agent's rights and the run's task.
 - The tool list is the builder's call, beyond the capabilities listed in this document.
 
@@ -303,12 +348,12 @@ So "ask a human" must come from explicit `ask` rules for the dangerous patterns,
   - Initial connectors: **GitHub, Nextcloud (Deck/Files), E-Mail, Vaultwarden**.
   - Web research was not selected. Agents still have Claude Code's built-in web tools.
 - **Skill library per company:** skills are assigned per agent. Existing `~/.claude/skills` are imported once.
-- **Secrets:** stored encrypted in Workbench. Vaultwarden is available as a connector.
+- **Secrets:** stored encrypted in GuildHQ. Vaultwarden is available as a connector.
 
 ## 10. Memory and knowledge
 
 - **Agent memory:** Claude Code auto-memory with a separate directory per agent, set per run via `--settings` → `autoMemoryDirectory`. It is readable and editable in the UI.
-- **Company knowledge:** pages in Workbench that agents can read and write via MCP tools.
+- **Company knowledge:** the documents/wiki (section 4, "Documents"), which agents read and write via MCP tools.
 - **Later:** the owner wants **Mem0** kept in mind as an optional memory backend, e.g. as a per-agent connector. Not in scope now.
 
 ## 11. Templates
@@ -392,7 +437,7 @@ So "ask a human" must come from explicit `ask` rules for the dangerous patterns,
 
 ## 18. Paperclip failure modes to design against
 
-| Paperclip problem (owner's wiki) | Workbench answer |
+| Paperclip problem (owner's wiki) | GuildHQ answer |
 |---|---|
 | `spawn E2BIG`: comment history in one env var, endless retry | Briefing via file/stdin; fetch-on-demand; retry policy with backoff or a cap |
 | Session resume broken in CLI mode | Fresh run by default; resume optional and removable |
@@ -415,17 +460,17 @@ So "ask a human" must come from explicit `ask` rules for the dangerous patterns,
 ## 19. Migration and rollout
 
 - Nothing is imported from Paperclip. Agents are rebuilt by hand.
-- The **homelab company moves first**. It moves **as soon as Workbench runs**.
+- The **homelab company moves first**. It moves **as soon as GuildHQ runs**.
 - **The whole spec is built before the homelab moves** (owner's decision, after being told this means months rather than weeks).
   - The plan may still build in internal milestones. Each milestone ends in something runnable and tested against the fake CLI.
   - The cutover happens once all of it is done.
-  - Risk the owner accepted: there is no real-world feedback until then. Mitigation (author's call): run a test company on Workbench in parallel as soon as the core runs.
+  - Risk the owner accepted: there is no real-world feedback until then. Mitigation (author's call): run a test company on GuildHQ in parallel as soon as the core runs.
 - **Parallel operation (author's call):**
-  - Workbench runs next to Paperclip on `vm-agents` under new OS users (`wb-home`, later `wb-vakium`). It copies the nftables rules of `pc-home` / `pc-vakium` and gets its own `claude login`.
+  - GuildHQ runs next to Paperclip on `vm-agents` under new OS users (`wb-home`, later `wb-vakium`). It copies the nftables rules of `pc-home` / `pc-vakium` and gets its own `claude login`.
   - Both systems share the same subscription limit, and the owner accepted a shared account in 2026-10.
-  - While both run, Workbench's global task limit defaults to 2, and Paperclip's memory slice stays as it is.
+  - While both run, GuildHQ's global task limit defaults to 2, and Paperclip's memory slice stays as it is.
   - At cutover, Paperclip's homelab unit is stopped but stays installed until the owner removes it.
-- Workbench agents may later work on Workbench's own repo. Whether review is required and whether deploy is allowed are configurable.
+- GuildHQ agents may later work on GuildHQ's own repo. Whether review is required and whether deploy is allowed are configurable.
 
 ## 20. Left to the builder
 
@@ -440,4 +485,16 @@ None open. The builder check (2026-10-27) raised eight points. The owner answere
 
 ## Appendix A — Decision log (abbreviated)
 
-Q1 purpose: code and general work, equally · Q2 users: whole team · Q3 several projects/companies · Q4 pain points: hangs, complexity, UI/setup · Q5 drop: plugins, evals · Q6 keep: tasks, routines, budgets, goals · Q7 company metaphor · Q8 autonomy per project · Q9 hierarchy configurable, default 2–3 levels · Q10 hiring by proposal + approval · Q11 role + fresh run · Q12 humans as board and as members · Q13 CLI now, SDK-level later · Q14 subscription and API selectable · Q15 model per agent · Q16 Claude-first with adapter interface · Q17 start single-user (later superseded by Q21) · Q18 Mac for dev, `vm-agents` for prod · Q19 git worktree per task, no container · Q20 `vm-agents` is an existing dedicated VM · Q21 login from day one · Q22 agents defined per agent file, capable of everything · Q23 intake via CEO goal and direct tasks · Q24 file or DB (DB chosen) · Q25 Claude Code subagent format + extra fields · Q26 connector library + per-agent selection · Q27 dangerous actions ask; push/merge etc. configurable · Q28 LLDAP · Q29 one instance, safely separated, easy to split · Q30 secrets per run · Q31 Torwart stays external, status shown · Q32 own DB per company · Q33 fixed short status list · Q34 review configurable · Q35 report + protocol, easy to change · Q36 four wake triggers · Q37 1 per agent / 4 global, configurable · Q38 briefing + fetch · Q39 fresh default, resume optional and removable · Q40 retry configurable (backoff or fixed) · Q41/44 hang detection configurable · Q42 several notification channels · Q43 ask-human per agent, default block · Q45 mission → goals → tasks · Q46 project = workspace, repo optional · Q47 folder per task · Q48 sub-tasks + auto-wake parent · Q49 dependencies with auto-start · Q50 plan approval on by default · Q51 cleanup after N days · Q52 schedule + manual + optional webhook · Q53 overlap policy per routine · Q54 tokens + API-equivalent budgets · Q55 pause until reset, optional API fallback · Q56 auto-memory + company knowledge, Mem0 later · Q57 skill library per agent · Q58 self-editing as a per-agent right · Q59 artifacts with passage comments · Q60 live chat with auto-close · Q61 no Paperclip import · Q62 homelab first · Q63 auto-close 10 min · Q64 separate chat pool · Q65 auto mode + rules + ask via Workbench · Q66 mobile-friendly web UI · Q67 Rust + React · Q68 React · Q69 live streaming view · Q70 inbox, kanban, cost dashboard · Q71 systemd · Q72 update command with backup + rollback · Q73 snapshots 6 h/7 d + PBS · Q74 CLI version pinned + test run · Q75 secrets in Workbench + Vaultwarden connector · Q76 built-in MCP server · Q77 scoped service keys · Q78 GitHub, Nextcloud, E-Mail · Q79 local + remote connectors, admin-only · Q80 append-only audit log · Q81 `/health` only · Q82 roles + project rights · Q83 local users, switchable to LDAP groups · Q84 private for now · Q85 `~/repos/Workbench` + `seemopz/workbench` · Q86 milestone "homelab-ready" · Q87 move as soon as it runs · Q88 fake CLI + smoke tests · Q89 self-development configurable · Q90 effort per agent with role defaults · Q91 keep Claude Code default prompt, append · Q92 subagents allowed, count to budget · Q93/94 agent templates from pinned git repos · Q95 agent language per company · Q96 UI English only · Q97 Telegram, Web Push, E-Mail, webhook · Q98 all four anti-goals · Q99 stability > features > speed · Q100 spec as Markdown in the repo.
+Q1 purpose: code and general work, equally · Q2 users: whole team · Q3 several projects/companies · Q4 pain points: hangs, complexity, UI/setup · Q5 drop: plugins, evals · Q6 keep: tasks, routines, budgets, goals · Q7 company metaphor · Q8 autonomy per project · Q9 hierarchy configurable, default 2–3 levels · Q10 hiring by proposal + approval · Q11 role + fresh run · Q12 humans as board and as members · Q13 CLI now, SDK-level later · Q14 subscription and API selectable · Q15 model per agent · Q16 Claude-first with adapter interface · Q17 start single-user (later superseded by Q21) · Q18 Mac for dev, `vm-agents` for prod · Q19 git worktree per task, no container · Q20 `vm-agents` is an existing dedicated VM · Q21 login from day one · Q22 agents defined per agent file, capable of everything · Q23 intake via CEO goal and direct tasks · Q24 file or DB (DB chosen) · Q25 Claude Code subagent format + extra fields · Q26 connector library + per-agent selection · Q27 dangerous actions ask; push/merge etc. configurable · Q28 LLDAP · Q29 one instance, safely separated, easy to split · Q30 secrets per run · Q31 Torwart stays external, status shown · Q32 own DB per company · Q33 fixed short status list · Q34 review configurable · Q35 report + protocol, easy to change · Q36 four wake triggers · Q37 1 per agent / 4 global, configurable · Q38 briefing + fetch · Q39 fresh default, resume optional and removable · Q40 retry configurable (backoff or fixed) · Q41/44 hang detection configurable · Q42 several notification channels · Q43 ask-human per agent, default block · Q45 mission → goals → tasks · Q46 project = workspace, repo optional · Q47 folder per task · Q48 sub-tasks + auto-wake parent · Q49 dependencies with auto-start · Q50 plan approval on by default · Q51 cleanup after N days · Q52 schedule + manual + optional webhook · Q53 overlap policy per routine · Q54 tokens + API-equivalent budgets · Q55 pause until reset, optional API fallback · Q56 auto-memory + company knowledge, Mem0 later · Q57 skill library per agent · Q58 self-editing as a per-agent right · Q59 artifacts with passage comments · Q60 live chat with auto-close · Q61 no Paperclip import · Q62 homelab first · Q63 auto-close 10 min · Q64 separate chat pool · Q65 auto mode + rules + ask via GuildHQ · Q66 mobile-friendly web UI · Q67 Rust + React · Q68 React · Q69 live streaming view · Q70 inbox, kanban, cost dashboard · Q71 systemd · Q72 update command with backup + rollback · Q73 snapshots 6 h/7 d + PBS · Q74 CLI version pinned + test run · Q75 secrets in GuildHQ + Vaultwarden connector · Q76 built-in MCP server · Q77 scoped service keys · Q78 GitHub, Nextcloud, E-Mail · Q79 local + remote connectors, admin-only · Q80 append-only audit log · Q81 `/health` only · Q82 roles + project rights · Q83 local users, switchable to LDAP groups · Q84 private for now · Q85 `~/repos/Workbench` + `seemopz/guildhq` · Q86 milestone "homelab-ready" · Q87 move as soon as it runs · Q88 fake CLI + smoke tests · Q89 self-development configurable · Q90 effort per agent with role defaults · Q91 keep Claude Code default prompt, append · Q92 subagents allowed, count to budget · Q93/94 agent templates from pinned git repos · Q95 agent language per company · Q96 UI English only · Q97 Telegram, Web Push, E-Mail, webhook · Q98 all four anti-goals · Q99 stability > features > speed · Q100 spec as Markdown in the repo.
+
+**Builder check follow-ups:** A build the whole spec before the homelab moves · B one process per company · C sandbox per run (author's call) · D hard locks in credentials for top risks.
+
+**Second round (people and product):**
+- N1: task board + documents/wiki.
+- N2: GuildHQ is the source of truth, Nextcloud a mirror.
+- N3: both review modes, configurable.
+- N4: personal agents from templates within admin limits, extensible to free-form.
+- N5: generic approval-gate interface, Torwart first.
+- N6: due date, priority, reminders.
+- N7: audience is self-hosters and small teams.
+- N8: name GuildHQ.
