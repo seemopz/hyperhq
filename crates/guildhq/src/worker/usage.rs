@@ -1,0 +1,287 @@
+//! Usage and budgets (spec §13): tokens and API-equivalent cost per run, monthly limits per agent,
+//! project and company; warn at 80 %, stop starting runs at 100 %.
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+
+use super::store;
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// (year, month) of a Unix-ms timestamp, UTC.
+pub fn year_month(ms: i64) -> (i64, i64) {
+    let z = ms.div_euclid(86_400_000) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m)
+}
+
+/// [start, end) of the UTC month `(y, m)` in Unix ms.
+pub fn month_range(y: i64, m: i64) -> (i64, i64) {
+    let start = days_from_civil(y, m, 1) * 86_400_000;
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    (start, days_from_civil(ny, nm, 1) * 86_400_000)
+}
+
+/// Parses `YYYY-MM`.
+pub fn parse_month(s: &str) -> Option<(i64, i64)> {
+    let (y, m) = s.split_once('-')?;
+    let (y, m) = (y.parse().ok()?, m.parse().ok()?);
+    (1970..=9999).contains(&y).then_some(())?;
+    (1..=12).contains(&m).then_some((y, m))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Limit {
+    pub scope: &'static str,
+    pub id: String,
+    pub monthly_tokens: i64,
+}
+
+/// The budgets that apply to a run of `agent` on `task`.
+pub fn limits_for(c: &Connection, agent: &str, task: &str) -> anyhow::Result<Vec<Limit>> {
+    let mut out = Vec::new();
+    if let Some(doc) = super::agents::doc_of(c, agent)?
+        && let Some(t) = doc.front.budget.and_then(|b| b.monthly_tokens)
+    {
+        out.push(Limit {
+            scope: "agent",
+            id: agent.to_owned(),
+            monthly_tokens: t as i64,
+        });
+    }
+    let project = store::get_task(c, task)?.and_then(|t| t.project_id);
+    let budget = |scope: &str, id: &str| -> anyhow::Result<Option<i64>> {
+        Ok(c.query_row(
+            "SELECT monthly_tokens FROM budgets WHERE scope=?1 AND scope_id=?2",
+            params![scope, id],
+            |r| r.get(0),
+        )
+        .optional()?)
+    };
+    if let Some(p) = project
+        && let Some(t) = budget("project", &p)?
+    {
+        out.push(Limit {
+            scope: "project",
+            id: p,
+            monthly_tokens: t,
+        });
+    }
+    if let Some(t) = budget("company", "company")? {
+        out.push(Limit {
+            scope: "company",
+            id: "company".into(),
+            monthly_tokens: t,
+        });
+    }
+    Ok(out)
+}
+
+/// Tokens spent in `[from, to)` within a budget's scope.
+pub fn spent(c: &Connection, l: &Limit, from: i64, to: i64) -> anyhow::Result<i64> {
+    let sql = match l.scope {
+        "agent" => "SELECT COALESCE(SUM(tokens),0) FROM runs WHERE agent_id=?1 AND ended_ms>=?2 AND ended_ms<?3",
+        "project" => {
+            "SELECT COALESCE(SUM(r.tokens),0) FROM runs r JOIN tasks t ON t.id=r.task_id
+             WHERE t.project_id=?1 AND r.ended_ms>=?2 AND r.ended_ms<?3"
+        }
+        _ => "SELECT COALESCE(SUM(tokens),0) FROM runs WHERE ?1 IS NOT NULL AND ended_ms>=?2 AND ended_ms<?3",
+    };
+    Ok(c.query_row(sql, params![l.id, from, to], |r| r.get(0))?)
+}
+
+/// Files an inbox item once (ever) for `kind`; month and scope are part of the kind.
+fn notify_once(c: &Connection, kind: &str, message: &str) -> anyhow::Result<()> {
+    let seen: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM inbox WHERE kind=?1)", [kind], |r| r.get(0))?;
+    if !seen {
+        store::upsert_inbox(c, kind, None, None, message)?;
+    }
+    Ok(())
+}
+
+fn describe(l: &Limit) -> String {
+    match l.scope {
+        "agent" => format!("agent {}", l.id),
+        "project" => format!("project {}", l.id),
+        _ => "the company".into(),
+    }
+}
+
+/// Why a run must not start now (a budget is used up), if so. Files one notice per scope and month.
+pub fn exhausted(c: &Connection, agent: &str, task: &str, now: i64) -> anyhow::Result<Option<String>> {
+    let (y, m) = year_month(now);
+    let (from, to) = month_range(y, m);
+    for l in limits_for(c, agent, task)? {
+        if spent(c, &l, from, to)? >= l.monthly_tokens {
+            let why = format!(
+                "The monthly token budget of {} is used up; runs wait until next month or a higher budget.",
+                describe(&l)
+            );
+            notify_once(c, &format!("budget_exhausted:{}:{}:{y:04}-{m:02}", l.scope, l.id), &why)?;
+            return Ok(Some(why));
+        }
+    }
+    Ok(None)
+}
+
+/// After a run: one warning per scope and month once 80 % are used.
+pub fn warn_if_close(c: &Connection, agent: &str, task: &str, now: i64) -> anyhow::Result<()> {
+    let (y, m) = year_month(now);
+    let (from, to) = month_range(y, m);
+    for l in limits_for(c, agent, task)? {
+        let used = spent(c, &l, from, to)?;
+        if used * 100 >= l.monthly_tokens * 80 {
+            let msg = format!(
+                "{} has used {} % of its monthly token budget ({used} of {}).",
+                describe(&l),
+                used * 100 / l.monthly_tokens,
+                l.monthly_tokens
+            );
+            notify_once(c, &format!("budget_warning:{}:{}:{y:04}-{m:02}", l.scope, l.id), &msg)?;
+        }
+    }
+    Ok(())
+}
+
+/// Totals for a month: company, per agent, per project, per model; plus the budgets.
+pub fn report(c: &Connection, y: i64, m: i64) -> anyhow::Result<Value> {
+    let (from, to) = month_range(y, m);
+    let group = |sql: &str| -> anyhow::Result<Vec<Value>> {
+        let mut q = c.prepare(sql)?;
+        let rows = q
+            .query_map(params![from, to], |r| {
+                Ok(
+                    json!({"key": r.get::<_, Option<String>>(0)?, "name": r.get::<_, Option<String>>(1)?,
+                          "tokens": r.get::<_, i64>(2)?, "cost_usd": r.get::<_, f64>(3)?, "runs": r.get::<_, i64>(4)?}),
+                )
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    };
+    let sum = "COALESCE(SUM(r.tokens),0), COALESCE(SUM(r.cost_usd),0.0), COUNT(*)";
+    let window = "r.ended_ms>=?1 AND r.ended_ms<?2";
+    let total = group(&format!("SELECT NULL, NULL, {sum} FROM runs r WHERE {window}"))?;
+    let agents = group(&format!(
+        "SELECT r.agent_id, a.name, {sum} FROM runs r JOIN agents a ON a.id=r.agent_id WHERE {window} GROUP BY r.agent_id ORDER BY 3 DESC"
+    ))?;
+    let projects = group(&format!(
+        "SELECT t.project_id, p.name, {sum} FROM runs r JOIN tasks t ON t.id=r.task_id LEFT JOIN projects p ON p.id=t.project_id
+         WHERE {window} GROUP BY t.project_id ORDER BY 3 DESC"
+    ))?;
+    let models = group(&format!(
+        "SELECT r.model, r.model, {sum} FROM runs r WHERE {window} AND r.model IS NOT NULL GROUP BY r.model ORDER BY 3 DESC"
+    ))?;
+    let mut budgets = Vec::new();
+    let mut q = c.prepare("SELECT scope, scope_id, monthly_tokens FROM budgets ORDER BY scope, scope_id")?;
+    let rows: Vec<(String, String, i64)> = q
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    for (scope, id, limit) in rows {
+        let l = Limit {
+            scope: if scope == "project" { "project" } else { "company" },
+            id: id.clone(),
+            monthly_tokens: limit,
+        };
+        budgets.push(json!({"scope": scope, "id": id, "monthly_tokens": limit, "used": spent(c, &l, from, to)?}));
+    }
+    for a in store::list_agents(c)? {
+        if let Some(Some(t)) = super::agents::doc_of(c, &a.id)?.map(|d| d.front.budget.and_then(|b| b.monthly_tokens)) {
+            let l = Limit {
+                scope: "agent",
+                id: a.id.clone(),
+                monthly_tokens: t as i64,
+            };
+            budgets.push(json!({"scope": "agent", "id": a.id, "name": a.name, "monthly_tokens": t, "used": spent(c, &l, from, to)?}));
+        }
+    }
+    Ok(json!({
+        "month": format!("{y:04}-{m:02}"),
+        "total": total.into_iter().next(),
+        "agents": agents,
+        "projects": projects,
+        "models": models,
+        "budgets": budgets,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{COMPANY_MIGRATIONS, open_memory};
+
+    #[test]
+    fn calendar_math() {
+        assert_eq!(year_month(0), (1970, 1));
+        assert_eq!(month_range(1970, 1), (0, 31 * 86_400_000));
+        let (s, e) = month_range(2024, 2);
+        assert_eq!((e - s) / 86_400_000, 29, "leap February");
+        assert_eq!(year_month(s), (2024, 2));
+        assert_eq!(year_month(e - 1), (2024, 2));
+        assert_eq!(year_month(e), (2024, 3));
+        assert_eq!(month_range(2026, 12).1, month_range(2027, 1).0);
+        assert_eq!(parse_month("2026-10"), Some((2026, 10)));
+        assert_eq!(parse_month("2026-13"), None);
+        assert_eq!(parse_month("x"), None);
+    }
+
+    fn run_with_tokens(c: &Connection, agent: &str, task: &str, tokens: i64, ended: i64) {
+        let id = store::enqueue_run(c, agent, task, "x", 1, 0).unwrap().unwrap();
+        store::mark_running(c, &id).unwrap();
+        c.execute(
+            "UPDATE runs SET status='finished', outcome='success', tokens=?2, cost_usd=0.5, model='m', ended_ms=?3 WHERE id=?1",
+            params![id, tokens, ended],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn budgets_warn_then_stop() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let doc = super::super::agents::parse("---\nname: a\nmodel: m\nbudget: {monthly_tokens: 1000}\n---\n").unwrap();
+        let a = super::super::agents::save(&c, None, &doc, super::super::audit::Who::SYSTEM)
+            .unwrap()
+            .id;
+        let t = store::insert_simple_task(&c, "t", "d", Some(&a)).unwrap().id;
+        let now = month_range(2026, 10).0 + 1000;
+        run_with_tokens(&c, &a, &t, 700, now);
+        run_with_tokens(&c, &a, &t, 999_999, month_range(2026, 9).0 + 5); // last month: ignored
+        warn_if_close(&c, &a, &t, now).unwrap();
+        assert!(store::open_inbox(&c).unwrap().is_empty(), "70 % is fine");
+        run_with_tokens(&c, &a, &t, 150, now);
+        warn_if_close(&c, &a, &t, now).unwrap();
+        warn_if_close(&c, &a, &t, now).unwrap();
+        let inbox = store::open_inbox(&c).unwrap();
+        assert_eq!(inbox.len(), 1, "one warning per month");
+        assert!(inbox[0].kind.starts_with("budget_warning:agent:"));
+        assert_eq!(exhausted(&c, &a, &t, now).unwrap(), None);
+        run_with_tokens(&c, &a, &t, 200, now);
+        assert!(exhausted(&c, &a, &t, now).unwrap().is_some());
+        assert!(
+            exhausted(&c, &a, &t, month_range(2026, 11).0).unwrap().is_none(),
+            "a new month starts fresh"
+        );
+        c.execute(
+            "INSERT INTO budgets(scope, scope_id, monthly_tokens) VALUES('company','company', 10)",
+            [],
+        )
+        .unwrap();
+        let r = report(&c, 2026, 10).unwrap();
+        assert_eq!(r["total"]["tokens"], 1050);
+        assert_eq!(r["agents"][0]["name"], "a");
+        assert_eq!(r["budgets"].as_array().unwrap().len(), 2);
+    }
+}

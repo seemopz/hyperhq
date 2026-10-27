@@ -283,7 +283,20 @@ impl Scheduler {
                 continue;
             }
             let id = run.id.clone();
-            if !self.db.call(move |c| store::mark_running(c, &id)).await? {
+            // A used-up budget keeps the run queued (not failed) until the month or the budget changes.
+            let (agent, task) = (run.agent_id.clone(), run.task_id.clone());
+            let claimed = self
+                .db
+                .call(move |c| {
+                    if let Some(t) = &task
+                        && super::usage::exhausted(c, &agent, t, now_ms())?.is_some()
+                    {
+                        return Ok(false);
+                    }
+                    store::mark_running(c, &id)
+                })
+                .await?;
+            if !claimed {
                 continue;
             }
             *per_agent.entry(run.agent_id.clone()).or_default() += 1;
@@ -680,6 +693,14 @@ impl Scheduler {
                     return Ok(());
                 }
                 let tid = task_id.as_str();
+                // Usage counts whatever the outcome: a failed run cost tokens too (spec §13).
+                if let Some(r) = &report.result {
+                    tx.execute(
+                        "UPDATE runs SET tokens=?2, cost_usd=?3, model=?4 WHERE id=?1",
+                        rusqlite::params![run.id, r.budget_tokens(), r.total_cost_usd, r.main_model()],
+                    )?;
+                    super::usage::warn_if_close(&tx, &run.agent_id, tid, now_ms())?;
+                }
                 match &outcome {
                     Outcome::Success => {
                         // The agent's short report goes into the thread (spec §6.2).
@@ -1414,5 +1435,32 @@ mod tests {
         assert!(!f.s.layout().task_dir(&old).exists());
         assert!(f.s.layout().task_dir(&fresh).exists(), "open tasks keep their folder");
         assert!(f.s.layout().project_results("_none").join(&old).join("out.md").exists());
+    }
+
+    #[tokio::test]
+    async fn used_up_budget_keeps_runs_queued() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        f.s.db
+            .call(|c| {
+                Ok(c.execute(
+                    "INSERT INTO budgets(scope, scope_id, monthly_tokens) VALUES('company','company',10)",
+                    [],
+                )?)
+            })
+            .await
+            .unwrap();
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1, "nothing spent yet");
+        wait_idle(&f.s).await;
+        let r = &runs(&f.s, &t).await[0];
+        assert_eq!(r.outcome.as_deref(), Some("success"));
+        f.s.enqueue(&a, &t, "comment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 0, "15 tokens of 10 used: the next run waits");
+        let rs = runs(&f.s, &t).await;
+        assert_eq!(rs.last().unwrap().status, "queued", "waiting, not failed");
+        let inbox = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
+        assert!(inbox.iter().any(|i| i.kind.starts_with("budget_exhausted:company")));
     }
 }

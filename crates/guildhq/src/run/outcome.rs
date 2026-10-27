@@ -111,6 +111,7 @@ mod tests {
             usage: None,
             total_cost_usd: None,
             session_id: None,
+            model_usage: None,
         })
     }
 

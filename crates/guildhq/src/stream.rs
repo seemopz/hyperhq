@@ -40,9 +40,40 @@ pub struct ResultEvent {
     pub usage: Option<Value>,
     pub total_cost_usd: Option<f64>,
     pub session_id: Option<String>,
+    /// Per-model usage of the whole run, subagents included.
+    pub model_usage: Option<Value>,
 }
 
 impl ResultEvent {
+    /// Tokens that count against budgets: input, output and cache writes over every model
+    /// (subagents included, spec §6.7). Cache reads are left out: cheap, and they dwarf the rest.
+    pub fn budget_tokens(&self) -> i64 {
+        let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(0);
+        match self
+            .model_usage
+            .as_ref()
+            .and_then(Value::as_object)
+            .filter(|m| !m.is_empty())
+        {
+            Some(models) => models
+                .values()
+                .map(|m| n(m, "inputTokens") + n(m, "outputTokens") + n(m, "cacheCreationInputTokens"))
+                .sum(),
+            None => self.usage.as_ref().map_or(0, |u| {
+                n(u, "input_tokens") + n(u, "output_tokens") + n(u, "cache_creation_input_tokens")
+            }),
+        }
+    }
+
+    /// The model that used the most tokens in this run.
+    pub fn main_model(&self) -> Option<String> {
+        let models = self.model_usage.as_ref()?.as_object()?;
+        models
+            .iter()
+            .max_by_key(|(_, m)| m.get("outputTokens").and_then(Value::as_i64).unwrap_or(0))
+            .map(|(k, _)| k.clone())
+    }
+
     /// `subtype: "success"` alone is not enough: auth failures end with it and `is_error: true`.
     pub fn is_success(&self) -> bool {
         self.subtype == "success" && !self.is_error
@@ -114,6 +145,7 @@ pub fn parse_line(line: &[u8]) -> StreamEvent {
             usage: v.get("usage").cloned(),
             total_cost_usd: v.get("total_cost_usd").and_then(Value::as_f64),
             session_id: str_field(&v, "session_id"),
+            model_usage: v.get("modelUsage").cloned(),
         }),
         _ => StreamEvent::Unknown,
     }
@@ -146,6 +178,9 @@ mod tests {
         assert_eq!(r.text.as_deref(), Some("ok"));
         assert!(r.usage.is_some());
         assert!(r.total_cost_usd.unwrap() > 0.0);
+        // input 2 + output 4 + cache writes 19991 (cache reads of 24079 do not count).
+        assert_eq!(r.budget_tokens(), 19_997);
+        assert_eq!(r.main_model().as_deref(), Some("claude-haiku-5-5"));
         // The real stream carries an informational rate_limit_event with status "allowed".
         assert!(evs.contains(&StreamEvent::RateLimit {
             limited: false,

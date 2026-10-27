@@ -291,6 +291,8 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/proposals", get(list_proposals))
         .route("/proposals/{id}/decide", post(decide_proposal))
         .route("/audit", get(audit_log))
+        .route("/usage", get(usage_report))
+        .route("/budgets/{scope}/{id}", put(set_budget).delete(delete_budget))
         .route("/secrets", get(list_secrets))
         .route("/secrets/{name}", put(put_secret).delete(delete_secret))
         .route("/service-keys", get(list_keys).post(create_key))
@@ -1247,6 +1249,92 @@ async fn audit_log(State(st): S, actor: Actor, Query(q): Query<AuditQuery>) -> A
         Ok(Json(audit::after(c, q.after.unwrap_or(0), 1000)?))
     })
     .await
+}
+
+// ---- usage and budgets (spec §13) ----------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct UsageQuery {
+    month: Option<String>,
+}
+
+async fn usage_report(State(st): S, actor: Actor, Query(q): Query<UsageQuery>) -> ApiResult<Json<serde_json::Value>> {
+    let (y, m) = match q.month.as_deref() {
+        Some(s) => super::usage::parse_month(s).ok_or_else(|| bad("month must be YYYY-MM"))?,
+        None => super::usage::year_month(now_ms()),
+    };
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        Ok(Json(super::usage::report(c, y, m)?))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BudgetBody {
+    monthly_tokens: i64,
+}
+
+/// `scope` is `company` (id `company`) or `project` (a project id). Agent budgets live in AGENT.md.
+async fn set_budget(
+    State(st): S,
+    actor: Actor,
+    Path((scope, id)): Path<(String, String)>,
+    Json(b): Json<BudgetBody>,
+) -> ApiResult<StatusCode> {
+    if b.monthly_tokens <= 0 {
+        return Err(bad("monthly_tokens must be positive"));
+    }
+    db(&st, move |c| {
+        match scope.as_str() {
+            "company" if id == "company" => check(c, &actor, Permission::ManageCompany, None)?,
+            "project" => {
+                domain::get_project(c, &id)?.ok_or_else(|| ApiError::NotFound(format!("project {id}")))?;
+                check(c, &actor, Permission::ManageCompany, None)?
+            }
+            _ => {
+                return Err(bad(
+                    "scope is company/company or project/<id>; agent budgets are set in AGENT.md",
+                ));
+            }
+        }
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO budgets(scope, scope_id, monthly_tokens) VALUES(?1, ?2, ?3)
+             ON CONFLICT(scope, scope_id) DO UPDATE SET monthly_tokens=?3",
+            params![scope, id, b.monthly_tokens],
+        )?;
+        audit::record(
+            &tx,
+            actor.who(),
+            "budget.set",
+            &format!("{scope}/{id}"),
+            &json!({"monthly_tokens": b.monthly_tokens}),
+        )?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await?;
+    st.sched.poke();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_budget(State(st): S, actor: Actor, Path((scope, id)): Path<(String, String)>) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let tx = c.transaction()?;
+        let n = tx.execute("DELETE FROM budgets WHERE scope=?1 AND scope_id=?2", params![scope, id])?;
+        if n == 0 {
+            return Err(ApiError::NotFound(format!("budget {scope}/{id}")));
+        }
+        audit::record(&tx, actor.who(), "budget.delete", &format!("{scope}/{id}"), &json!({}))?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await?;
+    st.sched.poke();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---- approvals (spec §7: dangerous actions wait for a person) ------------------------------------
@@ -2513,5 +2601,53 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "nor written through");
         assert_eq!(std::fs::read_to_string(&key).unwrap(), "KEY");
+    }
+
+    #[tokio::test]
+    async fn budgets_and_usage_api() {
+        let (app, _st, _d) = app();
+        member(&app, "m", "member").await;
+        assert_eq!(
+            call_as(
+                &app,
+                Some(("m", false)),
+                "PUT",
+                "/budgets/company/company",
+                json!({"monthly_tokens": 5})
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "PUT", "/budgets/company/company", json!({"monthly_tokens": 1000}))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(&app, "PUT", "/budgets/agent/x", json!({"monthly_tokens": 5}))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(&app, "PUT", "/budgets/project/nope", json!({"monthly_tokens": 5}))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let (s, u) = call(&app, "GET", "/usage?month=2026-10", json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(u["month"], "2026-10");
+        assert_eq!(u["budgets"][0]["monthly_tokens"], 1000);
+        assert_eq!(
+            call(&app, "GET", "/usage?month=oct", json!(null)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(&app, "DELETE", "/budgets/company/company", json!(null)).await.0,
+            StatusCode::NO_CONTENT
+        );
     }
 }
