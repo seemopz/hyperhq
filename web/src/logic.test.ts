@@ -10,6 +10,7 @@ suite("router", () => {
     expect(parse("#/c/home")).toEqual({ view: "inbox", slug: "home" });
     expect(parse("#/c/home/board")).toEqual({ view: "board", slug: "home" });
     expect(parse("#/c/home/tasks/t%2F1")).toEqual({ view: "task", slug: "home", id: "t/1" });
+    expect(parse("#/c/home/costs")).toEqual({ view: "costs", slug: "home" });
     for (const r of [parse("#/c/home/agents/a1"), parse("#/c/lab/company"), parse("#/c/x/tasks/1")]) {
       expect(parse(href(r))).toEqual(r);
     }

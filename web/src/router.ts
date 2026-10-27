@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 // Hash routes: #/c/<slug>/<view>[/<id>]
 export type Route =
   | { view: "home" }
-  | { view: "inbox" | "board" | "agents" | "company"; slug: string }
+  | { view: "inbox" | "board" | "agents" | "company" | "costs"; slug: string }
   | { view: "task" | "agent"; slug: string; id: string };
 
 export function parse(hash: string): Route {
@@ -17,6 +17,7 @@ export function parse(hash: string): Route {
       return parts[3] ? { view: "agent", slug, id: parts[3] } : { view: "agents", slug };
     case "board":
     case "company":
+    case "costs":
     case "inbox":
       return { view: parts[2], slug };
     default:

@@ -6,6 +6,7 @@ import { Board } from "./views/Board";
 import { TaskView } from "./views/Task";
 import { Agents, AgentView } from "./views/Agents";
 import { CompanyView } from "./views/Company";
+import { Costs } from "./views/Costs";
 
 export function App() {
   const [user, setUser] = useState<User | null | undefined>(undefined);
@@ -74,6 +75,7 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
         ["inbox", "Inbox"],
         ["board", "Board"],
         ["agents", "Agents"],
+        ["costs", "Costs"],
         ["company", "Company"],
       ] as const)
     : [];
@@ -107,6 +109,7 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
         {route.view === "agents" && <Agents slug={route.slug} />}
         {route.view === "agent" && <AgentView slug={route.slug} id={route.id} />}
         {route.view === "company" && <CompanyView slug={route.slug} />}
+        {route.view === "costs" && <Costs slug={route.slug} />}
       </main>
     </>
   );
