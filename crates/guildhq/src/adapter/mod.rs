@@ -21,6 +21,8 @@ pub struct RunSpec {
     pub mcp_config: Option<PathBuf>,
     /// Claude Code settings for this run (permission rules, memory directory).
     pub settings_file: Option<PathBuf>,
+    /// Run inside bubblewrap with this plan.
+    pub sandbox: Option<crate::run::sandbox::SandboxPlan>,
 }
 
 pub trait RuntimeAdapter: Send + Sync {

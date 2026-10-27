@@ -25,6 +25,11 @@ pub struct Config {
     /// Days after `done`/`cancelled` before a task folder is removed (results are copied first).
     #[serde(default = "default_cleanup_days")]
     pub task_cleanup_days: u32,
+    /// `off` (default; dev machines) or `bwrap` (Linux with unprivileged user namespaces).
+    #[serde(default)]
+    pub sandbox: crate::run::sandbox::SandboxMode,
+    #[serde(default = "default_bwrap")]
+    pub bwrap_path: PathBuf,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -68,6 +73,10 @@ fn default_tick_ms() -> u64 {
     1000
 }
 
+fn default_bwrap() -> PathBuf {
+    PathBuf::from("/usr/bin/bwrap")
+}
+
 fn default_cleanup_days() -> u32 {
     14
 }
@@ -100,6 +109,11 @@ impl Config {
 
     pub fn worker_socket(&self, slug: &str) -> PathBuf {
         self.run_dir.join(format!("{slug}.sock"))
+    }
+
+    /// The socket agents' MCP bridges use; the only GuildHQ socket inside the sandbox.
+    pub fn worker_mcp_socket(&self, slug: &str) -> PathBuf {
+        self.run_dir.join(format!("{slug}.mcp.sock"))
     }
 
     pub fn front_socket(&self) -> PathBuf {

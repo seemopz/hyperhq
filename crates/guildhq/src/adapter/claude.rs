@@ -49,6 +49,7 @@ mod tests {
             env: vec![],
             mcp_config: Some("/w/.guildhq/mcp.json".into()),
             settings_file: Some("/w/.guildhq/settings.json".into()),
+            sandbox: None,
         };
         let cmd = ClaudeCli { bin: "claude".into() }.command(&spec);
         let args: Vec<_> = cmd

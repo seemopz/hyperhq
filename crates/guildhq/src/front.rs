@@ -349,6 +349,7 @@ async fn health(State(st): S, headers: HeaderMap) -> Response {
                 json!({
                     "company": slug, "reachable": true, "tick_age_ms": tick_age,
                     "queued": v["queued"], "running": v["running"], "paused_until_ms": v["paused_until_ms"],
+                    "sandbox": v["sandbox"],
                 })
             }
             _ => {

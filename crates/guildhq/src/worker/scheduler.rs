@@ -38,6 +38,15 @@ pub struct SchedulerConfig {
     pub mcp: Option<McpSetup>,
     /// Encrypted secrets and where a run's secret files go; `None` gives runs no secrets.
     pub secrets: Option<SecretSetup>,
+    /// bubblewrap per run (Linux); `None` runs agents unisolated, which `/health` reports.
+    pub sandbox: Option<SandboxSetup>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SandboxSetup {
+    pub bwrap: PathBuf,
+    /// Read-only extras, e.g. the CLI install and the guildhq binary.
+    pub ro_paths: Vec<PathBuf>,
 }
 
 pub struct SecretSetup {
@@ -164,6 +173,10 @@ impl Scheduler {
     pub fn agent_memory_dir(&self, agent_id: &str) -> PathBuf {
         let company = self.cfg.tasks_dir.parent().unwrap_or(&self.cfg.tasks_dir);
         company.join("agents").join(agent_id).join("memory")
+    }
+
+    pub fn sandboxed(&self) -> bool {
+        self.cfg.sandbox.is_some()
     }
 
     pub fn vault(&self) -> Option<&Arc<super::secrets::Vault>> {
@@ -425,10 +438,17 @@ impl Scheduler {
         let (perms, secret_names) = front.map(|f| (f.permissions, f.secrets)).unwrap_or_default();
         let mut env = self.cfg.env.clone();
         let mut prompt = agent.prompt.clone();
-        let secret_dir = match (&self.cfg.secrets, secret_names.is_empty()) {
-            (Some(setup), false) => {
+        let secret_dir = match &self.cfg.secrets {
+            Some(setup) => {
                 let dir = private.join("secrets");
-                let (vault, d, names, aid) = (setup.vault.clone(), dir.clone(), secret_names.clone(), agent.id.clone());
+                // The company's CLI credential (subscription token or API key) goes to every run.
+                let mut names = secret_names.clone();
+                for n in super::secrets::ENV_SECRETS {
+                    if !names.iter().any(|x| x == n) {
+                        names.push((*n).to_owned());
+                    }
+                }
+                let (vault, d, aid) = (setup.vault.clone(), dir.clone(), agent.id.clone());
                 let (secret_env, missing) = self
                     .db
                     .call(move |c| {
@@ -456,13 +476,24 @@ impl Scheduler {
                         files.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
                     ));
                 }
+                let missing: Vec<&String> = missing.iter().filter(|m| secret_names.contains(m)).collect();
                 if !missing.is_empty() {
                     tracing::warn!(run = %run.id, ?missing, "agent lists secrets that do not exist");
                 }
                 Some(dir)
             }
-            _ => None,
+            None => None,
         };
+        // In the sandbox the CLI gets a fresh config dir and home of its own (spike recipe): no
+        // user settings, hooks or plugins, and nothing shared between runs.
+        if self.cfg.sandbox.is_some() {
+            let (cfg_dir, home) = (private.join("claude-config"), private.join("home"));
+            tokio::fs::create_dir_all(&cfg_dir).await?;
+            tokio::fs::create_dir_all(&home).await?;
+            env.retain(|(k, _)| k != "HOME" && k != "CLAUDE_CONFIG_DIR");
+            env.push(("CLAUDE_CONFIG_DIR".into(), cfg_dir.display().to_string()));
+            env.push(("HOME".into(), home.display().to_string()));
+        }
         prompt.push_str(&format!(
             "\n\nPut files meant for people (reports, exports) into {}; they are kept after the task folder is cleaned up.",
             task_dir.join("results").display()
@@ -507,7 +538,7 @@ impl Scheduler {
         tokio::fs::write(&settings_file, settings.to_string()).await?;
         let spec = RunSpec {
             run_id: run.id.clone(),
-            workdir,
+            workdir: workdir.clone(),
             briefing: brief.into_bytes(),
             model: agent.model.clone(),
             effort: agent.effort.clone(),
@@ -515,6 +546,15 @@ impl Scheduler {
             env,
             mcp_config,
             settings_file: Some(settings_file),
+            sandbox: self.cfg.sandbox.as_ref().map(|sb| crate::run::sandbox::SandboxPlan {
+                bwrap: sb.bwrap.clone(),
+                task_dir: task_dir.clone(),
+                memory_dir: memory.clone(),
+                private_dir: private.clone(),
+                mcp_socket: self.cfg.mcp.as_ref().map(|m| m.socket.clone()),
+                ro_paths: sb.ro_paths.clone(),
+                workdir: workdir.clone(),
+            }),
         };
         let minutes = |m: u32| (m > 0).then(|| self.cfg.minute * m);
         let timeouts = Timeouts {
@@ -852,6 +892,7 @@ mod tests {
             sigint_grace: Duration::from_millis(300),
             sigterm_grace: Duration::from_millis(300),
             mcp: None,
+            sandbox: None,
             secrets: Some(SecretSetup {
                 vault: Arc::new(crate::worker::secrets::Vault::open(&dir.path().join("secret.key")).unwrap()),
                 root: dir.path().join("run-secrets"),

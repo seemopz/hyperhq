@@ -242,6 +242,14 @@ async fn key_scopes(
     }
 }
 
+/// The agents' socket: GuildHQ's tools only, nothing of the people API.
+pub fn mcp_router(state: Arc<WorkerState>) -> Router {
+    Router::new()
+        .route("/mcp/tools", get(super::mcp::list_tools))
+        .route("/mcp/call", post(super::mcp::call_tool))
+        .with_state(state)
+}
+
 pub fn router(state: Arc<WorkerState>) -> Router {
     Router::new()
         .route("/health", get(health))
@@ -287,8 +295,6 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/secrets/{name}", put(put_secret).delete(delete_secret))
         .route("/service-keys", get(list_keys).post(create_key))
         .route("/service-keys/{id}/revoke", post(revoke_key))
-        .route("/mcp/tools", get(super::mcp::list_tools))
-        .route("/mcp/call", post(super::mcp::call_tool))
         .route("/internal/account-pause", post(account_pause))
         .route("/internal/account-unpause", post(account_unpause))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), key_scopes))
@@ -310,6 +316,7 @@ async fn health(State(st): S) -> ApiResult<Json<serde_json::Value>> {
         "running": running,
         "paused_until_ms": st.sched.account.paused_until(),
         "front_linked": st.front_hash.read().map(|h| h.is_some()).unwrap_or(false),
+        "sandbox": if st.sched.sandboxed() { "bwrap" } else { "off" },
     })))
 }
 
@@ -1682,6 +1689,7 @@ mod tests {
             sigint_grace: Duration::from_millis(100),
             sigterm_grace: Duration::from_millis(100),
             mcp: None,
+            sandbox: None,
             secrets,
         };
         let sched = Scheduler::new(
@@ -2435,5 +2443,19 @@ mod tests {
                 .0,
             StatusCode::FORBIDDEN
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_socket_serves_only_mcp() {
+        let (_app, st, _d) = app();
+        let mcp = mcp_router(st);
+        for uri in ["/tasks", "/members", "/secrets", "/health", "/internal/account-unpause"] {
+            let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            assert_eq!(
+                mcp.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::NOT_FOUND,
+                "{uri}"
+            );
+        }
     }
 }

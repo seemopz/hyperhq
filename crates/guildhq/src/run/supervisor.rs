@@ -120,6 +120,16 @@ pub async fn supervise(
     mut on_event: impl FnMut(u64, &[u8], &StreamEvent) + Send,
 ) -> anyhow::Result<RunReport> {
     let mut cmd = adapter.command(spec);
+    if let Some(plan) = &spec.sandbox {
+        let std_cmd = cmd.as_std();
+        let program = std::path::PathBuf::from(std_cmd.get_program());
+        let args: Vec<std::ffi::OsString> = std_cmd.get_args().map(|a| a.to_owned()).collect();
+        let mut wrapped = tokio::process::Command::new(&plan.bwrap);
+        wrapped
+            .args(crate::run::sandbox::bwrap_args(plan, &program, &args))
+            .current_dir(&plan.workdir);
+        cmd = wrapped;
+    }
     cmd.env_clear()
         .envs(spec.env.iter().map(|(k, v)| (k, v)))
         .process_group(0)
@@ -309,6 +319,7 @@ pub(crate) mod tests {
             env: vec![("PATH".into(), "/usr/bin:/bin".into())],
             mcp_config: None,
             settings_file: None,
+            sandbox: None,
         }
     }
 

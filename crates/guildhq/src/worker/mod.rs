@@ -18,6 +18,7 @@ use std::time::Duration;
 use crate::adapter::claude::ClaudeCli;
 use crate::config::{Config, validate_slug};
 use crate::db::{COMPANY_MIGRATIONS, Db, open};
+use crate::run::sandbox::SandboxMode;
 use crate::uds::{self, Client};
 use scheduler::{Scheduler, SchedulerConfig};
 
@@ -38,6 +39,8 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
     validate_slug(&slug)?;
     let db = Db::new(open(&cfg.company_db(&slug), COMPANY_MIGRATIONS)?);
     let listener = uds::bind_exclusive(&cfg.worker_socket(&slug))?;
+    let mcp_listener = uds::bind_exclusive(&cfg.worker_mcp_socket(&slug))?;
+    let exe = std::env::current_exe()?;
     let front = Client::new(cfg.front_socket());
     let sink_front = front.clone();
     let pause_sink: scheduler::PauseSink = Arc::new(move |account, until| {
@@ -71,9 +74,22 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
                 },
             }),
             mcp: Some(scheduler::McpSetup {
-                exe: std::env::current_exe()?,
-                socket: cfg.worker_socket(&slug),
+                exe: exe.clone(),
+                socket: cfg.worker_mcp_socket(&slug),
             }),
+            sandbox: match cfg.sandbox {
+                SandboxMode::Off => {
+                    tracing::warn!(company = %slug, "sandbox is off: agents of this company are not isolated from each other");
+                    None
+                }
+                SandboxMode::Bwrap => Some(scheduler::SandboxSetup {
+                    bwrap: cfg.bwrap_path.clone(),
+                    ro_paths: [Some(exe.clone()), cli_install_dir(&cfg.claude_bin)]
+                        .into_iter()
+                        .flatten()
+                        .collect(),
+                }),
+            },
         },
         Arc::new(ClaudeCli {
             bin: cfg.claude_bin.clone(),
@@ -96,6 +112,7 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
         }
     });
 
+    let mcp_app = api::mcp_router(state.clone());
     let app = api::router(state);
     tracing::info!(company = %slug, "worker listening");
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -103,13 +120,27 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
         let _ = rx.await;
     });
     let server = tokio::spawn(async move { server.await });
+    let mcp_server = tokio::spawn(async move { axum::serve(mcp_listener, mcp_app).await });
     shutdown.await;
     tracing::info!(company = %slug, "stopping: interrupting running runs");
     sched.shutdown().await;
     let _ = tx.send(());
     let _ = server.await;
+    mcp_server.abort();
     let _ = std::fs::remove_file(cfg.worker_socket(&slug));
+    let _ = std::fs::remove_file(cfg.worker_mcp_socket(&slug));
     Ok(())
+}
+
+/// The directory a run must be able to read to start the CLI: for `<prefix>/bin/claude` the whole
+/// prefix (npm installs keep the code under `<prefix>/lib`).
+fn cli_install_dir(bin: &std::path::Path) -> Option<std::path::PathBuf> {
+    let path = if bin.components().count() > 1 {
+        bin.to_owned()
+    } else {
+        std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(bin)).find(|c| c.exists()))?
+    };
+    path.parent()?.parent().map(|p| p.to_owned())
 }
 
 /// Asks the front which billing account this company uses and whether it is paused. Retries until

@@ -554,6 +554,7 @@ mod tests {
             sigint_grace: Duration::from_millis(100),
             sigterm_grace: Duration::from_millis(100),
             mcp: None,
+            sandbox: None,
             secrets: None,
         };
         let sched = Scheduler::new(
@@ -583,7 +584,7 @@ mod tests {
             .await
             .unwrap();
         Fx {
-            app: api::router(st.clone()),
+            app: api::router(st.clone()).merge(api::mcp_router(st.clone())),
             st,
             token,
             task,
