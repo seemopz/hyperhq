@@ -227,6 +227,40 @@ pub fn why(c: &Connection, goal_id: Option<&str>) -> anyhow::Result<Vec<String>>
     Ok(out)
 }
 
+/// `@name` mentions in a comment, lower-cased and deduplicated, ignoring code spans and blocks.
+pub fn mentions(body: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_block = false;
+    for line in body.lines() {
+        if line.trim_start().starts_with("```") {
+            in_block = !in_block;
+            continue;
+        }
+        if in_block {
+            continue;
+        }
+        // Drop inline code: text between pairs of backticks.
+        let text: String = line.split('`').step_by(2).collect::<Vec<_>>().join(" ");
+        let chars: Vec<char> = text.chars().collect();
+        for (i, &ch) in chars.iter().enumerate() {
+            let starts_word = i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '.');
+            if ch != '@' || !starts_word {
+                continue;
+            }
+            let name: String = chars[i + 1..]
+                .iter()
+                .take_while(|c| c.is_ascii_alphanumeric() || **c == '-')
+                .collect::<String>()
+                .to_ascii_lowercase();
+            let name = name.trim_end_matches('-').to_owned();
+            if !name.is_empty() && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
 // ---- sub-tasks and dependencies (spec §4 "Delegation and dependencies") ----------------------
 
 /// A wake to enqueue once the transaction that caused it has committed.
@@ -469,6 +503,18 @@ mod tests {
             "cancelled counts as finished"
         );
         assert_eq!(children(&c, &p).unwrap(), [k1, k2]);
+    }
+
+    #[test]
+    fn mentions_skip_code_and_emails() {
+        assert_eq!(
+            mentions("@Heimdall please check, cc @mimir and @heimdall."),
+            ["heimdall", "mimir"]
+        );
+        assert!(mentions("mail ops@example.org").is_empty());
+        assert!(mentions("run `@heimdall` literally").is_empty());
+        assert!(mentions("```\n@heimdall\n```").is_empty());
+        assert_eq!(mentions("ask @deck-sync-bot-"), ["deck-sync-bot"]);
     }
 
     #[test]

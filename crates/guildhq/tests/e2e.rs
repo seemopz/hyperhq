@@ -284,3 +284,69 @@ async fn smoke_real_claude_success() {
     let t = s.task("lab", Some(&a)).await;
     assert_eq!(s.wait_run_outcome("lab", &t).await["outcome"], "success");
 }
+
+/// Paperclip: a timer could not write with an agent key, so a 30-day board key was used.
+#[tokio::test]
+async fn scoped_service_key_works_through_front() {
+    let s = Stack::start(ONE, "").await;
+    let key = s
+        .api(
+            "lab",
+            "POST",
+            "/service-keys",
+            json!({"name": "deck-sync", "scopes": ["read", "tasks:write"]}),
+        )
+        .await;
+    let token = key["token"].as_str().unwrap().to_owned();
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", s.port)).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let req = hyper::Request::builder()
+        .method("POST")
+        .uri("/api/companies/lab/tasks")
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(http_body_util::Full::new(hyper::body::Bytes::from(
+            r#"{"title":"from the timer"}"#,
+        )))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), 201);
+}
+
+#[tokio::test]
+async fn unauthenticated_and_non_member_access_is_refused() {
+    let s = Stack::start(ONE, "").await;
+    let anon = s
+        .raw_request("GET", "/api/companies/lab/tasks", Value::Null, None)
+        .await
+        .unwrap();
+    assert_eq!(anon.0, 401);
+    let out = std::process::Command::new(support::guildhq_bin())
+        .arg("--config")
+        .arg(&s.config)
+        .args(["admin", "user-add", "eve@example.org", "--name", "Eve"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            use std::io::Write;
+            c.stdin.take().unwrap().write_all(b"another long password\n")?;
+            c.wait_with_output()
+        })
+        .unwrap();
+    assert!(out.status.success());
+    let eve = s.login("eve@example.org", "another long password").await.unwrap();
+    let (status, _, list) = s
+        .raw_request("GET", "/api/companies", Value::Null, Some(&eve))
+        .await
+        .unwrap();
+    assert_eq!((status, list), (200, json!([])), "Eve belongs to no company");
+    let (status, _, _) = s
+        .raw_request("GET", "/api/companies/lab/tasks", Value::Null, Some(&eve))
+        .await
+        .unwrap();
+    assert_eq!(status, 403);
+}

@@ -11,7 +11,7 @@ use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -88,6 +88,35 @@ impl FromRequestParts<Arc<WorkerState>> for Actor {
 
     async fn from_request_parts(parts: &mut Parts, st: &Arc<WorkerState>) -> Result<Self, Self::Rejection> {
         let header = |k: &str| parts.headers.get(k).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        if let Some(token) = header("authorization").and_then(|v| v.strip_prefix("Bearer ").map(str::to_owned)) {
+            let hash = crate::auth::sha256_hex(&token);
+            let key = db(st, move |c| {
+                let row: Option<(String, String, String)> = c
+                    .query_row(
+                        "SELECT id, name, scopes FROM service_keys WHERE token_hash=?1 AND revoked_ms IS NULL",
+                        [&hash],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                if let Some((id, ..)) = &row {
+                    c.execute(
+                        "UPDATE service_keys SET last_used_ms=?2 WHERE id=?1",
+                        params![id, now_ms()],
+                    )?;
+                }
+                Ok(row)
+            })
+            .await?;
+            let (id, name, scopes) = key.ok_or(ApiError::Unauthorized)?;
+            let scopes: Vec<String> = serde_json::from_str(&scopes).unwrap_or_default();
+            return Ok(Actor {
+                kind: ActorKind::ServiceKey,
+                id,
+                name,
+                role: None,
+                scopes,
+            });
+        }
         let Some(user_id) = header("x-guildhq-user-id") else {
             return Err(ApiError::Unauthorized);
         };
@@ -158,6 +187,8 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/runs/{id}/stop", post(stop_run))
         .route("/inbox", get(inbox))
         .route("/audit", get(audit_log))
+        .route("/service-keys", get(list_keys).post(create_key))
+        .route("/service-keys/{id}/revoke", post(revoke_key))
         .route("/internal/account-pause", post(account_pause))
         .route("/internal/account-unpause", post(account_unpause))
         .with_state(state)
@@ -926,11 +957,34 @@ async fn create_comment(
         Ok((task, comment))
     })
     .await?;
+    if matches!(task.status.as_str(), "done" | "cancelled") {
+        return Ok((StatusCode::CREATED, Json(comment)));
+    }
+    let wrote = |agent: &str| comment.author_kind == "agent" && comment.author_id.as_deref() == Some(agent);
     // A new comment wakes the assignee, unless the assignee wrote it (spec §6.2).
-    if let Some(a) = &task.assignee_agent_id {
-        let own = comment.author_kind == "agent" && comment.author_id.as_deref() == Some(a.as_str());
-        if !own && !matches!(task.status.as_str(), "done" | "cancelled") {
-            st.sched.enqueue(a, &task.id, "comment").await?;
+    if let Some(a) = task.assignee_agent_id.as_deref().filter(|a| !wrote(a)) {
+        st.sched.enqueue(a, &task.id, "comment").await?;
+    }
+    // @mentions wake the agents they name on this task.
+    let names = domain::mentions(&comment.body);
+    if !names.is_empty() {
+        let mentioned = db(&st, move |c| {
+            let mut ids = Vec::new();
+            for n in names {
+                if let Some(id) = c
+                    .query_row("SELECT id FROM agents WHERE name=?1", [&n], |r| r.get::<_, String>(0))
+                    .optional()?
+                {
+                    ids.push(id);
+                }
+            }
+            Ok(ids)
+        })
+        .await?;
+        for a in mentioned {
+            if !wrote(&a) && task.assignee_agent_id.as_deref() != Some(a.as_str()) {
+                st.sched.enqueue(&a, &task.id, "mention").await?;
+            }
         }
     }
     Ok((StatusCode::CREATED, Json(comment)))
@@ -1020,6 +1074,91 @@ async fn audit_log(State(st): S, actor: Actor, Query(q): Query<AuditQuery>) -> A
     db(&st, move |c| {
         check(c, &actor, Permission::ManageCompany, None)?;
         Ok(Json(audit::after(c, q.after.unwrap_or(0), 1000)?))
+    })
+    .await
+}
+
+// ---- service keys (spec §8) ---------------------------------------------------------------------
+
+pub const KEY_SCOPES: &[&str] = &["read", "tasks:write"];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewKey {
+    name: String,
+    scopes: Vec<String>,
+}
+
+/// Creates a scoped key for scripts. The token is returned once and stored only as a hash.
+async fn create_key(
+    State(st): S,
+    actor: Actor,
+    Json(k): Json<NewKey>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    if k.name.trim().is_empty() || k.scopes.is_empty() {
+        return Err(bad("name and at least one scope are required"));
+    }
+    if let Some(bad_scope) = k.scopes.iter().find(|s| !KEY_SCOPES.contains(&s.as_str())) {
+        return Err(bad(format!(
+            "unknown scope {bad_scope:?}; known: {}",
+            KEY_SCOPES.join(", ")
+        )));
+    }
+    let (plain, _) = crate::auth::new_token();
+    let token = format!("ghq_sk_{}_{plain}", st.company);
+    let hash = crate::auth::sha256_hex(&token);
+    let id = crate::db::new_id();
+    let key_id = id.clone();
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO service_keys(id, name, scopes, token_hash, created_by, created_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![key_id, k.name, serde_json::to_string(&k.scopes).map_err(anyhow::Error::from)?, hash, actor.id, now_ms()],
+        )?;
+        audit::record(&tx, actor.who(), "service_key.create", &key_id, &json!({"name": k.name, "scopes": k.scopes}))?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(json!({"id": id, "token": token}))))
+}
+
+async fn list_keys(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::Value>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let mut q = c.prepare(
+            "SELECT id, name, scopes, created_by, created_ms, last_used_ms, revoked_ms FROM service_keys ORDER BY created_ms",
+        )?;
+        let rows: Vec<serde_json::Value> = q
+            .query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?,
+                    "scopes": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(2)?).unwrap_or_default(),
+                    "created_by": r.get::<_, String>(3)?, "created_ms": r.get::<_, i64>(4)?,
+                    "last_used_ms": r.get::<_, Option<i64>>(5)?, "revoked_ms": r.get::<_, Option<i64>>(6)?,
+                }))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(Json(json!(rows)))
+    })
+    .await
+}
+
+async fn revoke_key(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let tx = c.transaction()?;
+        let n = tx.execute(
+            "UPDATE service_keys SET revoked_ms=?2 WHERE id=?1 AND revoked_ms IS NULL",
+            params![id, now_ms()],
+        )?;
+        if n == 0 {
+            return Err(ApiError::NotFound(format!("active key {id}")));
+        }
+        audit::record(&tx, actor.who(), "service_key.revoke", &id, &json!({}))?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
     })
     .await
 }
@@ -1581,5 +1720,138 @@ mod tests {
         call(&app, "POST", "/tasks", json!({"title": "t", "assignee_agent_id": id})).await;
         assert_eq!(queued(&st).await, 1);
         assert_eq!(st.sched.tick().await.unwrap(), 0);
+    }
+
+    async fn call_bearer(app: &Router, token: &str, method: &str, uri: &str, body: serde_json::Value) -> StatusCode {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(if body.is_null() {
+                Body::empty()
+            } else {
+                Body::from(body.to_string())
+            })
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn service_key_lifecycle() {
+        let (app, st, _d) = app();
+        let (s, k) = call(
+            &app,
+            "POST",
+            "/service-keys",
+            json!({"name": "deck-sync", "scopes": ["read"]}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        let token = k["token"].as_str().unwrap().to_owned();
+        assert!(token.starts_with("ghq_sk_lab_"));
+        assert_eq!(
+            call_bearer(&app, &token, "GET", "/tasks", json!(null)).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call_bearer(&app, &token, "POST", "/tasks", json!({"title": "t"})).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call_bearer(&app, &token, "GET", "/audit", json!(null)).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call_bearer(&app, "ghq_sk_lab_wrong", "GET", "/tasks", json!(null)).await,
+            StatusCode::UNAUTHORIZED
+        );
+        let (_, list) = call(&app, "GET", "/service-keys", json!(null)).await;
+        assert!(
+            list[0].get("token").is_none() && list[0]["last_used_ms"].is_i64(),
+            "{list}"
+        );
+        let (_, w) = call(
+            &app,
+            "POST",
+            "/service-keys",
+            json!({"name": "writer", "scopes": ["read", "tasks:write"]}),
+        )
+        .await;
+        let writer = w["token"].as_str().unwrap().to_owned();
+        assert_eq!(
+            call_bearer(&app, &writer, "POST", "/tasks", json!({"title": "from a timer"})).await,
+            StatusCode::CREATED
+        );
+        let (_, log) = call(&app, "GET", "/audit", json!(null)).await;
+        assert!(
+            log.as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["actor_kind"] == "service_key" && e["action"] == "task.create")
+        );
+        let id = k["id"].as_str().unwrap();
+        assert_eq!(
+            call(&app, "POST", &format!("/service-keys/{id}/revoke"), json!(null))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call_bearer(&app, &token, "GET", "/tasks", json!(null)).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(&app, "POST", "/service-keys", json!({"name": "x", "scopes": ["admin"]}))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        let _ = st;
+    }
+
+    #[tokio::test]
+    async fn mention_wakes_mentioned_agent_once() {
+        let (app, st, _d) = app();
+        let owner = agent_id(&app, "owner").await;
+        let helper = agent_id(&app, "helper").await;
+        let (_, task) = call(
+            &app,
+            "POST",
+            "/tasks",
+            json!({"title": "t", "assignee_agent_id": owner}),
+        )
+        .await;
+        let t = task["id"].as_str().unwrap().to_owned();
+        st.sched
+            .db()
+            .call(|c| Ok(c.execute("UPDATE runs SET status='finished'", [])?))
+            .await
+            .unwrap();
+        call(
+            &app,
+            "POST",
+            &format!("/tasks/{t}/comments"),
+            json!({"body": "@helper and @Helper, look; `@owner` is code"}),
+        )
+        .await;
+        let runs = st
+            .sched
+            .db()
+            .call(move |c| {
+                Ok(store::runs_for_task(c, &t)?
+                    .into_iter()
+                    .filter(|r| r.status == "queued")
+                    .map(|r| (r.agent_id, r.trigger))
+                    .collect::<Vec<_>>())
+            })
+            .await
+            .unwrap();
+        assert!(runs.contains(&(helper.clone(), "mention".into())));
+        assert_eq!(runs.iter().filter(|(a, _)| *a == helper).count(), 1);
+        assert!(
+            runs.contains(&(owner, "comment".into())),
+            "the assignee wakes on the comment itself"
+        );
     }
 }

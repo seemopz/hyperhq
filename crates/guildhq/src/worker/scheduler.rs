@@ -527,7 +527,8 @@ fn not_runnable(task: &store::Task, agent_id: &str, trigger: &str, waiting_on_de
     if matches!(task.status.as_str(), "done" | "cancelled") {
         return Some("task is done or cancelled");
     }
-    if task.assignee_agent_id.as_deref() != Some(agent_id) {
+    // A mentioned agent works on a task it is not assigned to; everyone else must be the assignee.
+    if task.assignee_agent_id.as_deref() != Some(agent_id) && trigger != "mention" {
         return Some("task is no longer assigned to this agent");
     }
     if task.status == "blocked" && !HUMAN_WAKES.contains(&trigger) {
