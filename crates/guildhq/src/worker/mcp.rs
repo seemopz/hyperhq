@@ -11,10 +11,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::agents;
 use super::api::{self, ApiError, ApiResult, TaskUpdate, WorkerState, db, task_or_404};
 use super::authz::{Actor, ActorKind};
 use super::domain;
 use super::store::{self, NewTask};
+use crate::run::outcome::StopReason;
 
 /// The run a tool call belongs to.
 #[derive(Debug, Clone)]
@@ -86,6 +88,10 @@ pub fn tools() -> Vec<Value> {
                "inputSchema": schema(json!({"status": {"type": "string", "enum": ["in_progress", "in_review", "done", "blocked"]}, "task_id": task_id}), &["status"])}),
         json!({"name": "create_subtask", "description": "Delegate: create a sub-task of this run's task, optionally assigned to another agent by name. You are woken when all sub-tasks are finished.",
                "inputSchema": schema(json!({"title": {"type": "string"}, "description": {"type": "string"}, "assignee": {"type": "string", "description": "Agent name"}, "depends_on": {"type": "array", "items": {"type": "string"}}}), &["title"])}),
+        json!({"name": "ask_human", "description": "Ask a person a question you cannot answer yourself. Depending on your settings either this run ends and you are woken with the answer, or you record an assumption and continue.",
+               "inputSchema": schema(json!({"question": {"type": "string"}}), &["question"])}),
+        json!({"name": "propose_agent_change", "description": "Propose a new AGENT.md for an agent (yourself or one reporting to you). Applied directly only if you may edit agents and it does not widen your own permissions; otherwise a person decides.",
+               "inputSchema": schema(json!({"agent": {"type": "string", "description": "Agent name"}, "agent_md": {"type": "string"}, "reason": {"type": "string"}}), &["agent", "agent_md", "reason"])}),
         json!({"name": "approve", "description": "Permission prompts of the claude CLI (internal; not for agents).",
                "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"}, "input": {"type": "object"}}, "additionalProperties": true}}),
         json!({"name": "report", "description": "Set the short report posted to the task thread when this run ends (instead of your last message).",
@@ -256,12 +262,194 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             .await?;
             Ok(json!("Report saved; it is posted when this run ends."))
         }
-        "approve" => {
-            // shortcut: every prompt is denied until approvals through the inbox exist (M3 Task 3.4).
-            Ok(json!(json!({"behavior": "deny", "message": "No person can approve this right now; continue without it or explain what you need in a comment."}).to_string()))
+        "ask_human" => {
+            let question = required(&args, "question")?;
+            ask_human(st, caller, question).await
         }
+        "approve" => approve(st, caller, args).await,
+        "propose_agent_change" => propose_agent_change(st, caller, args).await,
         other => Err(ApiError::BadRequest(format!("unknown tool {other:?}"))),
     }
+}
+
+/// The agent's `ask_human` setting: block (wait for the answer) or assume (record and go on).
+async fn asks_block(st: &WorkerState, caller: &RunCaller) -> ApiResult<bool> {
+    let agent = caller.agent_id.clone();
+    let a = db(st, move |c| Ok(store::get_agent(c, &agent)?)).await?;
+    Ok(a.is_none_or(|a| a.config.ask_human == store::AskHuman::Block))
+}
+
+/// Spec §6.9: waiting for a person never holds a run slot. The question goes to the thread and the
+/// inbox, the task is blocked, and this run ends; the answer wakes a fresh run.
+async fn ask_human(st: &WorkerState, caller: &RunCaller, question: String) -> ApiResult<Value> {
+    if !asks_block(st, caller).await? {
+        api::comment_as(
+            st,
+            caller.actor(),
+            caller.task_id.clone(),
+            format!("Assumption (no answer needed): {question}"),
+        )
+        .await?;
+        return Ok(json!("Recorded as an assumption. Continue on that basis."));
+    }
+    let (c2, q) = (caller.clone(), question.clone());
+    db(st, move |c| {
+        let tx = c.transaction()?;
+        store::insert_comment(&tx, &c2.task_id, "agent", Some(&c2.agent_id), &format!("Question: {q}"))?;
+        store::set_task_status(&tx, c2.actor().who(), &c2.task_id, "blocked")?;
+        store::upsert_inbox(
+            &tx,
+            "question",
+            Some(&c2.task_id),
+            Some(&c2.run_id),
+            &format!("{} asks: {q}", c2.agent_name),
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await?;
+    st.sched.stop_run_soon(caller.run_id.clone(), StopReason::WaitingHuman);
+    Ok(json!(
+        "Your question is with a person. Stop working now: this run ends, and you will be woken with the answer."
+    ))
+}
+
+/// The permission-prompt tool. Answers in the CLI's format: `{"behavior":"allow","updatedInput":…}`
+/// or `{"behavior":"deny","message":…}`.
+async fn approve(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult<Value> {
+    let tool = args.get("tool_name").and_then(Value::as_str).unwrap_or("").to_owned();
+    let input = args.get("input").cloned().unwrap_or(json!({}));
+    let deny = |m: &str| Ok(json!(json!({"behavior": "deny", "message": m}).to_string()));
+    if tool == "AskUserQuestion" {
+        // Questions a person must answer go the same way as `ask_human`.
+        let text: Vec<String> = input
+            .get("questions")
+            .and_then(Value::as_array)
+            .map(|qs| {
+                qs.iter()
+                    .filter_map(|q| q.get("question").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let reply = ask_human(st, caller, text.join(" / ")).await?;
+        return deny(reply.as_str().unwrap_or("Question recorded."));
+    }
+    // serde_json maps keep keys sorted, so equal inputs give equal keys.
+    let key = crate::auth::sha256_hex(&format!("{tool}\n{input}"));
+    let (c2, k, t, i) = (caller.clone(), key.clone(), tool.clone(), input.clone());
+    let state: Option<(String, Option<String>)> = db(st, move |c| {
+        let row = c
+            .query_row(
+                "SELECT status, reason FROM approvals WHERE task_id=?1 AND key=?2",
+                params![c2.task_id, k],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if row.is_none() {
+            let tx = c.transaction()?;
+            tx.execute(
+                "INSERT INTO approvals(id, task_id, agent_id, run_id, key, tool_name, input, status, created_ms)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+                params![
+                    crate::db::new_id(),
+                    c2.task_id,
+                    c2.agent_id,
+                    c2.run_id,
+                    k,
+                    t,
+                    i.to_string(),
+                    crate::db::now_ms()
+                ],
+            )?;
+            let summary: String = i.to_string().chars().take(300).collect();
+            store::upsert_inbox(
+                &tx,
+                "approval",
+                Some(&c2.task_id),
+                Some(&c2.run_id),
+                &format!("{} wants to use {t}: {summary}", c2.agent_name),
+            )?;
+            store::set_task_status(&tx, c2.actor().who(), &c2.task_id, "blocked")?;
+            tx.commit()?;
+        }
+        Ok(row)
+    })
+    .await?;
+    match state {
+        Some((s, _)) if s == "allowed" => Ok(json!(json!({"behavior": "allow", "updatedInput": input}).to_string())),
+        Some((s, reason)) if s == "denied" => {
+            deny(format!("A person denied this. {}", reason.unwrap_or_default()).trim())
+        }
+        // New or still pending: the run ends and a person decides.
+        _ => {
+            st.sched.stop_run_soon(caller.run_id.clone(), StopReason::WaitingHuman);
+            deny(
+                "This needs a person's approval. It is in their inbox; stop now, this run ends and you will be woken with the decision.",
+            )
+        }
+    }
+}
+
+/// Spec §5/§7: agents may edit agents only with `may_edit_agents`, only themselves or their direct
+/// reports, and never widen their own permissions; everything else becomes a proposal.
+async fn propose_agent_change(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult<Value> {
+    let name = required(&args, "agent")?;
+    let body = required(&args, "agent_md")?;
+    let reason = required(&args, "reason")?;
+    let doc = agents::parse(&body).map_err(ApiError::BadRequest)?;
+    let c2 = caller.clone();
+    db(st, move |c| {
+        let target: Option<(String, Option<String>)> = c
+            .query_row("SELECT id, reports_to FROM agents WHERE name=?1", [&name], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let (target_id, reports_to) = target.ok_or_else(|| ApiError::BadRequest(format!("no agent named {name:?}")))?;
+        let me = agents::doc_of(c, &c2.agent_id)?
+            .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("caller agent missing")))?;
+        let may_edit = me.front.permissions.get("may_edit_agents").copied().unwrap_or(false);
+        let is_self = target_id == c2.agent_id;
+        let is_report = reports_to.as_deref() == Some(c2.agent_name.as_str());
+        let widens_self = is_self
+            && doc
+                .front
+                .permissions
+                .iter()
+                .any(|(k, v)| *v && !me.front.permissions.get(k).copied().unwrap_or(false));
+        let tx = c.transaction()?;
+        if may_edit && (is_self || is_report) && !widens_self {
+            agents::save(&tx, Some(&target_id), &doc, c2.actor().who()).map_err(|e| match e {
+                agents::SaveError::Invalid(m) => ApiError::BadRequest(m),
+                agents::SaveError::Db(e) => ApiError::Internal(e),
+            })?;
+            tx.commit()?;
+            return Ok(json!(format!("Applied: {name} now has a new revision.")));
+        }
+        let id = crate::db::new_id();
+        tx.execute(
+            "INSERT INTO proposals(id, agent_id, target_agent_id, body, reason, task_id, status, created_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7)",
+            params![
+                id,
+                c2.agent_id,
+                target_id,
+                body,
+                reason,
+                c2.task_id,
+                crate::db::now_ms()
+            ],
+        )?;
+        store::upsert_inbox(
+            &tx,
+            "agent_change",
+            Some(&c2.task_id),
+            Some(&c2.run_id),
+            &format!("{} proposes a change to {name}: {reason}", c2.agent_name),
+        )?;
+        tx.commit()?;
+        Ok(json!("Proposed. A person decides; you do not need to wait for it."))
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -308,6 +496,7 @@ mod tests {
             Arc::new(|_, _| {}),
         );
         let st = Arc::new(WorkerState::new("lab", sched));
+        st.set_front_hash(Some(crate::auth::sha256_hex("front")));
         let (token, hash) = crate::auth::new_token();
         let (task, run, other_task) = st
             .sched
@@ -476,5 +665,269 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rep.as_deref(), Some("All disks fine."));
+    }
+
+    /// A request from a person (instance admin) through the front.
+    async fn human(fx: &Fx, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("x-guildhq-front", "front")
+            .header("x-guildhq-user-id", "boss")
+            .header("x-guildhq-user-name", "Boss")
+            .header("x-guildhq-instance-admin", "1")
+            .body(if body.is_null() {
+                Body::empty()
+            } else {
+                Body::from(body.to_string())
+            })
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn task_status(fx: &Fx) -> String {
+        let t = fx.task.clone();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| Ok(store::get_task(c, &t)?.unwrap().status))
+            .await
+            .unwrap()
+    }
+
+    async fn queued_triggers(fx: &Fx) -> Vec<String> {
+        let t = fx.task.clone();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| {
+                Ok(store::runs_for_task(c, &t)?
+                    .into_iter()
+                    .filter(|r| r.status == "queued")
+                    .map(|r| r.trigger)
+                    .collect())
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn blocked_question_blocks_task_and_answer_wakes() {
+        let fx = fx().await;
+        let (_, v) = call(&fx, &fx.token, "ask_human", json!({"question": "Which disk?"})).await;
+        assert!(text(&v).contains("this run ends"), "{v}");
+        assert_eq!(task_status(&fx).await, "blocked");
+        let (_, inbox) = human(&fx, "GET", "/inbox", Value::Null).await;
+        assert_eq!(inbox[0]["kind"], "question");
+        // Mark the asking run finished, as the scheduler would after the stop.
+        let run = fx.run.clone();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| Ok(c.execute("UPDATE runs SET status='finished' WHERE id=?1", [run])?))
+            .await
+            .unwrap();
+        let (s, _) = human(
+            &fx,
+            "POST",
+            &format!("/tasks/{}/comments", fx.task),
+            json!({"body": "sdb"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        assert_eq!(queued_triggers(&fx).await, ["comment"]);
+        let (_, inbox) = human(&fx, "GET", "/inbox", Value::Null).await;
+        assert_eq!(inbox, json!([]), "the answer resolves the question");
+    }
+
+    #[tokio::test]
+    async fn assume_records_assumption() {
+        let fx = fx().await;
+        fx.st
+            .sched
+            .db()
+            .call(|c| {
+                Ok(c.execute(
+                    "UPDATE agents SET config=json_set(config, '$.ask_human', 'assume') WHERE name='lead'",
+                    [],
+                )?)
+            })
+            .await
+            .unwrap();
+        let (_, v) = call(&fx, &fx.token, "ask_human", json!({"question": "Use sdb?"})).await;
+        assert!(text(&v).contains("assumption"));
+        assert_ne!(task_status(&fx).await, "blocked");
+    }
+
+    #[tokio::test]
+    async fn approval_flow_is_idempotent() {
+        let fx = fx().await;
+        let req = json!({"tool_name": "Bash", "input": {"command": "systemctl restart jellyfin"}});
+        let (_, v) = call(&fx, &fx.token, "approve", req.clone()).await;
+        let answer: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(answer["behavior"], "deny");
+        assert_eq!(task_status(&fx).await, "blocked");
+        call(&fx, &fx.token, "approve", req.clone()).await;
+        let (_, list) = human(&fx, "GET", "/approvals", Value::Null).await;
+        assert_eq!(list.as_array().unwrap().len(), 1, "the same request is filed once");
+        let id = list[0]["id"].as_str().unwrap().to_owned();
+        let run = fx.run.clone();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| Ok(c.execute("UPDATE runs SET status='finished' WHERE id=?1", [run])?))
+            .await
+            .unwrap();
+        let (s, _) = human(&fx, "POST", &format!("/approvals/{id}/decide"), json!({"allow": true})).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert_eq!(queued_triggers(&fx).await, ["approval"]);
+        // The next run of the same agent on the same task gets the same call allowed.
+        let (token, hash) = crate::auth::new_token();
+        let (a, t) = (fx.task.clone(), fx.task.clone());
+        fx.st
+            .sched
+            .db()
+            .call(move |c| {
+                let run: String =
+                    c.query_row("SELECT id FROM runs WHERE task_id=?1 AND status='queued'", [a], |r| {
+                        r.get(0)
+                    })?;
+                store::mark_running(c, &run)?;
+                c.execute("UPDATE runs SET token_hash=?2 WHERE id=?1", params![run, hash])?;
+                let _ = t;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (_, v) = call(&fx, &token, "approve", req).await;
+        let answer: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(answer["behavior"], "allow");
+        assert_eq!(answer["updatedInput"]["command"], "systemctl restart jellyfin");
+        let (s, _) = human(&fx, "POST", &format!("/approvals/{id}/decide"), json!({"allow": false})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "decided once");
+    }
+
+    #[tokio::test]
+    async fn ask_user_question_becomes_human_question() {
+        let fx = fx().await;
+        let req = json!({"tool_name": "AskUserQuestion", "input": {"questions": [{"question": "Which disk should I wipe?", "options": []}]}});
+        let (_, v) = call(&fx, &fx.token, "approve", req).await;
+        let answer: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(answer["behavior"], "deny");
+        let (_, inbox) = human(&fx, "GET", "/inbox", Value::Null).await;
+        assert_eq!(inbox[0]["kind"], "question");
+        assert!(
+            inbox[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Which disk should I wipe?")
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_changes_need_the_right_and_never_widen_self() {
+        let fx = fx().await;
+        let helper_md = "---\nname: helper\nmodel: m\nreports_to: lead\n---\nNew job";
+        // Without may_edit_agents: a proposal.
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "propose_agent_change",
+            json!({"agent": "helper", "agent_md": helper_md, "reason": "focus"}),
+        )
+        .await;
+        assert!(text(&v).contains("Proposed"), "{v}");
+        // Give the lead the right; make helper report to lead.
+        let lead_md = "---\nname: lead\nmodel: m\npermissions:\n  may_edit_agents: true\n---\np";
+        let (s, _) = human(
+            &fx,
+            "POST",
+            "/agents/import",
+            json!({"agent_md": "---\nname: tmp\nmodel: m\n---\nx"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        let lead_id = fx
+            .st
+            .sched
+            .db()
+            .call(|c| Ok(c.query_row("SELECT id FROM agents WHERE name='lead'", [], |r| r.get::<_, String>(0))?))
+            .await
+            .unwrap();
+        let (s, _) = human(
+            &fx,
+            "PUT",
+            &format!("/agents/{lead_id}/agent.md"),
+            json!({"agent_md": lead_md}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let helper_id = fx
+            .st
+            .sched
+            .db()
+            .call(|c| {
+                Ok(c.query_row("SELECT id FROM agents WHERE name='helper'", [], |r| {
+                    r.get::<_, String>(0)
+                })?)
+            })
+            .await
+            .unwrap();
+        let (s, _) = human(
+            &fx,
+            "PUT",
+            &format!("/agents/{helper_id}/agent.md"),
+            json!({"agent_md": "---\nname: helper\nmodel: m\nreports_to: lead\n---\nold"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "propose_agent_change",
+            json!({"agent": "helper", "agent_md": helper_md, "reason": "focus"}),
+        )
+        .await;
+        assert!(text(&v).contains("Applied"), "{v}");
+        // Widening its own permissions is never applied directly.
+        let widened = "---\nname: lead\nmodel: m\npermissions:\n  may_edit_agents: true\n  may_merge: true\n---\np";
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "propose_agent_change",
+            json!({"agent": "lead", "agent_md": widened, "reason": "need it"}),
+        )
+        .await;
+        assert!(text(&v).contains("Proposed"), "{v}");
+        let (_, props) = human(&fx, "GET", "/proposals", Value::Null).await;
+        let pending: Vec<&Value> = props
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["status"] == "pending")
+            .collect();
+        assert_eq!(pending.len(), 2);
+        let id = pending.iter().find(|p| p["target"] == "lead").unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (s, _) = human(&fx, "POST", &format!("/proposals/{id}/decide"), json!({"apply": true})).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let doc = fx
+            .st
+            .sched
+            .db()
+            .call(move |c| Ok(agents::doc_of(c, &lead_id)?.unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(
+            doc.front.permissions.get("may_merge"),
+            Some(&true),
+            "a person applied it"
+        );
     }
 }

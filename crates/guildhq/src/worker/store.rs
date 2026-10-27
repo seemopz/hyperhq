@@ -518,7 +518,10 @@ pub fn consecutive_failures(c: &Connection, agent_id: &str, task_id: &str) -> an
             Some("stopped" | "interrupted" | "rate_limited") => {}
             _ => break,
         }
-        if matches!(trigger.as_str(), "assignment" | "comment" | "mention" | "reopened") {
+        if matches!(
+            trigger.as_str(),
+            "assignment" | "comment" | "mention" | "reopened" | "approval"
+        ) {
             break;
         }
     }

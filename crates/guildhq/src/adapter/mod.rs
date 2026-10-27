@@ -19,6 +19,8 @@ pub struct RunSpec {
     pub env: Vec<(String, String)>,
     /// MCP server config giving the run GuildHQ's tools (and the permission-prompt tool).
     pub mcp_config: Option<PathBuf>,
+    /// Claude Code settings for this run (permission rules, memory directory).
+    pub settings_file: Option<PathBuf>,
 }
 
 pub trait RuntimeAdapter: Send + Sync {

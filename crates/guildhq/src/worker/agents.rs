@@ -326,6 +326,43 @@ pub fn save(c: &Connection, id: Option<&str>, doc: &AgentDoc, who: Who) -> Resul
     Ok(store::get_agent(c, &id)?.expect("just saved"))
 }
 
+/// Claude Code permission rules for a run (spec §7). Without the matching right, pushing and merging
+/// are denied outright; the dangerous actions ask a person (through the permission-prompt tool).
+/// shortcut: rules match command prefixes, so a script can get around them; the hard locks for the
+/// top risks live in credentials (M8), as the spec says.
+pub fn permission_rules(perms: &BTreeMap<String, bool>) -> serde_json::Value {
+    let may = |k: &str| perms.get(k).copied().unwrap_or(false);
+    let mut deny: Vec<&str> = vec![];
+    let mut ask: Vec<&str> = vec![];
+    if !may("may_push") {
+        deny.push("Bash(git push *)");
+    } else if !may("may_push_protected") {
+        ask.extend([
+            "Bash(git push --force *)",
+            "Bash(git push -f *)",
+            "Bash(git push --force-with-lease *)",
+        ]);
+    }
+    if !may("may_merge") {
+        deny.extend(["Bash(gh pr merge *)", "Bash(git merge *)"]);
+    }
+    if !may("may_delete_data") {
+        ask.extend(["Bash(rm -rf *)", "Bash(rm -r *)", "Bash(rm -fr *)"]);
+    }
+    if !may("may_restart_servers") {
+        ask.extend([
+            "Bash(systemctl restart *)",
+            "Bash(systemctl stop *)",
+            "Bash(reboot *)",
+            "Bash(shutdown *)",
+        ]);
+    }
+    if !may("may_send_mail") {
+        ask.extend(["Bash(sendmail *)", "Bash(mail *)", "Bash(mutt *)"]);
+    }
+    serde_json::json!({ "permissions": { "deny": deny, "ask": ask } })
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Revision {
     pub rev: i64,
@@ -421,6 +458,36 @@ You are Heimdall, the server operator… (job description = prompt)
         assert!(parse("---\nname: a\nmodel: m\neffort: huge\n---\n").is_err());
         assert!(parse("---\nname: a\nmodel: m\npermissions: {may_fly: true}\n---\n").is_err());
         assert!(parse("---\nname: a\nmodel: m\n").is_err(), "unclosed frontmatter");
+    }
+
+    #[test]
+    fn permission_rules_follow_rights() {
+        let none = permission_rules(&BTreeMap::new());
+        let deny = none["permissions"]["deny"].as_array().unwrap();
+        assert!(deny.contains(&serde_json::json!("Bash(git push *)")));
+        assert!(deny.contains(&serde_json::json!("Bash(gh pr merge *)")));
+        assert!(
+            none["permissions"]["ask"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("Bash(rm -rf *)"))
+        );
+        let pusher = permission_rules(&BTreeMap::from([
+            ("may_push".to_owned(), true),
+            ("may_delete_data".to_owned(), true),
+        ]));
+        assert!(
+            !pusher["permissions"]["deny"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("Bash(git push *)"))
+        );
+        let ask = pusher["permissions"]["ask"].as_array().unwrap();
+        assert!(
+            ask.contains(&serde_json::json!("Bash(git push --force *)")),
+            "force push still asks"
+        );
+        assert!(!ask.contains(&serde_json::json!("Bash(rm -rf *)")));
     }
 
     #[test]

@@ -276,6 +276,10 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/runs/{id}/events", get(run_events))
         .route("/runs/{id}/stop", post(stop_run))
         .route("/inbox", get(inbox))
+        .route("/approvals", get(list_approvals))
+        .route("/approvals/{id}/decide", post(decide_approval))
+        .route("/proposals", get(list_proposals))
+        .route("/proposals/{id}/decide", post(decide_proposal))
         .route("/audit", get(audit_log))
         .route("/service-keys", get(list_keys).post(create_key))
         .route("/service-keys/{id}/revoke", post(revoke_key))
@@ -1084,6 +1088,13 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
         let tx = c.transaction()?;
         let comment = store::insert_comment(&tx, &id, kind, Some(&author), &body)?;
         audit::record(&tx, actor.who(), "comment.create", &id, &json!({"comment": comment.id}))?;
+        // A person's comment answers the agent's open questions on this task.
+        if actor.kind == ActorKind::Human {
+            tx.execute(
+                "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='question' AND resolved_ms IS NULL",
+                params![id, now_ms()],
+            )?;
+        }
         tx.commit()?;
         Ok((task, comment))
     })
@@ -1212,6 +1223,160 @@ async fn audit_log(State(st): S, actor: Actor, Query(q): Query<AuditQuery>) -> A
     db(&st, move |c| {
         check(c, &actor, Permission::ManageCompany, None)?;
         Ok(Json(audit::after(c, q.after.unwrap_or(0), 1000)?))
+    })
+    .await
+}
+
+// ---- approvals (spec §7: dangerous actions wait for a person) ------------------------------------
+
+async fn list_approvals(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::Value>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        let mut q = c.prepare(
+            "SELECT a.id, a.task_id, a.agent_id, g.name, a.tool_name, a.input, a.status, a.reason, a.created_ms
+             FROM approvals a JOIN agents g ON g.id=a.agent_id ORDER BY a.created_ms DESC LIMIT 200",
+        )?;
+        let rows: Vec<serde_json::Value> = q
+            .query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?, "task_id": r.get::<_, String>(1)?, "agent_id": r.get::<_, String>(2)?,
+                    "agent": r.get::<_, String>(3)?, "tool_name": r.get::<_, String>(4)?,
+                    "input": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(5)?).unwrap_or_default(),
+                    "status": r.get::<_, String>(6)?, "reason": r.get::<_, Option<String>>(7)?, "created_ms": r.get::<_, i64>(8)?,
+                }))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(Json(json!(rows)))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Decision {
+    allow: bool,
+    reason: Option<String>,
+}
+
+/// A person allows or denies an agent's request; the agent is woken to continue.
+async fn decide_approval(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(d): Json<Decision>,
+) -> ApiResult<StatusCode> {
+    let (agent, task) = db(&st, move |c| {
+        let row: Option<(String, String, String)> = c
+            .query_row(
+                "SELECT task_id, agent_id, status FROM approvals WHERE id=?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let (task_id, agent_id, status) = row.ok_or_else(|| ApiError::NotFound(format!("approval {id}")))?;
+        let task = task_or_404(c, &task_id)?;
+        check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
+        if status != "pending" {
+            return Err(bad("this request was already decided"));
+        }
+        let tx = c.transaction()?;
+        let verdict = if d.allow { "allowed" } else { "denied" };
+        tx.execute(
+            "UPDATE approvals SET status=?2, reason=?3, decided_by=?4, decided_ms=?5 WHERE id=?1",
+            params![id, verdict, d.reason, actor.id, now_ms()],
+        )?;
+        let still_pending: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM approvals WHERE task_id=?1 AND status='pending')",
+            [&task_id],
+            |r| r.get(0),
+        )?;
+        if !still_pending {
+            tx.execute(
+                "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='approval' AND resolved_ms IS NULL",
+                params![task_id, now_ms()],
+            )?;
+        }
+        audit::record(
+            &tx,
+            actor.who(),
+            "approval.decide",
+            &id,
+            &json!({"allow": d.allow, "reason": d.reason}),
+        )?;
+        tx.commit()?;
+        Ok((agent_id, task_id))
+    })
+    .await?;
+    st.sched.enqueue(&agent, &task, "approval").await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_proposals(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::Value>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        let mut q = c.prepare(
+            "SELECT p.id, a.name, t.name, p.body, p.reason, p.status, p.created_ms FROM proposals p
+             JOIN agents a ON a.id=p.agent_id LEFT JOIN agents t ON t.id=p.target_agent_id
+             ORDER BY p.created_ms DESC LIMIT 200",
+        )?;
+        let rows: Vec<serde_json::Value> = q
+            .query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?, "from": r.get::<_, String>(1)?, "target": r.get::<_, Option<String>>(2)?,
+                    "agent_md": r.get::<_, String>(3)?, "reason": r.get::<_, String>(4)?, "status": r.get::<_, String>(5)?,
+                    "created_ms": r.get::<_, i64>(6)?,
+                }))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(Json(json!(rows)))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposalDecision {
+    apply: bool,
+}
+
+/// A person applies (as a new revision under their name) or rejects an agent's proposal.
+async fn decide_proposal(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(d): Json<ProposalDecision>,
+) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageAgents, None)?;
+        let row: Option<(Option<String>, String, String, Option<String>)> = c
+            .query_row(
+                "SELECT target_agent_id, body, status, task_id FROM proposals WHERE id=?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let (target, body, status, task) = row.ok_or_else(|| ApiError::NotFound(format!("proposal {id}")))?;
+        if status != "pending" {
+            return Err(bad("this proposal was already decided"));
+        }
+        let tx = c.transaction()?;
+        if d.apply {
+            let doc = agents::parse(&body).map_err(bad)?;
+            agents::save(&tx, target.as_deref(), &doc, actor.who()).map_err(save_error)?;
+        }
+        tx.execute(
+            "UPDATE proposals SET status=?2, decided_by=?3, decided_ms=?4 WHERE id=?1",
+            params![id, if d.apply { "applied" } else { "rejected" }, actor.id, now_ms()],
+        )?;
+        if let Some(t) = task {
+            tx.execute(
+                "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='agent_change' AND resolved_ms IS NULL",
+                params![t, now_ms()],
+            )?;
+        }
+        audit::record(&tx, actor.who(), "proposal.decide", &id, &json!({"apply": d.apply}))?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
     })
     .await
 }

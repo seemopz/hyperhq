@@ -339,6 +339,19 @@ impl Scheduler {
             }
             None => None,
         };
+        // Permission rules from the agent's rights (spec §7).
+        let aid = agent.id.clone();
+        let perms = self
+            .db
+            .call(move |c| {
+                Ok(super::agents::doc_of(c, &aid)?
+                    .map(|d| d.front.permissions)
+                    .unwrap_or_default())
+            })
+            .await?;
+        let settings_file = meta.join(format!("settings-{}.json", run.id));
+        tokio::fs::write(&settings_file, super::agents::permission_rules(&perms).to_string()).await?;
+        run_files.push(settings_file.clone());
         let spec = RunSpec {
             run_id: run.id.clone(),
             workdir,
@@ -348,6 +361,7 @@ impl Scheduler {
             prompt_file,
             env: self.cfg.env.clone(),
             mcp_config,
+            settings_file: Some(settings_file),
         };
         let minutes = |m: u32| (m > 0).then(|| self.cfg.minute * m);
         let timeouts = Timeouts {
@@ -532,6 +546,15 @@ impl Scheduler {
         n
     }
 
+    /// Stops a run shortly after the current tool call has answered, so the CLI receives the reply.
+    pub fn stop_run_soon(self: &Arc<Self>, run_id: String, why: StopReason) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            this.stop_run(&run_id, why).await;
+        });
+    }
+
     pub async fn running_count(&self) -> usize {
         self.running.lock().await.len()
     }
@@ -577,7 +600,7 @@ impl Scheduler {
 }
 
 /// Wakes a person caused; they may start a run on a blocked task. Automatic wakes may not.
-const HUMAN_WAKES: &[&str] = &["assignment", "comment", "mention", "reopened"];
+const HUMAN_WAKES: &[&str] = &["assignment", "comment", "mention", "reopened", "approval"];
 
 /// Why a queued run must not start any more, if it must not.
 fn not_runnable(task: &store::Task, agent_id: &str, trigger: &str, waiting_on_deps: bool) -> Option<&'static str> {
