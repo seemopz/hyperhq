@@ -84,6 +84,9 @@ pub struct NewTask {
     pub labels: Vec<String>,
     pub priority: Option<String>,
     pub due_ms: Option<i64>,
+    /// Tasks that must be done before this one starts.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
 }
 
 pub const PRIORITIES: &[&str] = &["low", "normal", "high", "urgent"];

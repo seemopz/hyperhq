@@ -227,6 +227,113 @@ pub fn why(c: &Connection, goal_id: Option<&str>) -> anyhow::Result<Vec<String>>
     Ok(out)
 }
 
+// ---- sub-tasks and dependencies (spec §4 "Delegation and dependencies") ----------------------
+
+/// A wake to enqueue once the transaction that caused it has committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wake {
+    pub agent_id: String,
+    pub task_id: String,
+    pub trigger: &'static str,
+}
+
+const FINISHED: &str = "('done', 'cancelled')";
+
+pub fn dependencies(c: &Connection, task: &str) -> anyhow::Result<Vec<String>> {
+    let mut st = c.prepare("SELECT depends_on FROM task_deps WHERE task_id=?1 ORDER BY depends_on")?;
+    Ok(st.query_map([task], |r| r.get(0))?.collect::<Result<_, _>>()?)
+}
+
+pub fn children(c: &Connection, task: &str) -> anyhow::Result<Vec<String>> {
+    let mut st = c.prepare("SELECT id FROM tasks WHERE parent_task_id=?1 ORDER BY created_ms")?;
+    Ok(st.query_map([task], |r| r.get(0))?.collect::<Result<_, _>>()?)
+}
+
+/// True while any dependency of `task` is not done.
+pub fn has_open_dependencies(c: &Connection, task: &str) -> anyhow::Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_deps d JOIN tasks t ON t.id=d.depends_on
+                       WHERE d.task_id=?1 AND t.status != 'done')",
+        [task],
+        |r| r.get(0),
+    )?)
+}
+
+/// Adds "`task` starts when `depends_on` is done". Rejects cycles (spec §4).
+pub fn add_dependency(c: &Connection, task: &str, depends_on: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(task != depends_on, "a task cannot depend on itself");
+    // Walk everything `depends_on` waits for; finding `task` there means a cycle.
+    let mut stack = vec![depends_on.to_owned()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(t) = stack.pop() {
+        anyhow::ensure!(t != task, "this dependency would create a cycle");
+        if seen.insert(t.clone()) {
+            stack.extend(dependencies(c, &t)?);
+        }
+    }
+    c.execute(
+        "INSERT OR IGNORE INTO task_deps(task_id, depends_on) VALUES(?1, ?2)",
+        params![task, depends_on],
+    )?;
+    Ok(())
+}
+
+pub fn remove_dependency(c: &Connection, task: &str, depends_on: &str) -> anyhow::Result<bool> {
+    Ok(c.execute(
+        "DELETE FROM task_deps WHERE task_id=?1 AND depends_on=?2",
+        params![task, depends_on],
+    )? == 1)
+}
+
+/// Wakes caused by `task` reaching `status`: dependents whose dependencies are now all done, and a
+/// parent whose children are now all finished (woken once, when the last one finishes).
+pub fn wakes_after_status(c: &Connection, task: &str, status: &str) -> anyhow::Result<Vec<Wake>> {
+    let mut wakes = Vec::new();
+    if status == "done" {
+        let mut st = c.prepare(&format!(
+            "SELECT t.id, t.assignee_agent_id FROM task_deps d JOIN tasks t ON t.id=d.task_id
+             WHERE d.depends_on=?1 AND t.status NOT IN {FINISHED} AND t.assignee_agent_id IS NOT NULL"
+        ))?;
+        let dependents: Vec<(String, String)> = st
+            .query_map([task], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (id, agent) in dependents {
+            if !has_open_dependencies(c, &id)? {
+                wakes.push(Wake {
+                    agent_id: agent,
+                    task_id: id,
+                    trigger: "dependency_done",
+                });
+            }
+        }
+    }
+    if matches!(status, "done" | "cancelled") {
+        let parent: Option<(String, Option<String>, String)> = c
+            .query_row(
+                "SELECT p.id, p.assignee_agent_id, p.status FROM tasks t JOIN tasks p ON p.id=t.parent_task_id
+                 WHERE t.id=?1",
+                [task],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((pid, Some(agent), pstatus)) = parent {
+            let unfinished: bool = c.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM tasks WHERE parent_task_id=?1 AND status NOT IN {FINISHED})"),
+                [&pid],
+                |r| r.get(0),
+            )?;
+            if !unfinished && !matches!(pstatus.as_str(), "done" | "cancelled") {
+                wakes.push(Wake {
+                    agent_id: agent,
+                    task_id: pid,
+                    trigger: "children_done",
+                });
+            }
+        }
+    }
+    Ok(wakes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,6 +393,82 @@ mod tests {
                 "Goal: Offsite copy"
             ]
         );
+    }
+
+    fn task(c: &Connection, parent: Option<&str>, assignee: Option<&str>) -> String {
+        let n = crate::worker::store::NewTask {
+            title: "t".into(),
+            parent_task_id: parent.map(str::to_owned),
+            assignee_agent_id: assignee.map(str::to_owned),
+            ..Default::default()
+        };
+        crate::worker::store::insert_task(c, &n).unwrap().id
+    }
+
+    fn agent(c: &Connection) -> String {
+        crate::worker::store::insert_agent(c, "a", "m", "medium", "p", &Default::default())
+            .unwrap()
+            .id
+    }
+
+    fn status(c: &Connection, t: &str, s: &str) -> Vec<Wake> {
+        c.execute("UPDATE tasks SET status=?2 WHERE id=?1", params![t, s])
+            .unwrap();
+        wakes_after_status(c, t, s).unwrap()
+    }
+
+    #[test]
+    fn dependency_cycle_rejected() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let (a, b, d) = (task(&c, None, None), task(&c, None, None), task(&c, None, None));
+        add_dependency(&c, &b, &a).unwrap();
+        add_dependency(&c, &d, &b).unwrap();
+        assert!(add_dependency(&c, &a, &d).is_err(), "a -> d -> b -> a");
+        assert!(add_dependency(&c, &a, &a).is_err());
+        add_dependency(&c, &d, &a).unwrap();
+        add_dependency(&c, &d, &a).unwrap();
+        assert_eq!(dependencies(&c, &d).unwrap().len(), 2, "idempotent");
+    }
+
+    #[test]
+    fn dependent_starts_when_all_deps_done() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let ag = agent(&c);
+        let (a, b) = (task(&c, None, None), task(&c, None, None));
+        let x = task(&c, None, Some(&ag));
+        add_dependency(&c, &x, &a).unwrap();
+        add_dependency(&c, &x, &b).unwrap();
+        assert!(has_open_dependencies(&c, &x).unwrap());
+        assert!(status(&c, &a, "done").is_empty(), "b still open");
+        assert_eq!(
+            status(&c, &b, "done"),
+            [Wake {
+                agent_id: ag,
+                task_id: x.clone(),
+                trigger: "dependency_done"
+            }]
+        );
+        assert!(!has_open_dependencies(&c, &x).unwrap());
+    }
+
+    #[test]
+    fn parent_woken_once_when_children_finish() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let ag = agent(&c);
+        let p = task(&c, None, Some(&ag));
+        let (k1, k2) = (task(&c, Some(&p), None), task(&c, Some(&p), None));
+        assert!(status(&c, &k1, "done").is_empty());
+        let w = status(&c, &k2, "cancelled");
+        assert_eq!(
+            w,
+            [Wake {
+                agent_id: ag,
+                task_id: p.clone(),
+                trigger: "children_done"
+            }],
+            "cancelled counts as finished"
+        );
+        assert_eq!(children(&c, &p).unwrap(), [k1, k2]);
     }
 
     #[test]

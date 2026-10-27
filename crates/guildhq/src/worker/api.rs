@@ -141,6 +141,11 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/{id}", get(get_task).patch(update_task))
         .route("/tasks/{id}/comments", post(create_comment))
+        .route("/tasks/{id}/dependencies", post(add_dependency))
+        .route(
+            "/tasks/{id}/dependencies/{dep}",
+            axum::routing::delete(remove_dependency),
+        )
         .route("/tasks/{id}/runs", get(task_runs))
         .route("/runs/{id}", get(get_run))
         .route("/runs/{id}/events", get(run_events))
@@ -558,23 +563,31 @@ async fn create_task(State(st): S, actor: Actor, Json(n): Json<NewTask>) -> ApiR
     if n.title.trim().is_empty() {
         return Err(bad("title is required"));
     }
-    let task = db(&st, move |c| {
+    let (task, waiting) = db(&st, move |c| {
         check(c, &actor, Permission::WriteTasks, n.project_id.as_deref())?;
         validate_refs(c, &n)?;
+        for d in &n.depends_on {
+            task_or_404(c, d).map_err(|_| bad(format!("unknown dependency {d}")))?;
+        }
         let tx = c.transaction()?;
         let t = store::insert_task(&tx, &n)?;
+        for d in &n.depends_on {
+            domain::add_dependency(&tx, &t.id, d).map_err(|e| bad(format!("{e:#}")))?;
+        }
         audit::record(
             &tx,
             actor.who(),
             "task.create",
             &t.id,
-            &json!({"title": t.title, "assignee": t.assignee_agent_id, "project": t.project_id}),
+            &json!({"title": t.title, "assignee": t.assignee_agent_id, "project": t.project_id, "depends_on": n.depends_on}),
         )?;
+        let waiting = domain::has_open_dependencies(&tx, &t.id)?;
         tx.commit()?;
-        Ok(t)
+        Ok((t, waiting))
     })
     .await?;
-    if let Some(a) = &task.assignee_agent_id {
+    // A task with open dependencies starts when they are done, not on assignment.
+    if let Some(a) = task.assignee_agent_id.as_deref().filter(|_| !waiting) {
         st.sched.enqueue(a, &task.id, "assignment").await?;
     }
     Ok((StatusCode::CREATED, Json(task)))
@@ -585,9 +598,79 @@ async fn get_task(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResu
         let task = task_or_404(c, &id)?;
         check(c, &actor, Permission::Read, task.project_id.as_deref())?;
         let comments = store::recent_comments(c, &id, 1000)?;
-        Ok(Json(json!({ "task": task, "comments": comments })))
+        let deps = domain::dependencies(c, &id)?;
+        let children = domain::children(c, &id)?;
+        Ok(Json(
+            json!({ "task": task, "comments": comments, "depends_on": deps, "children": children }),
+        ))
     })
     .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DependencyBody {
+    depends_on: String,
+}
+
+async fn add_dependency(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(b): Json<DependencyBody>,
+) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        let task = task_or_404(c, &id)?;
+        check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
+        task_or_404(c, &b.depends_on)?;
+        let tx = c.transaction()?;
+        domain::add_dependency(&tx, &id, &b.depends_on).map_err(|e| bad(format!("{e:#}")))?;
+        audit::record(
+            &tx,
+            actor.who(),
+            "task.dependency.add",
+            &id,
+            &json!({"depends_on": b.depends_on}),
+        )?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn remove_dependency(
+    State(st): S,
+    actor: Actor,
+    Path((id, dep)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let (task, waiting) = db(&st, move |c| {
+        let task = task_or_404(c, &id)?;
+        check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
+        let tx = c.transaction()?;
+        if !domain::remove_dependency(&tx, &id, &dep)? {
+            return Err(ApiError::NotFound(format!("dependency {dep}")));
+        }
+        audit::record(
+            &tx,
+            actor.who(),
+            "task.dependency.remove",
+            &id,
+            &json!({"depends_on": dep}),
+        )?;
+        let waiting = domain::has_open_dependencies(&tx, &id)?;
+        tx.commit()?;
+        Ok((task, waiting))
+    })
+    .await?;
+    // Removing the last open dependency lets the task start.
+    if let Some(a) = task
+        .assignee_agent_id
+        .as_deref()
+        .filter(|_| !waiting && task.status == "open")
+    {
+        st.sched.enqueue(a, &task.id, "dependency_done").await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -619,7 +702,7 @@ async fn update_task(
     {
         return Err(bad(format!("status must be one of {}", STATUSES.join(", "))));
     }
-    let (before, after) = db(&st, move |c| {
+    let (before, after, wakes, waiting) = db(&st, move |c| {
         let before = task_or_404(c, &id)?;
         check(c, &actor, Permission::WriteTasks, before.project_id.as_deref())?;
         if let Some(p) = u.project_id.as_deref().filter(|p| !p.is_empty()) {
@@ -664,17 +747,20 @@ async fn update_task(
         if let Some(d) = u.due_ms {
             tx.execute("UPDATE tasks SET due_ms=?2, updated_ms=?3 WHERE id=?1", params![id, d, now])?;
         }
-        if let Some(s) = &u.status {
+        let mut wakes = Vec::new();
+        if let Some(s) = u.status.as_deref().filter(|s| *s != before.status) {
             store::set_task_status(&tx, actor.who(), &id, s)?;
+            wakes = domain::wakes_after_status(&tx, &id, s)?;
         }
         let detail = json!({
             "title": u.title, "assignee": u.assignee_agent_id, "project": u.project_id, "goal": u.goal_id,
             "labels": u.labels, "priority": u.priority, "due_ms": u.due_ms, "description_changed": u.description.is_some(),
         });
         audit::record(&tx, actor.who(), "task.update", &id, &detail)?;
+        let waiting = domain::has_open_dependencies(&tx, &id)?;
         tx.commit()?;
         let after = task_or_404(c, &id)?;
-        Ok((before, after))
+        Ok((before, after, wakes, waiting))
     })
     .await?;
     let reassigned = after.assignee_agent_id.is_some() && after.assignee_agent_id != before.assignee_agent_id;
@@ -687,10 +773,17 @@ async fn update_task(
         st.sched.stop_task_runs(&after.id, None).await;
     }
     let reopened = after.status == "open" && before.status != "open";
-    if let Some(a) = after.assignee_agent_id.as_deref().filter(|_| reassigned || reopened) {
+    if let Some(a) = after
+        .assignee_agent_id
+        .as_deref()
+        .filter(|_| (reassigned || reopened) && !waiting)
+    {
         st.sched
             .enqueue(a, &after.id, if reassigned { "assignment" } else { "reopened" })
             .await?;
+    }
+    for w in wakes {
+        st.sched.enqueue(&w.agent_id, &w.task_id, w.trigger).await?;
     }
     Ok(Json(after))
 }
@@ -1263,5 +1356,69 @@ mod tests {
         assert!(st.sched.account.is_paused(now_ms()));
         call_as(&app, None, "POST", "/internal/account-unpause", json!({})).await;
         assert!(!st.sched.account.is_paused(now_ms()));
+    }
+
+    async fn queued_for(st: &WorkerState, task: &str) -> Vec<String> {
+        let t = task.to_owned();
+        st.sched
+            .db()
+            .call(move |c| {
+                Ok(store::runs_for_task(c, &t)?
+                    .into_iter()
+                    .filter(|r| r.status == "queued")
+                    .map(|r| r.trigger)
+                    .collect())
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn assignment_waits_for_dependencies() {
+        let (app, st, _d) = app();
+        let a = agent_id(&app, "a").await;
+        let (_, first) = call(&app, "POST", "/tasks", json!({"title": "A"})).await;
+        let first = first["id"].as_str().unwrap().to_owned();
+        let (s, second) = call(
+            &app,
+            "POST",
+            "/tasks",
+            json!({"title": "B", "assignee_agent_id": a, "depends_on": [first]}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        let second = second["id"].as_str().unwrap().to_owned();
+        assert!(queued_for(&st, &second).await.is_empty(), "B waits for A");
+        let (_, view) = call(&app, "GET", &format!("/tasks/{second}"), json!(null)).await;
+        assert_eq!(view["depends_on"], json!([first]));
+        call(&app, "PATCH", &format!("/tasks/{first}"), json!({"status": "done"})).await;
+        assert_eq!(queued_for(&st, &second).await, ["dependency_done"]);
+        let (s, _) = call(
+            &app,
+            "POST",
+            &format!("/tasks/{first}/dependencies"),
+            json!({"depends_on": second}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "cycle rejected");
+    }
+
+    #[tokio::test]
+    async fn parent_woken_when_subtasks_finish() {
+        let (app, st, _d) = app();
+        let lead = agent_id(&app, "lead").await;
+        let (_, parent) = call(&app, "POST", "/tasks", json!({"title": "P", "assignee_agent_id": lead})).await;
+        let parent = parent["id"].as_str().unwrap().to_owned();
+        st.sched
+            .db()
+            .call(|c| Ok(c.execute("UPDATE runs SET status='finished'", [])?))
+            .await
+            .unwrap();
+        let (_, k) = call(&app, "POST", "/tasks", json!({"title": "K", "parent_task_id": parent})).await;
+        let k = k["id"].as_str().unwrap().to_owned();
+        let (_, view) = call(&app, "GET", &format!("/tasks/{parent}"), json!(null)).await;
+        assert_eq!(view["children"], json!([k]));
+        call(&app, "PATCH", &format!("/tasks/{k}"), json!({"status": "done"})).await;
+        assert_eq!(queued_for(&st, &parent).await, ["children_done"]);
     }
 }

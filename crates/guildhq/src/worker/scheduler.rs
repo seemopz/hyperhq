@@ -240,7 +240,8 @@ impl Scheduler {
                 let agent =
                     store::get_agent(c, &agent_id)?.ok_or_else(|| anyhow::anyhow!("agent {agent_id} missing"))?;
                 let task = store::get_task(c, &tid)?.ok_or_else(|| anyhow::anyhow!("task {tid} missing"))?;
-                if let Some(why) = not_runnable(&task, &agent_id, &trigger) {
+                let waiting = domain::has_open_dependencies(c, &tid)?;
+                if let Some(why) = not_runnable(&task, &agent_id, &trigger, waiting) {
                     let f = Finish {
                         outcome: Outcome::Stopped.as_str(),
                         detail: Some(why),
@@ -522,7 +523,7 @@ impl Scheduler {
 const HUMAN_WAKES: &[&str] = &["assignment", "comment", "mention", "reopened"];
 
 /// Why a queued run must not start any more, if it must not.
-fn not_runnable(task: &store::Task, agent_id: &str, trigger: &str) -> Option<&'static str> {
+fn not_runnable(task: &store::Task, agent_id: &str, trigger: &str, waiting_on_deps: bool) -> Option<&'static str> {
     if matches!(task.status.as_str(), "done" | "cancelled") {
         return Some("task is done or cancelled");
     }
@@ -531,6 +532,9 @@ fn not_runnable(task: &store::Task, agent_id: &str, trigger: &str) -> Option<&'s
     }
     if task.status == "blocked" && !HUMAN_WAKES.contains(&trigger) {
         return Some("task is blocked; waiting for a person");
+    }
+    if waiting_on_deps && trigger == "assignment" {
+        return Some("task waits for its dependencies");
     }
     None
 }
