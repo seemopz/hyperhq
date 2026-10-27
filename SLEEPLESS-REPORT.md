@@ -41,6 +41,13 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | M3 plan | `e9c98b9` |
 | M3 3.1/3.2: per-run token, MCP tools on the worker socket, `guildhq mcp-stdio` bridge; real-CLI smoke passes with the MCP server | `82cbe86` |
 | M2 review (subagent): all 11 findings fixed, 140 tests green | `094ba7c`, `f4b27aa` |
+| M3 3.3–3.5: questions and approvals through the inbox without holding run slots, permission rules per run, agent change proposals | `eb9aae5` |
+| M3 3.6: fake CLI calls the real MCP bridge; e2e for delegation, questions, approvals | `f899ebd` |
+| M3 review (subagent): all 11 findings fixed | `08368e6` |
+| M4 plan | `9d6fee1` |
+| M4 4.2: encrypted secrets (XChaCha20-Poly1305), only listed secrets per run, removed after | `fc5ac02` |
+| M4 4.4: per-agent auto-memory directory + API | `e01cf81` |
+| M4 4.3: git worktree per task, folder links, results kept, cleanup after 14 days | `54ea414` |
 
 ## Decisions and questions
 
@@ -61,6 +68,8 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 ## Findings
 
 M2 review (subagent), all fixed in `094ba7c` and `f4b27aa`. The serious one: **workers trusted identity headers from anyone who could reach their socket**, and agent runs share the worker's OS user. Now the front proves itself with a secret only its OS user can read (`data_dir/front.secret`); workers learn only its hash. Others: mention retries lost, comments starting tasks that wait on dependencies, cancelled dependencies blocking forever, legacy agents not exportable, coarse service-key scopes, sub-tasks escaping project rights, argon2 holding the DB lock, stop audit before effect, non-atomic run start, company names visible anonymously.
+
+M3 review (subagent), all fixed in `08368e6`. The two serious ones: **an agent with `may_edit_agents` could widen its own or a report's rights** (secrets, connectors, budget, limits were not compared) — now every widening goes to a person; and **run tokens lay in the task folder shared by runs on the same task** — now in a private per-run directory. Also: approvals were keyed by task only and never expired; mentioned agents could block or close someone else's task; agent comments woke tasks waiting for a person.
 
 **Real-CLI finding (M3):** `claude` refuses to start when the `--permission-prompt-tool` names a tool the MCP server does not list. The smoke test caught it; `approve` now exists (denies until the inbox flow lands in Task 3.4).
 
