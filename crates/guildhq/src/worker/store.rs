@@ -3,6 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use super::agents;
 use super::audit::{self, Who};
 use crate::db::{new_id, now_ms};
 use crate::run::retry::RetryPolicy;
@@ -50,6 +51,12 @@ pub struct Agent {
     pub prompt: String,
     pub config: AgentConfig,
     pub created_ms: i64,
+    pub description: String,
+    pub title: Option<String>,
+    pub role: Option<String>,
+    pub reports_to: Option<String>,
+    /// A paused agent keeps its queue but starts no runs.
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +144,7 @@ pub struct InboxItem {
     pub resolved_ms: Option<i64>,
 }
 
+/// Creates an agent from plain fields (it is stored as an AGENT.md document with revision 1).
 pub fn insert_agent(
     c: &Connection,
     name: &str,
@@ -145,59 +153,64 @@ pub fn insert_agent(
     prompt: &str,
     config: &AgentConfig,
 ) -> anyhow::Result<Agent> {
-    let a = Agent {
-        id: new_id(),
-        name: name.into(),
-        model: model.into(),
-        effort: effort.into(),
+    let doc = agents::AgentDoc {
+        front: agents::front_from(name, model, Some(effort), config),
         prompt: prompt.into(),
-        config: config.clone(),
-        created_ms: now_ms(),
     };
-    c.execute(
-        "INSERT INTO agents(id,name,model,effort,prompt,config,created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        params![
-            a.id,
-            a.name,
-            a.model,
-            a.effort,
-            a.prompt,
-            serde_json::to_string(&a.config)?,
-            a.created_ms
-        ],
-    )?;
-    Ok(a)
+    agents::save(c, None, &doc, Who::SYSTEM).map_err(|e| match e {
+        agents::SaveError::Invalid(m) => anyhow::anyhow!(m),
+        agents::SaveError::Db(e) => e,
+    })
 }
 
 pub fn get_agent(c: &Connection, id: &str) -> anyhow::Result<Option<Agent>> {
     let row = c
         .query_row(
-            "SELECT id,name,model,effort,prompt,config,created_ms FROM agents WHERE id=?1",
+            "SELECT id,name,model,effort,prompt,config,created_ms,description,title,role,reports_to,paused
+             FROM agents WHERE id=?1",
             [id],
             |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get(6)?,
+                    (
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ),
+                    (
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, String>(7)?,
+                    ),
+                    (
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, bool>(11)?,
+                    ),
                 ))
             },
         )
         .optional()?;
-    row.map(|(id, name, model, effort, prompt, config, created_ms)| {
-        Ok(Agent {
-            id,
-            name,
-            model,
-            effort,
-            prompt,
-            config: serde_json::from_str(&config)?,
-            created_ms,
-        })
-    })
+    row.map(
+        |((id, name, model, effort), (prompt, config, created_ms, description), (title, role, reports_to, paused))| {
+            Ok(Agent {
+                id,
+                name,
+                model,
+                effort,
+                prompt,
+                config: serde_json::from_str(&config)?,
+                created_ms,
+                description,
+                title,
+                role,
+                reports_to,
+                paused,
+            })
+        },
+    )
     .transpose()
 }
 
@@ -397,7 +410,9 @@ pub fn runs_for_task(c: &Connection, task_id: &str) -> anyhow::Result<Vec<Run>> 
 
 pub fn queued_runs(c: &Connection, now: i64) -> anyhow::Result<Vec<Run>> {
     let mut st = c.prepare(&format!(
-        "SELECT {RUN_COLS} FROM runs WHERE status='queued' AND not_before_ms<=?1 ORDER BY not_before_ms, created_ms, id"
+        "SELECT {RUN_COLS} FROM runs WHERE status='queued' AND not_before_ms<=?1
+           AND agent_id NOT IN (SELECT id FROM agents WHERE paused=1)
+         ORDER BY not_before_ms, created_ms, id"
     ))?;
     Ok(st.query_map([now], run_row)?.collect::<Result<_, _>>()?)
 }

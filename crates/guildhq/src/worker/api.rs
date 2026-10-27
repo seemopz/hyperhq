@@ -15,6 +15,7 @@ use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::json;
 
+use super::agents;
 use super::audit;
 use super::authz::{self, Actor, ActorKind, Permission, ProjectRight, Role};
 use super::domain::{self, GoalFields, ProjectFields};
@@ -138,6 +139,11 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/goals", get(list_goals).post(create_goal))
         .route("/goals/{id}", axum::routing::patch(update_goal))
         .route("/agents", get(list_agents).post(create_agent))
+        .route("/agents/import", post(import_agent))
+        .route("/agents/{id}", get(get_agent).patch(patch_agent))
+        .route("/agents/{id}/agent.md", get(get_agent_md).put(put_agent_md))
+        .route("/agents/{id}/revisions", get(agent_revisions))
+        .route("/agents/{id}/revisions/{rev}/restore", post(restore_revision))
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/{id}", get(get_task).patch(update_task))
         .route("/tasks/{id}/comments", post(create_comment))
@@ -462,8 +468,6 @@ struct NewAgent {
     config: Option<AgentConfig>,
 }
 
-const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-
 async fn list_agents(State(st): S, actor: Actor) -> ApiResult<Json<Vec<store::Agent>>> {
     db(&st, move |c| {
         check(c, &actor, Permission::Read, None)?;
@@ -472,47 +476,149 @@ async fn list_agents(State(st): S, actor: Actor) -> ApiResult<Json<Vec<store::Ag
     .await
 }
 
+fn save_error(e: agents::SaveError) -> ApiError {
+    match e {
+        agents::SaveError::Invalid(m) => bad(m),
+        agents::SaveError::Db(e) => ApiError::Internal(e),
+    }
+}
+
+/// Creates an agent from plain JSON fields; `POST /agents/import` takes an AGENT.md instead.
 async fn create_agent(
     State(st): S,
     actor: Actor,
     Json(a): Json<NewAgent>,
 ) -> ApiResult<(StatusCode, Json<store::Agent>)> {
-    if a.name.trim().is_empty() || a.model.trim().is_empty() {
-        return Err(bad("name and model are required"));
-    }
-    let effort = a.effort.unwrap_or_else(|| "medium".into());
-    if !EFFORTS.contains(&effort.as_str()) {
-        return Err(bad(format!("unknown effort {effort:?}")));
-    }
-    db(&st, move |c| {
+    let front = agents::front_from(&a.name, &a.model, a.effort.as_deref(), &a.config.unwrap_or_default());
+    let doc = agents::AgentDoc {
+        front,
+        prompt: a.prompt,
+    };
+    save_agent(&st, actor, None, doc)
+        .await
+        .map(|a| (StatusCode::CREATED, Json(a)))
+}
+
+async fn save_agent(
+    st: &WorkerState,
+    actor: Actor,
+    id: Option<String>,
+    doc: agents::AgentDoc,
+) -> ApiResult<store::Agent> {
+    db(st, move |c| {
         check(c, &actor, Permission::ManageAgents, None)?;
         let tx = c.transaction()?;
-        let agent = store::insert_agent(
-            &tx,
-            &a.name,
-            &a.model,
-            &effort,
-            &a.prompt,
-            &a.config.unwrap_or_default(),
-        )
-        .map_err(|e| {
-            if format!("{e:#}").contains("UNIQUE") {
-                bad("an agent with this name exists")
-            } else {
-                ApiError::Internal(e)
-            }
-        })?;
-        audit::record(
-            &tx,
-            actor.who(),
-            "agent.create",
-            &agent.id,
-            &json!({"name": agent.name, "model": agent.model}),
-        )?;
+        let agent = agents::save(&tx, id.as_deref(), &doc, actor.who()).map_err(save_error)?;
         tx.commit()?;
-        Ok((StatusCode::CREATED, Json(agent)))
+        Ok(agent)
     })
     .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentMdBody {
+    agent_md: String,
+}
+
+async fn import_agent(
+    State(st): S,
+    actor: Actor,
+    Json(b): Json<AgentMdBody>,
+) -> ApiResult<(StatusCode, Json<store::Agent>)> {
+    let doc = agents::parse(&b.agent_md).map_err(bad)?;
+    save_agent(&st, actor, None, doc)
+        .await
+        .map(|a| (StatusCode::CREATED, Json(a)))
+}
+
+async fn get_agent(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<store::Agent>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        store::get_agent(c, &id)?
+            .map(Json)
+            .ok_or(ApiError::NotFound(format!("agent {id}")))
+    })
+    .await
+}
+
+/// The agent as an AGENT.md file (export).
+async fn get_agent_md(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Response> {
+    let doc = db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        agents::doc_of(c, &id)?.ok_or(ApiError::NotFound(format!("agent {id}")))
+    })
+    .await?;
+    Ok(([("content-type", "text/markdown; charset=utf-8")], agents::render(&doc)).into_response())
+}
+
+async fn put_agent_md(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(b): Json<AgentMdBody>,
+) -> ApiResult<Json<store::Agent>> {
+    let doc = agents::parse(&b.agent_md).map_err(bad)?;
+    save_agent(&st, actor, Some(id), doc).await.map(Json)
+}
+
+async fn agent_revisions(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<Vec<agents::Revision>>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        Ok(Json(agents::revisions(c, &id)?))
+    })
+    .await
+}
+
+/// Restoring writes the old document as a new revision; history is never rewritten.
+async fn restore_revision(
+    State(st): S,
+    actor: Actor,
+    Path((id, rev)): Path<(String, i64)>,
+) -> ApiResult<Json<store::Agent>> {
+    let i = id.clone();
+    let body = db(&st, move |c| {
+        agents::revision_body(c, &i, rev)?.ok_or(ApiError::NotFound(format!("revision {rev}")))
+    })
+    .await?;
+    let doc = agents::parse(&body).map_err(bad)?;
+    save_agent(&st, actor, Some(id), doc).await.map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentPatch {
+    paused: Option<bool>,
+}
+
+async fn patch_agent(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(p): Json<AgentPatch>,
+) -> ApiResult<Json<store::Agent>> {
+    let agent = db(&st, move |c| {
+        check(c, &actor, Permission::ManageAgents, None)?;
+        let tx = c.transaction()?;
+        if let Some(paused) = p.paused {
+            let n = tx.execute("UPDATE agents SET paused=?2 WHERE id=?1", params![id, paused])?;
+            if n == 0 {
+                return Err(ApiError::NotFound(format!("agent {id}")));
+            }
+            audit::record(
+                &tx,
+                actor.who(),
+                if paused { "agent.pause" } else { "agent.resume" },
+                &id,
+                &json!({}),
+            )?;
+        }
+        tx.commit()?;
+        store::get_agent(c, &id)?.ok_or(ApiError::NotFound(format!("agent {id}")))
+    })
+    .await?;
+    st.sched.poke();
+    Ok(Json(agent))
 }
 
 // ---- tasks ------------------------------------------------------------------------------------
@@ -1420,5 +1526,60 @@ mod tests {
         assert_eq!(view["children"], json!([k]));
         call(&app, "PATCH", &format!("/tasks/{k}"), json!({"status": "done"})).await;
         assert_eq!(queued_for(&st, &parent).await, ["children_done"]);
+    }
+
+    #[tokio::test]
+    async fn agent_md_import_edit_restore_and_pause() {
+        let (app, st, _d) = app();
+        member(&app, "m", "member").await;
+        let md = "---\nname: heimdall\nmodel: m\nrole: manager\n---\nYou guard the gate.";
+        assert_eq!(
+            call_as(
+                &app,
+                Some(("m", false)),
+                "POST",
+                "/agents/import",
+                json!({"agent_md": md})
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let (s, a) = call(&app, "POST", "/agents/import", json!({"agent_md": md})).await;
+        assert_eq!(s, StatusCode::CREATED, "{a}");
+        assert_eq!(a["effort"], "high", "managers default to high effort");
+        let id = a["id"].as_str().unwrap().to_owned();
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/agents/import",
+            json!({"agent_md": "---\nname: x\nmodel: m\nbogus: 1\n---\n"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let edited = md.replace("You guard the gate.", "You watch the bridge.");
+        let (s, _) = call(
+            &app,
+            "PUT",
+            &format!("/agents/{id}/agent.md"),
+            json!({"agent_md": edited}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, revs) = call(&app, "GET", &format!("/agents/{id}/revisions"), json!(null)).await;
+        assert_eq!(revs.as_array().unwrap().len(), 2);
+        let (s, restored) = call(&app, "POST", &format!("/agents/{id}/revisions/1/restore"), json!(null)).await;
+        assert_eq!(
+            (s, restored["prompt"].clone()),
+            (StatusCode::OK, json!("You guard the gate."))
+        );
+        let (_, revs) = call(&app, "GET", &format!("/agents/{id}/revisions"), json!(null)).await;
+        assert_eq!(revs.as_array().unwrap().len(), 3, "restore adds a revision");
+        // Paused agents keep their queue but start nothing.
+        let (_, p) = call(&app, "PATCH", &format!("/agents/{id}"), json!({"paused": true})).await;
+        assert_eq!(p["paused"], true);
+        call(&app, "POST", "/tasks", json!({"title": "t", "assignee_agent_id": id})).await;
+        assert_eq!(queued(&st).await, 1);
+        assert_eq!(st.sched.tick().await.unwrap(), 0);
     }
 }

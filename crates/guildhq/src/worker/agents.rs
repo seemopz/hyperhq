@@ -1,0 +1,463 @@
+//! Agents as `AGENT.md` documents (spec §5): Claude Code subagent frontmatter plus GuildHQ fields.
+//! The database is the source of truth; every change is a new revision that can be restored.
+
+use std::collections::BTreeMap;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use super::audit::{self, Who};
+use super::store::{self, Agent, AgentConfig, AgentLimits, AskHuman};
+use crate::db::{new_id, now_ms};
+use crate::run::retry::RetryPolicy;
+
+pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+pub const ROLES: &[&str] = &["manager", "reviewer", "worker"];
+/// Per-agent switches for actions that otherwise need confirmation (spec §5, §7).
+pub const PERMISSIONS: &[&str] = &[
+    "may_push",
+    "may_merge",
+    "may_edit_agents",
+    "may_delete_data",
+    "may_push_protected",
+    "may_send_mail",
+    "may_restart_servers",
+];
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Budget {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monthly_tokens: Option<u64>,
+}
+
+/// The frontmatter of an AGENT.md file. Field names follow the spec §5 example.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Front {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// `manager`, `reviewer` or `worker`; sets the default effort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reports_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connectors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub permissions: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub limits: AgentLimits,
+    #[serde(default)]
+    pub retry: RetryPolicy,
+    #[serde(default)]
+    pub ask_human: AskHuman,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<Budget>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentDoc {
+    pub front: Front,
+    /// The job description, appended to Claude Code's default system prompt.
+    pub prompt: String,
+}
+
+impl AgentDoc {
+    /// The effective effort: explicit, else by role (managers and reviewers `high`, workers `medium`).
+    pub fn effort(&self) -> String {
+        self.front.effort.clone().unwrap_or_else(|| {
+            match self.front.role.as_deref() {
+                Some("manager" | "reviewer") => "high",
+                _ => "medium",
+            }
+            .to_owned()
+        })
+    }
+}
+
+/// A document from the plain fields of the JSON API.
+pub fn front_from(name: &str, model: &str, effort: Option<&str>, config: &AgentConfig) -> Front {
+    Front {
+        name: name.into(),
+        description: String::new(),
+        model: model.into(),
+        effort: effort.map(str::to_owned),
+        title: None,
+        role: None,
+        reports_to: None,
+        connectors: vec![],
+        skills: vec![],
+        secrets: vec![],
+        permissions: BTreeMap::new(),
+        limits: config.limits.clone(),
+        retry: config.retry,
+        ask_human: config.ask_human.clone(),
+        budget: None,
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+pub fn parse(text: &str) -> Result<AgentDoc, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text).replace("\r\n", "\n");
+    let rest = text
+        .strip_prefix("---\n")
+        .ok_or("AGENT.md must start with a '---' frontmatter line")?;
+    let (yaml, body) = match rest.find("\n---\n") {
+        Some(i) => (&rest[..i], &rest[i + 5..]),
+        None => match rest.strip_suffix("\n---") {
+            Some(y) => (y, ""),
+            None => return Err("the frontmatter has no closing '---' line".into()),
+        },
+    };
+    let front: Front = serde_yaml_ng::from_str(yaml).map_err(|e| format!("frontmatter: {e}"))?;
+    let doc = AgentDoc {
+        front,
+        prompt: body.trim().to_owned(),
+    };
+    validate(&doc)?;
+    Ok(doc)
+}
+
+pub fn validate(doc: &AgentDoc) -> Result<(), String> {
+    let f = &doc.front;
+    if !valid_name(&f.name) {
+        return Err("name: use a-z, 0-9 and '-' (it is how people @mention the agent)".into());
+    }
+    if f.model.trim().is_empty() {
+        return Err("model is required".into());
+    }
+    if let Some(e) = &f.effort
+        && !EFFORTS.contains(&e.as_str())
+    {
+        return Err(format!("effort must be one of {}", EFFORTS.join(", ")));
+    }
+    if let Some(r) = &f.role
+        && !ROLES.contains(&r.as_str())
+    {
+        return Err(format!("role must be one of {}", ROLES.join(", ")));
+    }
+    if let Some(k) = f.permissions.keys().find(|k| !PERMISSIONS.contains(&k.as_str())) {
+        return Err(format!("unknown permission {k:?}; known: {}", PERMISSIONS.join(", ")));
+    }
+    Ok(())
+}
+
+pub fn render(doc: &AgentDoc) -> String {
+    let yaml = serde_yaml_ng::to_string(&doc.front).expect("frontmatter always serialises");
+    format!("---\n{yaml}---\n{}\n", doc.prompt)
+}
+
+/// The document of a stored agent.
+pub fn doc_of(c: &Connection, agent_id: &str) -> anyhow::Result<Option<AgentDoc>> {
+    let row: Option<(String, String)> = c
+        .query_row("SELECT front, prompt FROM agents WHERE id=?1", [agent_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let Some((front, prompt)) = row else { return Ok(None) };
+    Ok(Some(AgentDoc {
+        front: serde_json::from_str(&front)?,
+        prompt,
+    }))
+}
+
+/// Rejects a `reports_to` that names nobody or closes a loop of agents.
+fn check_reports_to(c: &Connection, agent_name: &str, reports_to: Option<&str>) -> Result<(), String> {
+    let Some(mut boss) = reports_to.map(str::to_owned) else {
+        return Ok(());
+    };
+    let db = |e: rusqlite::Error| e.to_string();
+    let is_member: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM members WHERE user_id=?1 OR name=?1)",
+            [&boss],
+            |r| r.get(0),
+        )
+        .map_err(db)?;
+    let is_agent: bool = c
+        .query_row("SELECT EXISTS(SELECT 1 FROM agents WHERE name=?1)", [&boss], |r| {
+            r.get(0)
+        })
+        .map_err(db)?;
+    if !is_member && !is_agent && boss != agent_name {
+        return Err(format!("reports_to: no agent or member named {boss:?}"));
+    }
+    for _ in 0..256 {
+        if boss == agent_name {
+            return Err("reports_to would create a reporting loop".into());
+        }
+        let next: Option<Option<String>> = c
+            .query_row("SELECT reports_to FROM agents WHERE name=?1", [&boss], |r| r.get(0))
+            .optional()
+            .map_err(db)?;
+        match next.flatten() {
+            Some(n) => boss = n,
+            None => return Ok(()),
+        }
+    }
+    Err("reports_to chain is too long".into())
+}
+
+#[derive(Debug)]
+pub enum SaveError {
+    Invalid(String),
+    Db(anyhow::Error),
+}
+
+impl From<rusqlite::Error> for SaveError {
+    fn from(e: rusqlite::Error) -> Self {
+        SaveError::Db(e.into())
+    }
+}
+
+impl From<anyhow::Error> for SaveError {
+    fn from(e: anyhow::Error) -> Self {
+        SaveError::Db(e)
+    }
+}
+
+/// Creates (`id = None`) or updates an agent from a document, writes a revision and an audit row.
+/// Call inside a transaction.
+pub fn save(c: &Connection, id: Option<&str>, doc: &AgentDoc, who: Who) -> Result<Agent, SaveError> {
+    validate(doc).map_err(SaveError::Invalid)?;
+    check_reports_to(c, &doc.front.name, doc.front.reports_to.as_deref()).map_err(SaveError::Invalid)?;
+    let taken: Option<String> = c
+        .query_row("SELECT id FROM agents WHERE name=?1", [&doc.front.name], |r| r.get(0))
+        .optional()?;
+    if taken.is_some() && taken.as_deref() != id {
+        return Err(SaveError::Invalid(format!(
+            "an agent named {:?} exists",
+            doc.front.name
+        )));
+    }
+    let f = &doc.front;
+    let config = AgentConfig {
+        limits: f.limits.clone(),
+        retry: f.retry,
+        ask_human: f.ask_human.clone(),
+    };
+    let config_json = serde_json::to_string(&config).map_err(anyhow::Error::from)?;
+    let front_json = serde_json::to_string(f).map_err(anyhow::Error::from)?;
+    let id = match id {
+        Some(id) => {
+            let n = c.execute(
+                "UPDATE agents SET name=?2, model=?3, effort=?4, prompt=?5, config=?6, description=?7, title=?8,
+                 role=?9, reports_to=?10, front=?11 WHERE id=?1",
+                params![
+                    id,
+                    f.name,
+                    f.model,
+                    doc.effort(),
+                    doc.prompt,
+                    config_json,
+                    f.description,
+                    f.title,
+                    f.role,
+                    f.reports_to,
+                    front_json
+                ],
+            )?;
+            if n == 0 {
+                return Err(SaveError::Invalid(format!("no agent {id}")));
+            }
+            id.to_owned()
+        }
+        None => {
+            let id = new_id();
+            c.execute(
+                "INSERT INTO agents(id, name, model, effort, prompt, config, created_ms, description, title, role,
+                                    reports_to, front)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    id,
+                    f.name,
+                    f.model,
+                    doc.effort(),
+                    doc.prompt,
+                    config_json,
+                    now_ms(),
+                    f.description,
+                    f.title,
+                    f.role,
+                    f.reports_to,
+                    front_json
+                ],
+            )?;
+            id
+        }
+    };
+    let rev: i64 = c.query_row(
+        "SELECT COALESCE(MAX(rev), 0) + 1 FROM agent_revisions WHERE agent_id=?1",
+        [&id],
+        |r| r.get(0),
+    )?;
+    c.execute(
+        "INSERT INTO agent_revisions(agent_id, rev, body, actor_kind, actor_id, ts_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        params![id, rev, render(doc), who.kind, who.id, now_ms()],
+    )?;
+    let action = if rev == 1 { "agent.create" } else { "agent.update" };
+    audit::record(c, who, action, &id, &serde_json::json!({"name": f.name, "rev": rev}))?;
+    Ok(store::get_agent(c, &id)?.expect("just saved"))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Revision {
+    pub rev: i64,
+    pub actor_kind: String,
+    pub actor_id: String,
+    pub ts_ms: i64,
+}
+
+pub fn revisions(c: &Connection, agent_id: &str) -> anyhow::Result<Vec<Revision>> {
+    let mut st =
+        c.prepare("SELECT rev, actor_kind, actor_id, ts_ms FROM agent_revisions WHERE agent_id=?1 ORDER BY rev DESC")?;
+    Ok(st
+        .query_map([agent_id], |r| {
+            Ok(Revision {
+                rev: r.get(0)?,
+                actor_kind: r.get(1)?,
+                actor_id: r.get(2)?,
+                ts_ms: r.get(3)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?)
+}
+
+pub fn revision_body(c: &Connection, agent_id: &str, rev: i64) -> anyhow::Result<Option<String>> {
+    Ok(c.query_row(
+        "SELECT body FROM agent_revisions WHERE agent_id=?1 AND rev=?2",
+        params![agent_id, rev],
+        |r| r.get(0),
+    )
+    .optional()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{COMPANY_MIGRATIONS, open_memory};
+
+    /// The example from spec §5, verbatim.
+    const SPEC_EXAMPLE: &str = "---
+name: heimdall
+description: Server operator for the homelab
+model: claude-sonnet-5-5
+effort: medium
+# GuildHQ fields
+title: Server Operator
+reports_to: sapi
+connectors: [github, nextcloud]
+skills: [deploy-guest, check-mediaserver]
+secrets: [ssh:svc-ops, github:token]
+permissions:
+  may_push: true
+  may_merge: false
+  may_edit_agents: false
+limits: { silence_timeout_min: 10, max_run_min: 60 }
+retry: { mode: backoff }   # or { mode: fixed, attempts: 2 }
+ask_human: block           # block | assume
+budget: { monthly_tokens: 20000000 }
+---
+You are Heimdall, the server operator… (job description = prompt)
+";
+
+    #[test]
+    fn agent_md_roundtrip_matches_spec_example() {
+        let doc = parse(SPEC_EXAMPLE).unwrap();
+        assert_eq!(doc.front.name, "heimdall");
+        assert_eq!(doc.front.secrets, ["ssh:svc-ops", "github:token"]);
+        assert_eq!(doc.front.permissions.get("may_push"), Some(&true));
+        assert_eq!(doc.front.retry, RetryPolicy::Backoff { notify_after: 3 });
+        assert_eq!(
+            doc.front.budget,
+            Some(Budget {
+                monthly_tokens: Some(20_000_000)
+            })
+        );
+        assert_eq!(
+            doc.prompt,
+            "You are Heimdall, the server operator… (job description = prompt)"
+        );
+        assert_eq!(parse(&render(&doc)).unwrap(), doc);
+    }
+
+    #[test]
+    fn invalid_documents_rejected() {
+        let ok = "---\nname: a\nmodel: m\n---\nhi";
+        assert!(parse(ok).is_ok());
+        assert!(parse("name: a").is_err(), "no frontmatter");
+        assert!(
+            parse("---\nname: a\nmodel: m\nwhatever: 1\n---\n")
+                .unwrap_err()
+                .contains("whatever")
+        );
+        assert!(parse("---\nname: A B\nmodel: m\n---\n").is_err());
+        assert!(parse("---\nname: a\nmodel: m\neffort: huge\n---\n").is_err());
+        assert!(parse("---\nname: a\nmodel: m\npermissions: {may_fly: true}\n---\n").is_err());
+        assert!(parse("---\nname: a\nmodel: m\n").is_err(), "unclosed frontmatter");
+    }
+
+    #[test]
+    fn effort_defaults_by_role() {
+        let doc = |role: &str| parse(&format!("---\nname: a\nmodel: m\nrole: {role}\n---\n")).unwrap();
+        assert_eq!(doc("manager").effort(), "high");
+        assert_eq!(doc("reviewer").effort(), "high");
+        assert_eq!(doc("worker").effort(), "medium");
+        assert_eq!(
+            parse("---\nname: a\nmodel: m\nrole: manager\neffort: low\n---\n")
+                .unwrap()
+                .effort(),
+            "low"
+        );
+    }
+
+    #[test]
+    fn revisions_and_reports_to() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let who = Who::SYSTEM;
+        let sapi = save(
+            &c,
+            None,
+            &parse("---\nname: sapi\nmodel: m\nrole: manager\n---\nCEO").unwrap(),
+            who,
+        )
+        .unwrap();
+        let h = save(&c, None, &parse(SPEC_EXAMPLE).unwrap(), who).unwrap();
+        assert_eq!(h.effort, "medium");
+        // sapi reporting to heimdall would close a loop.
+        let looped = parse("---\nname: sapi\nmodel: m\nreports_to: heimdall\n---\nCEO").unwrap();
+        assert!(matches!(save(&c, Some(&sapi.id), &looped, who), Err(SaveError::Invalid(m)) if m.contains("loop")));
+        let ghost = parse("---\nname: x\nmodel: m\nreports_to: nobody\n---\n").unwrap();
+        assert!(matches!(save(&c, None, &ghost, who), Err(SaveError::Invalid(_))));
+        let mut changed = doc_of(&c, &h.id).unwrap().unwrap();
+        changed.prompt = "New job".into();
+        save(&c, Some(&h.id), &changed, who).unwrap();
+        assert_eq!(revisions(&c, &h.id).unwrap().len(), 2);
+        assert!(
+            revision_body(&c, &h.id, 1)
+                .unwrap()
+                .unwrap()
+                .contains("You are Heimdall")
+        );
+        let dup = parse("---\nname: heimdall\nmodel: m\n---\n").unwrap();
+        assert!(matches!(save(&c, None, &dup, who), Err(SaveError::Invalid(_))));
+    }
+}
