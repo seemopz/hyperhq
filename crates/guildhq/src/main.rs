@@ -30,6 +30,7 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::enum_variant_names)] // the names are the CLI subcommands (account-add, …)
 enum AdminCmd {
     /// Add a billing account (a subscription login or an API key).
     AccountAdd {

@@ -85,7 +85,12 @@ fn csrf_ok(method: &Method, headers: &HeaderMap) -> bool {
     json && origin_ok
 }
 
-async fn authenticate(st: &FrontState, method: &Method, headers: &HeaderMap, slug: &str) -> Result<Caller, Response> {
+async fn authenticate(
+    st: &FrontState,
+    method: &Method,
+    headers: &HeaderMap,
+    slug: &str,
+) -> Result<Caller, Box<Response>> {
     if let Some(bearer) = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -95,17 +100,20 @@ async fn authenticate(st: &FrontState, method: &Method, headers: &HeaderMap, slu
         return if bearer.starts_with(&prefix) {
             Ok(Caller::ServiceKey(bearer.to_owned()))
         } else {
-            Err(error(
+            Err(Box::new(error(
                 StatusCode::UNAUTHORIZED,
                 "this key does not belong to this company",
-            ))
+            )))
         };
     }
     let Some(user) = current_user(st, headers).await else {
-        return Err(error(StatusCode::UNAUTHORIZED, "log in first"));
+        return Err(Box::new(error(StatusCode::UNAUTHORIZED, "log in first")));
     };
     if !csrf_ok(method, headers) {
-        return Err(error(StatusCode::FORBIDDEN, "cross-site or non-JSON write refused"));
+        return Err(Box::new(error(
+            StatusCode::FORBIDDEN,
+            "cross-site or non-JSON write refused",
+        )));
     }
     Ok(Caller::User(user))
 }
@@ -334,7 +342,7 @@ async fn proxy(State(st): S, Path((slug, rest)): Path<(String, String)>, req: Re
     }
     let caller = match authenticate(&st, req.method(), req.headers(), &slug).await {
         Ok(c) => c,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
     let uri = format!("/{rest}{query}");
