@@ -51,7 +51,7 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
                 .iter()
                 .filter_map(|k| std::env::var(k).ok().map(|v| ((*k).to_owned(), v)))
                 .collect(),
-            minute: Duration::from_secs(60),
+            minute: Duration::from_millis(cfg.limit_minute_ms),
             sigint_grace: Duration::from_secs(20),
             sigterm_grace: Duration::from_secs(10),
         },

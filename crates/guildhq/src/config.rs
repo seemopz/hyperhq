@@ -19,6 +19,9 @@ pub struct Config {
     pub claude_bin: PathBuf,
     #[serde(default = "default_tick_ms")]
     pub tick_ms: u64,
+    /// Length of one minute in agent limits (`silence_timeout_min`, `max_run_min`). Only tests change it.
+    #[serde(default = "default_limit_minute_ms")]
+    pub limit_minute_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -60,6 +63,10 @@ fn default_claude_bin() -> PathBuf {
 
 fn default_tick_ms() -> u64 {
     1000
+}
+
+fn default_limit_minute_ms() -> u64 {
+    60_000
 }
 
 impl Config {

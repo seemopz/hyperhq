@@ -54,7 +54,7 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/health", get(health))
         .route("/agents", post(create_agent))
         .route("/tasks", post(create_task))
-        .route("/tasks/{id}", get(get_task))
+        .route("/tasks/{id}", get(get_task).patch(update_task))
         .route("/tasks/{id}/comments", post(create_comment))
         .route("/tasks/{id}/runs", get(task_runs))
         .route("/runs/{id}", get(get_run))
@@ -92,8 +92,7 @@ struct NewAgent {
     model: String,
     effort: Option<String>,
     prompt: String,
-    #[serde(default)]
-    config: AgentConfig,
+    config: Option<AgentConfig>,
 }
 
 async fn create_agent(State(st): S, Json(a): Json<NewAgent>) -> ApiResult<(StatusCode, Json<store::Agent>)> {
@@ -107,7 +106,7 @@ async fn create_agent(State(st): S, Json(a): Json<NewAgent>) -> ApiResult<(Statu
     let agent = st
         .sched
         .db()
-        .call(move |c| store::insert_agent(c, &a.name, &a.model, &effort, &a.prompt, &a.config))
+        .call(move |c| store::insert_agent(c, &a.name, &a.model, &effort, &a.prompt, &a.config.unwrap_or_default()))
         .await
         .map_err(|e| {
             if format!("{e:#}").contains("UNIQUE") {
@@ -166,6 +165,64 @@ async fn get_task(State(st): S, Path(id): Path<String>) -> ApiResult<Json<serde_
         .await?;
     let task = task.ok_or_else(|| ApiError::NotFound(format!("task {id}")))?;
     Ok(Json(json!({ "task": task, "comments": comments })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskUpdate {
+    status: Option<String>,
+    assignee_agent_id: Option<String>,
+}
+
+const STATUSES: &[&str] = &["open", "in_progress", "in_review", "done", "blocked", "cancelled"];
+
+/// Changing the assignee, or moving a task back to `open`, wakes the assignee.
+async fn update_task(State(st): S, Path(id): Path<String>, Json(u): Json<TaskUpdate>) -> ApiResult<Json<store::Task>> {
+    if let Some(s) = &u.status
+        && !STATUSES.contains(&s.as_str())
+    {
+        return Err(ApiError::BadRequest(format!(
+            "status must be one of {}",
+            STATUSES.join(", ")
+        )));
+    }
+    let i = id.clone();
+    let res = st
+        .sched
+        .db()
+        .call(move |c| {
+            let Some(before) = store::get_task(c, &i)? else {
+                return Ok(Err(format!("task {i}")));
+            };
+            if let Some(a) = &u.assignee_agent_id {
+                if store::get_agent(c, a)?.is_none() {
+                    return Ok(Err("unknown assignee".to_owned()));
+                }
+                c.execute(
+                    "UPDATE tasks SET assignee_agent_id=?2, updated_ms=?3 WHERE id=?1",
+                    rusqlite::params![i, a, now_ms()],
+                )?;
+            }
+            if let Some(s) = &u.status {
+                store::set_task_status(c, &i, s)?;
+            }
+            let after = store::get_task(c, &i)?.expect("task exists");
+            Ok(Ok((before, after)))
+        })
+        .await?;
+    let (before, after) = match res {
+        Ok(v) => v,
+        Err(m) if m.starts_with("task ") => return Err(ApiError::NotFound(m)),
+        Err(m) => return Err(ApiError::BadRequest(m)),
+    };
+    let reassigned = after.assignee_agent_id.is_some() && after.assignee_agent_id != before.assignee_agent_id;
+    let reopened = after.status == "open" && before.status != "open";
+    if let Some(a) = after.assignee_agent_id.as_deref().filter(|_| reassigned || reopened) {
+        st.sched
+            .enqueue(a, &after.id, if reassigned { "assignment" } else { "reopened" })
+            .await?;
+    }
+    Ok(Json(after))
 }
 
 #[derive(Deserialize)]
@@ -387,6 +444,41 @@ mod tests {
         assert_eq!(queued(&st).await, 0);
         call(&app, "POST", &uri, json!({"author_kind":"human","body":"please also"})).await;
         assert_eq!(queued(&st).await, 1);
+    }
+
+    #[tokio::test]
+    async fn update_assigns_and_reopens() {
+        let (app, st, _d) = app();
+        let (_, agent) = call(&app, "POST", "/agents", json!({"name":"a","model":"m","prompt":"p"})).await;
+        let (_, task) = call(&app, "POST", "/tasks", json!({"title":"t"})).await;
+        let uri = format!("/tasks/{}", task["id"].as_str().unwrap());
+        assert_eq!(
+            call(&app, "PATCH", &uri, json!({"status":"weird"})).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(&app, "PATCH", &uri, json!({"assignee_agent_id":"nope"})).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(&app, "PATCH", "/tasks/nope", json!({"status":"open"})).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let (s, t) = call(&app, "PATCH", &uri, json!({"assignee_agent_id": agent["id"]})).await;
+        assert_eq!(
+            (s, t["assignee_agent_id"].clone()),
+            (StatusCode::OK, agent["id"].clone())
+        );
+        assert_eq!(queued(&st).await, 1);
+        st.sched
+            .db()
+            .call(|c| Ok(c.execute("UPDATE runs SET status='finished'", [])?))
+            .await
+            .unwrap();
+        call(&app, "PATCH", &uri, json!({"status":"blocked"})).await;
+        assert_eq!(queued(&st).await, 0, "blocking wakes nobody");
+        call(&app, "PATCH", &uri, json!({"status":"open"})).await;
+        assert_eq!(queued(&st).await, 1, "unblocking wakes the assignee");
     }
 
     #[tokio::test]
