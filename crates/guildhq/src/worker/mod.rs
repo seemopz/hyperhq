@@ -10,6 +10,7 @@ pub mod ratelimit;
 pub mod scheduler;
 pub mod secrets;
 pub mod store;
+pub mod workspace;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -86,6 +87,14 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
     let state = Arc::new(api::WorkerState::new(slug.clone(), sched.clone()));
     tokio::spawn(learn_account(front, slug.clone(), state.clone()));
     tokio::spawn(sched.clone().run_loop(Duration::from_millis(cfg.tick_ms)));
+    let (cleaner, days) = (sched.clone(), cfg.task_cleanup_days);
+    tokio::spawn(async move {
+        let mut gate = std::collections::HashMap::new();
+        loop {
+            cleaner.clean_task_folders(days, &mut gate).await;
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    });
 
     let app = api::router(state);
     tracing::info!(company = %slug, "worker listening");

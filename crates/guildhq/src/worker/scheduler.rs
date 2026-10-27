@@ -93,6 +93,61 @@ impl Scheduler {
         &self.db
     }
 
+    pub fn layout(&self) -> super::workspace::Layout {
+        let company = self.cfg.tasks_dir.parent().unwrap_or(&self.cfg.tasks_dir).to_owned();
+        super::workspace::Layout { company_dir: company }
+    }
+
+    /// Removes folders of tasks finished more than `days` ago, results copied first (spec §6.5).
+    /// A failing folder is retried every hour and logged at most once a day.
+    pub async fn clean_task_folders(&self, days: u32, log_gate: &mut HashMap<String, tokio::time::Instant>) -> usize {
+        let cutoff = now_ms() - i64::from(days) * 86_400_000;
+        let due = self
+            .db
+            .call(move |c| {
+                let mut q = c.prepare(
+                    "SELECT id FROM tasks WHERE status IN ('done','cancelled') AND updated_ms < ?1 ORDER BY updated_ms",
+                )?;
+                Ok(q.query_map([cutoff], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?)
+            })
+            .await
+            .unwrap_or_default();
+        let layout = self.layout();
+        let mut cleaned = 0;
+        for id in due {
+            if !layout.task_dir(&id).exists() {
+                continue;
+            }
+            let tid = id.clone();
+            let project = self
+                .db
+                .call(move |c| {
+                    let pid = store::get_task(c, &tid)?.and_then(|t| t.project_id);
+                    Ok(match pid {
+                        Some(p) => domain::get_project(c, &p)?,
+                        None => None,
+                    })
+                })
+                .await
+                .ok()
+                .flatten();
+            match layout.clean(&id, project.as_ref()).await {
+                Ok(()) => cleaned += 1,
+                Err(e) => {
+                    if log_gate
+                        .get(&id)
+                        .is_none_or(|t| t.elapsed() > Duration::from_secs(86_400))
+                    {
+                        tracing::warn!(task = %id, "cleaning the task folder failed: {e:#}");
+                        log_gate.insert(id, tokio::time::Instant::now());
+                    }
+                }
+            }
+        }
+        cleaned
+    }
+
     /// `data_dir/companies/<slug>/agents/<agent-id>/memory`
     pub fn agent_memory_dir(&self, agent_id: &str) -> PathBuf {
         let company = self.cfg.tasks_dir.parent().unwrap_or(&self.cfg.tasks_dir);
@@ -313,9 +368,14 @@ impl Scheduler {
         };
 
         // Every task gets its own folder, with or without a project (spec §6.5, §18).
-        let workdir = self.cfg.tasks_dir.join(&task.id);
-        let meta = workdir.join(".guildhq");
+        let task_dir = self.cfg.tasks_dir.join(&task.id);
+        let meta = task_dir.join(".guildhq");
         tokio::fs::create_dir_all(&meta).await?;
+        let project = match task.project_id.clone() {
+            Some(pid) => self.db.call(move |c| domain::get_project(c, &pid)).await?,
+            None => None,
+        };
+        let workdir = self.layout().prepare(&task.id, project.as_ref()).await?;
         let views: Vec<CommentView> = comments
             .iter()
             .map(|c| CommentView {
@@ -382,6 +442,10 @@ impl Scheduler {
             }
             _ => None,
         };
+        prompt.push_str(&format!(
+            "\n\nPut files meant for people (reports, exports) into {}; they are kept after the task folder is cleaned up.",
+            task_dir.join("results").display()
+        ));
         let prompt_file = meta.join(format!("prompt-{}.md", run.id));
         tokio::fs::write(&prompt_file, &prompt).await?;
 
@@ -1253,5 +1317,29 @@ mod tests {
         assert!(argv[i + 1].ends_with(".json"));
         assert!(f.s.agent_memory_dir(&a).is_dir(), "memory dir created");
         assert!(f.s.agent_memory_dir(&a).ends_with(format!("agents/{a}/memory")));
+    }
+
+    #[tokio::test]
+    async fn old_finished_task_folders_are_cleaned() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let (old, fresh) = (task(&f.s, &a).await, task(&f.s, &a).await);
+        for t in [&old, &fresh] {
+            f.s.layout().prepare(t, None).await.unwrap();
+        }
+        std::fs::write(f.s.layout().task_dir(&old).join("results/out.md"), "kept").unwrap();
+        let o = old.clone();
+        f.s.db
+            .call(move |c| {
+                c.execute("UPDATE tasks SET status='done', updated_ms=1 WHERE id=?1", [o])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut gate = HashMap::new();
+        assert_eq!(f.s.clean_task_folders(14, &mut gate).await, 1);
+        assert!(!f.s.layout().task_dir(&old).exists());
+        assert!(f.s.layout().task_dir(&fresh).exists(), "open tasks keep their folder");
+        assert!(f.s.layout().project_results("_none").join(&old).join("out.md").exists());
     }
 }

@@ -22,6 +22,9 @@ pub struct Config {
     /// Length of one minute in agent limits (`silence_timeout_min`, `max_run_min`). Only tests change it.
     #[serde(default = "default_limit_minute_ms")]
     pub limit_minute_ms: u64,
+    /// Days after `done`/`cancelled` before a task folder is removed (results are copied first).
+    #[serde(default = "default_cleanup_days")]
+    pub task_cleanup_days: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -63,6 +66,10 @@ fn default_claude_bin() -> PathBuf {
 
 fn default_tick_ms() -> u64 {
     1000
+}
+
+fn default_cleanup_days() -> u32 {
+    14
 }
 
 fn default_limit_minute_ms() -> u64 {
