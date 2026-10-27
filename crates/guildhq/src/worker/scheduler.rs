@@ -93,6 +93,18 @@ impl Scheduler {
         &self.db
     }
 
+    /// Where runs keep their private files: the secret store's root, else `<company>/run-private`.
+    fn private_root(&self) -> PathBuf {
+        match &self.cfg.secrets {
+            Some(s) => s.root.clone(),
+            None => self.layout().company_dir.join("run-private"),
+        }
+    }
+
+    pub fn run_private_dir(&self, run_id: &str) -> PathBuf {
+        self.private_root().join(run_id)
+    }
+
     pub fn layout(&self) -> super::workspace::Layout {
         let company = self.cfg.tasks_dir.parent().unwrap_or(&self.cfg.tasks_dir).to_owned();
         super::workspace::Layout { company_dir: company }
@@ -182,9 +194,7 @@ impl Scheduler {
     /// the worker (it runs in its own process group) is killed first, so an agent never has two runs.
     pub async fn recover_on_start(&self) -> anyhow::Result<usize> {
         // Secret files of runs that died with the last worker must not stay on disk.
-        if let Some(setup) = &self.cfg.secrets
-            && let Ok(mut rd) = tokio::fs::read_dir(&setup.root).await
-        {
+        if let Ok(mut rd) = tokio::fs::read_dir(self.private_root()).await {
             while let Ok(Some(e)) = rd.next_entry().await {
                 let _ = tokio::fs::remove_dir_all(e.path()).await;
             }
@@ -304,6 +314,7 @@ impl Scheduler {
     /// A run that could not even start (agent gone, folder not writable, CLI missing) is a crash
     /// like any other: the retry policy applies and a human hears about it.
     async fn fail_setup(&self, run: &Run, msg: String) -> anyhow::Result<()> {
+        let _ = tokio::fs::remove_dir_all(self.run_private_dir(&run.id)).await;
         let Some(task_id) = run.task_id.clone() else {
             return Ok(());
         };
@@ -394,6 +405,16 @@ impl Scheduler {
         };
         let brief = briefing::build(&tv, &views, BRIEFING_CAP);
         tokio::fs::write(meta.join(format!("briefing-{}.md", run.id)), &brief).await?;
+        // Prompt, token, MCP config, settings and secrets of this run: readable by this run only
+        // (the M4 sandbox mounts just this directory), removed when the run ends.
+        let private = self.run_private_dir(&run.id);
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&private)?;
+        }
         // The agent's document: its rights become permission rules, its `secrets:` list decides
         // which secrets this run receives (spec §7).
         let aid = agent.id.clone();
@@ -406,7 +427,7 @@ impl Scheduler {
         let mut prompt = agent.prompt.clone();
         let secret_dir = match (&self.cfg.secrets, secret_names.is_empty()) {
             (Some(setup), false) => {
-                let dir = setup.root.join(&run.id);
+                let dir = private.join("secrets");
                 let (vault, d, names, aid) = (setup.vault.clone(), dir.clone(), secret_names.clone(), agent.id.clone());
                 let (secret_env, missing) = self
                     .db
@@ -446,24 +467,23 @@ impl Scheduler {
             "\n\nPut files meant for people (reports, exports) into {}; they are kept after the task folder is cleaned up.",
             task_dir.join("results").display()
         ));
-        let prompt_file = meta.join(format!("prompt-{}.md", run.id));
+        let prompt_file = private.join("prompt.md");
         tokio::fs::write(&prompt_file, &prompt).await?;
 
-        // The run's own token for GuildHQ's tools; it is only valid while the run is running.
-        let mut run_files = vec![prompt_file.clone()];
+        // The run's own token for GuildHQ's tools; it is only valid while the run is running. It
+        // lives in the run's private directory, never in the task folder other runs share.
         let mcp_config = match &self.cfg.mcp {
             Some(setup) => {
                 let (token, hash) = crate::auth::new_token();
-                let token_file = meta.join(format!("token-{}", run.id));
+                let token_file = private.join("token");
                 write_private(&token_file, token.as_bytes()).await?;
-                let config_file = meta.join(format!("mcp-{}.json", run.id));
+                let config_file = private.join("mcp.json");
                 let config = serde_json::json!({ "mcpServers": { "guildhq": {
                     "type": "stdio",
                     "command": setup.exe,
                     "args": ["mcp-stdio", "--socket", setup.socket, "--token-file", token_file],
                 }}});
                 tokio::fs::write(&config_file, config.to_string()).await?;
-                run_files.extend([token_file, config_file.clone()]);
                 let rid = run.id.clone();
                 self.db
                     .call(move |c| {
@@ -478,14 +498,13 @@ impl Scheduler {
             None => None,
         };
         // Permission rules from the agent's rights (spec §7).
-        let settings_file = meta.join(format!("settings-{}.json", run.id));
+        let settings_file = private.join("settings.json");
         let mut settings = super::agents::permission_rules(&perms);
         // Claude Code's auto-memory, one directory per agent (spec §10).
         let memory = self.agent_memory_dir(&agent.id);
         tokio::fs::create_dir_all(&memory).await?;
         settings["autoMemoryDirectory"] = serde_json::json!(memory);
         tokio::fs::write(&settings_file, settings.to_string()).await?;
-        run_files.push(settings_file.clone());
         let spec = RunSpec {
             run_id: run.id.clone(),
             workdir,
@@ -549,12 +568,8 @@ impl Scheduler {
         .await;
         drop(ev_tx);
         let _ = writer.await;
-        for f in run_files {
-            let _ = tokio::fs::remove_file(f).await;
-        }
-        if let Some(dir) = secret_dir {
-            let _ = tokio::fs::remove_dir_all(dir).await;
-        }
+        let _ = secret_dir;
+        let _ = tokio::fs::remove_dir_all(&private).await;
         let report = report?;
 
         let outcome = decide(&report);
@@ -589,6 +604,14 @@ impl Scheduler {
         let (run, policy, task_id) = (run.clone(), *policy, task_id.to_owned());
         self.db
             .call(move |c| {
+                // A run that asked a person and then failed before the stop arrived is waiting,
+                // not failing: no retry loop, no failure count.
+                let asked: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM inbox WHERE run_id=?1 AND resolved_ms IS NULL AND kind IN ('question','approval'))",
+                    [&run.id],
+                    |r| r.get(0),
+                )?;
+                let outcome = if asked && outcome.counts_as_failure() { Outcome::WaitingHuman } else { outcome };
                 let detail = match &outcome {
                     Outcome::Error { subtype } => Some(subtype.clone()),
                     Outcome::Crashed if !report.stderr_tail.is_empty() => Some(report.stderr_tail.clone()),
@@ -745,7 +768,9 @@ fn not_runnable(task: &store::Task, agent_id: &str, trigger: &str, waiting_on_de
         return Some("task is done or cancelled");
     }
     // A mentioned agent works on a task it is not assigned to; everyone else must be the assignee.
-    if task.assignee_agent_id.as_deref() != Some(agent_id) && trigger != "mention" {
+    if task.assignee_agent_id.as_deref() != Some(agent_id)
+        && !matches!(trigger, "mention" | "agent_mention" | "mention_retry")
+    {
         return Some("task is no longer assigned to this agent");
     }
     if task.status == "blocked" && !HUMAN_WAKES.contains(&trigger) {
@@ -761,7 +786,10 @@ fn not_runnable(task: &store::Task, agent_id: &str, trigger: &str, waiting_on_de
 /// A run started by an @mention keeps that trigger when it is queued again, so the retry is still
 /// allowed on a task assigned to someone else.
 fn requeue_trigger<'a>(original: &str, default: &'a str) -> &'a str {
-    if original == "mention" { "mention" } else { default }
+    match original {
+        "mention" | "agent_mention" => "mention_retry",
+        _ => default,
+    }
 }
 
 /// Writes a file only the owner can read (run tokens).
@@ -995,7 +1023,7 @@ mod tests {
         assert!(dir.join(".fake-claude").is_dir(), "the CLI ran inside the task folder");
         assert!(
             std::fs::read_dir(dir.join(".guildhq")).unwrap().count() == 1,
-            "the briefing stays for debugging; prompt, token and MCP config are removed"
+            "only the briefing is in the task folder; prompt, token and MCP config live in the run's private directory"
         );
     }
 

@@ -326,6 +326,41 @@ pub fn save(c: &Connection, id: Option<&str>, doc: &AgentDoc, who: Who) -> Resul
     Ok(store::get_agent(c, &id)?.expect("just saved"))
 }
 
+/// True if `new` would give the agent anything its editor (`editor`) lacks, or more budget/limits
+/// than it has now (`current`). Agents can never grant rights they do not have (spec §7).
+pub fn grants_beyond(editor: &Front, current: Option<&Front>, new: &Front) -> bool {
+    let perm = |f: &Front, k: &str| f.permissions.get(k).copied().unwrap_or(false);
+    let new_perm = new
+        .permissions
+        .iter()
+        .any(|(k, v)| *v && !perm(editor, k) && !current.is_some_and(|c| perm(c, k)));
+    let outside = |list: &[String], allowed: &[String], had: Option<&[String]>| {
+        list.iter()
+            .any(|x| !allowed.contains(x) && !had.is_some_and(|h| h.contains(x)))
+    };
+    let new_secret = outside(&new.secrets, &editor.secrets, current.map(|c| c.secrets.as_slice()));
+    let new_connector = outside(
+        &new.connectors,
+        &editor.connectors,
+        current.map(|c| c.connectors.as_slice()),
+    );
+    let more_budget = match (
+        current.and_then(|c| c.budget.as_ref()).and_then(|b| b.monthly_tokens),
+        new.budget.as_ref().and_then(|b| b.monthly_tokens),
+    ) {
+        (Some(old), Some(n)) => n > old,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let longer = |old: u32, n: u32| old > 0 && (n == 0 || n > old);
+    let more_limits = current.is_some_and(|c| {
+        longer(c.limits.max_run_min, new.limits.max_run_min)
+            || longer(c.limits.silence_timeout_min, new.limits.silence_timeout_min)
+    });
+    let renamed = current.is_some_and(|c| c.name != new.name);
+    new_perm || new_secret || new_connector || more_budget || more_limits || renamed
+}
+
 /// Claude Code permission rules for a run (spec §7). Without the matching right, pushing and merging
 /// are denied outright; the dangerous actions ask a person (through the permission-prompt tool).
 /// shortcut: rules match command prefixes, so a script can get around them; the hard locks for the
@@ -488,6 +523,63 @@ You are Heimdall, the server operator… (job description = prompt)
             "force push still asks"
         );
         assert!(!ask.contains(&serde_json::json!("Bash(rm -rf *)")));
+    }
+
+    #[test]
+    fn grants_beyond_catches_every_widening() {
+        let f = |md: &str| parse(md).unwrap().front;
+        let lead = f("---\nname: lead\nmodel: m\nsecrets: [a]\npermissions: {may_edit_agents: true}\n---\n");
+        let helper = f(
+            "---\nname: helper\nmodel: m\nbudget: {monthly_tokens: 100}\nlimits: {silence_timeout_min: 10, max_run_min: 60}\n---\n",
+        );
+        assert!(!grants_beyond(
+            &lead,
+            Some(&helper),
+            &f(
+                "---\nname: helper\nmodel: m2\nbudget: {monthly_tokens: 50}\nlimits: {silence_timeout_min: 10, max_run_min: 30}\n---\nnew job"
+            )
+        ));
+        assert!(grants_beyond(
+            &lead,
+            Some(&helper),
+            &f("---\nname: helper\nmodel: m\npermissions: {may_merge: true}\nbudget: {monthly_tokens: 100}\n---\n")
+        ));
+        assert!(grants_beyond(
+            &lead,
+            Some(&helper),
+            &f("---\nname: helper\nmodel: m\nsecrets: [b]\nbudget: {monthly_tokens: 100}\n---\n")
+        ));
+        assert!(
+            !grants_beyond(
+                &lead,
+                Some(&helper),
+                &f("---\nname: helper\nmodel: m\nsecrets: [a]\nbudget: {monthly_tokens: 100}\n---\n")
+            ),
+            "the editor may share what it has"
+        );
+        assert!(grants_beyond(
+            &lead,
+            Some(&helper),
+            &f("---\nname: helper\nmodel: m\nbudget: {monthly_tokens: 1000}\n---\n")
+        ));
+        assert!(
+            grants_beyond(
+                &lead,
+                Some(&helper),
+                &f(
+                    "---\nname: helper\nmodel: m\nbudget: {monthly_tokens: 100}\nlimits: {silence_timeout_min: 0, max_run_min: 60}\n---\n"
+                )
+            ),
+            "turning a limit off widens it"
+        );
+        assert!(
+            grants_beyond(
+                &lead,
+                Some(&helper),
+                &f("---\nname: other\nmodel: m\nbudget: {monthly_tokens: 100}\n---\n")
+            ),
+            "renames go to a person"
+        );
     }
 
     #[test]

@@ -11,8 +11,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::uds::Client;
 
-/// Used when the client sends no protocol version.
-const DEFAULT_PROTOCOL: &str = "2025-06-18";
+/// MCP protocol versions this bridge speaks (tools only), newest first.
+const SUPPORTED: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 pub async fn run(socket: &Path, token_file: &Path) -> anyhow::Result<()> {
     let token = tokio::fs::read_to_string(token_file).await?.trim().to_owned();
@@ -47,15 +47,17 @@ pub async fn handle(worker: &Client, token: &str, line: &str) -> Option<Value> {
         return Some(error(Value::Null, -32700, "parse error"));
     };
     let id = msg.get("id").cloned()?;
-    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    // Responses to requests we never send carry an id but no method: ignore them.
+    let method = msg.get("method").and_then(Value::as_str)?;
     let auth = format!("Run {token}");
     let headers = [("authorization", auth.as_str()), ("content-type", "application/json")];
     let result = match method {
         "initialize" => {
-            let version = msg
+            let asked = msg
                 .pointer("/params/protocolVersion")
                 .and_then(Value::as_str)
-                .unwrap_or(DEFAULT_PROTOCOL);
+                .unwrap_or("");
+            let version = SUPPORTED.iter().find(|v| **v == asked).copied().unwrap_or(SUPPORTED[0]);
             json!({
                 "protocolVersion": version,
                 "capabilities": { "tools": {} },
@@ -69,6 +71,9 @@ pub async fn handle(worker: &Client, token: &str, line: &str) -> Option<Value> {
             Err(e) => return Some(error(id, -32000, &format!("GuildHQ is not reachable: {e}"))),
         },
         "tools/call" => {
+            if msg.pointer("/params/name").and_then(Value::as_str).is_none() {
+                return Some(error(id, -32602, "params.name is required"));
+            }
             let body = json!({
                 "name": msg.pointer("/params/name").cloned().unwrap_or(Value::Null),
                 "arguments": msg.pointer("/params/arguments").cloned().unwrap_or(json!({})),
@@ -128,7 +133,32 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(init["result"]["protocolVersion"], "2099-01-01");
+        assert_eq!(
+            init["result"]["protocolVersion"], SUPPORTED[0],
+            "unknown versions get our newest"
+        );
+        let init = handle(
+            &w,
+            "t0k",
+            r#"{"jsonrpc":"2.0","id":9,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+        assert!(
+            handle(&w, "t0k", r#"{"jsonrpc":"2.0","id":7,"result":{}}"#)
+                .await
+                .is_none(),
+            "responses are ignored"
+        );
+        let noname = handle(
+            &w,
+            "t0k",
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(noname["error"]["code"], -32602);
         assert!(
             handle(&w, "t0k", r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
                 .await

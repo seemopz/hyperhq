@@ -235,6 +235,11 @@ pub async fn supervise(
                 match changed {
                     Ok(()) => {
                         if let Some(reason) = *stop_rx.borrow_and_update() {
+                            // A person was asked during this run: that explains the stop, even if
+                            // a timeout fired a moment earlier.
+                            if reason == StopReason::WaitingHuman && report.stop.is_some() {
+                                report.stop = Some(StopReason::WaitingHuman);
+                            }
                             begin_stop(reason, &mut report, &mut escalation);
                         }
                     }

@@ -25,6 +25,8 @@ pub struct RunCaller {
     pub agent_id: String,
     pub agent_name: String,
     pub task_id: String,
+    /// A run started by an @mention works on someone else's task: it may read and comment only.
+    pub mentioned: bool,
 }
 
 impl RunCaller {
@@ -52,7 +54,7 @@ impl FromRequestParts<Arc<WorkerState>> for RunCaller {
         let hash = crate::auth::sha256_hex(token);
         let caller = db(st, move |c| {
             Ok(c.query_row(
-                "SELECT r.id, r.agent_id, a.name, r.task_id FROM runs r JOIN agents a ON a.id=r.agent_id
+                "SELECT r.id, r.agent_id, a.name, r.task_id, r.trigger FROM runs r JOIN agents a ON a.id=r.agent_id
                  WHERE r.token_hash=?1 AND r.status='running' AND r.task_id IS NOT NULL",
                 [hash],
                 |r| {
@@ -61,6 +63,10 @@ impl FromRequestParts<Arc<WorkerState>> for RunCaller {
                         agent_id: r.get(1)?,
                         agent_name: r.get(2)?,
                         task_id: r.get(3)?,
+                        mentioned: matches!(
+                            r.get::<_, String>(4)?.as_str(),
+                            "mention" | "agent_mention" | "mention_retry"
+                        ),
                     })
                 },
             )
@@ -113,6 +119,17 @@ pub struct CallBody {
 /// MCP tool results: text content, `isError` for failures the agent should read and handle.
 pub async fn call_tool(State(st): State<Arc<WorkerState>>, caller: RunCaller, Json(b): Json<CallBody>) -> Json<Value> {
     let res = dispatch(&st, &caller, &b.name, b.arguments).await;
+    // The CLI parses the permission tool's answer as a decision: errors must still be a decision.
+    let res = match (b.name.as_str(), res) {
+        ("approve", Err(e)) => {
+            tracing::error!("permission prompt failed: {e:?}");
+            Ok(json!(
+                json!({"behavior": "deny", "message": "GuildHQ could not record this request; do not retry it now."})
+                    .to_string()
+            ))
+        }
+        (_, r) => r,
+    };
     let (text, is_error) = match res {
         Ok(v) => (if let Value::String(s) = v { s } else { v.to_string() }, false),
         Err(ApiError::BadRequest(m)) | Err(ApiError::NotFound(m)) => (m, true),
@@ -147,6 +164,9 @@ fn may_write(c: &Connection, caller: &RunCaller, task: &store::Task) -> ApiResul
         )
         .optional()?
         .flatten();
+    if caller.mentioned {
+        return Err(ApiError::Forbidden);
+    }
     let ok = task.id == caller.task_id
         || task.parent_task_id.as_deref() == Some(caller.task_id.as_str())
         || created_by.as_deref() == Some(caller.agent_id.as_str());
@@ -198,7 +218,13 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
         }
         "comment" => {
             let body = required(&args, "body")?;
-            let task = writable_task(st, caller, task_id).await?;
+            // A mentioned agent answers in the thread it was mentioned in, and nowhere else.
+            let task = if caller.mentioned && task_id == caller.task_id {
+                let t = task_id.clone();
+                db(st, move |c| task_or_404(c, &t)).await?
+            } else {
+                writable_task(st, caller, task_id).await?
+            };
             let c = api::comment_as(st, caller.actor(), task.id, body).await?;
             Ok(json!({ "comment_id": c.id }))
         }
@@ -218,6 +244,9 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             Ok(json!({ "status": t.status }))
         }
         "create_subtask" => {
+            if caller.mentioned {
+                return Err(ApiError::Forbidden);
+            }
             let title = required(&args, "title")?;
             let parent_id = caller.task_id.clone();
             let assignee_name = arg_str(&args, "assignee");
@@ -282,6 +311,19 @@ async fn asks_block(st: &WorkerState, caller: &RunCaller) -> ApiResult<bool> {
 /// Spec §6.9: waiting for a person never holds a run slot. The question goes to the thread and the
 /// inbox, the task is blocked, and this run ends; the answer wakes a fresh run.
 async fn ask_human(st: &WorkerState, caller: &RunCaller, question: String) -> ApiResult<Value> {
+    if caller.mentioned {
+        // Not this agent's task to block: the question goes to the thread for the people in it.
+        api::comment_as(
+            st,
+            caller.actor(),
+            caller.task_id.clone(),
+            format!("Question: {question}"),
+        )
+        .await?;
+        return Ok(json!(
+            "Posted your question in the thread. You were only mentioned here, so finish without waiting for it."
+        ));
+    }
     if !asks_block(st, caller).await? {
         api::comment_as(
             st,
@@ -314,6 +356,8 @@ async fn ask_human(st: &WorkerState, caller: &RunCaller, question: String) -> Ap
     ))
 }
 
+const APPROVAL_TTL_MS: i64 = 24 * 3_600_000;
+
 /// The permission-prompt tool. Answers in the CLI's format: `{"behavior":"allow","updatedInput":…}`
 /// or `{"behavior":"deny","message":…}`.
 async fn approve(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult<Value> {
@@ -334,17 +378,45 @@ async fn approve(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult
         let reply = ask_human(st, caller, text.join(" / ")).await?;
         return deny(reply.as_str().unwrap_or("Question recorded."));
     }
-    // serde_json maps keep keys sorted, so equal inputs give equal keys.
-    let key = crate::auth::sha256_hex(&format!("{tool}\n{input}"));
+    if caller.mentioned {
+        return deny("You were only mentioned on this task; ask its assignee or a person in a comment instead.");
+    }
+    // serde_json maps keep keys sorted, so equal inputs give equal keys. The agent is part of the
+    // key: an approval given to one agent never lets another agent do the same thing.
+    let key = crate::auth::sha256_hex(&format!("{}\n{tool}\n{input}", caller.agent_id));
     let (c2, k, t, i) = (caller.clone(), key.clone(), tool.clone(), input.clone());
     let state: Option<(String, Option<String>)> = db(st, move |c| {
         let row = c
             .query_row(
-                "SELECT status, reason FROM approvals WHERE task_id=?1 AND key=?2",
+                "SELECT status, reason, COALESCE(decided_ms, 0) FROM approvals WHERE task_id=?1 AND key=?2",
                 params![c2.task_id, k],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
             )
             .optional()?;
+        // An allowance holds for a day; after that the same action needs a fresh decision.
+        let row = match row {
+            Some((st, _, decided)) if st == "allowed" && crate::db::now_ms() - decided > APPROVAL_TTL_MS => {
+                c.execute(
+                    "DELETE FROM approvals WHERE task_id=?1 AND key=?2",
+                    params![c2.task_id, k],
+                )?;
+                None
+            }
+            Some((st, reason, _)) => Some((st, reason)),
+            None => None,
+        };
+        if let Some((st, _)) = &row
+            && st == "pending"
+        {
+            // Hit again while waiting (e.g. after a wake): the task is waiting for a person.
+            store::set_task_status(c, c2.actor().who(), &c2.task_id, "blocked")?;
+        }
         if row.is_none() {
             let tx = c.transaction()?;
             tx.execute(
@@ -410,14 +482,10 @@ async fn propose_agent_change(st: &WorkerState, caller: &RunCaller, args: Value)
         let may_edit = me.front.permissions.get("may_edit_agents").copied().unwrap_or(false);
         let is_self = target_id == c2.agent_id;
         let is_report = reports_to.as_deref() == Some(c2.agent_name.as_str());
-        let widens_self = is_self
-            && doc
-                .front
-                .permissions
-                .iter()
-                .any(|(k, v)| *v && !me.front.permissions.get(k).copied().unwrap_or(false));
+        let current = agents::doc_of(c, &target_id)?;
+        let widens = agents::grants_beyond(&me.front, current.as_ref().map(|d| &d.front), &doc.front);
         let tx = c.transaction()?;
-        if may_edit && (is_self || is_report) && !widens_self {
+        if may_edit && (is_self || is_report) && !widens && !c2.mentioned {
             agents::save(&tx, Some(&target_id), &doc, c2.actor().who()).map_err(|e| match e {
                 agents::SaveError::Invalid(m) => ApiError::BadRequest(m),
                 agents::SaveError::Db(e) => ApiError::Internal(e),
@@ -930,5 +998,106 @@ mod tests {
             Some(&true),
             "a person applied it"
         );
+    }
+
+    /// A second run of `helper`, started by an @mention on the lead's task.
+    async fn mention_run(fx: &Fx) -> String {
+        let (token, hash) = crate::auth::new_token();
+        let t = fx.task.clone();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| {
+                let helper: String = c.query_row("SELECT id FROM agents WHERE name='helper'", [], |r| r.get(0))?;
+                let run = store::enqueue_run(c, &helper, &t, "mention", 1, 0)?.unwrap();
+                store::mark_running(c, &run)?;
+                c.execute("UPDATE runs SET token_hash=?2 WHERE id=?1", params![run, hash])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        token
+    }
+
+    #[tokio::test]
+    async fn mentioned_agent_may_only_read_and_comment() {
+        let fx = fx().await;
+        let token = mention_run(&fx).await;
+        let (_, v) = call(&fx, &token, "comment", json!({"body": "Here is what I know."})).await;
+        assert_eq!(v["isError"], false, "{v}");
+        let (_, v) = call(&fx, &token, "set_status", json!({"status": "done"})).await;
+        assert_eq!(v["isError"], true);
+        let (_, v) = call(&fx, &token, "create_subtask", json!({"title": "x"})).await;
+        assert_eq!(v["isError"], true);
+        let (_, v) = call(
+            &fx,
+            &token,
+            "approve",
+            json!({"tool_name": "Bash", "input": {"command": "rm -rf /"}}),
+        )
+        .await;
+        assert_eq!(serde_json::from_str::<Value>(&text(&v)).unwrap()["behavior"], "deny");
+        let (_, v) = call(&fx, &token, "ask_human", json!({"question": "Which disk?"})).await;
+        assert!(text(&v).contains("thread"));
+        assert_ne!(
+            task_status(&fx).await,
+            "blocked",
+            "a mentioned agent never blocks someone else's task"
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_for_one_agent_does_not_cover_another() {
+        let fx = fx().await;
+        let req = json!({"tool_name": "Bash", "input": {"command": "systemctl restart jellyfin"}});
+        call(&fx, &fx.token, "approve", req.clone()).await;
+        let (_, list) = human(&fx, "GET", "/approvals", Value::Null).await;
+        let id = list[0]["id"].as_str().unwrap().to_owned();
+        human(&fx, "POST", &format!("/approvals/{id}/decide"), json!({"allow": true})).await;
+        // Reassign the task to helper and give helper a running run: the lead's approval must not apply.
+        let (token, hash) = crate::auth::new_token();
+        let t = fx.task.clone();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| {
+                let helper: String = c.query_row("SELECT id FROM agents WHERE name='helper'", [], |r| r.get(0))?;
+                c.execute("UPDATE tasks SET assignee_agent_id=?2 WHERE id=?1", params![t, helper])?;
+                c.execute("UPDATE runs SET status='finished'", [])?;
+                let run = store::enqueue_run(c, &helper, &t, "assignment", 1, 0)?.unwrap();
+                store::mark_running(c, &run)?;
+                c.execute("UPDATE runs SET token_hash=?2 WHERE id=?1", params![run, hash])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (_, v) = call(&fx, &token, "approve", req).await;
+        assert_eq!(serde_json::from_str::<Value>(&text(&v)).unwrap()["behavior"], "deny");
+    }
+
+    #[tokio::test]
+    async fn agent_comment_does_not_wake_a_task_waiting_for_a_person() {
+        let fx = fx().await;
+        call(&fx, &fx.token, "ask_human", json!({"question": "Which disk?"})).await;
+        let run = fx.run.clone();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| Ok(c.execute("UPDATE runs SET status='finished' WHERE id=?1", [run])?))
+            .await
+            .unwrap();
+        let token = mention_run(&fx).await;
+        call(&fx, &token, "comment", json!({"body": "I think sdb."})).await;
+        assert_eq!(queued_triggers(&fx).await, ["agent_comment"]);
+        // The scheduler skips it: the task waits for a person.
+        let t = fx.task.clone();
+        let task = fx
+            .st
+            .sched
+            .db()
+            .call(move |c| Ok(store::get_task(c, &t)?.unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(task.status, "blocked");
     }
 }

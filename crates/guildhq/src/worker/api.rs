@@ -1109,7 +1109,13 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
     let wrote = |agent: &str| comment.author_kind == "agent" && comment.author_id.as_deref() == Some(agent);
     // A new comment wakes the assignee, unless the assignee wrote it (spec §6.2).
     if let Some(a) = task.assignee_agent_id.as_deref().filter(|a| !wrote(a)) {
-        st.sched.enqueue(a, &task.id, "comment").await?;
+        // An agent's comment is not a person's answer: it must not wake a task waiting for one.
+        let trigger = if comment.author_kind == "human" {
+            "comment"
+        } else {
+            "agent_comment"
+        };
+        st.sched.enqueue(a, &task.id, trigger).await?;
     }
     // @mentions wake the agents they name on this task.
     let names = domain::mentions(&comment.body);
@@ -1129,7 +1135,12 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
         .await?;
         for a in mentioned {
             if !wrote(&a) && task.assignee_agent_id.as_deref() != Some(a.as_str()) {
-                st.sched.enqueue(&a, &task.id, "mention").await?;
+                let trigger = if comment.author_kind == "human" {
+                    "mention"
+                } else {
+                    "agent_mention"
+                };
+                st.sched.enqueue(&a, &task.id, trigger).await?;
             }
         }
     }
