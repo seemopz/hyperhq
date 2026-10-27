@@ -93,6 +93,12 @@ impl Scheduler {
         &self.db
     }
 
+    /// `data_dir/companies/<slug>/agents/<agent-id>/memory`
+    pub fn agent_memory_dir(&self, agent_id: &str) -> PathBuf {
+        let company = self.cfg.tasks_dir.parent().unwrap_or(&self.cfg.tasks_dir);
+        company.join("agents").join(agent_id).join("memory")
+    }
+
     pub fn vault(&self) -> Option<&Arc<super::secrets::Vault>> {
         self.cfg.secrets.as_ref().map(|s| &s.vault)
     }
@@ -409,7 +415,12 @@ impl Scheduler {
         };
         // Permission rules from the agent's rights (spec §7).
         let settings_file = meta.join(format!("settings-{}.json", run.id));
-        tokio::fs::write(&settings_file, super::agents::permission_rules(&perms).to_string()).await?;
+        let mut settings = super::agents::permission_rules(&perms);
+        // Claude Code's auto-memory, one directory per agent (spec §10).
+        let memory = self.agent_memory_dir(&agent.id);
+        tokio::fs::create_dir_all(&memory).await?;
+        settings["autoMemoryDirectory"] = serde_json::json!(memory);
+        tokio::fs::write(&settings_file, settings.to_string()).await?;
         run_files.push(settings_file.clone());
         let spec = RunSpec {
             run_id: run.id.clone(),
@@ -1220,5 +1231,27 @@ mod tests {
             !reads.contains(&"mail:password".to_owned()),
             "unlisted secrets are never read"
         );
+    }
+
+    #[tokio::test]
+    async fn memory_dir_per_agent_in_settings() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let rec_dir = f.s.cfg.tasks_dir.join(&t).join(".fake-claude");
+        let rec: serde_json::Value = std::fs::read_dir(&rec_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .map(|e| serde_json::from_slice(&std::fs::read(e.path()).unwrap()).unwrap())
+            .unwrap();
+        let argv: Vec<String> = serde_json::from_value(rec["argv"].clone()).unwrap();
+        let i = argv.iter().position(|a| a == "--settings").expect("--settings passed");
+        assert!(argv[i + 1].ends_with(".json"));
+        assert!(f.s.agent_memory_dir(&a).is_dir(), "memory dir created");
+        assert!(f.s.agent_memory_dir(&a).ends_with(format!("agents/{a}/memory")));
     }
 }

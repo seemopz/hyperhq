@@ -262,6 +262,8 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/agents/{id}", get(get_agent).patch(patch_agent))
         .route("/agents/{id}/agent.md", get(get_agent_md).put(put_agent_md))
         .route("/agents/{id}/revisions", get(agent_revisions))
+        .route("/agents/{id}/memory", get(list_memory))
+        .route("/agents/{id}/memory/{file}", get(read_memory).put(write_memory))
         .route("/agents/{id}/revisions/{rev}/restore", post(restore_revision))
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/{id}", get(get_task).patch(update_task))
@@ -1383,6 +1385,93 @@ async fn decide_proposal(
     .await
 }
 
+// ---- agent memory (spec §10: readable and editable in the UI) --------------------------------------
+
+/// A memory file name: one path component, no hidden files.
+fn memory_file(st: &WorkerState, agent: &str, file: &str) -> ApiResult<std::path::PathBuf> {
+    let ok = !file.is_empty()
+        && !file.starts_with('.')
+        && file.len() <= 128
+        && file
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if !ok {
+        return Err(bad("memory file names use letters, digits and _ - ."));
+    }
+    Ok(st.sched.agent_memory_dir(agent).join(file))
+}
+
+async fn agent_exists(st: &WorkerState, actor: Actor, id: &str, p: Permission) -> ApiResult<()> {
+    let id = id.to_owned();
+    db(st, move |c| {
+        check(c, &actor, p, None)?;
+        store::get_agent(c, &id)?
+            .map(|_| ())
+            .ok_or(ApiError::NotFound(format!("agent {id}")))
+    })
+    .await
+}
+
+async fn list_memory(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    agent_exists(&st, actor, &id, Permission::Read).await?;
+    let mut out = Vec::new();
+    if let Ok(mut rd) = tokio::fs::read_dir(st.sched.agent_memory_dir(&id)).await {
+        while let Ok(Some(e)) = rd.next_entry().await {
+            let meta = e.metadata().await.map_err(anyhow::Error::from)?;
+            if meta.is_file() {
+                out.push(json!({"name": e.file_name().to_string_lossy(), "bytes": meta.len()}));
+            }
+        }
+    }
+    out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(Json(out))
+}
+
+async fn read_memory(State(st): S, actor: Actor, Path((id, file)): Path<(String, String)>) -> ApiResult<Response> {
+    agent_exists(&st, actor, &id, Permission::Read).await?;
+    let path = memory_file(&st, &id, &file)?;
+    match tokio::fs::read_to_string(&path).await {
+        Ok(text) => Ok(([("content-type", "text/markdown; charset=utf-8")], text).into_response()),
+        Err(_) => Err(ApiError::NotFound(format!("memory file {file}"))),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryBody {
+    text: String,
+}
+
+async fn write_memory(
+    State(st): S,
+    actor: Actor,
+    Path((id, file)): Path<(String, String)>,
+    Json(b): Json<MemoryBody>,
+) -> ApiResult<StatusCode> {
+    let who = (actor.kind, actor.id.clone());
+    agent_exists(&st, actor, &id, Permission::ManageAgents).await?;
+    let path = memory_file(&st, &id, &file)?;
+    tokio::fs::create_dir_all(st.sched.agent_memory_dir(&id))
+        .await
+        .map_err(anyhow::Error::from)?;
+    tokio::fs::write(&path, b.text).await.map_err(anyhow::Error::from)?;
+    let target = format!("{id}/{file}");
+    db(&st, move |c| {
+        audit::record(
+            c,
+            audit::Who {
+                kind: who.0.as_str(),
+                id: &who.1,
+            },
+            "agent.memory.write",
+            &target,
+            &json!({}),
+        )?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
 // ---- secrets (spec §9): values go in, never come out ----------------------------------------------
 
 fn vault(st: &WorkerState) -> ApiResult<Arc<super::secrets::Vault>> {
@@ -2299,6 +2388,41 @@ mod tests {
         assert_eq!(
             call(&app, "DELETE", "/secrets/github:token", json!(null)).await.0,
             StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_files_are_confined_and_editable() {
+        let (app, _st, _d) = app();
+        let a = agent_id(&app, "a").await;
+        let uri = format!("/agents/{a}/memory/notes.md");
+        assert_eq!(
+            call(&app, "PUT", &uri, json!({"text": "Disk sdb is the backup."}))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        let (_, list) = call(&app, "GET", &format!("/agents/{a}/memory"), json!(null)).await;
+        assert_eq!(list[0]["name"], "notes.md");
+        for bad_name in [".hidden", "..", "a%2Fb", "x%2F..%2F..%2Fsecret.key"] {
+            let (s, _) = call(
+                &app,
+                "PUT",
+                &format!("/agents/{a}/memory/{bad_name}"),
+                json!({"text": "x"}),
+            )
+            .await;
+            assert!(
+                s == StatusCode::BAD_REQUEST || s == StatusCode::NOT_FOUND,
+                "{bad_name}: {s}"
+            );
+        }
+        member(&app, "m", "member").await;
+        assert_eq!(
+            call_as(&app, Some(("m", false)), "PUT", &uri, json!({"text": "x"}))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
         );
     }
 }
