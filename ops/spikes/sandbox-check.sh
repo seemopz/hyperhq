@@ -1,0 +1,40 @@
+#!/bin/sh
+# Sandbox feasibility check for GuildHQ runs (M0 Task 0.2).
+# Run as root on the target host: sh sandbox-check.sh <unprivileged-test-user>
+# Read-only except for one transient systemd unit and a scratch dir under /tmp, both removed at the end.
+# Exit 0 = bwrap works for an unprivileged user inside a hardened unit.
+set -eu
+user=${1:?usage: sandbox-check.sh <unprivileged-test-user>}
+fail=0
+
+show() { printf '%-48s %s\n' "$1" "$2"; }
+sysctl_or_na() { if [ -r "/proc/sys/$1" ]; then cat "/proc/sys/$1"; else echo n/a; fi; }
+
+show "kernel.unprivileged_userns_clone" "$(sysctl_or_na kernel/unprivileged_userns_clone)"
+show "user.max_user_namespaces" "$(sysctl_or_na user/max_user_namespaces)"
+show "kernel.apparmor_restrict_unprivileged_userns" "$(sysctl_or_na kernel/apparmor_restrict_unprivileged_userns)"
+show "bwrap" "$(bwrap --version 2>/dev/null || echo missing)"
+show "bwrap setuid bit" "$( [ -u "$(command -v bwrap 2>/dev/null || echo /nonexistent)" ] && echo yes || echo no)"
+command -v bwrap >/dev/null || { echo "FAIL: bubblewrap not installed (apt install bubblewrap)"; exit 2; }
+
+task=$(mktemp -d /tmp/ghq-sbx.XXXXXX)
+chown "$user" "$task"
+trap 'rm -rf "$task"' EXIT
+
+# The same hardening the worker unit will carry; RestrictNamespaces/PrivateUsers are deliberately absent.
+if systemd-run --quiet --wait --pipe --collect \
+    -p User="$user" -p NoNewPrivileges=yes -p ProtectSystem=strict -p ReadWritePaths="$task" \
+    -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes -p PrivateTmp=no -p ProtectProc=invisible \
+    -p ProtectHome=read-only -p LockPersonality=yes \
+    bwrap --unshare-all --share-net --die-with-parent --new-session \
+      --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+      --ro-bind /etc/resolv.conf /etc/resolv.conf --ro-bind /etc/ssl /etc/ssl \
+      --proc /proc --dev /dev --tmpfs /tmp --bind "$task" /work --chdir /work \
+      /bin/sh -c 'id -u >/work/uid; touch /work/ok; if ls /var/lib >/dev/null 2>&1; then touch /work/leak; fi'
+then :; else echo "FAIL: bwrap could not start inside the hardened unit"; fail=1; fi
+
+[ -e "$task/ok" ] && show "write to task folder" ok || { show "write to task folder" FAIL; fail=1; }
+[ -e "$task/leak" ] && { show "host /var/lib hidden" FAIL; fail=1; } || show "host /var/lib hidden" ok
+
+[ "$fail" -eq 0 ] && echo "RESULT: sandbox feasible" || echo "RESULT: sandbox NOT feasible (see above)"
+exit "$fail"
