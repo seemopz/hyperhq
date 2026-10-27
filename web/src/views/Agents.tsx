@@ -94,6 +94,10 @@ export function AgentView({ slug, id }: { slug: string; id: string }) {
         <h2>{data.agent.name}</h2>
         <span className="muted">{data.agent.model} · effort {data.agent.effort}</span>
         <span className="spacer" />
+        <button onClick={() => act.run(async () => {
+          const c = await call("POST", "/chats", { agent_id: id });
+          location.hash = href({ view: "chat", slug, id: c.id });
+        })}>Chat</button>
         <button onClick={() => act.run(() => call("PATCH", `/agents/${id}`, { paused: !data.agent.paused }), reload)}>
           {data.agent.paused ? "Resume" : "Pause"}
         </button>

@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 export type Route =
   | { view: "home" }
   | { view: "inbox" | "board" | "agents" | "company" | "costs"; slug: string }
-  | { view: "task" | "agent"; slug: string; id: string };
+  | { view: "task" | "agent" | "chat"; slug: string; id: string };
 
 export function parse(hash: string): Route {
   const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
@@ -15,6 +15,8 @@ export function parse(hash: string): Route {
       return parts[3] ? { view: "task", slug, id: parts[3] } : { view: "board", slug };
     case "agents":
       return parts[3] ? { view: "agent", slug, id: parts[3] } : { view: "agents", slug };
+    case "chats":
+      return parts[3] ? { view: "chat", slug, id: parts[3] } : { view: "agents", slug };
     case "board":
     case "company":
     case "costs":
@@ -33,6 +35,8 @@ export function href(route: Route): string {
       return `${base}/tasks/${encodeURIComponent(route.id)}`;
     case "agent":
       return `${base}/agents/${encodeURIComponent(route.id)}`;
+    case "chat":
+      return `${base}/chats/${encodeURIComponent(route.id)}`;
     default:
       return `${base}/${route.view}`;
   }

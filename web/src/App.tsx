@@ -7,6 +7,7 @@ import { TaskView } from "./views/Task";
 import { Agents, AgentView } from "./views/Agents";
 import { CompanyView } from "./views/Company";
 import { Costs } from "./views/Costs";
+import { ChatView } from "./views/Chat";
 
 export function App() {
   const [user, setUser] = useState<User | null | undefined>(undefined);
@@ -79,7 +80,7 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
         ["company", "Company"],
       ] as const)
     : [];
-  const current = route.view === "task" ? "board" : route.view === "agent" ? "agents" : route.view;
+  const current = route.view === "task" ? "board" : route.view === "agent" || route.view === "chat" ? "agents" : route.view;
   return (
     <>
       <header className="top">
@@ -110,6 +111,7 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
         {route.view === "agent" && <AgentView slug={route.slug} id={route.id} />}
         {route.view === "company" && <CompanyView slug={route.slug} />}
         {route.view === "costs" && <Costs slug={route.slug} />}
+        {route.view === "chat" && <ChatView slug={route.slug} id={route.id} />}
       </main>
     </>
   );
