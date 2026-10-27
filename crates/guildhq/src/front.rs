@@ -73,7 +73,26 @@ pub fn public_router(st: Arc<FrontState>) -> Router {
         .route("/auth/me", get(me))
         .route("/api/companies", get(list_companies))
         .route("/api/companies/{slug}/{*rest}", any(proxy))
+        .route(
+            "/api/{*rest}",
+            any(|| async { error(StatusCode::NOT_FOUND, "not found") }),
+        )
+        .fallback_service(web_app(&st.cfg.web_dir))
         .with_state(st)
+}
+
+/// The single-page app: real files from `web_dir`, `index.html` for every other path (client-side
+/// routes). `index.html` is never cached, so a new version is picked up on reload.
+fn web_app(dir: &std::path::Path) -> axum::routing::MethodRouter {
+    use tower_http::services::{ServeDir, ServeFile};
+    use tower_http::set_header::SetResponseHeaderLayer;
+    let index = tower::ServiceBuilder::new()
+        .layer(SetResponseHeaderLayer::overriding(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache"),
+        ))
+        .service(ServeFile::new(dir.join("index.html")));
+    axum::routing::get_service(ServeDir::new(dir).fallback(index))
 }
 
 fn error(status: StatusCode, msg: &str) -> Response {
@@ -590,6 +609,28 @@ mod tests {
             dir.join("run")
         ))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn serves_index_for_unknown_paths_but_not_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg(dir.path());
+        let web = dir.path().join("web");
+        std::fs::create_dir_all(web.join("assets")).unwrap();
+        std::fs::write(web.join("index.html"), "<!doctype html><title>GuildHQ</title>").unwrap();
+        std::fs::write(web.join("assets/app.js"), "console.log(1)").unwrap();
+        c.web_dir = web;
+        let db = open_instance(&c).unwrap();
+        let st = Arc::new(FrontState::new(c, db).unwrap());
+        let ((s, _), h) = send_with(public_router(st.clone()), "GET", "/c/home/board", "", &[]).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(h.get("cache-control").unwrap(), "no-cache");
+        let ((s, _), _) = send_with(public_router(st.clone()), "GET", "/assets/app.js", "", &[]).await;
+        assert_eq!(s, StatusCode::OK);
+        let ((s, _), _) = send_with(public_router(st.clone()), "GET", "/api/nope", "", &[]).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "unknown API paths are not the app");
+        let ((_, v), _) = send_with(public_router(st), "GET", "/health", "", &[]).await;
+        assert_eq!(v["status"], "ok", "health is still the JSON health check");
     }
 
     #[tokio::test]

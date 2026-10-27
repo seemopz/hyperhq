@@ -39,6 +39,9 @@ pub struct Config {
     /// Model of the probe run that must pass before a CLI version is activated.
     #[serde(default = "default_probe_model")]
     pub cli_probe_model: String,
+    /// The built web UI (`web/dist`).
+    #[serde(default = "default_web_dir")]
+    pub web_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -80,6 +83,10 @@ fn default_claude_bin() -> PathBuf {
 
 fn default_tick_ms() -> u64 {
     1000
+}
+
+fn default_web_dir() -> PathBuf {
+    PathBuf::from("/usr/local/share/guildhq/web")
 }
 
 fn default_cli_installer() -> String {
