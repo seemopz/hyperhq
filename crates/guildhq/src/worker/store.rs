@@ -1,0 +1,549 @@
+//! SQL for the company database. Plain functions on a connection, called inside `Db::call`.
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use crate::db::{new_id, now_ms};
+use crate::run::retry::RetryPolicy;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AskHuman {
+    #[default]
+    Block,
+    Assume,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct AgentLimits {
+    /// `0` = off.
+    pub silence_timeout_min: u32,
+    /// `0` = off.
+    pub max_run_min: u32,
+}
+
+impl Default for AgentLimits {
+    fn default() -> Self {
+        AgentLimits {
+            silence_timeout_min: 10,
+            max_run_min: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct AgentConfig {
+    pub limits: AgentLimits,
+    pub retry: RetryPolicy,
+    pub ask_human: AskHuman,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Agent {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub effort: String,
+    pub prompt: String,
+    pub config: AgentConfig,
+    pub created_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Task {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub status: String,
+    pub assignee_agent_id: Option<String>,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: String,
+    pub task_id: String,
+    pub author_kind: String,
+    pub author_id: Option<String>,
+    pub body: String,
+    pub created_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Run {
+    pub id: String,
+    pub agent_id: String,
+    pub task_id: Option<String>,
+    pub kind: String,
+    pub trigger: String,
+    pub status: String,
+    pub attempt: i64,
+    pub not_before_ms: i64,
+    pub started_ms: Option<i64>,
+    pub ended_ms: Option<i64>,
+    pub pid: Option<i64>,
+    pub exit_code: Option<i64>,
+    pub signal: Option<i64>,
+    pub outcome: Option<String>,
+    pub outcome_detail: Option<String>,
+    pub briefing_bytes: Option<i64>,
+    pub usage: Option<serde_json::Value>,
+    pub report: Option<String>,
+    pub created_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InboxItem {
+    pub id: String,
+    pub kind: String,
+    pub task_id: Option<String>,
+    pub run_id: Option<String>,
+    pub message: String,
+    pub count: i64,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+    pub resolved_ms: Option<i64>,
+}
+
+pub fn insert_agent(
+    c: &Connection,
+    name: &str,
+    model: &str,
+    effort: &str,
+    prompt: &str,
+    config: &AgentConfig,
+) -> anyhow::Result<Agent> {
+    let a = Agent {
+        id: new_id(),
+        name: name.into(),
+        model: model.into(),
+        effort: effort.into(),
+        prompt: prompt.into(),
+        config: config.clone(),
+        created_ms: now_ms(),
+    };
+    c.execute(
+        "INSERT INTO agents(id,name,model,effort,prompt,config,created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            a.id,
+            a.name,
+            a.model,
+            a.effort,
+            a.prompt,
+            serde_json::to_string(&a.config)?,
+            a.created_ms
+        ],
+    )?;
+    Ok(a)
+}
+
+pub fn get_agent(c: &Connection, id: &str) -> anyhow::Result<Option<Agent>> {
+    let row = c
+        .query_row(
+            "SELECT id,name,model,effort,prompt,config,created_ms FROM agents WHERE id=?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(id, name, model, effort, prompt, config, created_ms)| {
+        Ok(Agent {
+            id,
+            name,
+            model,
+            effort,
+            prompt,
+            config: serde_json::from_str(&config)?,
+            created_ms,
+        })
+    })
+    .transpose()
+}
+
+pub fn insert_task(c: &Connection, title: &str, description: &str, assignee: Option<&str>) -> anyhow::Result<Task> {
+    let now = now_ms();
+    let t = Task {
+        id: new_id(),
+        title: title.into(),
+        description: description.into(),
+        status: "open".into(),
+        assignee_agent_id: assignee.map(str::to_owned),
+        created_ms: now,
+        updated_ms: now,
+    };
+    c.execute(
+        "INSERT INTO tasks(id,title,description,status,assignee_agent_id,created_ms,updated_ms) VALUES(?1,?2,?3,?4,?5,?6,?6)",
+        params![t.id, t.title, t.description, t.status, t.assignee_agent_id, now],
+    )?;
+    Ok(t)
+}
+
+pub fn get_task(c: &Connection, id: &str) -> anyhow::Result<Option<Task>> {
+    Ok(c.query_row(
+        "SELECT id,title,description,status,assignee_agent_id,created_ms,updated_ms FROM tasks WHERE id=?1",
+        [id],
+        |r| {
+            Ok(Task {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                description: r.get(2)?,
+                status: r.get(3)?,
+                assignee_agent_id: r.get(4)?,
+                created_ms: r.get(5)?,
+                updated_ms: r.get(6)?,
+            })
+        },
+    )
+    .optional()?)
+}
+
+pub fn set_task_status(c: &Connection, id: &str, status: &str) -> anyhow::Result<()> {
+    c.execute(
+        "UPDATE tasks SET status=?2, updated_ms=?3 WHERE id=?1",
+        params![id, status, now_ms()],
+    )?;
+    Ok(())
+}
+
+pub fn insert_comment(
+    c: &Connection,
+    task_id: &str,
+    author_kind: &str,
+    author_id: Option<&str>,
+    body: &str,
+) -> anyhow::Result<Comment> {
+    let cm = Comment {
+        id: new_id(),
+        task_id: task_id.into(),
+        author_kind: author_kind.into(),
+        author_id: author_id.map(str::to_owned),
+        body: body.into(),
+        created_ms: now_ms(),
+    };
+    c.execute(
+        "INSERT INTO comments(id,task_id,author_kind,author_id,body,created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![cm.id, cm.task_id, cm.author_kind, cm.author_id, cm.body, cm.created_ms],
+    )?;
+    Ok(cm)
+}
+
+/// The newest `limit` comments, oldest first.
+pub fn recent_comments(c: &Connection, task_id: &str, limit: usize) -> anyhow::Result<Vec<Comment>> {
+    let mut st = c.prepare(
+        "SELECT id,task_id,author_kind,author_id,body,created_ms FROM comments WHERE task_id=?1
+         ORDER BY created_ms DESC, id DESC LIMIT ?2",
+    )?;
+    let mut rows: Vec<Comment> = st
+        .query_map(params![task_id, limit as i64], |r| {
+            Ok(Comment {
+                id: r.get(0)?,
+                task_id: r.get(1)?,
+                author_kind: r.get(2)?,
+                author_id: r.get(3)?,
+                body: r.get(4)?,
+                created_ms: r.get(5)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    rows.reverse();
+    Ok(rows)
+}
+
+const RUN_COLS: &str = "id,agent_id,task_id,kind,trigger,status,attempt,not_before_ms,started_ms,ended_ms,pid,exit_code,\
+signal,outcome,outcome_detail,briefing_bytes,usage,report,created_ms";
+
+fn run_row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
+    Ok(Run {
+        id: r.get(0)?,
+        agent_id: r.get(1)?,
+        task_id: r.get(2)?,
+        kind: r.get(3)?,
+        trigger: r.get(4)?,
+        status: r.get(5)?,
+        attempt: r.get(6)?,
+        not_before_ms: r.get(7)?,
+        started_ms: r.get(8)?,
+        ended_ms: r.get(9)?,
+        pid: r.get(10)?,
+        exit_code: r.get(11)?,
+        signal: r.get(12)?,
+        outcome: r.get(13)?,
+        outcome_detail: r.get(14)?,
+        briefing_bytes: r.get(15)?,
+        usage: r
+            .get::<_, Option<String>>(16)?
+            .and_then(|s| serde_json::from_str(&s).ok()),
+        report: r.get(17)?,
+        created_ms: r.get(18)?,
+    })
+}
+
+pub fn get_run(c: &Connection, id: &str) -> anyhow::Result<Option<Run>> {
+    Ok(
+        c.query_row(&format!("SELECT {RUN_COLS} FROM runs WHERE id=?1"), [id], run_row)
+            .optional()?,
+    )
+}
+
+pub fn runs_for_task(c: &Connection, task_id: &str) -> anyhow::Result<Vec<Run>> {
+    let mut st = c.prepare(&format!(
+        "SELECT {RUN_COLS} FROM runs WHERE task_id=?1 ORDER BY created_ms, id"
+    ))?;
+    Ok(st.query_map([task_id], run_row)?.collect::<Result<_, _>>()?)
+}
+
+pub fn queued_runs(c: &Connection, now: i64) -> anyhow::Result<Vec<Run>> {
+    let mut st = c.prepare(&format!(
+        "SELECT {RUN_COLS} FROM runs WHERE status='queued' AND not_before_ms<=?1 ORDER BY not_before_ms, created_ms, id"
+    ))?;
+    Ok(st.query_map([now], run_row)?.collect::<Result<_, _>>()?)
+}
+
+pub fn running_runs(c: &Connection) -> anyhow::Result<Vec<Run>> {
+    let mut st = c.prepare(&format!("SELECT {RUN_COLS} FROM runs WHERE status='running'"))?;
+    Ok(st.query_map([], run_row)?.collect::<Result<_, _>>()?)
+}
+
+pub fn count_by_status(c: &Connection, status: &str) -> anyhow::Result<i64> {
+    Ok(c.query_row("SELECT COUNT(*) FROM runs WHERE status=?1", [status], |r| r.get(0))?)
+}
+
+/// Inserts a queued run unless one is already queued for the same agent and task (wakes coalesce).
+pub fn enqueue_run(
+    c: &mut Connection,
+    agent_id: &str,
+    task_id: &str,
+    trigger: &str,
+    attempt: i64,
+    not_before_ms: i64,
+) -> anyhow::Result<Option<String>> {
+    let tx = c.transaction()?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE agent_id=?1 AND task_id=?2 AND status='queued')",
+        params![agent_id, task_id],
+        |r| r.get(0),
+    )?;
+    if exists {
+        return Ok(None);
+    }
+    let id = new_id();
+    tx.execute(
+        "INSERT INTO runs(id,agent_id,task_id,kind,trigger,status,attempt,not_before_ms,created_ms)
+         VALUES(?1,?2,?3,'task',?4,'queued',?5,?6,?7)",
+        params![id, agent_id, task_id, trigger, attempt, not_before_ms, now_ms()],
+    )?;
+    tx.commit()?;
+    Ok(Some(id))
+}
+
+/// Claims a queued run. Returns false if something else claimed it first.
+pub fn mark_running(c: &Connection, run_id: &str) -> anyhow::Result<bool> {
+    Ok(c.execute(
+        "UPDATE runs SET status='running', started_ms=?2 WHERE id=?1 AND status='queued'",
+        params![run_id, now_ms()],
+    )? == 1)
+}
+
+pub fn set_run_pid(c: &Connection, run_id: &str, pid: u32, briefing_bytes: usize) -> anyhow::Result<()> {
+    c.execute(
+        "UPDATE runs SET pid=?2, briefing_bytes=?3 WHERE id=?1",
+        params![run_id, pid, briefing_bytes as i64],
+    )?;
+    Ok(())
+}
+
+pub struct Finish<'a> {
+    pub outcome: &'a str,
+    pub detail: Option<&'a str>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub usage: Option<&'a serde_json::Value>,
+    pub report: Option<&'a str>,
+}
+
+pub fn finish_run(c: &Connection, run_id: &str, f: &Finish) -> anyhow::Result<()> {
+    c.execute(
+        "UPDATE runs SET status='finished', ended_ms=?2, outcome=?3, outcome_detail=?4, exit_code=?5, signal=?6,
+         usage=?7, report=?8 WHERE id=?1",
+        params![
+            run_id,
+            now_ms(),
+            f.outcome,
+            f.detail,
+            f.exit_code,
+            f.signal,
+            f.usage.map(|u| u.to_string()),
+            f.report
+        ],
+    )?;
+    Ok(())
+}
+
+pub const FAILURE_OUTCOMES: &[&str] = &["error", "crashed", "timeout_silence", "timeout_max_runtime"];
+
+/// Failed runs in a row, counted back from the newest finished run of this agent on this task.
+/// Runs that neither failed nor succeeded (stops, shutdowns, rate limits) do not break the streak.
+pub fn consecutive_failures(c: &Connection, agent_id: &str, task_id: &str) -> anyhow::Result<u32> {
+    let mut st = c.prepare(
+        "SELECT outcome FROM runs WHERE agent_id=?1 AND task_id=?2 AND status='finished'
+         ORDER BY ended_ms DESC, id DESC",
+    )?;
+    let outcomes = st.query_map(params![agent_id, task_id], |r| r.get::<_, Option<String>>(0))?;
+    let mut n = 0;
+    for o in outcomes {
+        match o?.as_deref() {
+            Some(o) if FAILURE_OUTCOMES.contains(&o) => n += 1,
+            Some("stopped" | "interrupted" | "rate_limited") => {}
+            _ => break,
+        }
+    }
+    Ok(n)
+}
+
+pub fn insert_event(c: &Connection, run_id: &str, seq: u64, ts_ms: i64, event: &str) -> anyhow::Result<()> {
+    c.execute(
+        "INSERT INTO run_events(run_id,seq,ts_ms,event) VALUES(?1,?2,?3,?4)",
+        params![run_id, seq as i64, ts_ms, event],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunEvent {
+    pub seq: i64,
+    pub ts_ms: i64,
+    pub event: String,
+}
+
+pub fn events_after(c: &Connection, run_id: &str, after: i64, limit: i64) -> anyhow::Result<Vec<RunEvent>> {
+    let mut st =
+        c.prepare("SELECT seq,ts_ms,event FROM run_events WHERE run_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3")?;
+    Ok(st
+        .query_map(params![run_id, after, limit], |r| {
+            Ok(RunEvent {
+                seq: r.get(0)?,
+                ts_ms: r.get(1)?,
+                event: r.get(2)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?)
+}
+
+/// One open item per (task, kind): a repeated problem bumps `count` instead of adding items.
+pub fn upsert_inbox(
+    c: &Connection,
+    kind: &str,
+    task_id: Option<&str>,
+    run_id: Option<&str>,
+    message: &str,
+) -> anyhow::Result<()> {
+    let now = now_ms();
+    let updated = c.execute(
+        "UPDATE inbox SET count=count+1, message=?3, run_id=?4, updated_ms=?5
+         WHERE kind=?1 AND task_id IS ?2 AND resolved_ms IS NULL",
+        params![kind, task_id, message, run_id, now],
+    )?;
+    if updated == 0 {
+        c.execute(
+            "INSERT INTO inbox(id,kind,task_id,run_id,message,created_ms,updated_ms) VALUES(?1,?2,?3,?4,?5,?6,?6)",
+            params![new_id(), kind, task_id, run_id, message, now],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn open_inbox(c: &Connection) -> anyhow::Result<Vec<InboxItem>> {
+    let mut st = c.prepare(
+        "SELECT id,kind,task_id,run_id,message,count,created_ms,updated_ms,resolved_ms FROM inbox
+         WHERE resolved_ms IS NULL ORDER BY updated_ms DESC",
+    )?;
+    Ok(st
+        .query_map([], |r| {
+            Ok(InboxItem {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                task_id: r.get(2)?,
+                run_id: r.get(3)?,
+                message: r.get(4)?,
+                count: r.get(5)?,
+                created_ms: r.get(6)?,
+                updated_ms: r.get(7)?,
+                resolved_ms: r.get(8)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{COMPANY_MIGRATIONS, open_memory};
+
+    fn setup() -> (Connection, Agent, Task) {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let a = insert_agent(&c, "a", "fake:success", "medium", "p", &AgentConfig::default()).unwrap();
+        let t = insert_task(&c, "t", "d", Some(&a.id)).unwrap();
+        (c, a, t)
+    }
+
+    #[test]
+    fn enqueue_coalesces() {
+        let (mut c, a, t) = setup();
+        assert!(enqueue_run(&mut c, &a.id, &t.id, "assignment", 1, 0).unwrap().is_some());
+        assert!(enqueue_run(&mut c, &a.id, &t.id, "comment", 1, 0).unwrap().is_none());
+    }
+
+    #[test]
+    fn streak_skips_neutral_outcomes() {
+        let (mut c, a, t) = setup();
+        for outcome in ["success", "crashed", "rate_limited", "error"] {
+            let id = enqueue_run(&mut c, &a.id, &t.id, "x", 1, 0).unwrap().unwrap();
+            mark_running(&c, &id).unwrap();
+            let f = Finish {
+                outcome,
+                detail: None,
+                exit_code: None,
+                signal: None,
+                usage: None,
+                report: None,
+            };
+            finish_run(&c, &id, &f).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(consecutive_failures(&c, &a.id, &t.id).unwrap(), 2);
+    }
+
+    #[test]
+    fn inbox_upsert_counts() {
+        let (c, _a, t) = setup();
+        upsert_inbox(&c, "run_failing", Some(&t.id), None, "m1").unwrap();
+        upsert_inbox(&c, "run_failing", Some(&t.id), None, "m2").unwrap();
+        let items = open_inbox(&c).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].count, 2);
+        assert_eq!(items[0].message, "m2");
+    }
+
+    #[test]
+    fn agent_config_parses_spec_fields() {
+        let cfg: AgentConfig = serde_json::from_str(
+            r#"{"limits":{"silence_timeout_min":10,"max_run_min":60},"retry":{"mode":"fixed","attempts":2},"ask_human":"assume"}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.retry, RetryPolicy::Fixed { attempts: 2 });
+        assert_eq!(cfg.ask_human, AskHuman::Assume);
+        assert!(serde_json::from_str::<AgentConfig>(r#"{"limits":{"silence":1}}"#).is_err());
+    }
+}

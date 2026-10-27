@@ -270,7 +270,7 @@ pub async fn supervise(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::adapter::claude::ClaudeCli;
     use crate::run::outcome::{Outcome, decide};

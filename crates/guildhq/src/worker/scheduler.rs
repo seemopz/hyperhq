@@ -1,0 +1,742 @@
+//! The company's run queue. All queued work lives in the database, so a restart loses nothing.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::time::Duration;
+
+use tokio::sync::{Mutex, Notify, mpsc, watch};
+use tokio::task::JoinHandle;
+
+use super::ratelimit::{AccountState, DEFAULT_PAUSE_MS};
+use super::store::{self, Finish, Run};
+use crate::adapter::{RunSpec, RuntimeAdapter};
+use crate::config::Limits;
+use crate::db::{Db, now_ms};
+use crate::run::briefing::{self, BRIEFING_CAP, CommentView, LAST_COMMENTS, TaskView};
+use crate::run::outcome::{Outcome, StopReason, decide};
+use crate::run::retry::{self, Next};
+use crate::run::supervisor::{Timeouts, supervise};
+
+/// Called when this worker pauses its billing account, so other companies on it pause too.
+pub type PauseSink = Arc<dyn Fn(String, i64) + Send + Sync>;
+
+pub struct SchedulerConfig {
+    pub limits: Limits,
+    /// `data_dir/companies/<slug>/tasks`
+    pub tasks_dir: PathBuf,
+    /// Environment passed to every run (the supervisor clears everything else).
+    pub env: Vec<(String, String)>,
+    /// Length of one "minute" in agent limits; shortened in tests.
+    pub minute: Duration,
+    pub sigint_grace: Duration,
+    pub sigterm_grace: Duration,
+}
+
+struct Running {
+    stop: watch::Sender<Option<StopReason>>,
+    handle: JoinHandle<()>,
+}
+
+pub struct Scheduler {
+    db: Db,
+    cfg: SchedulerConfig,
+    adapter: Arc<dyn RuntimeAdapter>,
+    pub account: Arc<AccountState>,
+    pause_sink: PauseSink,
+    notify: Arc<Notify>,
+    running: Mutex<HashMap<String, Running>>,
+    tick_lock: Mutex<()>,
+    shutting_down: AtomicBool,
+    last_tick_ms: AtomicI64,
+}
+
+impl Scheduler {
+    pub fn new(db: Db, cfg: SchedulerConfig, adapter: Arc<dyn RuntimeAdapter>, pause_sink: PauseSink) -> Arc<Self> {
+        Arc::new(Scheduler {
+            db,
+            cfg,
+            adapter,
+            account: Arc::new(AccountState::default()),
+            pause_sink,
+            notify: Arc::new(Notify::new()),
+            running: Mutex::new(HashMap::new()),
+            tick_lock: Mutex::new(()),
+            shutting_down: AtomicBool::new(false),
+            last_tick_ms: AtomicI64::new(0),
+        })
+    }
+
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
+
+    pub fn last_tick_ms(&self) -> i64 {
+        self.last_tick_ms.load(Ordering::SeqCst)
+    }
+
+    /// Wakes the tick loop without waiting for the next interval.
+    pub fn poke(&self) {
+        self.notify.notify_one();
+    }
+
+    pub async fn enqueue(&self, agent_id: &str, task_id: &str, trigger: &str) -> anyhow::Result<Option<String>> {
+        let (a, t, tr) = (agent_id.to_owned(), task_id.to_owned(), trigger.to_owned());
+        let id = self
+            .db
+            .call(move |c| store::enqueue_run(c, &a, &t, &tr, 1, now_ms()))
+            .await?;
+        self.poke();
+        Ok(id)
+    }
+
+    /// Runs that were `running` when the process died are closed as interrupted and queued again.
+    /// The attempt number is kept: an interruption is not the agent's failure.
+    pub async fn recover_on_start(&self) -> anyhow::Result<usize> {
+        self.db
+            .call(|c| {
+                let stale = store::running_runs(c)?;
+                for r in &stale {
+                    let f = Finish {
+                        outcome: Outcome::Interrupted.as_str(),
+                        detail: Some("worker restarted while the run was in progress"),
+                        exit_code: None,
+                        signal: None,
+                        usage: None,
+                        report: None,
+                    };
+                    store::finish_run(c, &r.id, &f)?;
+                    if let Some(task) = &r.task_id {
+                        store::enqueue_run(c, &r.agent_id, task, "recovered", r.attempt, now_ms())?;
+                    }
+                }
+                Ok(stale.len())
+            })
+            .await
+    }
+
+    /// Starts every eligible run. Returns how many were started.
+    pub async fn tick(self: &Arc<Self>) -> anyhow::Result<usize> {
+        let _guard = self.tick_lock.lock().await;
+        let now = now_ms();
+        self.last_tick_ms.store(now, Ordering::SeqCst);
+        if self.shutting_down.load(Ordering::SeqCst) || self.account.is_paused(now) {
+            return Ok(0);
+        }
+        let (queued, running) = self
+            .db
+            .call(move |c| Ok((store::queued_runs(c, now)?, store::running_runs(c)?)))
+            .await?;
+        let mut per_agent: HashMap<String, u32> = HashMap::new();
+        let mut per_kind: HashMap<String, u32> = HashMap::new();
+        for r in &running {
+            *per_agent.entry(r.agent_id.clone()).or_default() += 1;
+            *per_kind.entry(r.kind.clone()).or_default() += 1;
+        }
+        let mut started = 0;
+        for run in queued {
+            let pool = if run.kind == "chat" {
+                self.cfg.limits.chat_pool
+            } else {
+                self.cfg.limits.global_tasks
+            };
+            if per_agent.get(&run.agent_id).copied().unwrap_or(0) >= self.cfg.limits.per_agent
+                || per_kind.get(&run.kind).copied().unwrap_or(0) >= pool
+            {
+                continue;
+            }
+            let id = run.id.clone();
+            if !self.db.call(move |c| store::mark_running(c, &id)).await? {
+                continue;
+            }
+            *per_agent.entry(run.agent_id.clone()).or_default() += 1;
+            *per_kind.entry(run.kind.clone()).or_default() += 1;
+            self.start(run).await;
+            started += 1;
+        }
+        Ok(started)
+    }
+
+    async fn start(self: &Arc<Self>, run: Run) {
+        let (tx, rx) = watch::channel(None);
+        let this = self.clone();
+        let run_id = run.id.clone();
+        // Hold the map lock while spawning so the task cannot remove its entry before it exists.
+        let mut map = self.running.lock().await;
+        let handle = tokio::spawn(async move {
+            let id = run.id.clone();
+            if let Err(e) = this.execute(run, rx).await {
+                tracing::error!(run = %id, "run failed to execute: {e:#}");
+                let msg = format!("{e:#}");
+                let fid = id.clone();
+                let _ = this
+                    .db
+                    .call(move |c| {
+                        let f = Finish {
+                            outcome: Outcome::Crashed.as_str(),
+                            detail: Some(&msg),
+                            exit_code: None,
+                            signal: None,
+                            usage: None,
+                            report: None,
+                        };
+                        store::finish_run(c, &fid, &f)
+                    })
+                    .await;
+            }
+            this.running.lock().await.remove(&id);
+            this.poke();
+        });
+        map.insert(run_id, Running { stop: tx, handle });
+    }
+
+    async fn execute(self: &Arc<Self>, run: Run, stop_rx: watch::Receiver<Option<StopReason>>) -> anyhow::Result<()> {
+        let task_id = run
+            .task_id
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("task run without task"))?;
+        let (agent_id, tid) = (run.agent_id.clone(), task_id.clone());
+        let (agent, task, comments) = self
+            .db
+            .call(move |c| {
+                let agent =
+                    store::get_agent(c, &agent_id)?.ok_or_else(|| anyhow::anyhow!("agent {agent_id} missing"))?;
+                let task = store::get_task(c, &tid)?.ok_or_else(|| anyhow::anyhow!("task {tid} missing"))?;
+                if task.status == "open" {
+                    store::set_task_status(c, &tid, "in_progress")?;
+                }
+                // One more than shown, so the briefing knows when older comments exist.
+                let comments = store::recent_comments(c, &tid, LAST_COMMENTS + 1)?;
+                Ok((agent, task, comments))
+            })
+            .await?;
+
+        // Every task gets its own folder, with or without a project (spec §6.5, §18).
+        let workdir = self.cfg.tasks_dir.join(&task.id);
+        let meta = workdir.join(".guildhq");
+        tokio::fs::create_dir_all(&meta).await?;
+        let views: Vec<CommentView> = comments
+            .iter()
+            .map(|c| CommentView {
+                author: format!("{} {}", c.author_kind, c.author_id.as_deref().unwrap_or(""))
+                    .trim()
+                    .to_owned(),
+                body: c.body.clone(),
+                created_ms: c.created_ms,
+            })
+            .collect();
+        let tv = TaskView {
+            id: task.id.clone(),
+            title: task.title.clone(),
+            description: task.description.clone(),
+        };
+        let brief = briefing::build(&tv, &views, BRIEFING_CAP);
+        tokio::fs::write(meta.join(format!("briefing-{}.md", run.id)), &brief).await?;
+        let prompt_file = meta.join(format!("prompt-{}.md", run.id));
+        tokio::fs::write(&prompt_file, &agent.prompt).await?;
+
+        let spec = RunSpec {
+            run_id: run.id.clone(),
+            workdir,
+            briefing: brief.into_bytes(),
+            model: agent.model.clone(),
+            effort: agent.effort.clone(),
+            prompt_file,
+            env: self.cfg.env.clone(),
+        };
+        let minutes = |m: u32| (m > 0).then(|| self.cfg.minute * m);
+        let timeouts = Timeouts {
+            silence: minutes(agent.config.limits.silence_timeout_min),
+            max_run: minutes(agent.config.limits.max_run_min),
+            sigint_grace: self.cfg.sigint_grace,
+            sigterm_grace: self.cfg.sigterm_grace,
+        };
+
+        // Stream lines go to a writer task so a slow disk never blocks reading the pipe.
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<(u64, i64, String)>();
+        let db = self.db.clone();
+        let rid = run.id.clone();
+        let writer = tokio::spawn(async move {
+            while let Some(first) = ev_rx.recv().await {
+                let mut batch = vec![first];
+                while let Ok(more) = ev_rx.try_recv() {
+                    batch.push(more);
+                }
+                let rid = rid.clone();
+                let res = db
+                    .call(move |c| {
+                        let tx = c.transaction()?;
+                        for (seq, ts, line) in &batch {
+                            store::insert_event(&tx, &rid, *seq, *ts, line)?;
+                        }
+                        tx.commit()?;
+                        Ok(())
+                    })
+                    .await;
+                if let Err(e) = res {
+                    tracing::error!("storing run events failed: {e:#}");
+                }
+            }
+        });
+        let (db, rid, blen) = (self.db.clone(), run.id.clone(), spec.briefing.len());
+        let report = supervise(
+            self.adapter.as_ref(),
+            &spec,
+            timeouts,
+            stop_rx,
+            move |pid| {
+                tokio::spawn(async move {
+                    let _ = db.call(move |c| store::set_run_pid(c, &rid, pid, blen)).await;
+                });
+            },
+            |seq, line, _ev| {
+                let _ = ev_tx.send((seq, now_ms(), String::from_utf8_lossy(line).into_owned()));
+            },
+        )
+        .await;
+        drop(ev_tx);
+        let _ = writer.await;
+        let report = report?;
+
+        let outcome = decide(&report);
+        self.finish(&run, &agent.config.retry, &task_id, outcome, report).await
+    }
+
+    async fn finish(
+        &self,
+        run: &Run,
+        policy: &retry::RetryPolicy,
+        task_id: &str,
+        outcome: Outcome,
+        report: crate::run::outcome::RunReport,
+    ) -> anyhow::Result<()> {
+        if outcome == Outcome::RateLimited {
+            let until = report
+                .rate_limit
+                .flatten()
+                .unwrap_or_else(|| now_ms() + DEFAULT_PAUSE_MS);
+            if self.account.pause_until(until)
+                && let Some(acc) = self.account.account_id()
+            {
+                (self.pause_sink)(acc, until);
+            }
+        }
+        let paused_until = self.account.paused_until();
+        let (run, policy, task_id) = (run.clone(), *policy, task_id.to_owned());
+        self.db
+            .call(move |c| {
+                let detail = match &outcome {
+                    Outcome::Error { subtype } => Some(subtype.clone()),
+                    Outcome::Crashed if !report.stderr_tail.is_empty() => Some(report.stderr_tail.clone()),
+                    _ => None,
+                };
+                let text = report.result.as_ref().and_then(|r| r.text.clone());
+                let f = Finish {
+                    outcome: outcome.as_str(),
+                    detail: detail.as_deref(),
+                    exit_code: report.exit_code,
+                    signal: report.signal,
+                    usage: report.result.as_ref().and_then(|r| r.usage.as_ref()),
+                    report: text.as_deref(),
+                };
+                store::finish_run(c, &run.id, &f)?;
+                let tid = task_id.as_str();
+                match &outcome {
+                    Outcome::Success => {
+                        // The agent's short report goes into the thread (spec §6.2).
+                        if let Some(text) = text.as_deref().filter(|t| !t.trim().is_empty()) {
+                            store::insert_comment(c, tid, "agent", Some(&run.agent_id), text)?;
+                        }
+                    }
+                    Outcome::AuthFailure => {
+                        store::set_task_status(c, tid, "blocked")?;
+                        store::upsert_inbox(
+                            c,
+                            "auth_failure",
+                            Some(tid),
+                            Some(&run.id),
+                            "The claude CLI is not logged in or its token expired. Log in again, then unblock the task.",
+                        )?;
+                    }
+                    Outcome::RateLimited => {
+                        store::enqueue_run(c, &run.agent_id, tid, "rate_limit_resume", run.attempt, paused_until)?;
+                    }
+                    Outcome::Interrupted => {
+                        store::enqueue_run(c, &run.agent_id, tid, "resume_after_shutdown", run.attempt, now_ms())?;
+                    }
+                    Outcome::Stopped => {}
+                    failed => {
+                        let n = store::consecutive_failures(c, &run.agent_id, tid)?;
+                        let why = failed.as_str();
+                        match retry::next(&policy, n, now_ms()) {
+                            Next::RetryAt(at) => {
+                                store::enqueue_run(c, &run.agent_id, tid, "retry", run.attempt + 1, at)?;
+                                if retry::should_notify(&policy, n) {
+                                    let msg = format!("Run failed {n} times in a row (last: {why}); retries continue.");
+                                    store::upsert_inbox(c, "run_failing", Some(tid), Some(&run.id), &msg)?;
+                                }
+                            }
+                            Next::Block => {
+                                store::set_task_status(c, tid, "blocked")?;
+                                let msg = format!("Run failed {n} times (last: {why}); the task is blocked.");
+                                store::upsert_inbox(c, "run_failed", Some(tid), Some(&run.id), &msg)?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn stop_run(&self, run_id: &str, why: StopReason) -> bool {
+        match self.running.lock().await.get(run_id) {
+            Some(r) => r.stop.send(Some(why)).is_ok(),
+            None => false,
+        }
+    }
+
+    pub async fn running_count(&self) -> usize {
+        self.running.lock().await.len()
+    }
+
+    /// Stops starting runs, interrupts the running ones (SIGINT first) and waits for them.
+    pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let handles: Vec<JoinHandle<()>> = {
+            let mut map = self.running.lock().await;
+            for r in map.values() {
+                let _ = r.stop.send(Some(StopReason::Shutdown));
+            }
+            map.drain().map(|(_, r)| r.handle).collect()
+        };
+        for h in handles {
+            let _ = h.await;
+        }
+    }
+
+    /// The tick loop: runs until shutdown.
+    pub async fn run_loop(self: Arc<Self>, tick: Duration) {
+        while !self.shutting_down.load(Ordering::SeqCst) {
+            if let Err(e) = self.tick().await {
+                tracing::error!("scheduler tick failed: {e:#}");
+            }
+            tokio::select! {
+                _ = self.notify.notified() => {}
+                _ = tokio::time::sleep(tick) => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::claude::ClaudeCli;
+    use crate::db::{COMPANY_MIGRATIONS, open_memory};
+    use crate::run::retry::RetryPolicy;
+    use crate::worker::store::{AgentConfig, AgentLimits};
+    use std::sync::Mutex as StdMutex;
+
+    struct Fixture {
+        s: Arc<Scheduler>,
+        _dir: tempfile::TempDir,
+        pauses: Arc<StdMutex<Vec<(String, i64)>>>,
+    }
+
+    fn fixture(limits: Limits) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::new(open_memory(COMPANY_MIGRATIONS).unwrap());
+        let pauses = Arc::new(StdMutex::new(Vec::new()));
+        let p = pauses.clone();
+        let cfg = SchedulerConfig {
+            limits,
+            tasks_dir: dir.path().join("tasks"),
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            minute: Duration::from_millis(500),
+            sigint_grace: Duration::from_millis(300),
+            sigterm_grace: Duration::from_millis(300),
+        };
+        let bin = crate::run::supervisor::tests::fake_bin();
+        let s = Scheduler::new(
+            db,
+            cfg,
+            Arc::new(ClaudeCli { bin }),
+            Arc::new(move |a, u| p.lock().unwrap().push((a, u))),
+        );
+        s.account.set_account(Some("acc".into()));
+        Fixture { s, _dir: dir, pauses }
+    }
+
+    async fn agent(s: &Scheduler, name: &str, model: &str, retry: RetryPolicy) -> String {
+        let (name, model) = (name.to_owned(), model.to_owned());
+        let cfg = AgentConfig {
+            limits: AgentLimits {
+                silence_timeout_min: 1,
+                max_run_min: 0,
+            },
+            retry,
+            ..Default::default()
+        };
+        s.db.call(move |c| Ok(store::insert_agent(c, &name, &model, "medium", "prompt", &cfg)?.id))
+            .await
+            .unwrap()
+    }
+
+    async fn task(s: &Scheduler, agent: &str) -> String {
+        let agent = agent.to_owned();
+        s.db.call(move |c| Ok(store::insert_task(c, "t", "d", Some(&agent))?.id))
+            .await
+            .unwrap()
+    }
+
+    async fn runs(s: &Scheduler, task: &str) -> Vec<Run> {
+        let t = task.to_owned();
+        s.db.call(move |c| store::runs_for_task(c, &t)).await.unwrap()
+    }
+
+    async fn wait_idle(s: &Arc<Scheduler>) {
+        for _ in 0..400 {
+            if s.running_count().await == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("runs did not finish");
+    }
+
+    #[tokio::test]
+    async fn success_run_posts_report_and_finishes() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        wait_idle(&f.s).await;
+        let r = runs(&f.s, &t).await.remove(0);
+        assert_eq!(r.outcome.as_deref(), Some("success"));
+        assert_eq!(r.report.as_deref(), Some("Done."));
+        assert!(r.briefing_bytes.unwrap() > 0);
+        let tt = t.clone();
+        let comments = f.s.db.call(move |c| store::recent_comments(c, &tt, 10)).await.unwrap();
+        assert_eq!(comments.last().unwrap().body, "Done.");
+        let rid = r.id.clone();
+        let ev =
+            f.s.db
+                .call(move |c| store::events_after(c, &rid, -1, 100))
+                .await
+                .unwrap();
+        assert!(ev.len() >= 3, "init, assistant, result stored");
+        assert_eq!(ev[0].seq, 0);
+    }
+
+    #[tokio::test]
+    async fn respects_per_agent_and_global_limits() {
+        let f = fixture(Limits {
+            per_agent: 1,
+            global_tasks: 4,
+            chat_pool: 2,
+        });
+        let mut tasks = Vec::new();
+        for i in 0..5 {
+            let a = agent(&f.s, &format!("a{i}"), "fake:silence", RetryPolicy::default()).await;
+            for _ in 0..2 {
+                let t = task(&f.s, &a).await;
+                f.s.enqueue(&a, &t, "assignment").await.unwrap();
+                tasks.push(t);
+            }
+        }
+        assert_eq!(f.s.tick().await.unwrap(), 4);
+        assert_eq!(f.s.tick().await.unwrap(), 0);
+        let running = f.s.db.call(|c| store::running_runs(c)).await.unwrap();
+        let mut agents: Vec<_> = running.iter().map(|r| r.agent_id.clone()).collect();
+        agents.sort();
+        agents.dedup();
+        assert_eq!(agents.len(), 4, "never two runs of one agent");
+        f.s.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wakes_coalesce_per_agent_and_task() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:silence", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        let mut queued = 0;
+        for _ in 0..5 {
+            if f.s.enqueue(&a, &t, "comment").await.unwrap().is_some() {
+                queued += 1;
+            }
+        }
+        assert_eq!(queued, 1);
+        f.s.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn restart_requeues_running_without_attempt() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        let (aa, tt) = (a.clone(), t.clone());
+        f.s.db
+            .call(move |c| {
+                let id = store::enqueue_run(c, &aa, &tt, "assignment", 2, 0)?.unwrap();
+                store::mark_running(c, &id)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(f.s.recover_on_start().await.unwrap(), 1);
+        let rs = runs(&f.s, &t).await;
+        assert_eq!(rs[0].outcome.as_deref(), Some("interrupted"));
+        assert_eq!(rs[1].status, "queued");
+        assert_eq!(rs[1].attempt, 2);
+    }
+
+    #[tokio::test]
+    async fn paused_account_starts_nothing() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.account.pause_until(now_ms() + 60_000);
+        assert_eq!(f.s.tick().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn tick_updates_last_tick() {
+        let f = fixture(Limits::default());
+        assert_eq!(f.s.last_tick_ms(), 0);
+        f.s.tick().await.unwrap();
+        assert!(f.s.last_tick_ms() > 0);
+    }
+
+    #[tokio::test]
+    async fn task_folder_exists_before_spawn() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let dir = f.s.cfg.tasks_dir.join(&t);
+        assert!(dir.join(".fake-claude").is_dir(), "the CLI ran inside the task folder");
+        assert!(
+            std::fs::read_dir(dir.join(".guildhq")).unwrap().count() >= 2,
+            "briefing and prompt files"
+        );
+    }
+
+    #[tokio::test]
+    async fn failing_streak_is_one_inbox_item_and_backs_off() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:crash", RetryPolicy::Backoff { notify_after: 3 }).await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        for _ in 0..6 {
+            // Make the retry eligible now instead of after the backoff.
+            f.s.db
+                .call(|c| Ok(c.execute("UPDATE runs SET not_before_ms=0 WHERE status='queued'", [])?))
+                .await
+                .unwrap();
+            assert_eq!(f.s.tick().await.unwrap(), 1);
+            wait_idle(&f.s).await;
+        }
+        let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, "run_failing");
+        assert_eq!(items[0].count, 2);
+        let rs = runs(&f.s, &t).await;
+        let next = rs.last().unwrap();
+        assert_eq!(next.status, "queued");
+        assert_eq!(next.attempt, 7);
+        assert!(
+            next.not_before_ms > now_ms() + 30 * 60_000,
+            "backoff after 6 failures is long"
+        );
+    }
+
+    #[tokio::test]
+    async fn fixed_policy_blocks_task() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:crash", RetryPolicy::Fixed { attempts: 1 }).await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let tt = t.clone();
+        let task = f.s.db.call(move |c| store::get_task(c, &tt)).await.unwrap().unwrap();
+        assert_eq!(task.status, "blocked");
+        let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
+        assert_eq!(items[0].kind, "run_failed");
+        assert_eq!(runs(&f.s, &t).await.len(), 1, "no retry queued");
+    }
+
+    #[tokio::test]
+    async fn auth_failure_blocks_without_retry() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:auth_error", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        assert_eq!(runs(&f.s, &t).await.len(), 1);
+        let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
+        assert_eq!(items[0].kind, "auth_failure");
+    }
+
+    #[tokio::test]
+    async fn rate_limit_pauses_account_and_requeues() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:rate_limit_no_reset", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let until = f.s.account.paused_until();
+        assert!(until > now_ms() + 14 * 60_000);
+        assert_eq!(f.pauses.lock().unwrap().as_slice(), &[("acc".to_owned(), until)]);
+        let rs = runs(&f.s, &t).await;
+        assert_eq!(rs[0].outcome.as_deref(), Some("rate_limited"));
+        assert_eq!(
+            (rs[1].status.as_str(), rs[1].attempt, rs[1].not_before_ms),
+            ("queued", 1, until)
+        );
+        // Resumes once the pause is over.
+        f.s.account.pause_until(0);
+        let st = f.s.clone();
+        st.db
+            .call(|c| Ok(c.execute("UPDATE runs SET not_before_ms=0 WHERE status='queued'", [])?))
+            .await
+            .unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 0, "still paused: pauses never shorten");
+    }
+
+    #[tokio::test]
+    async fn stopped_and_interrupted_are_not_failures() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:sigint_graceful", RetryPolicy::Fixed { attempts: 1 }).await;
+        let t = task(&f.s, &a).await;
+        let run_id = f.s.enqueue(&a, &t, "assignment").await.unwrap().unwrap();
+        f.s.tick().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(f.s.stop_run(&run_id, StopReason::User).await);
+        wait_idle(&f.s).await;
+        let rs = runs(&f.s, &t).await;
+        assert_eq!(rs.len(), 1);
+        assert_eq!(rs[0].outcome.as_deref(), Some("stopped"));
+        // Shutdown interrupts and requeues with the same attempt.
+        f.s.enqueue(&a, &t, "comment").await.unwrap();
+        f.s.tick().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        f.s.shutdown().await;
+        let rs = runs(&f.s, &t).await;
+        assert_eq!(rs[1].outcome.as_deref(), Some("interrupted"));
+        assert_eq!((rs[2].status.as_str(), rs[2].attempt), ("queued", 1));
+        let tt = t.clone();
+        let task = f.s.db.call(move |c| store::get_task(c, &tt)).await.unwrap().unwrap();
+        assert_ne!(task.status, "blocked");
+    }
+}
