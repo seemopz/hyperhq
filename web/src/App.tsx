@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, ApiError, type Company, type User } from "./api";
+import { api, ApiError, co, type Company, type User } from "./api";
 import { href, useRoute } from "./router";
 import { Inbox } from "./views/Inbox";
 import { Board } from "./views/Board";
@@ -73,6 +73,15 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
     onLogout();
   };
   const slug = "slug" in route ? route.slug : null;
+  // Board and documents can be switched off per company (spec §4).
+  const [off, setOff] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    if (!slug) return;
+    co(slug)("GET", "/settings")
+      .then((s: { company: Record<string, string> }) =>
+        setOff(new Set(["board", "documents"].filter((k) => s.company[k] === "off"))))
+      .catch(() => setOff(new Set()));
+  }, [slug]);
   const nav = slug
     ? ([
         ["inbox", "Inbox"],
@@ -81,7 +90,7 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
         ["docs", "Docs"],
         ["costs", "Costs"],
         ["company", "Company"],
-      ] as const)
+      ] as const).filter(([view]) => !(view === "board" && off.has("board")) && !(view === "docs" && off.has("documents")))
     : [];
   const current =
     route.view === "task" ? "board" : route.view === "agent" || route.view === "chat" ? "agents" : route.view === "doc" ? "docs" : route.view;
