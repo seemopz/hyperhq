@@ -4,9 +4,9 @@ Branch `sleepless/2026-10-27` from `docs/workbench-design` · started 2026-10-27
 
 ## Summary
 
-_Interim, 2026-10-28 03:20 (shift started 2026-10-27 23:01; no restarts or pauses so far)._
+_Interim, 2026-10-28 04:20 (shift started 2026-10-27 23:01; no restarts or pauses so far)._
 
-GuildHQ went from an approved design to a feature-complete implementation of every milestone in the plan (M0–M9): a Rust binary (front + one worker per company) with SQLite, a React web UI, a fake `claude` CLI for tests, systemd units, an install script, update/rollback and a cutover runbook. 125 commits on `sleepless/2026-10-27`, about 30,000 lines in `crates/`, `web/` and `ops/`, 262 Rust tests plus web tests, all green; clippy clean. Each milestone was reviewed by a fresh subagent and a final cross-milestone security audit followed; all their findings are fixed (see Findings). Nothing was pushed: there is no remote yet. What still needs the owner: the Linux sandbox check on the Debian host, the repository and license, and real accounts for Telegram/SMTP/LDAP/Nextcloud/Torwart (all tested against protocol fakes).
+GuildHQ went from an approved design to a feature-complete implementation of every milestone in the plan (M0–M9): a Rust binary (front + one worker per company) with SQLite, a React web UI, a fake `claude` CLI for tests, systemd units, an install script, update/rollback and a cutover runbook. After that, a spec-vs-code check found 14 gaps (mostly UI for API that existed); all are closed, among them routines, project rights, budgets, the audit log, passwords, project connectors, a reviewer-then-person review gate, an API-key fallback during rate limits and per-company CLI pins. 170 commits on `sleepless/2026-10-27`, about 31,000 lines in `crates/`, `web/` and `ops/`, 273 Rust tests and 8 web tests, all green; clippy and rustdoc clean. Every milestone and both later batches were reviewed by fresh subagents, plus a cross-milestone security audit; all their findings are fixed (see Findings). Nothing was pushed: there is no remote yet. What still needs the owner: the Linux sandbox check on the Debian host, the repository and license, and real accounts for Telegram/SMTP/LDAP/Nextcloud/Torwart (all tested against protocol fakes).
 
 ## Plan
 
@@ -101,6 +101,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | Spec-vs-code gap check (subagent): 14 gaps, mostly UI for existing API. Closed so far: LDAP uid login field; task project/goal/labels, board project filter, unassign, clear due date (and any reassignment now stops the old agent); project edit with repo/folder and per-project rights; goal status/parent; budgets; audit log view; routines UI with webhook; password change and admin reset; per-agent chat idle (`limits.chat_idle_min`); Markdown preview of result files | `79ed401`, `8e14e1e`, `e9437bf`, `a9150b7`, `0a95b94`, `edcf3bf`, `3914ca7`, `ed197aa`, `9244cb8`, `67e0c68`, `78f3172` |
 | Spec gaps, continued: review gate by an agent then a person (`agent:<name>+human`; also closed a check that let a personal agent be named reviewer that way); project default connectors (company admins only, they carry secrets); fallback API key while the subscription is rate-limited (`ANTHROPIC_API_KEY_FALLBACK`) | `99aecd9`, `bc8d794`, `afdc462` |
 | Review of the spec-gap work (subagent): all 6 findings fixed | `04bd00d`, `918b2c0`, `0f51fa6`, `8d3c9be`, `f2ce482`, `72fe9a8` |
+| Last spec gap: a company can stay on its own claude CLI version (`admin cli-pin`) | `453b040` |
 
 ## Decisions and questions
 
@@ -123,7 +124,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 - **Run protocols are removed after 180 days** (`protocol_keep_days`, 0 keeps them): every stream line of every run would otherwise grow the company database for good; reports, outcomes and usage stay.
 - **UI polls instead of streaming** (1 s for a running run, 10 s for boards); SSE only if that proves too slow.
 - **Separate MCP socket for sandboxed runs (planned, M4):** today the bridge reaches the worker's main socket. In M4 only an MCP-only socket is mounted into the sandbox, so a run cannot even try the people API.
-- **Spec gap left open: the claude CLI version is pinned per instance, not per company** (§6.10). It only matters once a second company runs; moving `cli_versions` into each company is a medium change.
+- **Per-company CLI versions are pins on the instance's installed versions** (§6.10, `admin cli-pin`): installs and probes stay in one place; a company can stay on any probed version while others move on.
 - **Readings of ambiguous spec lines:** "global" task-run limit = per worker (company); the briefing's "short summary" = the why-chain, description and latest comments; "autonomy per project" = the per-project overrides of plan approval and review; connectors are generic MCP slots (no built-in Vaultwarden); passage comments only on documents, not on result files.
 - **Fallback API key is opt-in by the secret's presence** and handed to runs only while the subscription is paused; a run rate-limited on that key retries after a minute instead of waiting for the subscription.
 - **Documents stay raw text in the UI; only result files get the Markdown preview**, because passage comments quote the document's source text.
