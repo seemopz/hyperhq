@@ -648,21 +648,37 @@ impl Deck {
         Ok(text)
     }
 
-    /// Writes a file and returns its new etag ("" if Nextcloud sent none).
-    async fn write_file(&self, folder: &str, name: &str, text: &str) -> anyhow::Result<String> {
-        let r = self
+    /// Writes a file only if it is still as this pass saw it (`Some(etag)`) or still missing
+    /// (`None`), so an edit made in Nextcloud meanwhile is never overwritten. Returns the new etag
+    /// ("" if Nextcloud sent none), or `None` when the file changed: the next pass sees it.
+    async fn write_file(
+        &self,
+        folder: &str,
+        name: &str,
+        text: &str,
+        seen: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        let req = self
             .dav_req("PUT", &self.dav(folder, Some(name)))
-            .header("content-type", "text/markdown; charset=utf-8")
-            .body(text.to_owned())
-            .send()
-            .await?;
+            .header("content-type", "text/markdown; charset=utf-8");
+        let req = match seen {
+            Some(etag) if !etag.is_empty() => req.header("If-Match", etag),
+            Some(_) => req,
+            None => req.header("If-None-Match", "*"),
+        };
+        let r = req.body(text.to_owned()).send().await?;
+        if r.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+            return Ok(None);
+        }
         ensure!(r.status().is_success(), "writing {name}: {}", r.status());
-        Ok(r.headers()
-            .get("etag")
-            .or_else(|| r.headers().get("oc-etag"))
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_owned())
+        Ok(Some(
+            r.headers()
+                .get("etag")
+                .or_else(|| r.headers().get("oc-etag"))
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned(),
+        ))
     }
 }
 
@@ -784,12 +800,16 @@ async fn sync_folder(st: &WorkerState, deck: &Deck, project: Option<&str>, folde
                         store::upsert_inbox(c, "sync_conflict", None, None, &msg)
                     })
                     .await?;
-                let new = deck.write_file(folder, &name, &doc.body).await?;
+                let Some(new) = deck.write_file(folder, &name, &doc.body, Some(&etag)).await? else {
+                    continue;
+                };
                 save_file_link(st, &doc.id, doc.revision, &l.path, &new).await?;
                 changed += 1;
             }
             (false, true) => {
-                let new = deck.write_file(folder, &name, &doc.body).await?;
+                let Some(new) = deck.write_file(folder, &name, &doc.body, Some(&etag)).await? else {
+                    continue;
+                };
                 save_file_link(st, &doc.id, doc.revision, &l.path, &new).await?;
                 changed += 1;
             }
@@ -804,7 +824,9 @@ async fn sync_folder(st: &WorkerState, deck: &Deck, project: Option<&str>, folde
             save_file_link(st, &doc.id, 0, &format!("{folder}/{name}"), "").await?;
             continue;
         }
-        let etag = deck.write_file(folder, &name, &doc.body).await?;
+        let Some(etag) = deck.write_file(folder, &name, &doc.body, None).await? else {
+            continue;
+        };
         save_file_link(st, &doc.id, doc.revision, &format!("{folder}/{name}"), &etag).await?;
         changed += 1;
     }
@@ -961,7 +983,7 @@ pub(crate) mod tests {
         let f = files.clone();
         let app = Router::new().route(
             "/remote.php/dav/files/hq/{*rest}",
-            axum::routing::any(move |method: axum::http::Method, Path(rest): Path<String>, body: String| {
+            axum::routing::any(move |method: axum::http::Method, headers: axum::http::HeaderMap, Path(rest): Path<String>, body: String| {
                 let f = f.clone();
                 async move {
                     use axum::response::IntoResponse;
@@ -983,6 +1005,14 @@ pub(crate) mod tests {
                             None => axum::http::StatusCode::NOT_FOUND.into_response(),
                         },
                         "PUT" => {
+                            // Like Nextcloud: If-Match and If-None-Match are honoured.
+                            let current = files.get(&path).map(|(_, e)| format!("\"e{e}\""));
+                            let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
+                            if h("if-match").is_some_and(|m| Some(m) != current.as_deref())
+                                || (h("if-none-match") == Some("*") && current.is_some())
+                            {
+                                return axum::http::StatusCode::PRECONDITION_FAILED.into_response();
+                            }
                             let n = files.get(&path).map_or(1, |(_, e)| e + 1);
                             files.insert(path, (body, n));
                             ([("etag", format!("\"e{n}\""))], axum::http::StatusCode::CREATED).into_response()
@@ -996,6 +1026,37 @@ pub(crate) mod tests {
         let url = format!("http://{}", l.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(l, app).await });
         (url, files)
+    }
+
+    #[tokio::test]
+    async fn file_writes_never_overwrite_an_edit_made_in_nextcloud() {
+        let (url, files) = fake_dav().await;
+        let deck = Deck {
+            base: url,
+            user: "hq".into(),
+            password: "pw".into(),
+        };
+        let first = deck.write_file("docs", "a.md", "one", None).await.unwrap().unwrap();
+        assert_eq!(
+            deck.write_file("docs", "a.md", "again", None).await.unwrap(),
+            None,
+            "a file created meanwhile is not replaced"
+        );
+        // Someone edits the file in Nextcloud after this pass listed it.
+        files.lock().unwrap().insert("docs/a.md".into(), ("theirs".into(), 7));
+        assert_eq!(
+            deck.write_file("docs", "a.md", "ours", Some(&first)).await.unwrap(),
+            None
+        );
+        assert_eq!(files.lock().unwrap()["docs/a.md"].0, "theirs");
+        let theirs = "\"e7\"";
+        assert!(
+            deck.write_file("docs", "a.md", "ours", Some(theirs))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(files.lock().unwrap()["docs/a.md"].0, "ours");
     }
 
     #[test]
