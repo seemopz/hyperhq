@@ -6,7 +6,7 @@ mod support;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use support::{Stack, fake_records, wait_for};
+use support::{Stack, wait_for};
 
 const ONE: &[(&str, &str)] = &[("lab", "acc")];
 
