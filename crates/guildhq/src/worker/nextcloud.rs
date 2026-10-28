@@ -772,7 +772,10 @@ async fn sync_folder(st: &WorkerState, deck: &Deck, project: Option<&str>, folde
 }
 
 /// One pass over every mapped board and folder; `Ok(None)` when the mirror is not set up.
+/// Passes run one at a time: two reading the same state would each create the same card or task.
 pub async fn sync(st: &WorkerState) -> anyhow::Result<Option<usize>> {
+    static PASS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _pass = PASS.lock().await;
     let vault = st.sched.vault().cloned();
     let setup = st
         .sched

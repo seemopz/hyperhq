@@ -5039,9 +5039,15 @@ mod tests {
         .await;
         let tid = t["id"].as_str().unwrap().to_owned();
         let sync = || call(&app, "POST", "/nextcloud/sync", json!(null));
-        assert_eq!(sync().await.1["changed"], 1);
+        // Two passes at once (the loop and a click): the task still gets one card.
+        let (one, two) = tokio::join!(sync(), sync());
+        assert_eq!(
+            one.1["changed"].as_i64().unwrap() + two.1["changed"].as_i64().unwrap(),
+            1
+        );
         {
             let d = deck.lock().unwrap();
+            assert_eq!(d.cards.len(), 1);
             assert_eq!(
                 (d.cards[0].0, d.cards[0].1["title"].as_str()),
                 (10, Some("Renew certs"))
