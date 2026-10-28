@@ -32,6 +32,14 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
   return data as T;
 }
 
+/// A text file, never parsed as JSON. A failed load throws, so an error page never ends up in an
+/// editor where saving would write it back over the file.
+export async function apiText(path: string): Promise<string> {
+  const res = await fetch(path, { credentials: "same-origin" });
+  if (!res.ok) throw new ApiError(res.status, res.status === 403 ? "not allowed" : `request failed (${res.status})`);
+  return res.text();
+}
+
 /// Shorthand for a company's API.
 export const co = (slug: string) => (method: string, path: string, body?: unknown) =>
   api<any>(method, `/api/companies/${encodeURIComponent(slug)}${path}`, body);

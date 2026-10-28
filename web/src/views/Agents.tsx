@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api, co, type Agent, type Template } from "../api";
+import { api, apiText, co, type Agent, type Template } from "../api";
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { ErrorLine, useAction, when } from "./common";
@@ -161,7 +161,7 @@ export function AgentView({ slug, id }: { slug: string; id: string }) {
     async () => {
       const [agent, md, revisions, memory] = await Promise.all([
         call("GET", `/agents/${id}`) as Promise<Agent>,
-        fetch(`${path}/agent.md`, { credentials: "same-origin" }).then((r) => r.text()),
+        apiText(`${path}/agent.md`),
         call("GET", `/agents/${id}/revisions`) as Promise<Revision[]>,
         call("GET", `/agents/${id}/memory`) as Promise<{ name: string; bytes: number }[]>,
       ]);
@@ -221,11 +221,18 @@ function MemoryFile({ slug, id, name }: { slug: string; id: string; name: string
   const [text, setText] = useState<string | null>(null);
   const act = useAction();
   const url = `/api/companies/${encodeURIComponent(slug)}/agents/${encodeURIComponent(id)}/memory/${encodeURIComponent(name)}`;
-  if (text === null) return <button className="link" onClick={() => fetch(url, { credentials: "same-origin" }).then((r) => r.text()).then(setText)}>{name}</button>;
+  if (text === null) {
+    return (
+      <>
+        <button className="link" disabled={act.busy} onClick={() => act.run(async () => setText(await apiText(url)))}>{name}</button>
+        <ErrorLine error={act.error} />
+      </>
+    );
+  }
   return (
     <div className="form">
       <strong>{name}</strong>
-      <textarea className="code" rows={8} value={text} onChange={(e) => setText(e.target.value)} />
+      <textarea aria-label={name} className="code" rows={8} value={text} onChange={(e) => setText(e.target.value)} />
       <ErrorLine error={act.error} />
       <button onClick={() => act.run(() => api("PUT", url, { text }))} disabled={act.busy}>Save</button>
     </div>
