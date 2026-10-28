@@ -230,6 +230,31 @@ async fn smoke_real_claude_success() {
         )
         .await;
     assert_eq!(run["outcome"], "success", "{run}\n{events}");
+    // The CLI accepted every GuildHQ tool schema: the init event lists them all.
+    let init = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event"].as_str().is_some_and(|l| l.contains("\"subtype\":\"init\"")))
+        .expect("an init event")["event"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for tool in [
+        "get_task",
+        "comment",
+        "create_subtask",
+        "propose_plan",
+        "read_knowledge",
+        "write_knowledge",
+        "send_mail",
+        "request_approval",
+    ] {
+        assert!(
+            init.contains(&format!("mcp__guildhq__{tool}")),
+            "{tool} missing in {init}"
+        );
+    }
 }
 
 #[tokio::test]
