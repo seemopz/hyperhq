@@ -285,13 +285,23 @@ pub fn save(c: &Connection, id: Option<&str>, doc: &AgentDoc, who: Who) -> Resul
             let old_name: Option<String> = c
                 .query_row("SELECT name FROM agents WHERE id=?1", [id], |r| r.get(0))
                 .optional()?;
-            // Renamed: the agents reporting to it follow, in the column and in their stored AGENT.md.
+            // Renamed: the agents reporting to it follow, in the column and in their stored AGENT.md,
+            // each with a revision of its own (an editor holding the old one then gets a conflict).
             if let Some(old) = old_name.filter(|o| *o != f.name) {
+                let reports: Vec<String> = c
+                    .prepare("SELECT id FROM agents WHERE reports_to=?1 AND id!=?2")?
+                    .query_map(params![old, id], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
                 c.execute(
                     "UPDATE agents SET reports_to=?2, front=json_set(front, '$.reports_to', ?2)
                      WHERE reports_to=?1 AND id!=?3",
                     params![old, f.name, id],
                 )?;
+                for r in reports {
+                    if let Some(d) = doc_of(c, &r)? {
+                        add_revision(c, &r, &d, who, "agent.update")?;
+                    }
+                }
             }
             let n = c.execute(
                 "UPDATE agents SET name=?2, model=?3, effort=?4, prompt=?5, config=?6, description=?7, title=?8,
@@ -339,18 +349,29 @@ pub fn save(c: &Connection, id: Option<&str>, doc: &AgentDoc, who: Who) -> Resul
             id
         }
     };
+    add_revision(c, &id, doc, who, if created { "agent.create" } else { "agent.update" })?;
+    Ok(store::get_agent(c, &id)?.expect("just saved"))
+}
+
+/// Stores `doc` as the agent's next revision and records it in the audit log.
+fn add_revision(c: &Connection, id: &str, doc: &AgentDoc, who: Who, action: &str) -> anyhow::Result<()> {
     let rev: i64 = c.query_row(
         "SELECT COALESCE(MAX(rev), 0) + 1 FROM agent_revisions WHERE agent_id=?1",
-        [&id],
+        [id],
         |r| r.get(0),
     )?;
     c.execute(
         "INSERT INTO agent_revisions(agent_id, rev, body, actor_kind, actor_id, ts_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
         params![id, rev, render(doc), who.kind, who.id, now_ms()],
     )?;
-    let action = if created { "agent.create" } else { "agent.update" };
-    audit::record(c, who, action, &id, &serde_json::json!({"name": f.name, "rev": rev}))?;
-    Ok(store::get_agent(c, &id)?.expect("just saved"))
+    audit::record(
+        c,
+        who,
+        action,
+        id,
+        &serde_json::json!({"name": doc.front.name, "rev": rev}),
+    )?;
+    Ok(())
 }
 
 /// True if `new` would give the agent anything its editor (`editor`) lacks, or more budget/limits
@@ -693,6 +714,14 @@ You are Heimdall, the server operator… (job description = prompt)
         assert_eq!(
             doc_of(&c, &h.id).unwrap().unwrap().front.reports_to.as_deref(),
             Some("chief")
+        );
+        let revs = revisions(&c, &h.id).unwrap();
+        assert_eq!(revs.len(), 3, "the report got a revision of its own");
+        assert!(
+            revision_body(&c, &h.id, revs[0].rev)
+                .unwrap()
+                .unwrap()
+                .contains("reports_to: chief")
         );
     }
 }
