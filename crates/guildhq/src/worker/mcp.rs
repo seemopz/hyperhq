@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 
 use super::agents;
 use super::api::{self, ApiError, ApiResult, TaskUpdate, WorkerState, db, task_or_404};
+use super::audit::{self, Who};
 use super::authz::{Actor, ActorKind};
+use super::documents;
 use super::domain;
 use super::store::{self, NewTask};
 use crate::run::outcome::StopReason;
@@ -102,6 +104,10 @@ pub fn tools() -> Vec<Value> {
                "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"}, "input": {"type": "object"}}, "additionalProperties": true}}),
         json!({"name": "report", "description": "Set the short report posted to the task thread when this run ends (instead of your last message).",
                "inputSchema": schema(json!({"text": {"type": "string"}}), &["text"])}),
+        json!({"name": "read_knowledge", "description": "Read the company's documents (wiki). With `id` or `title`: the page, its revision and open passage comments. With `query`: matching pages. With neither: all page titles.",
+               "inputSchema": schema(json!({"id": {"type": "string"}, "title": {"type": "string"}, "query": {"type": "string"}}), &[])}),
+        json!({"name": "write_knowledge", "description": "Create or update a document. A new page belongs to this task's project (or the company if the task has none) and is attached to this task. To update, pass `base_revision` from read_knowledge; if someone changed the page meanwhile, read it again and merge.",
+               "inputSchema": schema(json!({"title": {"type": "string"}, "body": {"type": "string", "description": "Markdown"}, "base_revision": {"type": "integer"}, "id": {"type": "string", "description": "Update this page (allows renaming it to `title`)"}}), &["title", "body"])}),
     ]
 }
 
@@ -132,7 +138,7 @@ pub async fn call_tool(State(st): State<Arc<WorkerState>>, caller: RunCaller, Js
     };
     let (text, is_error) = match res {
         Ok(v) => (if let Value::String(s) = v { s } else { v.to_string() }, false),
-        Err(ApiError::BadRequest(m)) | Err(ApiError::NotFound(m)) => (m, true),
+        Err(ApiError::BadRequest(m)) | Err(ApiError::NotFound(m)) | Err(ApiError::Conflict(m)) => (m, true),
         Err(ApiError::Forbidden) => ("Not allowed for this agent.".to_owned(), true),
         Err(ApiError::Unauthorized) => ("This run is not active any more.".to_owned(), true),
         Err(ApiError::Internal(e)) => {
@@ -191,7 +197,91 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                 let task = task_or_404(c, &task_id)?;
                 let deps = domain::dependencies(c, &task_id)?;
                 let children = domain::children(c, &task_id)?;
-                Ok(json!({ "task": task, "depends_on": deps, "children": children }))
+                let documents = documents::attached(c, &task_id)?;
+                Ok(json!({ "task": task, "depends_on": deps, "children": children, "documents": documents }))
+            })
+            .await
+        }
+        "read_knowledge" => {
+            let caller = caller.clone();
+            db(st, move |c| {
+                let project = task_or_404(c, &caller.task_id)?.project_id;
+                api::documents_on(c, project.as_deref())?;
+                let doc = match (arg_str(&args, "id"), arg_str(&args, "title")) {
+                    (Some(id), _) => Some(api::document_or_404(c, &id)?),
+                    // The task's project first, then the company-wide page of that title.
+                    (None, Some(t)) => Some(
+                        match documents::by_title(c, project.as_deref(), &t)? {
+                            Some(d) => d,
+                            None => documents::by_title(c, None, &t)?
+                                .ok_or_else(|| ApiError::NotFound(format!("no document titled {t:?}")))?,
+                        },
+                    ),
+                    (None, None) => None,
+                };
+                if let Some(d) = doc {
+                    let open: Vec<Value> = documents::comments(c, &d.id)?
+                        .into_iter()
+                        .filter(|cm| cm.resolved_ms.is_none())
+                        .map(|cm| json!({"quote": cm.quote, "comment": cm.body, "outdated": !d.body.contains(&cm.quote)}))
+                        .collect();
+                    return Ok(json!({"id": d.id, "title": d.title, "project_id": d.project_id,
+                                     "revision": d.revision, "body": d.body, "open_comments": open}));
+                }
+                let pages = match arg_str(&args, "query") {
+                    Some(q) => documents::search(c, &q, 30)?,
+                    None => documents::list(c)?,
+                };
+                Ok(json!(pages))
+            })
+            .await
+        }
+        "write_knowledge" => {
+            let caller = caller.clone();
+            let title = required(&args, "title")?;
+            let body = args.get("body").and_then(Value::as_str).unwrap_or_default().to_owned();
+            let base = args.get("base_revision").and_then(Value::as_i64);
+            db(st, move |c| {
+                if caller.mentioned {
+                    return Err(ApiError::Forbidden);
+                }
+                let project = task_or_404(c, &caller.task_id)?.project_id;
+                let existing = match arg_str(&args, "id") {
+                    Some(id) => Some(api::document_or_404(c, &id)?),
+                    None => documents::by_title(c, project.as_deref(), &title)?,
+                };
+                let who = Who {
+                    kind: "agent",
+                    id: &caller.agent_id,
+                };
+                let tx = c.transaction()?;
+                let d = match existing {
+                    Some(d) => {
+                        // Agents write only their task's project pages and company-wide pages.
+                        if d.project_id.is_some() && d.project_id != project {
+                            return Err(ApiError::Forbidden);
+                        }
+                        api::documents_on(&tx, d.project_id.as_deref())?;
+                        let base = base.ok_or_else(|| {
+                            ApiError::BadRequest(format!(
+                                "{:?} exists (revision {}): read it and pass base_revision to change it",
+                                d.title, d.revision
+                            ))
+                        })?;
+                        let d = documents::update(&tx, &d.id, Some(&title), &body, base, who)?;
+                        audit::record(&tx, who, "document.update", &d.id, &json!({"revision": d.revision}))?;
+                        d
+                    }
+                    None => {
+                        api::documents_on(&tx, project.as_deref())?;
+                        let d = documents::create(&tx, project.as_deref(), &title, &body, who)?;
+                        documents::attach(&tx, &caller.task_id, &d.id)?;
+                        audit::record(&tx, who, "document.create", &d.id, &json!({"title": d.title}))?;
+                        d
+                    }
+                };
+                tx.commit()?;
+                Ok(json!({"id": d.id, "title": d.title, "revision": d.revision}))
             })
             .await
         }
@@ -669,6 +759,55 @@ mod tests {
         assert_eq!(v["isError"], true, "agents cannot cancel");
         let (_, v) = call(&fx, &fx.token, "nope", json!({})).await;
         assert!(text(&v).contains("unknown tool"));
+    }
+
+    #[tokio::test]
+    async fn knowledge_is_read_and_written_without_lost_edits() {
+        let fx = fx().await;
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "write_knowledge",
+            json!({"title": "Runbook", "body": "restart nginx"}),
+        )
+        .await;
+        assert_eq!(v["isError"], false, "{v}");
+        let (_, v) = call(&fx, &fx.token, "get_task", json!({})).await;
+        assert!(text(&v).contains("Runbook"), "new pages are attached to the run's task");
+        // Updating an existing page needs its revision, so nobody's edit is lost silently.
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "write_knowledge",
+            json!({"title": "Runbook", "body": "x"}),
+        )
+        .await;
+        assert_eq!(v["isError"], true);
+        assert!(text(&v).contains("base_revision"));
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "write_knowledge",
+            json!({"title": "Runbook", "body": "restart nginx, then php", "base_revision": 1}),
+        )
+        .await;
+        assert_eq!(v["isError"], false, "{v}");
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "write_knowledge",
+            json!({"title": "Runbook", "body": "stale", "base_revision": 1}),
+        )
+        .await;
+        assert!(text(&v).contains("changed meanwhile"), "{v}");
+        let (_, v) = call(&fx, &fx.token, "read_knowledge", json!({"title": "Runbook"})).await;
+        let page: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(
+            (page["revision"].as_i64(), page["body"].as_str()),
+            (Some(2), Some("restart nginx, then php"))
+        );
+        let (_, v) = call(&fx, &fx.token, "read_knowledge", json!({"query": "php"})).await;
+        assert!(text(&v).contains("Runbook"));
     }
 
     #[tokio::test]

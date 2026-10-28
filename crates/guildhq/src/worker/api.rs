@@ -62,6 +62,8 @@ pub enum ApiError {
     Forbidden,
     NotFound(String),
     BadRequest(String),
+    /// The change was based on stale data (409).
+    Conflict(String),
     Internal(anyhow::Error),
 }
 
@@ -84,6 +86,7 @@ impl IntoResponse for ApiError {
             ApiError::Forbidden => (StatusCode::FORBIDDEN, "not allowed".to_owned()),
             ApiError::NotFound(m) => (StatusCode::NOT_FOUND, m),
             ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
+            ApiError::Conflict(m) => (StatusCode::CONFLICT, m),
             ApiError::Internal(e) => {
                 tracing::error!("request failed: {e:#}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_owned())
@@ -278,6 +281,14 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/tasks/{id}/comments", post(create_comment))
         .route("/tasks/{id}/release", post(release_task))
         .route("/settings", get(get_settings))
+        .route("/documents", get(list_documents).post(create_document))
+        .route("/documents/{id}", get(get_document).put(update_document))
+        .route("/documents/{id}/revisions", get(document_revisions))
+        .route("/documents/{id}/revisions/{rev}", get(document_revision))
+        .route("/documents/{id}/comments", post(comment_document))
+        .route("/documents/{id}/comments/{cid}/resolve", post(resolve_document_comment))
+        .route("/tasks/{id}/documents", post(attach_document))
+        .route("/tasks/{id}/documents/{doc}", axum::routing::delete(detach_document))
         .route("/settings/{key}", put(put_setting))
         .route("/tasks/{id}/dependencies", post(add_dependency))
         .route(
@@ -911,8 +922,9 @@ async fn get_task(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResu
         let comments = store::recent_comments(c, &id, 1000)?;
         let deps = domain::dependencies(c, &id)?;
         let children = domain::children(c, &id)?;
+        let documents = documents::attached(c, &id)?;
         Ok(Json(
-            json!({ "task": task, "comments": comments, "depends_on": deps, "children": children }),
+            json!({ "task": task, "comments": comments, "depends_on": deps, "children": children, "documents": documents }),
         ))
     })
     .await
@@ -1427,6 +1439,253 @@ async fn audit_log(State(st): S, actor: Actor, Query(q): Query<AuditQuery>) -> A
     db(&st, move |c| {
         check(c, &actor, Permission::ManageCompany, None)?;
         Ok(Json(audit::after(c, q.after.unwrap_or(0), 1000)?))
+    })
+    .await
+}
+
+// ---- documents (spec §4, §10) ------------------------------------------------------------------
+
+use super::documents::{self, DocError};
+
+impl From<DocError> for ApiError {
+    fn from(e: DocError) -> Self {
+        match e {
+            DocError::NotFound => ApiError::NotFound("document".into()),
+            DocError::Invalid(m) => ApiError::BadRequest(m),
+            DocError::Conflict { current } => ApiError::Conflict(format!(
+                "the document changed meanwhile (now revision {current}); reload, merge and save again"
+            )),
+            DocError::Db(e) => ApiError::Internal(e),
+        }
+    }
+}
+
+/// Documents can be switched off per company or project (spec §4).
+pub(crate) fn documents_on(c: &Connection, project: Option<&str>) -> ApiResult<()> {
+    if domain::setting(c, "documents", project)? == "off" {
+        return Err(bad("documents are switched off here"));
+    }
+    Ok(())
+}
+
+pub(crate) fn document_or_404(c: &Connection, id: &str) -> ApiResult<documents::Document> {
+    documents::get(c, id)?.ok_or_else(|| ApiError::NotFound(format!("document {id}")))
+}
+
+#[derive(Deserialize)]
+struct DocQuery {
+    q: Option<String>,
+}
+
+async fn list_documents(
+    State(st): S,
+    actor: Actor,
+    Query(q): Query<DocQuery>,
+) -> ApiResult<Json<Vec<documents::Summary>>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        let all = match q.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+            Some(q) => documents::search(c, q, 100)?,
+            None => documents::list(c)?,
+        };
+        let mut out = Vec::new();
+        for d in all {
+            if check(c, &actor, Permission::Read, d.project_id.as_deref()).is_ok() {
+                out.push(d);
+            }
+        }
+        Ok(Json(out))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewDocument {
+    title: String,
+    #[serde(default)]
+    body: String,
+    project_id: Option<String>,
+}
+
+async fn create_document(
+    State(st): S,
+    actor: Actor,
+    Json(n): Json<NewDocument>,
+) -> ApiResult<(StatusCode, Json<documents::Document>)> {
+    db(&st, move |c| {
+        let project = n.project_id.as_deref().filter(|p| !p.is_empty());
+        if let Some(p) = project {
+            domain::get_project(c, p)?.ok_or_else(|| ApiError::NotFound(format!("project {p}")))?;
+        }
+        check(c, &actor, Permission::WriteTasks, project)?;
+        documents_on(c, project)?;
+        let tx = c.transaction()?;
+        let d = documents::create(&tx, project, &n.title, &n.body, actor.who())?;
+        audit::record(&tx, actor.who(), "document.create", &d.id, &json!({"title": d.title}))?;
+        tx.commit()?;
+        Ok((StatusCode::CREATED, Json(d)))
+    })
+    .await
+}
+
+async fn get_document(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+    db(&st, move |c| {
+        let d = document_or_404(c, &id)?;
+        check(c, &actor, Permission::Read, d.project_id.as_deref())?;
+        let comments = documents::comments(c, &id)?;
+        let tasks: Vec<serde_json::Value> = documents::tasks_of(c, &id)?
+            .into_iter()
+            .map(|(id, title)| json!({"id": id, "title": title}))
+            .collect();
+        Ok(Json(json!({ "document": d, "comments": comments, "tasks": tasks })))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DocumentEdit {
+    title: Option<String>,
+    body: String,
+    base_revision: i64,
+}
+
+async fn update_document(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(e): Json<DocumentEdit>,
+) -> ApiResult<Json<documents::Document>> {
+    db(&st, move |c| {
+        let d = document_or_404(c, &id)?;
+        check(c, &actor, Permission::WriteTasks, d.project_id.as_deref())?;
+        documents_on(c, d.project_id.as_deref())?;
+        let tx = c.transaction()?;
+        let d = documents::update(&tx, &id, e.title.as_deref(), &e.body, e.base_revision, actor.who())?;
+        audit::record(
+            &tx,
+            actor.who(),
+            "document.update",
+            &id,
+            &json!({"revision": d.revision}),
+        )?;
+        tx.commit()?;
+        Ok(Json(d))
+    })
+    .await
+}
+
+async fn document_revisions(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<documents::Revision>>> {
+    db(&st, move |c| {
+        let d = document_or_404(c, &id)?;
+        check(c, &actor, Permission::Read, d.project_id.as_deref())?;
+        Ok(Json(documents::revisions(c, &id)?))
+    })
+    .await
+}
+
+async fn document_revision(
+    State(st): S,
+    actor: Actor,
+    Path((id, rev)): Path<(String, i64)>,
+) -> ApiResult<Json<documents::Revision>> {
+    db(&st, move |c| {
+        let d = document_or_404(c, &id)?;
+        check(c, &actor, Permission::Read, d.project_id.as_deref())?;
+        documents::revision(c, &id, rev)?
+            .map(Json)
+            .ok_or_else(|| ApiError::NotFound(format!("revision {rev}")))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PassageComment {
+    quote: String,
+    body: String,
+}
+
+async fn comment_document(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(p): Json<PassageComment>,
+) -> ApiResult<(StatusCode, Json<documents::Comment>)> {
+    db(&st, move |c| {
+        let d = document_or_404(c, &id)?;
+        check(c, &actor, Permission::WriteTasks, d.project_id.as_deref())?;
+        let tx = c.transaction()?;
+        let cm = documents::add_comment(&tx, &id, &p.quote, &p.body, actor.who())?;
+        audit::record(&tx, actor.who(), "document.comment", &id, &json!({"comment": cm.id}))?;
+        tx.commit()?;
+        Ok((StatusCode::CREATED, Json(cm)))
+    })
+    .await
+}
+
+async fn resolve_document_comment(
+    State(st): S,
+    actor: Actor,
+    Path((id, cid)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        let d = document_or_404(c, &id)?;
+        check(c, &actor, Permission::WriteTasks, d.project_id.as_deref())?;
+        if !documents::resolve_comment(c, &id, &cid)? {
+            return Err(ApiError::NotFound(format!("open comment {cid}")));
+        }
+        audit::record(
+            c,
+            actor.who(),
+            "document.resolve_comment",
+            &id,
+            &json!({"comment": cid}),
+        )?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Attach {
+    document_id: String,
+}
+
+async fn attach_document(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(a): Json<Attach>,
+) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        let task = task_or_404(c, &id)?;
+        check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
+        let d = document_or_404(c, &a.document_id)?;
+        // Attaching shows the page to everyone on the task, so it must be readable already.
+        check(c, &actor, Permission::Read, d.project_id.as_deref())?;
+        documents::attach(c, &id, &d.id)?;
+        audit::record(c, actor.who(), "task.attach_document", &id, &json!({"document": d.id}))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn detach_document(State(st): S, actor: Actor, Path((id, doc)): Path<(String, String)>) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        let task = task_or_404(c, &id)?;
+        check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
+        if !documents::detach(c, &id, &doc)? {
+            return Err(ApiError::NotFound(format!("document {doc} on task {id}")));
+        }
+        audit::record(c, actor.who(), "task.detach_document", &id, &json!({"document": doc}))?;
+        Ok(StatusCode::NO_CONTENT)
     })
     .await
 }
@@ -2458,6 +2717,86 @@ mod tests {
                 .0,
             StatusCode::CREATED
         );
+    }
+
+    #[tokio::test]
+    async fn documents_with_revisions_comments_and_attachments() {
+        let (app, _st, _d) = app();
+        member(&app, "m", "member").await;
+        let (_, p) = call(&app, "POST", "/projects", json!({"name": "infra"})).await;
+        let pid = p["id"].as_str().unwrap().to_owned();
+        call(
+            &app,
+            "PUT",
+            &format!("/projects/{pid}/rights/m"),
+            json!({"right": "read"}),
+        )
+        .await;
+        let m = Some(("m", false));
+        // Read-only on the project: no new pages there, but company-wide pages are fine.
+        let (s, _) = call_as(
+            &app,
+            m,
+            "POST",
+            "/documents",
+            json!({"title": "Infra", "project_id": pid}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s, d) = call_as(
+            &app,
+            m,
+            "POST",
+            "/documents",
+            json!({"title": "Handbook", "body": "Be kind."}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        let id = d["id"].as_str().unwrap().to_owned();
+        let doc = format!("/documents/{id}");
+        let (s, d) = call(
+            &app,
+            "PUT",
+            &doc,
+            json!({"body": "Be kind. Ship small.", "base_revision": 1}),
+        )
+        .await;
+        assert_eq!((s, d["revision"].as_i64()), (StatusCode::OK, Some(2)));
+        // A second editor still on revision 1 gets a conflict instead of overwriting.
+        let (s, _) = call_as(&app, m, "PUT", &doc, json!({"body": "Be rude.", "base_revision": 1})).await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        let (s, old) = call(&app, "GET", &format!("{doc}/revisions/1"), json!(null)).await;
+        assert_eq!((s, old["body"].as_str()), (StatusCode::OK, Some("Be kind.")));
+        let (s, _) = call_as(
+            &app,
+            m,
+            "POST",
+            &format!("{doc}/comments"),
+            json!({"quote": "Ship small", "body": "How small?"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        let (_, t) = call(&app, "POST", "/tasks", json!({"title": "t"})).await;
+        let tid = t["id"].as_str().unwrap().to_owned();
+        let (s, _) = call(
+            &app,
+            "POST",
+            &format!("/tasks/{tid}/documents"),
+            json!({"document_id": id}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let (_, t) = call(&app, "GET", &format!("/tasks/{tid}"), json!(null)).await;
+        assert_eq!(t["documents"][0]["title"], "Handbook");
+        let (_, full) = call(&app, "GET", &doc, json!(null)).await;
+        assert_eq!(full["comments"][0]["quote"], "Ship small");
+        assert_eq!(full["tasks"][0]["id"], tid.as_str());
+        let (_, hits) = call(&app, "GET", "/documents?q=small", json!(null)).await;
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        // Switched off: no more edits.
+        call(&app, "PUT", "/settings/documents", json!({"value": "off"})).await;
+        let (s, _) = call(&app, "PUT", &doc, json!({"body": "x", "base_revision": 2})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

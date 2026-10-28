@@ -5,6 +5,7 @@ pub mod api;
 pub mod audit;
 pub mod authz;
 pub mod chat;
+pub mod documents;
 pub mod domain;
 pub mod mcp;
 pub mod ratelimit;

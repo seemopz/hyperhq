@@ -116,3 +116,43 @@ export interface Member {
   role: string;
   reports_to: string | null;
 }
+
+export interface DocSummary {
+  id: string;
+  project_id: string | null;
+  title: string;
+  revision: number;
+  updated_ms: number;
+}
+
+export interface Doc extends DocSummary {
+  body: string;
+  created_ms: number;
+}
+
+export interface DocComment {
+  id: string;
+  revision: number;
+  quote: string;
+  body: string;
+  author_kind: string;
+  author_id: string | null;
+  created_ms: number;
+  resolved_ms: number | null;
+}
+
+export interface DocRevision {
+  revision: number;
+  title: string;
+  body?: string;
+  author_kind: string;
+  author_id: string | null;
+  created_ms: number;
+}
+
+/// Open comments first; a comment whose passage is gone from the text is outdated.
+export function annotate(comments: DocComment[], body: string) {
+  return comments
+    .map((c) => ({ ...c, outdated: !body.includes(c.quote) }))
+    .sort((a, b) => Number(a.resolved_ms !== null) - Number(b.resolved_ms !== null) || a.created_ms - b.created_ms);
+}

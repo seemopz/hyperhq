@@ -8,6 +8,7 @@ import { Agents, AgentView } from "./views/Agents";
 import { CompanyView } from "./views/Company";
 import { Costs } from "./views/Costs";
 import { ChatView } from "./views/Chat";
+import { Docs, DocView } from "./views/Docs";
 
 export function App() {
   const [user, setUser] = useState<User | null | undefined>(undefined);
@@ -76,11 +77,13 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
         ["inbox", "Inbox"],
         ["board", "Board"],
         ["agents", "Agents"],
+        ["docs", "Docs"],
         ["costs", "Costs"],
         ["company", "Company"],
       ] as const)
     : [];
-  const current = route.view === "task" ? "board" : route.view === "agent" || route.view === "chat" ? "agents" : route.view;
+  const current =
+    route.view === "task" ? "board" : route.view === "agent" || route.view === "chat" ? "agents" : route.view === "doc" ? "docs" : route.view;
   return (
     <>
       <header className="top">
@@ -112,6 +115,8 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
         {route.view === "company" && <CompanyView slug={route.slug} />}
         {route.view === "costs" && <Costs slug={route.slug} />}
         {route.view === "chat" && <ChatView slug={route.slug} id={route.id} />}
+        {route.view === "docs" && <Docs slug={route.slug} />}
+        {route.view === "doc" && <DocView slug={route.slug} id={route.id} />}
       </main>
     </>
   );

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { co, type Agent, type Comment, type Run, type Task } from "../api";
+import { co, type Agent, type Comment, type DocSummary, type Run, type Task } from "../api";
 import { label } from "../board";
 import { describe, type Line } from "../events";
 import { href } from "../router";
@@ -12,6 +12,7 @@ interface TaskDetail {
   comments: Comment[];
   depends_on: string[];
   children: string[];
+  documents: DocSummary[];
 }
 
 export function TaskView({ slug, id }: { slug: string; id: string }) {
@@ -79,6 +80,7 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
           {data.children.length > 0 && <p>Sub-tasks: {data.children.map((d) => <a key={d} href={href({ view: "task", slug, id: d })}> {d.slice(-6)}</a>)}</p>}
         </div>
       )}
+      <Attached slug={slug} id={id} docs={data.documents} done={reload} />
       <h3>Thread</h3>
       <ol className="thread">
         {comments.map((c) => (
@@ -95,6 +97,51 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
         {[...runs].reverse().map((r) => <RunItem key={r.id} slug={slug} run={r} agent={names.get(r.agent_id)} done={reload} />)}
       </ol>
     </section>
+  );
+}
+
+/// Documents attached to the task, and attaching another one.
+function Attached({ slug, id, docs, done }: { slug: string; id: string; docs: DocSummary[]; done: () => void }) {
+  const [all, setAll] = useState<DocSummary[] | null>(null);
+  const [pick, setPick] = useState("");
+  const act = useAction();
+  const call = co(slug);
+  const attach = (e: React.FormEvent) => {
+    e.preventDefault();
+    act.run(() => call("POST", `/tasks/${id}/documents`, { document_id: pick }), () => {
+      setPick("");
+      done();
+    });
+  };
+  const attachedIds = new Set(docs.map((d) => d.id));
+  return (
+    <div className="small">
+      <h3>Documents</h3>
+      {docs.length === 0 && <p className="muted">None attached.</p>}
+      <ul className="list">
+        {docs.map((d) => (
+          <li key={d.id}>
+            <a href={href({ view: "doc", slug, id: d.id })}>{d.title}</a>{" "}
+            <button className="link" disabled={act.busy} onClick={() => act.run(() => call("DELETE", `/tasks/${id}/documents/${d.id}`), done)}>
+              Detach
+            </button>
+          </li>
+        ))}
+      </ul>
+      {all === null ? (
+        <button className="link" onClick={() => act.run(async () => setAll(await call("GET", "/documents")))}>Attach a document…</button>
+      ) : (
+        <form onSubmit={attach} className="row wrap">
+          <label className="sr-only" htmlFor="attach-doc">Document</label>
+          <select id="attach-doc" value={pick} onChange={(e) => setPick(e.target.value)} required>
+            <option value="">choose…</option>
+            {all.filter((d) => !attachedIds.has(d.id)).map((d) => <option key={d.id} value={d.id}>{d.title}</option>)}
+          </select>
+          <button type="submit" disabled={act.busy || !pick}>Attach</button>
+        </form>
+      )}
+      <ErrorLine error={act.error} />
+    </div>
   );
 }
 

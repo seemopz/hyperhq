@@ -108,3 +108,7 @@ pre.cmd, pre.doc { white-space: pre-wrap; overflow-wrap: anywhere; background: c
 .bar > div { height: 100%; background: var(--ok); }
 .bar > div.warn { background: var(--warn); }
 .bar > div.full { background: var(--danger); }
+.list { list-style: none; padding: 0; margin: 0.25rem 0; }
+.list li { padding: 0.25rem 0; }
+blockquote { margin: 0.25rem 0; padding: 0.15rem 0.6rem; border-left: 3px solid var(--accent); color: var(--muted); }
+.doc-body { line-height: 1.5; }

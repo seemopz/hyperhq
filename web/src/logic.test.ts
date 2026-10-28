@@ -2,7 +2,7 @@ import { describe as suite, expect, it } from "vitest";
 import { href, parse } from "./router";
 import { groupByStatus } from "./board";
 import { describe } from "./events";
-import type { Task } from "./api";
+import { annotate, type DocComment, type Task } from "./api";
 
 suite("router", () => {
   it("parses and builds routes", () => {
@@ -11,6 +11,8 @@ suite("router", () => {
     expect(parse("#/c/home/board")).toEqual({ view: "board", slug: "home" });
     expect(parse("#/c/home/tasks/t%2F1")).toEqual({ view: "task", slug: "home", id: "t/1" });
     expect(parse("#/c/home/costs")).toEqual({ view: "costs", slug: "home" });
+    expect(parse("#/c/home/docs")).toEqual({ view: "docs", slug: "home" });
+    expect(parse(href({ view: "doc", slug: "home", id: "d1" }))).toEqual({ view: "doc", slug: "home", id: "d1" });
     expect(parse(href({ view: "chat", slug: "home", id: "c1" }))).toEqual({ view: "chat", slug: "home", id: "c1" });
     for (const r of [parse("#/c/home/agents/a1"), parse("#/c/lab/company"), parse("#/c/x/tasks/1")]) {
       expect(parse(href(r))).toEqual(r);
@@ -52,5 +54,15 @@ suite("events", () => {
     expect(describe("garbage")).toEqual([]);
     const result = JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", content: "x".repeat(400) }] } });
     expect(describe(result)[0].text).toHaveLength(2 + 300 + 1);
+  });
+});
+
+suite("documents", () => {
+  const c = (id: string, quote: string, created_ms: number, resolved_ms: number | null = null): DocComment => ({
+    id, revision: 1, quote, body: "", author_kind: "human", author_id: null, created_ms, resolved_ms,
+  });
+  it("puts open comments first and flags changed passages", () => {
+    const out = annotate([c("a", "old words", 1, 5), c("b", "kept", 2), c("c", "gone", 3)], "text that kept going");
+    expect(out.map((x) => [x.id, x.outdated])).toEqual([["b", false], ["c", true], ["a", true]]);
   });
 });
