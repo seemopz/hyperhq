@@ -4854,7 +4854,7 @@ mod tests {
 
     #[tokio::test]
     async fn deck_mirror_both_ways_and_keeps_both_versions_on_conflict() {
-        let (app, _st, _d) = app();
+        let (app, st, _d) = app();
         let (url, deck) = crate::worker::nextcloud::tests::fake_deck().await;
         let (_, p) = call(&app, "POST", "/projects", json!({"name": "home"})).await;
         let pid = p["id"].as_str().unwrap().to_owned();
@@ -4942,6 +4942,27 @@ mod tests {
             .cloned()
             .unwrap();
         assert_eq!(ups["status"], "in_progress");
+        // A linked task that is out of view (held for approval) never makes its card look new.
+        let t2 = tid.clone();
+        st.sched
+            .db()
+            .call(move |c| Ok(c.execute("UPDATE tasks SET held=1 WHERE id=?1", [t2])?))
+            .await
+            .unwrap();
+        let before = call(&app, "GET", &format!("/tasks?project_id={pid}"), json!(null))
+            .await
+            .1;
+        sync().await;
+        sync().await;
+        let after = call(&app, "GET", &format!("/tasks?project_id={pid}"), json!(null))
+            .await
+            .1;
+        assert_eq!(
+            after.as_array().unwrap().len(),
+            before.as_array().unwrap().len(),
+            "no duplicate tasks"
+        );
+        assert_eq!(deck.lock().unwrap().cards.len(), 2, "no duplicate cards");
     }
 
     #[tokio::test]

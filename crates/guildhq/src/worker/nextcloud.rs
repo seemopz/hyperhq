@@ -341,8 +341,10 @@ async fn sync_board(st: &WorkerState, deck: &Deck, project: &str, map: &BoardMap
     let mut linked_tasks = std::collections::HashSet::new();
     for l in known {
         linked_tasks.insert(l.task_id.clone());
+        // Taken out first: a linked card is never "new", even when its task is held or not listed.
+        let card = cards.remove(&l.card_id);
         let Some(task) = tasks.get(&l.task_id) else { continue };
-        let Some((card, stack)) = cards.remove(&l.card_id) else {
+        let Some((card, stack)) = card else {
             // The card is gone in Deck; GuildHQ keeps the task and gives it a new card if still open.
             let t = l.task_id.clone();
             st.sched
