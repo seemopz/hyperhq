@@ -796,7 +796,7 @@ impl Scheduler {
         ));
         if workdir.join(".git").exists() {
             prompt.push_str(&format!(
-                "\n\nYou work in a git worktree on the branch task/{}, started from the repository's default branch. The remote's branches are origin/<name> as of the task's start (there is no local main); push your branch, never the default one.",
+                "\n\nYou work in your own clone on the branch task/{}, started from the repository's default branch. The remote's branches are origin/<name> as of the task's start (there is no local main); `git push` publishes your branch; never push the default one.",
                 task.id
             ));
         }
@@ -832,6 +832,9 @@ impl Scheduler {
             ),
         };
         self.mount_programs(&mut spec, &connector_programs);
+        if let (Some(plan), Some(p)) = (spec.sandbox.as_mut(), project.as_ref()) {
+            plan.ro_paths.extend(self.layout().project_ro_paths(p));
+        }
         let minutes = |m: u32| (m > 0).then(|| self.cfg.minute * m);
         let timeouts = Timeouts {
             silence: minutes(agent.config.limits.silence_timeout_min),

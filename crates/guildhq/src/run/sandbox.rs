@@ -26,7 +26,7 @@ pub struct SandboxPlan {
     pub mcp_socket: Option<PathBuf>,
     /// Extra read-only paths, e.g. the CLI's install directory and the guildhq binary.
     pub ro_paths: Vec<PathBuf>,
-    /// Extra writable paths: the project's bare repository (worktrees write into it) or folder.
+    /// Extra writable paths: the project's folder.
     pub rw_paths: Vec<PathBuf>,
     /// Read-only views laid over writable paths: a bare repository's `config` and `hooks`, which
     /// the worker's own git would otherwise run with the agent's changes.

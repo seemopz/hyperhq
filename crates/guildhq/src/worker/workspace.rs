@@ -1,5 +1,5 @@
 //! Task folders (spec §6.5): every task gets its own folder; a project with a repository gives the
-//! task its own git worktree, a project with a folder gets a link to it. Deliverables go to
+//! task its own clone, a project with a folder gets a link to it. Deliverables go to
 //! `results/` and are copied to the project's shared results folder before cleanup.
 
 use std::path::{Path, PathBuf};
@@ -27,6 +27,9 @@ pub(super) async fn git(args: &[&str], cwd: Option<&Path>) -> anyhow::Result<Str
         "core.fsmonitor=false",
         "-c",
         "protocol.ext.allow=never",
+        // Task clones borrow the project repository's objects: nothing there may be pruned.
+        "-c",
+        "gc.auto=0",
     ])
     .args(args)
     .kill_on_drop(true)
@@ -74,13 +77,20 @@ impl Layout {
         self.company_dir.join("repos").join(format!("{project_id}.git"))
     }
 
-    /// What a run on a task of this project must reach besides its task folder: the bare
-    /// repository its worktree belongs to, or the project folder its `project` link points at.
+    /// What a run on a task of this project may only read: the project's bare repository, whose
+    /// objects the task's clone borrows. Shared by every task of the project, so never writable.
+    pub fn project_ro_paths(&self, p: &Project) -> Vec<PathBuf> {
+        let bare = self.bare_repo(&p.id);
+        (p.repo_url.as_deref().is_some_and(|u| !u.is_empty()) && bare.exists())
+            .then_some(bare)
+            .into_iter()
+            .collect()
+    }
+
+    /// What a run on a task of this project may write besides its task folder: the project folder
+    /// its `project` link points at.
     pub fn project_paths(&self, p: &Project) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        if p.repo_url.as_deref().is_some_and(|u| !u.is_empty()) {
-            out.push(self.bare_repo(&p.id));
-        }
         // Checked when set, and again here for folders stored before that check existed.
         let data = self
             .company_dir
@@ -150,21 +160,42 @@ impl Layout {
                 git(&["symbolic-ref", "HEAD", &head], Some(&bare)).await?;
             }
             // Local copies of remote branches (from `clone --bare`) would go stale; agents compare
-            // against origin/<branch> instead. Only the tasks' own branches stay local.
+            // against origin/<branch> instead. Task branches live in the tasks' own clones.
             let heads = git(&["for-each-ref", "--format=%(refname)", "refs/heads/"], Some(&bare)).await?;
-            for r in heads.lines().filter(|r| !r.starts_with("refs/heads/task/")) {
+            for r in heads.lines() {
                 git(&["update-ref", "-d", r], Some(&bare)).await?;
             }
             let default = git(&["symbolic-ref", "--short", "HEAD"], Some(&bare)).await?;
             let start = format!("refs/remotes/origin/{}", default.trim());
+            let has_start = git(&["rev-parse", "--verify", "-q", &start], Some(&bare)).await.is_ok();
+            // The task's own repository: its branch, index and config are its alone; the objects
+            // come from the project's bare clone, which runs may only read. Built aside and moved
+            // in whole, so a half-made clone never counts as ready.
             let branch = format!("task/{task_id}");
-            let work_path = work.to_str().context("path is not UTF-8")?;
+            let tmp = dir.join("repo.partial");
+            let _ = tokio::fs::remove_dir_all(&tmp).await;
+            let tmp_path = tmp.to_str().context("path is not UTF-8")?;
+            git(&["init", "-q", "-b", &branch, tmp_path], None).await?;
+            let objects = tokio::fs::canonicalize(bare.join("objects")).await?;
+            tokio::fs::write(
+                tmp.join(".git/objects/info/alternates"),
+                format!("{}\n", objects.display()),
+            )
+            .await?;
+            let bare_path = bare.to_str().context("path is not UTF-8")?;
+            git(
+                &["fetch", "-q", bare_path, "+refs/remotes/origin/*:refs/remotes/origin/*"],
+                Some(&tmp),
+            )
+            .await?;
             // An empty repository has no default branch yet: the task branch starts empty too.
-            if git(&["rev-parse", "--verify", "-q", &start], Some(&bare)).await.is_ok() {
-                git(&["worktree", "add", "-B", &branch, work_path, &start], Some(&bare)).await?;
-            } else {
-                git(&["worktree", "add", "--orphan", "-b", &branch, work_path], Some(&bare)).await?;
+            if has_start {
+                git(&["checkout", "-q", "-B", &branch, &start], Some(&tmp)).await?;
+                git(&["symbolic-ref", "refs/remotes/origin/HEAD", &start], Some(&tmp)).await?;
             }
+            git(&["remote", "add", "origin", url], Some(&tmp)).await?;
+            git(&["config", "push.autoSetupRemote", "true"], Some(&tmp)).await?;
+            tokio::fs::rename(&tmp, &work).await?;
             return Ok(work);
         }
         if let Some(folder) = p.folder.as_deref().filter(|f| !f.is_empty()) {
@@ -179,7 +210,7 @@ impl Layout {
     }
 
     /// Copies the task's `results/` into the project's results folder, then removes the task
-    /// folder (and its worktree). Results without a project stay under `projects/_none`.
+    /// folder (and its clone). Results without a project stay under `projects/_none`.
     pub async fn clean(&self, task_id: &str, project: Option<&Project>) -> anyhow::Result<()> {
         let dir = self.task_dir(task_id);
         if !dir.exists() {
@@ -196,32 +227,9 @@ impl Layout {
                 .await
                 .context("copying results before cleanup")?;
         }
-        let work = dir.join("repo");
-        // Only a real directory: an agent could replace `repo` with a link to another task's
-        // worktree, which git would resolve and remove.
-        let real_work = tokio::fs::symlink_metadata(&work).await.is_ok_and(|m| m.is_dir());
-        let bare = project.map(|p| self.bare_repo(&p.id)).filter(|b| b.exists());
-        if let Some(bare) = &bare
-            && real_work
-        {
-            git(
-                &[
-                    "worktree",
-                    "remove",
-                    "--force",
-                    work.to_str().context("path is not UTF-8")?,
-                ],
-                Some(bare),
-            )
-            .await?;
-        }
+        // The task's clone is part of its folder; removing it never follows links (an agent could
+        // point `repo` at another task's clone).
         tokio::fs::remove_dir_all(&dir).await?;
-        if let Some(bare) = &bare
-            && !real_work
-        {
-            // The worktree's folder went with the task folder; drop git's record of it.
-            git(&["worktree", "prune"], Some(bare)).await?;
-        }
         Ok(())
     }
 }
@@ -430,6 +438,24 @@ mod tests {
             "task 1 keeps its unpushed work"
         );
         git(&["status"], Some(&w2)).await.unwrap();
+        // Each task's branch lives in its own clone: others cannot see or move it, and the shared
+        // repository (read-only in runs) holds no task branches at all.
+        let refs = git(&["for-each-ref", "--format=%(refname)", "refs/heads/"], Some(&w3))
+            .await
+            .unwrap();
+        assert_eq!(refs.trim(), "refs/heads/task/t3");
+        let shared = git(
+            &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+            Some(&layout.bare_repo("p1")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(shared.trim(), "");
+        assert_eq!(layout.project_ro_paths(&p), vec![layout.bare_repo("p1")]);
+        assert!(
+            layout.project_paths(&p).is_empty(),
+            "nothing of a repository project is writable"
+        );
     }
 
     #[tokio::test]
