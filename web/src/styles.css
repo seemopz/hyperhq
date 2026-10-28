@@ -113,3 +113,8 @@ pre.cmd, pre.doc { white-space: pre-wrap; overflow-wrap: anywhere; background: c
 blockquote { margin: 0.25rem 0; padding: 0.15rem 0.6rem; border-left: 3px solid var(--accent); color: var(--muted); }
 .doc-body { line-height: 1.5; }
 .preview { max-width: 100%; max-height: 480px; border: 1px solid var(--line); border-radius: 6px; margin-top: 0.4rem; }
+
+.markdown { line-height: 1.5; overflow-wrap: anywhere; }
+.markdown pre { white-space: pre-wrap; background: color-mix(in srgb, var(--line) 35%, transparent); padding: 0.5rem; border-radius: 6px; }
+.markdown code { font-size: 0.95em; }
+.markdown blockquote { border-left: 3px solid var(--line); margin: 0.5rem 0; padding-left: 0.75rem; }

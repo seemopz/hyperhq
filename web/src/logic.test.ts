@@ -2,6 +2,9 @@ import { describe as suite, expect, it } from "vitest";
 import { href, parse } from "./router";
 import { groupByStatus } from "./board";
 import { splitLabels } from "./views/Board";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createElement } from "react";
+import { Markdown } from "./markdown";
 import { describe } from "./events";
 import { annotate, type DocComment, type Task } from "./api";
 
@@ -72,5 +75,21 @@ suite("labels", () => {
   it("splits a comma-separated field", () => {
     expect(splitLabels(" ops, infra,,  ")).toEqual(["ops", "infra"]);
     expect(splitLabels("")).toEqual([]);
+  });
+});
+
+suite("markdown", () => {
+  const html = (text: string) => renderToStaticMarkup(createElement(Markdown, { text }));
+  it("renders the common blocks", () => {
+    expect(html("# Report\n\nAll **good**, see `df -h`.\n\n- one\n- two\n\n```\nraw <b>\n```")).toBe(
+      '<div class="markdown"><h3>Report</h3><p>All <strong>good</strong>, see <code>df -h</code>.</p>'
+        + "<ul><li>one</li><li>two</li></ul><pre><code>raw &lt;b&gt;</code></pre></div>",
+    );
+  });
+  it("never lets markup or script links through", () => {
+    expect(html("<script>alert(1)</script> [x](javascript:alert(1)) [ok](https://example.org)")).toBe(
+      '<div class="markdown"><p>&lt;script&gt;alert(1)&lt;/script&gt; [x](javascript:alert(1)) '
+        + '<a href="https://example.org" target="_blank" rel="noopener noreferrer">ok</a></p></div>',
+    );
   });
 });

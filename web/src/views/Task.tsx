@@ -7,6 +7,7 @@ import { usePoll } from "../poll";
 import { splitLabels, STATUSES } from "./Board";
 import { Badge, ErrorLine, useAction, when } from "./common";
 import { Release } from "./Inbox";
+import { Markdown } from "../markdown";
 
 interface TaskDetail {
   task: Task;
@@ -301,7 +302,9 @@ function Results({ slug, id }: { slug: string; id: string }) {
             <span className="muted">{size(f.bytes)} · {when(f.modified_ms)}</span>{" "}
             <a href={url(f.path)} download>Download</a>
             {open === f.path && kind(f.path) === "image" && <div><img src={url(f.path)} alt={f.path} className="preview" /></div>}
-            {open === f.path && kind(f.path) === "text" && <pre className="doc">{text ?? "Loading…"}</pre>}
+            {open === f.path && kind(f.path) === "text" && (/\.(md|markdown)$/i.test(f.path) && text !== null
+              ? <div className="card"><Markdown text={text} /></div>
+              : <pre className="doc">{text ?? "Loading…"}</pre>)}
           </li>
         ))}
       </ul>
