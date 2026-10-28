@@ -117,21 +117,30 @@ impl Layout {
                 Some(&bare),
             )
             .await?;
+            // The remote's default branch may have changed (master → main) since the clone.
+            if let Ok(out) = git(&["ls-remote", "--symref", "origin", "HEAD"], Some(&bare)).await
+                && let Some(head) = out
+                    .lines()
+                    .find_map(|l| l.strip_prefix("ref: ")?.split_once('\t').map(|(r, _)| r.to_owned()))
+            {
+                git(&["symbolic-ref", "HEAD", &head], Some(&bare)).await?;
+            }
+            // Local copies of remote branches (from `clone --bare`) would go stale; agents compare
+            // against origin/<branch> instead. Only the tasks' own branches stay local.
+            let heads = git(&["for-each-ref", "--format=%(refname)", "refs/heads/"], Some(&bare)).await?;
+            for r in heads.lines().filter(|r| !r.starts_with("refs/heads/task/")) {
+                git(&["update-ref", "-d", r], Some(&bare)).await?;
+            }
             let default = git(&["symbolic-ref", "--short", "HEAD"], Some(&bare)).await?;
             let start = format!("refs/remotes/origin/{}", default.trim());
             let branch = format!("task/{task_id}");
-            git(
-                &[
-                    "worktree",
-                    "add",
-                    "-B",
-                    &branch,
-                    work.to_str().context("path is not UTF-8")?,
-                    &start,
-                ],
-                Some(&bare),
-            )
-            .await?;
+            let work_path = work.to_str().context("path is not UTF-8")?;
+            // An empty repository has no default branch yet: the task branch starts empty too.
+            if git(&["rev-parse", "--verify", "-q", &start], Some(&bare)).await.is_ok() {
+                git(&["worktree", "add", "-B", &branch, work_path, &start], Some(&bare)).await?;
+            } else {
+                git(&["worktree", "add", "--orphan", "-b", &branch, work_path], Some(&bare)).await?;
+            }
             return Ok(work);
         }
         if let Some(folder) = p.folder.as_deref().filter(|f| !f.is_empty()) {
@@ -337,6 +346,38 @@ mod tests {
             "task 1 keeps its unpushed work"
         );
         git(&["status"], Some(&w2)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_repositories_and_renamed_default_branches_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            company_dir: dir.path().join("co"),
+        };
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        git(&["init", "-q", "--bare", "-b", "main"], Some(&empty))
+            .await
+            .unwrap();
+        let p = project("p0", Some(empty.to_str().unwrap().to_owned()), None);
+        let w = layout.prepare("e1", Some(&p)).await.unwrap();
+        assert!(w.join(".git").exists(), "a fresh repository still gets a worktree");
+        // The remote renames master to main; new tasks follow, and no stale local main is left.
+        let origin_dir = PathBuf::from(origin(dir.path()).await);
+        let p = project("p1", Some(origin_dir.to_str().unwrap().to_owned()), None);
+        layout.prepare("t1", Some(&p)).await.unwrap();
+        git(&["branch", "-m", "main", "trunk"], Some(&origin_dir))
+            .await
+            .unwrap();
+        let w2 = layout.prepare("t2", Some(&p)).await.unwrap();
+        assert!(w2.join("README.md").exists());
+        let heads = git(
+            &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+            Some(&layout.bare_repo("p1")),
+        )
+        .await
+        .unwrap();
+        assert!(heads.lines().all(|r| r.starts_with("refs/heads/task/")), "{heads}");
     }
 
     #[tokio::test]
