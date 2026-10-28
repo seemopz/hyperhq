@@ -18,7 +18,7 @@ Who can reach what: the front reaches each worker through the worker's own group
 
 ## Install
 
-Host packages: `bubblewrap`, `git` (2.42 or newer; Debian 13 has 2.47), `curl`, `sqlite3` for inspection.
+Host packages: `bubblewrap`, `git` (2.42 or newer; Debian 13 has 2.47), `nodejs` and `npm` (the default `cli_installer` runs `npm install`), `sqlite3` for inspection.
 
 ```bash
 cargo build --release -p guildhq
