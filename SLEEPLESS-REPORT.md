@@ -112,6 +112,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | Review of those fixes (subagent): edits now compare with the state they started from (the polled task or a reload mid-draft could still undo someone else's change), AGENT.md loads revisions before the text, two simultaneous chat-to-task calls make one task (test fails without the lock), skill and connector names are checked against a fresh list, a half-typed date is not saved as "no date", and a failed reload after a successful save no longer reports the save as failed. Checked in the browser | `5e41c73`, `320b814` |
 | Member changes send only the changed field (`PATCH /members/{id}`; `reports_to: ""` clears the team lead), so two admins no longer undo each other; checked in the browser from a stale page | `7556337` |
 | A new skill or connector is saved with `?create=true`; the API refuses a name in use (409), so nothing is replaced even when two people save at once | `e24de49` |
+| Concurrency review of the backend (subagent; check-then-act split across database calls): all six fixed, each with a test that fails without the fix — **parallel login attempts got past the five-failure throttle** (the attempt is now counted before the password check); two Nextcloud passes at once (loop and "Sync now") made duplicate tasks and cards; an edit made during a Nextcloud pass was recorded as synced and could later be overwritten from Deck or the file; the chat pool could be exceeded; a reopened or woken task could lose its folder to the cleanup; two people could decide one approval-gate request at once. The review of the Nextcloud fix found three older mirror bugs, also fixed: a text edit in Deck reset statuses without a stack of their own (blocked → open), an unknown status name in the stack map broke every pass, and a file linked by name overwrote the page instead of being kept as a copy | `0ab42e6`, `4ffea5c`, `2fddd87`, `f06492d`, `e18457e`, `77b479e` |
 
 ## Decisions and questions
 
@@ -191,6 +192,8 @@ M1 review by a fresh subagent (read-only). Fixed in `a22b98e`:
 12. Daemonised tools escape the process group → stderr reader no longer leaks; real fix is a cgroup per run (M4).
 
 Web UI state review (subagent), all ten fixed (see Done). The worst: **a failed save of a task's title or description closed the editor and threw the typed text away**, and **"New skill" or "New connector" under a name already in use replaced that skill or connector whole** without asking. New skills and connectors are saved with `?create=true`, which the API refuses for a name in use. Member changes now send only the changed field (`7556337`).
+
+Concurrency review (subagent), all fixed (see Done). The serious one: **the login throttle counted a failure only after the slow password check**, so an attacker sending many attempts at once got as many guesses as requests, not five. Left as is: in the Nextcloud task pull, a person's edit landing in the few milliseconds between the recheck and the write is overwritten by Deck's value (the reviewer judged the window too small to matter); the template fetch and simultaneous LDAP role syncs were not examined in depth.
 
 ## Next
 
