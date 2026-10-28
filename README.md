@@ -45,3 +45,11 @@ sh scripts/dev-stack.sh
 ```
 
 Then open http://localhost:8470 and log in as `dev@example.org` with the password `development password` (a local test account; data lives in `/tmp/guildhq-dev`). Agents with the model `fake:success` (or another scenario name) run against the fake CLI; set `claude_bin = "claude"` and a real model to run real agents.
+
+### Try it with real agents (macOS or Linux)
+
+```bash
+sh scripts/try-local.sh
+```
+
+Builds GuildHQ, asks once for your e-mail, name and a password, and runs one company `home` at http://localhost:8471 with the real `claude` CLI and your Claude login on this machine. Data stays in `~/.guildhq-local` between runs; Ctrl-C stops it. There is no sandbox here (bubblewrap is Linux-only), so agents are not isolated from each other or from your files: give them harmless tasks. Running GuildHQ for real is the Linux install in [ops/README.md](ops/README.md).
