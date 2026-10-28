@@ -325,7 +325,7 @@ impl Notifier {
                 let r = self
                     .http
                     .post(format!("{}/bot{token}/sendMessage", self.telegram_api))
-                    .json(&json!({"chat_id": chat_id, "text": text, "disable_web_page_preview": true}))
+                    .json(&json!({"chat_id": chat_id, "text": text, "link_preview_options": {"is_disabled": true}}))
                     .send()
                     .await
                     // The URL carries the bot token (and webhook URLs may carry secrets).
@@ -767,6 +767,10 @@ mod tests {
         assert_eq!(path, "/botTOKEN/sendMessage");
         let v: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(v["chat_id"], "42");
+        assert_eq!(
+            v["link_preview_options"]["is_disabled"], true,
+            "the current Bot API form"
+        );
         assert_eq!(
             v["text"],
             "[lab] heimdall asks: which disk?\nhttps://hq.example.org/#/c/lab/tasks/t1"
