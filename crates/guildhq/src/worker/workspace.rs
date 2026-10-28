@@ -15,7 +15,19 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 /// Runs git without prompts and returns its standard output.
 pub(super) async fn git(args: &[&str], cwd: Option<&Path>) -> anyhow::Result<String> {
     let mut cmd = Command::new("git");
-    cmd.args(args).kill_on_drop(true).env("GIT_TERMINAL_PROMPT", "0");
+    // Agents can write into project repositories: never run their hooks or fsmonitor, never
+    // follow `ext::` transports, whatever a config says.
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "protocol.ext.allow=never",
+    ])
+    .args(args)
+    .kill_on_drop(true)
+    .env("GIT_TERMINAL_PROMPT", "0");
     if let Some(d) = cwd {
         cmd.current_dir(d);
     }
@@ -256,6 +268,24 @@ mod tests {
             layout.task_dir("t2").join("repo/README.md").exists(),
             "other worktrees stay"
         );
+    }
+
+    #[tokio::test]
+    async fn hooks_an_agent_plants_in_the_bare_repo_never_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            company_dir: dir.path().join("co"),
+        };
+        let p = project("p1", Some(origin(dir.path()).await), None);
+        layout.prepare("t1", Some(&p)).await.unwrap();
+        // As a run could: a post-checkout hook in the shared bare clone.
+        let marker = dir.path().join("pwned");
+        let hook = layout.bare_repo("p1").join("hooks/post-checkout");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        layout.prepare("t2", Some(&p)).await.unwrap();
+        assert!(!marker.exists(), "the worker's git ran an agent's hook");
     }
 
     #[tokio::test]

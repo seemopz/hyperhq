@@ -416,7 +416,30 @@ impl Scheduler {
         workdir: &std::path::Path,
         rw_paths: Vec<PathBuf>,
     ) -> Option<crate::run::sandbox::SandboxPlan> {
-        self.cfg.sandbox.as_ref().map(|sb| crate::run::sandbox::SandboxPlan {
+        let sb = self.cfg.sandbox.as_ref()?;
+        // A bare repository's config and hooks stay as GuildHQ cloned them (the worker runs git
+        // there outside any sandbox); a missing hooks dir is made first so it can be covered.
+        let mut ro_overlays = Vec::new();
+        for p in rw_paths
+            .iter()
+            .filter(|p| p.join("HEAD").is_file() && p.join("config").is_file())
+        {
+            let _ = std::fs::create_dir_all(p.join("hooks"));
+            ro_overlays.extend([p.join("config"), p.join("hooks")]);
+        }
+        // `.claude/` where the agent writes is hidden: a planted settings file must never load.
+        let mut masks = Vec::new();
+        for dir in [task_dir, workdir] {
+            let m = dir.join(".claude");
+            if std::fs::symlink_metadata(&m).is_ok_and(|md| !md.is_dir()) {
+                let _ = std::fs::remove_file(&m);
+            }
+            let _ = std::fs::create_dir_all(&m);
+            if !masks.contains(&m) {
+                masks.push(m);
+            }
+        }
+        Some(crate::run::sandbox::SandboxPlan {
             bwrap: sb.bwrap.clone(),
             task_dir: task_dir.to_owned(),
             memory_dir: setup.memory.clone(),
@@ -424,6 +447,8 @@ impl Scheduler {
             mcp_socket: self.cfg.mcp.as_ref().map(|m| m.socket.clone()),
             ro_paths: sb.ro_paths.clone(),
             rw_paths,
+            ro_overlays,
+            masks,
             workdir: workdir.to_owned(),
         })
     }
