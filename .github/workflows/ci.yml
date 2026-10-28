@@ -21,6 +21,14 @@ jobs:
       - run: cargo test --workspace
       - run: cargo build --release -p guildhq
 
+  audit:
+    # Known advisories in Rust dependencies; accepted ones are listed in .cargo/audit.toml.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
+
   web:
     runs-on: ubuntu-24.04
     defaults:
