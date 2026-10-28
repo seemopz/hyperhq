@@ -120,7 +120,17 @@ impl Layout {
     /// for a repository project, else the task folder itself.
     pub async fn prepare(&self, task_id: &str, project: Option<&Project>) -> anyhow::Result<PathBuf> {
         let dir = self.task_dir(task_id);
-        tokio::fs::create_dir_all(dir.join("results")).await?;
+        let results = dir.join("results");
+        if !results.exists() {
+            // A task cleaned up and reopened gets its kept results back, for its agent and the UI.
+            let kept = self
+                .project_results(project.map_or("_none", |p| p.id.as_str()))
+                .join(task_id);
+            if kept.is_dir() {
+                copy_dir(&kept, &results).await?;
+            }
+        }
+        tokio::fs::create_dir_all(&results).await?;
         let Some(p) = project else { return Ok(dir) };
         if let Some(url) = p.repo_url.as_deref().filter(|u| !u.is_empty()) {
             let work = dir.join("repo");
@@ -598,8 +608,15 @@ mod tests {
             plain.join("results").is_dir(),
             "tasks without a project still get a folder"
         );
+        std::fs::write(plain.join("results/report.md"), "first").unwrap();
         layout.clean("t4", None).await.unwrap();
         assert!(!plain.exists());
+        // Reopened after cleanup: the kept results come back.
+        let again = layout.prepare("t4", None).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(again.join("results/report.md")).unwrap(),
+            "first"
+        );
     }
 
     #[test]
