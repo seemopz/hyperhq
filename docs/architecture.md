@@ -582,7 +582,8 @@ the worker logs and `/health` reports as `"sandbox": "off"`. Feasibility on a ho
   piped stdio, `kill_on_drop`; the pid is stored with the briefing size.
 - The briefing is written to stdin; for chats stdin stays open and forwards messages.
 - Stdout is read line by line, each line capped at `MAX_EVENT_BYTES` (1 MiB) + 1
-  (`read_line_capped`). Every line goes to an unbounded channel; a writer task stores batches in
+  (`read_line_capped`). A cut-off line is not dropped: `stream::salvage` still reads the
+  `tool_use_id`s a huge tool result closes and whether a huge final result succeeded. Every line goes to an unbounded channel; a writer task stores batches in
   `run_events` in one transaction, so a slow disk never blocks the pipe.
 - **Watchdog** (line 44): the silence timer (`limits.silence_timeout_min`, default 10) is paused
   while any `tool_use` is open (matched by `tool_result` ids); `max_run_min` (default 60) always

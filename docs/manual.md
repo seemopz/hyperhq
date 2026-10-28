@@ -340,7 +340,7 @@ Report what you changed and why.
 | `limits.chat_idle_min` | no | minutes, default `10` (`0` means 10) | A live chat closes after this much quiet. |
 | `retry` | no | `{ mode: backoff, notify_after: 3 }` (default) or `{ mode: fixed, attempts: N }` | What happens after a failed run, see below. |
 | `ask_human` | no | `block` (default) or `assume` | `block`: a question ends the run, blocks the task and waits for a person. `assume`: the question is recorded as an assumption and the agent goes on. |
-| `budget.monthly_tokens` | no | number | The agent's monthly token budget. |
+| `budget.monthly_tokens` | no | number, at least 1 | The agent's monthly token budget. To stop an agent, pause it instead. |
 | `session` | no | `fresh` (default) or `resume` | `resume` continues the agent's previous CLI session on this task, and falls back to a fresh run if that fails. |
 
 Unknown fields are refused.
@@ -391,7 +391,7 @@ Skills are Claude Code skills kept in the company library. Agents use the ones l
 2. Set the **Name** (`a-z`, `0-9`, `-`) and edit **SKILL.md**.
 3. Click **Save**.
 
-Extra files of a skill are kept and listed under **Also:**. They cannot be edited here. To import existing skills, an admin runs `guildhq admin skills-import` (see [ops/README.md](../ops/README.md#skills)).
+Extra files of a skill are kept and listed under **Also:**. They cannot be edited here. A file that starts with `#!` is made executable in each run, so a skill can call its scripts. To import existing skills, an admin runs `guildhq admin skills-import` (see [ops/README.md](../ops/README.md#skills)).
 
 ### Templates and personal agents
 
@@ -651,7 +651,7 @@ A routine creates a task on a schedule, by hand, or by webhook. Admins create an
 
 Other actions:
 
-- **run now** fires the routine at once. Any member with write right in its project may do it.
+- **run now** fires the routine at once, also while it is disabled (to try it before switching it on). Any member with write right in its project may do it.
 - **edit**, **delete**.
 - **add webhook** shows a URL and a token, once. Send `POST` to the URL with the header `X-GuildHQ-Token: <token>`. The webhook fires at most once a minute and answers 401 while the routine is disabled. **remove webhook** turns it off. Adding it again makes a new token.
 
@@ -835,7 +835,7 @@ A `blocked` task only runs again after a person acts (comment, reopen, assignmen
 | Tool | Purpose | Restrictions |
 |---|---|---|
 | `get_task` | Read a task: title, description, status, labels, dependencies, sub-tasks, attached documents. | Also in chats. |
-| `get_comments` | Read a task's comments, newest first, paged. | Also in chats. Up to 50 per call. |
+| `get_comments` | Read a task's comments, newest first, paged by the id of the oldest comment it has (`before`). | Also in chats. Up to 50 per call. |
 | `comment` | Post to a task's thread. | Own task, its sub-tasks or tasks it created. A mentioned agent only in the thread it was mentioned in. |
 | `set_status` | Set `in_progress`, `in_review`, `done` or `blocked`. | Same tasks as `comment`. A reviewer may also set `open`. `done` may become `in_review` by the review gate. Not for mentioned agents. |
 | `create_subtask` | Delegate a sub-task, to an agent or a person, with optional dependencies. The agent is woken when all sub-tasks finish. | Not for mentioned agents. Managers must use `propose_plan` where plan approval is on. Tasks for people may be held for review. |
@@ -846,7 +846,7 @@ A `blocked` task only runs again after a person acts (comment, reopen, assignmen
 | `request_approval` | Ask the company's approval gate for something risky. The run ends; the agent is woken with the decision. | Not for mentioned agents. Needs a gate. |
 | `get_approval` | Read the state of its gate request, and the credential once approved. The credential is written to a file only this run can read. | Own requests on its task only. |
 | `read_knowledge` | Read documents: one page by id or title, search, or list all. | Also in chats. Not when documents are off. |
-| `write_knowledge` | Create or update a document. New pages belong to the task's project and are attached to the task. Updates need `base_revision`. | Only pages of its task's project or company-wide pages. Not for mentioned agents. |
+| `write_knowledge` | Create or update a document, found by title the same way `read_knowledge` finds it (the project's page, else the company's). New pages belong to the task's project and are attached to the task. Updates need `base_revision`. | Only pages of its task's project or company-wide pages. Not for mentioned agents. |
 | `propose_agent_change` | Propose a new `AGENT.md` for itself or a direct report. | Applied directly only with `may_edit_agents`, for itself or a direct report, and when it gives nothing the agent lacks. Otherwise a person decides. |
 | `approve` | Internal: the CLI's permission prompts. Creates approval cards. | Not for agents to call. In chats it always denies. |
 
