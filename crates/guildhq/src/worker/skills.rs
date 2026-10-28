@@ -118,7 +118,14 @@ pub fn materialize(c: &Connection, names: &[String], root: &Path) -> anyhow::Res
             // Paths were checked on save; the root is fresh and private, so nothing to follow.
             let file = dir.join(&p);
             std::fs::create_dir_all(file.parent().expect("has a parent"))?;
+            // Scripts a skill calls (`./scripts/run.sh`) must run; only text is stored, so the
+            // shebang says which file is one.
+            let executable = text.starts_with("#!");
             std::fs::write(&file, text)?;
+            if executable {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))?;
+            }
         }
     }
     Ok(missing)
@@ -135,7 +142,7 @@ mod tests {
         let md = "---\nname: deploy-guest\ndescription: Deploys a guest VM. Use when asked to deploy.\n---\nSteps…";
         let files = BTreeMap::from([
             ("SKILL.md".to_owned(), md.to_owned()),
-            ("scripts/run.sh".to_owned(), "echo".to_owned()),
+            ("scripts/run.sh".to_owned(), "#!/bin/sh\necho".to_owned()),
         ]);
         let s = save(&c, "deploy-guest", &files).unwrap();
         assert_eq!(s.description, "Deploys a guest VM. Use when asked to deploy.");
@@ -149,6 +156,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = materialize(&c, &["deploy-guest".into(), "nope".into()], dir.path()).unwrap();
         assert_eq!(missing, ["nope"]);
-        assert!(dir.path().join(".claude/skills/deploy-guest/scripts/run.sh").is_file());
+        let script = dir.path().join(".claude/skills/deploy-guest/scripts/run.sh");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&script).unwrap().permissions().mode() & 0o111,
+            0o111,
+            "scripts can run"
+        );
+        let md = dir.path().join(".claude/skills/deploy-guest/SKILL.md");
+        assert_eq!(
+            std::fs::metadata(&md).unwrap().permissions().mode() & 0o111,
+            0,
+            "text stays text"
+        );
     }
 }
