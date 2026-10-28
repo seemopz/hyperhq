@@ -299,7 +299,7 @@ pub fn send_reminders(c: &Connection, now: i64) -> anyhow::Result<usize> {
     let mut q = c.prepare(
         "SELECT id, title, assignee_user_id, due_ms, reminded_before, reminded_due FROM tasks
          WHERE assignee_user_id IS NOT NULL AND due_ms IS NOT NULL AND held=0
-           AND status NOT IN ('done','cancelled') AND (reminded_before=0 OR reminded_due=0) AND due_ms - 86400000 <= ?1",
+           AND status NOT IN ('done','cancelled') AND (reminded_before=0 OR reminded_due=0) AND due_ms <= ?1 + 86400000",
     )?;
     let due: Vec<(String, String, String, i64, bool, bool)> = q
         .query_map([now], |r| {

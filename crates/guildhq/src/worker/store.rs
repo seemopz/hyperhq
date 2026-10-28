@@ -317,9 +317,14 @@ pub fn get_task(c: &Connection, id: &str) -> anyhow::Result<Option<Task>> {
     )
 }
 
+/// Every unfinished task (of a project), plus the 500 most recently finished ones.
 pub fn list_tasks(c: &Connection, project_id: Option<&str>) -> anyhow::Result<Vec<Task>> {
     let mut st = c.prepare(&format!(
-        "SELECT {TASK_COLS} FROM tasks WHERE (?1 IS NULL OR project_id=?1) ORDER BY created_ms DESC LIMIT 1000"
+        "SELECT {TASK_COLS} FROM tasks WHERE (?1 IS NULL OR project_id=?1)
+           AND (status NOT IN ('done', 'cancelled') OR id IN (
+             SELECT id FROM tasks WHERE (?1 IS NULL OR project_id=?1) AND status IN ('done', 'cancelled')
+             ORDER BY updated_ms DESC LIMIT 500))
+         ORDER BY created_ms DESC"
     ))?;
     Ok(st.query_map([project_id], task_row)?.collect::<Result<_, _>>()?)
 }
@@ -686,6 +691,27 @@ mod tests {
         let a = insert_agent(&c, "a", "fake:success", "medium", "p", &AgentConfig::default()).unwrap();
         let t = insert_simple_task(&c, "t", "d", Some(&a.id)).unwrap();
         (c, a, t)
+    }
+
+    #[test]
+    fn listing_keeps_every_open_task_and_the_latest_finished() {
+        let (c, _a, t) = setup();
+        c.execute("UPDATE tasks SET created_ms=0 WHERE id=?1", [&t.id]).unwrap();
+        for i in 0..600 {
+            let d = insert_simple_task(&c, &format!("d{i}"), "", None).unwrap();
+            c.execute(
+                "UPDATE tasks SET status='done', updated_ms=?2 WHERE id=?1",
+                params![d.id, i],
+            )
+            .unwrap();
+        }
+        let list = list_tasks(&c, None).unwrap();
+        assert!(
+            list.iter().any(|x| x.id == t.id),
+            "the oldest open task is still listed"
+        );
+        assert_eq!(list.iter().filter(|x| x.status == "done").count(), 500);
+        assert!(list.iter().any(|x| x.title == "d599") && !list.iter().any(|x| x.title == "d0"));
     }
 
     #[test]
