@@ -8,8 +8,10 @@ Target: a Debian 13 host with systemd, no Docker. One front unit, one worker uni
 |---|---|---|
 | `/usr/local/bin/guildhq` | root | the binary (front, worker, admin, `mcp-stdio`) |
 | `/etc/guildhq/guildhq.toml` | root:guildhq-sock 0640 | configuration ([example](guildhq.toml.example)) |
-| `/var/lib/guildhq/instance.db`, `front.secret` | guildhq | users, sessions, accounts, companies; the front's secret |
-| `/var/lib/guildhq/companies/<slug>/` | wb-<slug> 0700 | company DB, secret key, task folders, repos, agent memory, run-private dirs |
+| `/var/lib/guildhq/instance.db`, `front.secret`, `vapid.key` | guildhq | users, sessions, accounts, companies; the front's secret; the Web Push key |
+| `/var/lib/guildhq/snapshots/`, `admin-snapshots/` | guildhq, root | the front's six-hourly copies of `instance.db` (7 days); copies taken by `admin snapshot` and `admin update` (kept until removed) |
+| `/usr/local/share/guildhq/web/` | root | the built web UI (`install.sh --web`) |
+| `/var/lib/guildhq/companies/<slug>/` | wb-<slug> 0700 | company DB, secret key, task folders, repos, agent memory, run-private dirs, six-hourly `snapshots/` |
 | `/run/guildhq/` | root:guildhq-sock 1770 | sockets: `front.sock`, `<slug>.sock`, `<slug>.mcp.sock` |
 
 Who can reach what: the front reaches each worker through the worker's own group (`guildhq` is a member of `wb-<slug>`); workers reach `front.sock` through `guildhq-sock`; agent runs see only `<slug>.mcp.sock` inside the sandbox. Workers accept person identities only with the front's secret, which only the `guildhq` user can read.
