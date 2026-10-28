@@ -85,6 +85,8 @@ Sharing one subscription across a team is not allowed; team members bring their 
 - [ ] A person enables a notification channel (Notifications page, "Send a test") and gets the test message.
 - [ ] An agent without `may_merge` that lists `GITHUB_TOKEN` gets the merge-less token (check `gh auth status` inside a run).
 - [ ] `sudo guildhq admin update target/release/guildhq` with a fresh build ends "updated and healthy"; `admin rollback` brings the previous binary back.
+- [ ] A routine created in Company → Routines stays disabled until enabled; "run now" creates its task; its webhook (`curl -X POST -H 'X-GuildHQ-Token: …' https://…/hooks/home/<id>`) does too, and answers 401 while the routine is disabled.
+- [ ] Changing your password on the profile page logs out your other browsers.
 
 ## Updates
 
