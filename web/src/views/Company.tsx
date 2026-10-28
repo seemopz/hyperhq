@@ -451,12 +451,8 @@ function Connectors({ slug }: { slug: string }) {
   const save = () =>
     act.run(async () => {
       const k = JSON.parse(text ?? "");
-      // Checked against a fresh list: the page's copy may be old, or missing after a failed load.
-      const names = ((await call("GET", "/connectors")) as { name: unknown }[]).map((d) => d.name);
-      if (k.name !== from && names.includes(k.name)) {
-        throw new Error(`a connector named ${k.name} exists; edit that one to change it`);
-      }
-      await call("PUT", `/connectors/${encodeURIComponent(String(k.name))}`, k);
+      // A new name must be free: the server refuses to replace a connector the page did not open.
+      await call("PUT", `/connectors/${encodeURIComponent(String(k.name))}${k.name === from ? "" : "?create=true"}`, k);
     }, () => { edit(null, null); return reload(); });
   return (
     <>

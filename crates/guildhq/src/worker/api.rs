@@ -2886,15 +2886,29 @@ struct SkillBody {
     files: std::collections::BTreeMap<String, String>,
 }
 
+/// `?create=true`: only a new one; saving under a name in use would replace that one whole.
+#[derive(Deserialize)]
+struct CreateQuery {
+    #[serde(default)]
+    create: bool,
+}
+
 async fn put_skill(
     State(st): S,
     actor: Actor,
     Path(name): Path<String>,
+    Query(q): Query<CreateQuery>,
     Json(b): Json<SkillBody>,
 ) -> ApiResult<Json<skills::Skill>> {
     db(&st, move |c| {
         check(c, &actor, Permission::ManageAgents, None)?;
         let tx = c.transaction()?;
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM skills WHERE name=?1)", [&name], |r| {
+            r.get(0)
+        })?;
+        if q.create && exists {
+            return Err(ApiError::Conflict(format!("a skill named {name} exists")));
+        }
         let s = skills::save(&tx, &name, &b.files).map_err(|e| bad(format!("{e:#}")))?;
         audit::record(&tx, actor.who(), "skill.set", &name, &json!({"files": b.files.len()}))?;
         tx.commit()?;
@@ -2944,6 +2958,7 @@ async fn put_connector(
     State(st): S,
     actor: Actor,
     Path(name): Path<String>,
+    Query(q): Query<CreateQuery>,
     Json(k): Json<connectors::Connector>,
 ) -> ApiResult<StatusCode> {
     db(&st, move |c| {
@@ -2952,6 +2967,9 @@ async fn put_connector(
             return Err(bad("the name in the body must match the path"));
         }
         let tx = c.transaction()?;
+        if q.create && connectors::get(&tx, &name)?.is_some() {
+            return Err(ApiError::Conflict(format!("a connector named {name} exists")));
+        }
         connectors::save(&tx, &k).map_err(|e| bad(format!("{e:#}")))?;
         audit::record(&tx, actor.who(), "connector.set", &name, &json!({"kind": k.kind}))?;
         tx.commit()?;
@@ -4839,11 +4857,13 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            call(&app, "PUT", "/connectors/github", gh).await.0,
+            call(&app, "PUT", "/connectors/github", gh.clone()).await.0,
             StatusCode::NO_CONTENT
         );
         let bad = json!({"name": "x", "kind": "stdio", "command": "relative"});
         assert_eq!(call(&app, "PUT", "/connectors/x", bad).await.0, StatusCode::BAD_REQUEST);
+        let again = call(&app, "PUT", "/connectors/github?create=true", gh.clone()).await.0;
+        assert_eq!(again, StatusCode::CONFLICT, "a new connector never replaces one");
         let (_, list) = call_as(&app, m, "GET", "/connectors", json!(null)).await;
         assert_eq!(list, json!([{"name": "github", "kind": "stdio"}]));
         let (_, list) = call(&app, "GET", "/connectors", json!(null)).await;
@@ -5167,6 +5187,14 @@ mod tests {
             call_as(&app, m, "PUT", "/skills/backup-check", body.clone()).await.0,
             StatusCode::FORBIDDEN
         );
+        let new_one = call(&app, "PUT", "/skills/backup-check?create=true", body.clone())
+            .await
+            .0;
+        assert_eq!(new_one, StatusCode::OK);
+        let again = call(&app, "PUT", "/skills/backup-check?create=true", body.clone())
+            .await
+            .0;
+        assert_eq!(again, StatusCode::CONFLICT, "a new skill never replaces one");
         assert_eq!(call(&app, "PUT", "/skills/backup-check", body).await.0, StatusCode::OK);
         let (_, list) = call_as(&app, m, "GET", "/skills", json!(null)).await;
         assert_eq!(list[0]["description"], "Checks backups");

@@ -117,14 +117,10 @@ function Skills({ slug }: { slug: string }) {
       setEdit({ name, md, other, existing: true });
     });
   const save = () =>
-    act.run(async () => {
-      // Checked against a fresh list: the page's copy may be old, or missing after a failed load.
-      const names = ((await call("GET", "/skills")) as { name: string }[]).map((s) => s.name);
-      if (!edit!.existing && names.includes(edit!.name)) {
-        throw new Error(`a skill named ${edit!.name} exists; open it from the list to change it`);
-      }
-      await call("PUT", `/skills/${edit!.name}`, { files: { ...edit!.other, "SKILL.md": edit!.md } });
-    }, () => { setEdit(null); return reload(); });
+    act.run(
+      () => call("PUT", `/skills/${edit!.name}${edit!.existing ? "" : "?create=true"}`, { files: { ...edit!.other, "SKILL.md": edit!.md } }),
+      () => { setEdit(null); return reload(); },
+    );
   return (
     <>
       <h3>Skills</h3>
