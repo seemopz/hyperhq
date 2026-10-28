@@ -367,7 +367,19 @@ pub fn grants_beyond(editor: &Front, current: Option<&Front>, new: &Front) -> bo
             || longer(c.limits.silence_timeout_min, new.limits.silence_timeout_min)
     });
     let renamed = current.is_some_and(|c| c.name != new.name);
-    new_perm || new_secret || new_connector || more_budget || more_limits || renamed
+    let new_skill = outside(&new.skills, &editor.skills, current.map(|c| c.skills.as_slice()));
+    // How the agent works and whom it answers to: a manager turning itself into a worker would
+    // skip plan approval, `assume` silences its questions, a pricier model or more retries cost.
+    let reshaped = current.is_some_and(|c| {
+        c.role != new.role
+            || c.reports_to != new.reports_to
+            || c.ask_human != new.ask_human
+            || c.retry != new.retry
+            || c.model != new.model
+            || c.effort != new.effort
+            || c.session != new.session
+    });
+    new_perm || new_secret || new_connector || more_budget || more_limits || renamed || new_skill || reshaped
 }
 
 /// Claude Code permission rules for a run (spec §7). Without the matching right, pushing and merging
@@ -545,7 +557,7 @@ You are Heimdall, the server operator… (job description = prompt)
             &lead,
             Some(&helper),
             &f(
-                "---\nname: helper\nmodel: m2\nbudget: {monthly_tokens: 50}\nlimits: {silence_timeout_min: 10, max_run_min: 30}\n---\nnew job"
+                "---\nname: helper\nmodel: m\nbudget: {monthly_tokens: 50}\nlimits: {silence_timeout_min: 10, max_run_min: 30}\n---\nnew job"
             )
         ));
         assert!(grants_beyond(
@@ -589,6 +601,15 @@ You are Heimdall, the server operator… (job description = prompt)
             ),
             "renames go to a person"
         );
+        // Reshaping the agent (model, role, questions, reporting line, skills) needs a person too.
+        for md in [
+            "---\nname: helper\nmodel: m2\nbudget: {monthly_tokens: 100}\nlimits: {silence_timeout_min: 10, max_run_min: 60}\n---\n",
+            "---\nname: helper\nmodel: m\nrole: manager\nbudget: {monthly_tokens: 100}\nlimits: {silence_timeout_min: 10, max_run_min: 60}\n---\n",
+            "---\nname: helper\nmodel: m\nask_human: assume\nbudget: {monthly_tokens: 100}\nlimits: {silence_timeout_min: 10, max_run_min: 60}\n---\n",
+            "---\nname: helper\nmodel: m\nskills: [x]\nbudget: {monthly_tokens: 100}\nlimits: {silence_timeout_min: 10, max_run_min: 60}\n---\n",
+        ] {
+            assert!(grants_beyond(&lead, Some(&helper), &f(md)), "{md}");
+        }
     }
 
     #[test]

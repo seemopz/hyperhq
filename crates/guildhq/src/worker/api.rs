@@ -1335,7 +1335,12 @@ fn review_gate(
     }
     let reviewer: Option<String> = match gate.strip_prefix("agent:") {
         Some(name) => c
-            .query_row("SELECT id FROM agents WHERE name=?1", [name], |r| r.get(0))
+            // Never a personal agent: a member could otherwise claim a free reviewer name.
+            .query_row(
+                "SELECT id FROM agents WHERE name=?1 AND owner_user_id IS NULL",
+                [name],
+                |r| r.get(0),
+            )
             .optional()?,
         None => None,
     };
@@ -1713,8 +1718,9 @@ async fn stop_run(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResu
     let rid = id.clone();
     let who = (actor.kind, actor.id.clone());
     db(&st, move |c| {
-        let (_, project) = run_project(c, &rid)?;
-        check(c, &actor, Permission::WriteTasks, project.as_deref())
+        let (run, project) = run_project(c, &rid)?;
+        check(c, &actor, Permission::WriteTasks, project.as_deref())?;
+        may_use_agent(c, &actor, &run.agent_id)
     })
     .await?;
     if !st.sched.stop_run(&id, StopReason::User).await {
@@ -2585,6 +2591,7 @@ async fn decide_mail(
         let m = mail::get(c, &i)?.ok_or_else(|| ApiError::NotFound(format!("mail {i}")))?;
         let task = task_or_404(c, &m.task_id)?;
         check(c, &a, Permission::WriteTasks, task.project_id.as_deref())?;
+        may_use_agent(c, &a, &m.agent_id)?;
         if m.status != "draft" {
             return Err(bad("this mail was already decided"));
         }
@@ -3276,6 +3283,8 @@ async fn decide_approval(
         let (task_id, agent_id, status) = row.ok_or_else(|| ApiError::NotFound(format!("approval {id}")))?;
         let task = task_or_404(c, &task_id)?;
         check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
+        // A personal agent's requests are its person's to decide.
+        may_use_agent(c, &actor, &agent_id)?;
         if status != "pending" {
             return Err(bad("this request was already decided"));
         }
@@ -3370,6 +3379,7 @@ async fn decide_plan(
         let (task_id, agent_id, steps, status) = row.ok_or_else(|| ApiError::NotFound(format!("plan {id}")))?;
         let task = task_or_404(c, &task_id)?;
         check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
+        may_use_agent(c, &actor, &agent_id)?;
         if status != "pending" {
             return Err(bad("this plan was already decided"));
         }
@@ -4389,6 +4399,24 @@ mod tests {
                 .await
                 .0,
             StatusCode::BAD_REQUEST
+        );
+        // Its mail drafts are its person's to send.
+        let (_, t) = call_as(&app, m, "POST", "/tasks", json!({"title": "mine"})).await;
+        let (p3, t3) = (pid.clone(), t["id"].as_str().unwrap().to_owned());
+        let draft = st
+            .sched
+            .db()
+            .call(move |c| crate::worker::mail::draft(c, &t3, &p3, &["x@example.org".into()], "s", "b"))
+            .await
+            .unwrap();
+        let decide = format!("/mails/{}/decide", draft.id);
+        assert_eq!(
+            call_as(&app, o, "POST", &decide, json!({"send": false})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call_as(&app, m, "POST", &decide, json!({"send": false})).await.0,
+            StatusCode::OK
         );
         // When its person leaves, the personal agent stops and the admins hear of the open tasks.
         assert_eq!(

@@ -240,7 +240,9 @@ async fn login(State(st): S, headers: HeaderMap, Json(b): Json<LoginBody>) -> Re
     if !csrf_ok(&Method::POST, &headers) {
         return error(StatusCode::FORBIDDEN, "cross-site or non-JSON write refused");
     }
-    let email = b.email.trim().to_owned();
+    // One throttle per person, however the login is spelled (LDAP matches uid and mail without
+    // regard to case, and so do local e-mails).
+    let email = b.email.trim().to_lowercase();
     let e1 = email.clone();
     let res = async {
         match st.db.call(move |c| auth::login_lookup(c, &e1)).await? {
@@ -1189,6 +1191,29 @@ mod tests {
         .await;
         assert_eq!(a, b);
         assert_eq!(a.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn spelling_a_login_differently_does_not_reset_the_throttle() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        for _ in 0..5 {
+            send(
+                public_router(st.clone()),
+                "POST",
+                "/auth/login",
+                r#"{"email":"ada@example.org","password":"nope"}"#,
+            )
+            .await;
+        }
+        let (s, _) = send(
+            public_router(st),
+            "POST",
+            "/auth/login",
+            r#"{"email":" ADA@Example.org","password":"nope"}"#,
+        )
+        .await;
+        assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]
