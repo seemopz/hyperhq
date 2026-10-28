@@ -133,7 +133,9 @@ impl Layout {
         if let Some(folder) = p.folder.as_deref().filter(|f| !f.is_empty()) {
             let link = dir.join("project");
             if tokio::fs::symlink_metadata(&link).await.is_err() {
-                tokio::fs::symlink(folder, &link).await?;
+                // The sandbox mounts the resolved folder (`project_paths`), so the link points there too.
+                let real = tokio::fs::canonicalize(folder).await.unwrap_or_else(|_| folder.into());
+                tokio::fs::symlink(real, &link).await?;
             }
         }
         Ok(dir)
@@ -304,13 +306,21 @@ mod tests {
     async fn folder_project_gets_link_and_plain_task_a_folder() {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout {
-            company_dir: dir.path().join("co"),
+            company_dir: dir.path().join("data/companies/co"),
         };
         let shared = dir.path().join("shared");
         std::fs::create_dir_all(&shared).unwrap();
         let p = project("p2", None, Some(shared.to_str().unwrap().to_owned()));
         let work = layout.prepare("t3", Some(&p)).await.unwrap();
-        assert_eq!(std::fs::read_link(work.join("project")).unwrap(), shared);
+        assert_eq!(
+            std::fs::read_link(work.join("project")).unwrap(),
+            shared.canonicalize().unwrap()
+        );
+        assert_eq!(
+            layout.project_paths(&p),
+            vec![shared.canonicalize().unwrap()],
+            "link and mount agree"
+        );
         let plain = layout.prepare("t4", None).await.unwrap();
         assert!(
             plain.join("results").is_dir(),
