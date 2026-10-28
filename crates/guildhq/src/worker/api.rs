@@ -335,6 +335,8 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/routines/{id}/webhook", post(enable_webhook).delete(disable_webhook))
         .route("/internal/routines/{id}/webhook", post(webhook_fire))
         .route("/budgets/{scope}/{id}", put(set_budget).delete(delete_budget))
+        .route("/connectors", get(list_connectors))
+        .route("/connectors/{name}", put(put_connector).delete(delete_connector))
         .route("/secrets", get(list_secrets))
         .route("/secrets/{name}", put(put_secret).delete(delete_secret))
         .route("/service-keys", get(list_keys).post(create_key))
@@ -2192,6 +2194,63 @@ pub(crate) fn may_use_agent(c: &Connection, actor: &Actor, agent_id: &str) -> Ap
     if ok { Ok(()) } else { Err(ApiError::Forbidden) }
 }
 
+// ---- connectors (spec §9) ---------------------------------------------------------------------
+
+use super::connectors;
+
+/// Everyone sees which connectors exist; only company managers see how they are set up.
+async fn list_connectors(State(st): S, actor: Actor) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        let full = actor.can(Permission::ManageCompany, None);
+        Ok(Json(
+            connectors::list(c)?
+                .into_iter()
+                .map(|k| {
+                    if full {
+                        json!(k)
+                    } else {
+                        json!({"name": k.name, "kind": k.kind})
+                    }
+                })
+                .collect(),
+        ))
+    })
+    .await
+}
+
+async fn put_connector(
+    State(st): S,
+    actor: Actor,
+    Path(name): Path<String>,
+    Json(k): Json<connectors::Connector>,
+) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        if k.name != name {
+            return Err(bad("the name in the body must match the path"));
+        }
+        let tx = c.transaction()?;
+        connectors::save(&tx, &k).map_err(|e| bad(format!("{e:#}")))?;
+        audit::record(&tx, actor.who(), "connector.set", &name, &json!({"kind": k.kind}))?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn delete_connector(State(st): S, actor: Actor, Path(name): Path<String>) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        if !connectors::delete(c, &name)? {
+            return Err(ApiError::NotFound(format!("connector {name}")));
+        }
+        audit::record(c, actor.who(), "connector.delete", &name, &json!({}))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
 // ---- artifacts (spec §12) ----------------------------------------------------------------------
 
 use super::artifacts;
@@ -3801,6 +3860,33 @@ mod tests {
                 .await
                 .0,
             StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn connectors_are_admin_only_and_hide_their_setup() {
+        let (app, _st, _d) = app();
+        member(&app, "m", "member").await;
+        let gh = json!({"name": "github", "kind": "stdio", "command": "/usr/local/bin/gh-mcp",
+                        "env": {"GITHUB_TOKEN": "secret:GITHUB_TOKEN"}});
+        let m = Some(("m", false));
+        assert_eq!(
+            call_as(&app, m, "PUT", "/connectors/github", gh.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "PUT", "/connectors/github", gh).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let bad = json!({"name": "x", "kind": "stdio", "command": "relative"});
+        assert_eq!(call(&app, "PUT", "/connectors/x", bad).await.0, StatusCode::BAD_REQUEST);
+        let (_, list) = call_as(&app, m, "GET", "/connectors", json!(null)).await;
+        assert_eq!(list, json!([{"name": "github", "kind": "stdio"}]));
+        let (_, list) = call(&app, "GET", "/connectors", json!(null)).await;
+        assert_eq!(list[0]["env"]["GITHUB_TOKEN"], "secret:GITHUB_TOKEN");
+        assert_eq!(
+            call(&app, "DELETE", "/connectors/github", json!(null)).await.0,
+            StatusCode::NO_CONTENT
         );
     }
 

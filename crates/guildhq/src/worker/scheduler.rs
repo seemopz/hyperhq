@@ -66,6 +66,8 @@ pub(super) struct ProcessSetup {
     pub settings_file: PathBuf,
     pub memory: PathBuf,
     pub session_mode: Option<String>,
+    /// The agent's `connectors:` list.
+    pub connectors: Vec<String>,
 }
 
 /// The `guildhq` binary and the worker socket the `mcp-stdio` bridge connects to.
@@ -217,8 +219,9 @@ impl Scheduler {
             .db
             .call(move |c| Ok(super::agents::doc_of(c, &aid)?.map(|d| d.front)))
             .await?;
-        let (perms, secret_names, session_mode) =
-            front.map(|f| (f.permissions, f.secrets, f.session)).unwrap_or_default();
+        let (perms, secret_names, session_mode, connectors) = front
+            .map(|f| (f.permissions, f.secrets, f.session, f.connectors))
+            .unwrap_or_default();
         let mut env = self.cfg.env.clone();
         let mut prompt_note = String::new();
         if let Some(setup) = &self.cfg.secrets {
@@ -288,6 +291,7 @@ impl Scheduler {
             settings_file,
             memory,
             session_mode,
+            connectors,
         })
     }
 
@@ -601,18 +605,47 @@ impl Scheduler {
 
         // The run's own token for GuildHQ's tools; it is only valid while the run is running. It
         // lives in the run's private directory, never in the task folder other runs share.
+        let setup_conn = setup.connectors.clone();
+        let mut connector_programs: Vec<PathBuf> = Vec::new();
         let mcp_config = match &self.cfg.mcp {
             Some(setup) => {
                 let (token, hash) = crate::auth::new_token();
                 let token_file = private.join("token");
                 write_private(&token_file, token.as_bytes()).await?;
                 let config_file = private.join("mcp.json");
-                let config = serde_json::json!({ "mcpServers": { "guildhq": {
-                    "type": "stdio",
-                    "command": setup.exe,
-                    "args": ["mcp-stdio", "--socket", setup.socket, "--token-file", token_file],
-                }}});
-                tokio::fs::write(&config_file, config.to_string()).await?;
+                // The agent's connectors (spec §9), secrets resolved for this run only.
+                let (names, aid, tid, rid) = (setup_conn.clone(), agent.id.clone(), task.id.clone(), run.id.clone());
+                let vault = self.vault().cloned();
+                let rendered = self
+                    .db
+                    .call(move |c| {
+                        let who = Who {
+                            kind: "agent",
+                            id: &aid,
+                        };
+                        let r = super::connectors::render(c, vault.as_deref(), &names, who)?;
+                        if !r.problems.is_empty() {
+                            let msg = format!(
+                                "Some connectors of this agent are not available: {}",
+                                r.problems.join("; ")
+                            );
+                            store::upsert_inbox(c, "connector_missing", Some(&tid), Some(&rid), &msg)?;
+                        }
+                        Ok(r)
+                    })
+                    .await?;
+                connector_programs = rendered.programs;
+                let mut servers = rendered.servers;
+                servers.insert(
+                    "guildhq".into(),
+                    serde_json::json!({
+                        "type": "stdio",
+                        "command": setup.exe,
+                        "args": ["mcp-stdio", "--socket", setup.socket, "--token-file", token_file],
+                    }),
+                );
+                let config = serde_json::json!({ "mcpServers": servers });
+                write_private(&config_file, config.to_string().as_bytes()).await?;
                 let rid = run.id.clone();
                 self.db
                     .call(move |c| {
@@ -626,7 +659,7 @@ impl Scheduler {
             }
             None => None,
         };
-        let spec = RunSpec {
+        let mut spec = RunSpec {
             run_id: run.id.clone(),
             workdir: workdir.clone(),
             briefing: brief.into_bytes(),
@@ -648,6 +681,14 @@ impl Scheduler {
                     .unwrap_or_default(),
             ),
         };
+        // A local connector's program (and what sits next to it) must be readable in the sandbox.
+        if let Some(plan) = spec.sandbox.as_mut() {
+            plan.ro_paths.extend(
+                connector_programs
+                    .iter()
+                    .filter_map(|p| p.parent().map(|d| d.to_owned())),
+            );
+        }
         let minutes = |m: u32| (m > 0).then(|| self.cfg.minute * m);
         let timeouts = Timeouts {
             silence: minutes(agent.config.limits.silence_timeout_min),

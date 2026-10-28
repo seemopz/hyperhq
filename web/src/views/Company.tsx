@@ -51,6 +51,7 @@ export function CompanyView({ slug }: { slug: string }) {
       <Members slug={slug} members={data.members.ok ?? []} users={data.users} done={reload} />
       <Settings slug={slug} values={data.settings.ok?.company ?? null} error={data.settings.err} agents={data.agents.ok ?? []} done={reload} />
       <Templates slug={slug} done={reload} />
+      <Connectors slug={slug} />
       <Secrets slug={slug} list={data.secrets.ok} error={data.secrets.err} done={reload} />
       <Keys slug={slug} list={data.keys.ok} error={data.keys.err} done={reload} />
     </section>
@@ -75,6 +76,55 @@ function Limit({ label, value, save }: { label: string; value: string; save: (v:
       <label>{label}<input inputMode="numeric" value={v ?? value} onChange={(e) => setV(e.target.value)} size={10} /></label>
       <button type="submit" disabled={v === null || v === value}>Save</button>
     </form>
+  );
+}
+
+const CONNECTOR = `{
+  "name": "github",
+  "kind": "stdio",
+  "command": "/usr/local/bin/github-mcp-server",
+  "args": ["stdio"],
+  "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "secret:GITHUB_TOKEN" }
+}`;
+
+/// MCP servers agents may use (spec §9). Values written as secret:NAME come from the secrets below.
+function Connectors({ slug }: { slug: string }) {
+  const call = co(slug);
+  const { data, error, reload } = usePoll(() => call("GET", "/connectors") as Promise<Record<string, unknown>[]>, 0, [slug]);
+  const [text, setText] = useState<string | null>(null);
+  const act = useAction();
+  const save = () =>
+    act.run(async () => {
+      const k = JSON.parse(text ?? "");
+      await call("PUT", `/connectors/${encodeURIComponent(String(k.name))}`, k);
+    }, () => { setText(null); reload(); });
+  return (
+    <>
+      <h3>Connectors</h3>
+      <p className="muted small">Agents list the ones they use under <code>connectors:</code> in their AGENT.md.</p>
+      <ErrorLine error={error ?? act.error} />
+      <ul className="list">
+        {data?.map((k) => (
+          <li key={String(k.name)} className="row wrap">
+            <strong>{String(k.name)}</strong> <span className="muted small">{String(k.kind)} {String(k.command ?? k.url ?? "")}</span>
+            <span className="spacer" />
+            {"env" in k && <button className="link" onClick={() => setText(JSON.stringify(k, null, 2))}>Edit</button>}
+            {"env" in k && <button className="link" disabled={act.busy} onClick={() => act.run(() => call("DELETE", `/connectors/${encodeURIComponent(String(k.name))}`), reload)}>Remove</button>}
+          </li>
+        ))}
+      </ul>
+      {text === null ? (
+        <button onClick={() => setText(CONNECTOR)}>New connector</button>
+      ) : (
+        <div className="form card">
+          <label>Connector (JSON)<textarea className="code" rows={10} value={text} onChange={(e) => setText(e.target.value)} /></label>
+          <div className="row">
+            <button disabled={act.busy} onClick={save}>Save</button>
+            <button className="link" onClick={() => setText(null)}>Cancel</button>
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 
