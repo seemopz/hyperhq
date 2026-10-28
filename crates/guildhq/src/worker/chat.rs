@@ -15,7 +15,7 @@ use super::scheduler::Scheduler;
 use super::store::{self, Finish};
 use crate::adapter::RunSpec;
 use crate::db::{new_id, now_ms};
-use crate::run::outcome::{RunReport, StopReason, decide};
+use crate::run::outcome::{Outcome, RunReport, StopReason, decide};
 use crate::run::supervisor::{Timeouts, supervise_with_input};
 use crate::stream::StreamEvent;
 
@@ -409,11 +409,13 @@ impl Scheduler {
                 stderr_tail: format!("{e:#}"),
                 ..Default::default()
             });
-            let outcome = decide(&report);
-            // Not the outcome: a chat answered successfully before hitting the limit still hit it.
-            if report.rate_limit.is_some() {
+            // A chat that answered before hitting the limit still hit it: that is how it ended.
+            let outcome = if report.rate_limit.is_some() {
                 this.note_rate_limit(&report, on_fallback);
-            }
+                Outcome::RateLimited
+            } else {
+                decide(&report)
+            };
             let aid = agent_id.clone();
             let _ = this
                 .db()

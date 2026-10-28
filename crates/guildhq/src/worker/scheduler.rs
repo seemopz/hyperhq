@@ -2061,6 +2061,29 @@ mod tests {
             f.s.account.is_paused(now_ms()),
             "the chat's rate limit paused the account"
         );
+        let cid = chat.id.clone();
+        let mut outcome = None;
+        for _ in 0..100 {
+            let c2 = cid.clone();
+            outcome = f
+                .s
+                .db
+                .call(move |c| {
+                    Ok(rusqlite::OptionalExtension::optional(c.query_row(
+                        "SELECT outcome FROM runs WHERE chat_id=?1 AND status='finished' ORDER BY ended_ms DESC LIMIT 1",
+                        [&c2],
+                        |r| r.get::<_, Option<String>>(0),
+                    ))?)
+                })
+                .await
+                .unwrap()
+                .flatten();
+            if outcome.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(outcome.as_deref(), Some("rate_limited"));
     }
 
     #[tokio::test]
