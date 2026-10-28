@@ -744,10 +744,25 @@ impl Scheduler {
                 // One more than shown, so the briefing knows when older comments exist.
                 let comments = store::recent_comments(c, &tid, LAST_COMMENTS + 1)?;
                 let why = domain::why(c, task.goal_id.as_deref())?;
-                Ok(Some((agent, task, comments, why)))
+                // Authors by name: the agent reads who said what, and which comments are its own.
+                let mut names = std::collections::HashMap::new();
+                for cm in &comments {
+                    let Some(id) = cm.author_id.clone() else { continue };
+                    let sql = match cm.author_kind.as_str() {
+                        "agent" => "SELECT '@' || name FROM agents WHERE id=?1",
+                        "human" => "SELECT name FROM members WHERE user_id=?1",
+                        _ => continue,
+                    };
+                    if let Some(n) =
+                        rusqlite::OptionalExtension::optional(c.query_row(sql, [&id], |r| r.get::<_, String>(0)))?
+                    {
+                        names.insert(id, n);
+                    }
+                }
+                Ok(Some((agent, task, comments, why, names)))
             })
             .await?;
-        let Some((agent, task, comments, why)) = ready else {
+        let Some((agent, task, comments, why, names)) = ready else {
             return Ok(());
         };
 
@@ -761,9 +776,11 @@ impl Scheduler {
         let views: Vec<CommentView> = comments
             .iter()
             .map(|c| CommentView {
-                author: format!("{} {}", c.author_kind, c.author_id.as_deref().unwrap_or(""))
-                    .trim()
-                    .to_owned(),
+                author: match (c.author_kind.as_str(), c.author_id.as_deref()) {
+                    ("agent", Some(id)) if id == agent.id => "you".to_owned(),
+                    (kind, Some(id)) => names.get(id).cloned().unwrap_or_else(|| format!("{kind} {id}")),
+                    (kind, None) => kind.to_owned(),
+                },
                 body: c.body.clone(),
                 created_ms: c.created_ms,
             })

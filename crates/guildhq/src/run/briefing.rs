@@ -74,7 +74,8 @@ pub fn build(task: &TaskView, comments: &[CommentView], cap: usize) -> String {
         let mut kept = Vec::new();
         for c in recent.iter().rev() {
             let body = cut(&c.body, COMMENT_CAP);
-            let block = format!("### {} ({})\n\n{}\n\n", c.author, c.created_ms, body);
+            let when = crate::worker::usage::utc_minute(c.created_ms);
+            let block = format!("### {} ({when})\n\n{}\n\n", c.author, body);
             if block.len() > room {
                 truncated = true;
                 break;
