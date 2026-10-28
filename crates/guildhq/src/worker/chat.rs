@@ -170,6 +170,30 @@ impl Scheduler {
         self.chats.lock().await.contains_key(chat)
     }
 
+    /// Removes the working folders of chats quiet for more than `days` (their history is in the
+    /// database; a later message starts in a fresh folder). Returns how many went.
+    pub async fn clean_chat_folders(&self, days: u32) -> usize {
+        let cutoff = now_ms() - i64::from(days) * 86_400_000;
+        let quiet: Vec<String> = self
+            .db()
+            .call(move |c| {
+                let mut q = c.prepare("SELECT id FROM chats WHERE updated_ms < ?1")?;
+                Ok(q.query_map([cutoff], |r| r.get::<_, String>(0))?
+                    .collect::<Result<_, _>>()?)
+            })
+            .await
+            .unwrap_or_default();
+        let root = self.layout().company_dir.join("chats");
+        let mut n = 0;
+        for id in quiet {
+            let dir = root.join(&id);
+            if dir.exists() && !self.chat_is_live(&id).await && tokio::fs::remove_dir_all(&dir).await.is_ok() {
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// Posts a person's message: to the live process, or by starting one with the history.
     pub async fn chat_send(self: &Arc<Self>, chat_id: &str, user: &str, text: &str) -> Result<(), ChatError> {
         if self.stopping() {

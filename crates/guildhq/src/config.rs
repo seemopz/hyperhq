@@ -126,7 +126,7 @@ fn default_cleanup_days() -> u32 {
 }
 
 fn default_protocol_keep_days() -> u32 {
-    180
+    60
 }
 
 fn default_drain_secs() -> u64 {

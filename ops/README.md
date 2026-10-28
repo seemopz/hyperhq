@@ -9,7 +9,7 @@ Target: a Debian 13 host with systemd, no Docker. One front unit, one worker uni
 | `/usr/local/bin/guildhq` | root | the binary (front, worker, admin, `mcp-stdio`) |
 | `/etc/guildhq/guildhq.toml` | root:guildhq-sock 0640 | configuration ([example](guildhq.toml.example)) |
 | `/var/lib/guildhq/instance.db`, `front.secret`, `vapid.key` | guildhq | users, sessions, accounts, companies; the front's secret; the Web Push key |
-| `/var/lib/guildhq/snapshots/`, `admin-snapshots/` | guildhq, root | the front's six-hourly copies of `instance.db` (7 days); copies taken by `admin snapshot` and `admin update` (kept until removed) |
+| `/var/lib/guildhq/snapshots/`, `admin-snapshots/` | guildhq, root | the front's six-hourly copies of `instance.db` (7 days); copies taken by `admin snapshot` (kept until removed) and `admin update` (the last 5) |
 | `/usr/local/share/guildhq/web/` | root | the built web UI (`install.sh --web`) |
 | `/var/lib/guildhq/companies/<slug>/` | wb-<slug> 0700 | company DB, secret key, task folders, repos, agent memory, run-private dirs, six-hourly `snapshots/` |
 | `/run/guildhq/` | root:guildhq-sock 1770 | sockets: `front.sock`, `<slug>.sock`, `<slug>.mcp.sock` |
@@ -97,10 +97,10 @@ sudo guildhq --config /etc/guildhq/guildhq.toml admin update target/release/guil
 
 Before the first update to a version with new unit files, run `sudo sh ops/install.sh --company <each slug>` again: it refreshes the units (for example the stop timeout that the drain needs). A new web UI goes in with `sudo sh ops/install.sh --web web/dist` (after `pnpm build`); the front serves it at once.
 
-The update snapshots every database into `/var/lib/guildhq/admin-snapshots/before-update-<time>/`, keeps the running binary as `guildhq.previous`, swaps in the new one, restarts the front and every worker, and waits up to 60 s for `/health`. If it does not turn healthy, the previous binary goes back by itself. Workers drain on restart: running runs get `drain_secs` (120 s) to finish.
+The update snapshots every database into `/var/lib/guildhq/admin-snapshots/before-update-<time>/` (the last 5 updates are kept), keeps the running binary as `guildhq.previous`, swaps in the new one, restarts the front and every worker, and waits up to 60 s for `/health`. If it does not turn healthy, the previous binary goes back by itself. Workers drain on restart: running runs get `drain_secs` (120 s) to finish.
 
 `admin rollback` returns to the previous binary later. A database the new binary already migrated is refused by the old one; then `admin rollback --restore /var/lib/guildhq/admin-snapshots/before-update-<time>` stops the units, puts those databases back (owners kept) and starts the old binary. Work done since that snapshot is lost, so prefer fixing forward when possible.
 
 ## Backups
 
-Each worker copies its company database every 6 h into `companies/<slug>/snapshots/` and the front copies the instance database into `snapshots/`; copies are kept 7 days. `sudo guildhq admin snapshot --label <name>` (as root: it reads every company's folder) copies everything into `admin-snapshots/<name>/` on demand, kept until removed by hand. Proxmox Backup Server stays the disaster layer.
+Each worker copies its company database every 6 h into `companies/<slug>/snapshots/` and the front copies the instance database into `snapshots/`; copies are kept 7 days (all of the last day, then one a day). `sudo guildhq admin snapshot --label <name>` (as root: it reads every company's folder) copies everything into `admin-snapshots/<name>/` on demand, kept until removed by hand. Proxmox Backup Server stays the disaster layer.

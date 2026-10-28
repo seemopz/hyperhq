@@ -121,7 +121,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 - **Plan decisions need write access to the task's project** (any member, not only team leads), and only people decide. Approved sub-tasks are created as the proposing agent's, so it can manage them.
 - **Templates are any `AGENT.md` in the source repository** (name = front matter); a source must be pinned to a full 40-character commit, never a branch. Fetching runs only on add, preview and pin (and when the worker has no copy yet).
 - **Personal agents** are off by default; defaults when switched on: 2 per person, 2,000,000 tokens a month each. Owners cannot edit their agent's AGENT.md (it stays the approved template); agent managers can.
-- **Run protocols are removed after 180 days** (`protocol_keep_days`, 0 keeps them): every stream line of every run would otherwise grow the company database for good; reports, outcomes and usage stay.
+- **Run protocols are removed after 60 days** (`protocol_keep_days`, 0 keeps them; first 180, lowered after the reliability audit because a line may hold up to 1 MiB of tool output): every stream line of every run would otherwise grow the company database for good; reports, outcomes and usage stay.
 - **UI polls instead of streaming** (1 s for a running run, 10 s for boards); SSE only if that proves too slow.
 - **Separate MCP socket for sandboxed runs (planned, M4):** today the bridge reaches the worker's main socket. In M4 only an MCP-only socket is mounted into the sandbox, so a run cannot even try the people API.
 - **Per-company CLI versions are pins on the instance's installed versions** (§6.10, `admin cli-pin`): installs and probes stay in one place; a company can stay on any probed version while others move on.

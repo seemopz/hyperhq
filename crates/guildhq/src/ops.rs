@@ -163,6 +163,7 @@ pub async fn update(cfg: &Config, plan: &UpdatePlan) -> anyhow::Result<PathBuf> 
     // A failed restart is as bad as an unhealthy one: go back either way.
     let started = restart(plan, &units);
     if started.is_ok() && healthy(plan).await {
+        prune_update_snapshots(cfg, KEEP_UPDATE_SNAPSHOTS);
         return Ok(snaps);
     }
     install_copy(&plan.previous(), &plan.target).context("putting the previous binary back")?;
@@ -178,6 +179,27 @@ pub async fn update(cfg: &Config, plan: &UpdatePlan) -> anyhow::Result<PathBuf> 
         },
         snaps.display()
     )
+}
+
+/// Snapshots `admin update` takes are kept for the last few updates only; labelled ones from
+/// `admin snapshot` stay until removed by hand.
+const KEEP_UPDATE_SNAPSHOTS: usize = 5;
+
+fn prune_update_snapshots(cfg: &Config, keep: usize) {
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(admin_snapshot_dir(cfg))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("before-update-"))
+        .map(|e| e.path())
+        .collect();
+    // The label carries the UTC time, so names sort by age.
+    dirs.sort();
+    for d in dirs.iter().rev().skip(keep) {
+        if let Err(e) = std::fs::remove_dir_all(d) {
+            tracing::warn!("removing old update snapshot {}: {e}", d.display());
+        }
+    }
 }
 
 /// Returns to the previous binary; with `restore`, first puts the databases of that snapshot
@@ -345,6 +367,24 @@ mod tests {
         crate::front::add_account(&cfg, "a", "subscription").unwrap();
         crate::front::add_company(&cfg, "home", "a").unwrap();
         drop(db::open(&cfg.company_db("home"), COMPANY_MIGRATIONS).unwrap());
+        for t in ["20260101T000000Z", "20260102T000000Z", "20260103T000000Z"] {
+            std::fs::create_dir_all(admin_snapshot_dir(&cfg).join(format!("before-update-{t}"))).unwrap();
+        }
+        std::fs::create_dir_all(admin_snapshot_dir(&cfg).join("by-hand")).unwrap();
+        prune_update_snapshots(&cfg, 2);
+        let mut left: Vec<String> = std::fs::read_dir(admin_snapshot_dir(&cfg))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "before-update-20260102T000000Z",
+                "before-update-20260103T000000Z",
+                "by-hand"
+            ]
+        );
         let out = snapshot_all(&cfg, "before-update").unwrap();
         let names: Vec<String> = std::fs::read_dir(&out)
             .unwrap()

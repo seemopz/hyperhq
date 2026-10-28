@@ -137,6 +137,7 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
         let mut gate = std::collections::HashMap::new();
         loop {
             cleaner.clean_task_folders(days, &mut gate).await;
+            cleaner.clean_chat_folders(days).await;
             if keep > 0 {
                 let before = crate::db::now_ms() - i64::from(keep) * 86_400_000;
                 loop {

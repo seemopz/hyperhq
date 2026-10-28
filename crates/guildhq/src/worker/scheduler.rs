@@ -1907,6 +1907,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quiet_chats_lose_their_working_folder() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let chat =
+            f.s.db
+                .call(move |c| crate::worker::chat::create(c, &a, "u1"))
+                .await
+                .unwrap();
+        let dir = f.s.layout().company_dir.join("chats").join(&chat.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(f.s.clean_chat_folders(14).await, 0, "a recent chat keeps its folder");
+        let id = chat.id.clone();
+        f.s.db
+            .call(move |c| Ok(c.execute("UPDATE chats SET updated_ms=0 WHERE id=?1", [id])?))
+            .await
+            .unwrap();
+        assert_eq!(f.s.clean_chat_folders(14).await, 1);
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
     async fn an_agent_can_keep_its_chats_open_longer() {
         let f = fixture(Limits::default());
         let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;

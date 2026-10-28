@@ -75,7 +75,7 @@ pub const SNAPSHOT_KEEP: std::time::Duration = std::time::Duration::from_secs(7 
 
 /// Writes a consistent copy of the open database (`VACUUM INTO`, safe while it is in use) to
 /// `dir/<name>-<UTC time>.db`, readable by the owner only, and removes this name's copies older
-/// than `keep`.
+/// than `keep`. Of copies older than a day only the newest of each day stays.
 pub fn snapshot(
     conn: &Connection,
     dir: &Path,
@@ -99,11 +99,32 @@ pub fn snapshot(
     let Some(cutoff) = std::time::SystemTime::now().checked_sub(keep) else {
         return Ok(path);
     };
+    let day_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600);
+    let mut newest_of_day: std::collections::HashMap<u64, (std::time::SystemTime, std::path::PathBuf)> =
+        Default::default();
     for e in std::fs::read_dir(dir)?.flatten() {
         let fname = e.file_name().to_string_lossy().into_owned();
-        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < cutoff);
-        if old && fname.starts_with(&format!("{name}-")) && fname.ends_with(".db") && e.path() != path {
+        if !fname.starts_with(&format!("{name}-")) || !fname.ends_with(".db") || e.path() == path {
+            continue;
+        }
+        let Ok(t) = e.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if t < cutoff {
             let _ = std::fs::remove_file(e.path());
+        } else if t < day_ago {
+            let day = t
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() / 86_400);
+            let keep_this = newest_of_day.get(&day).is_none_or(|(kept, _)| t > *kept);
+            let dropped = if keep_this {
+                newest_of_day.insert(day, (t, e.path())).map(|(_, p)| p)
+            } else {
+                Some(e.path())
+            };
+            if let Some(p) = dropped {
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
     Ok(path)
@@ -284,6 +305,34 @@ mod tests {
         let p = snapshot(&c, &snaps, "company", SNAPSHOT_KEEP).unwrap();
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(!stale.exists(), "copies older than a week are removed");
+        // Older than a day: one copy per day stays (the newest); recent ones all stay.
+        let aged = |file: &str, hours: u64| {
+            let f = snaps.join(file);
+            std::fs::write(&f, "x").unwrap();
+            let t = std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(
+                    (std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs()
+                        / 86_400
+                        - 3)
+                        * 86_400
+                        + hours * 3600,
+                );
+            std::fs::File::options()
+                .write(true)
+                .open(&f)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+            f
+        };
+        let (early, late) = (aged("company-a.db", 1), aged("company-b.db", 13));
+        let recent = snaps.join("company-c.db");
+        std::fs::write(&recent, "x").unwrap();
+        snapshot(&c, &snaps, "company", SNAPSHOT_KEEP).unwrap();
+        assert!(!early.exists() && late.exists() && recent.exists());
         let copy = Connection::open(&p).unwrap();
         let text: String = copy.query_row("SELECT text FROM mission", [], |r| r.get(0)).unwrap();
         assert_eq!(text, "keep this");
