@@ -112,6 +112,10 @@ pub fn delete(c: &Connection, name: &str) -> anyhow::Result<bool> {
 fn resolve(c: &Connection, vault: Option<&Vault>, value: &str, who: Who, may_merge: bool) -> anyhow::Result<String> {
     match value.strip_prefix("secret:") {
         Some(name) => {
+            anyhow::ensure!(
+                !super::secrets::WORKER_ONLY_SECRETS.contains(&name),
+                "secret {name} is for GuildHQ only"
+            );
             let name = super::secrets::locked_name(name, may_merge);
             let vault = vault.context("this worker has no secret store")?;
             vault

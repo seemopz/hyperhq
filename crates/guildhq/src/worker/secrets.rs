@@ -138,6 +138,9 @@ pub fn delete(c: &Connection, name: &str, who: Who) -> anyhow::Result<bool> {
 /// without `may_merge`. The twin must exist; the merging one is never handed out instead.
 pub const MERGE_SECRETS: &[(&str, &str)] = &[("GITHUB_TOKEN", "GITHUB_TOKEN_NO_MERGE")];
 
+/// Secrets only GuildHQ itself uses (sending approved mail); no run ever receives them.
+pub const WORKER_ONLY_SECRETS: &[&str] = &["MAIL_SMTP_URL", "MAIL_FROM"];
+
 /// The secret actually read when an agent asks for `name`.
 pub fn locked_name(name: &str, may_merge: bool) -> &str {
     if may_merge {
@@ -167,7 +170,7 @@ pub fn materialize(
     let mut env = Vec::new();
     let mut missing = Vec::new();
     for name in names {
-        if !valid_name(name) {
+        if !valid_name(name) || WORKER_ONLY_SECRETS.contains(&name.as_str()) {
             missing.push(name.clone());
             continue;
         }
@@ -269,6 +272,10 @@ mod tests {
         // No twin yet: the merging token is not handed out instead.
         let (_, missing) = materialize(&vault, &c, &names, &dir.path().join("r1"), Who::SYSTEM, false).unwrap();
         assert_eq!(missing, names);
+        vault.put(&c, "MAIL_SMTP_URL", "smtps://u:p@mail", Who::SYSTEM).unwrap();
+        let smtp = vec!["MAIL_SMTP_URL".to_owned()];
+        let (_, missing) = materialize(&vault, &c, &smtp, &dir.path().join("r0"), Who::SYSTEM, true).unwrap();
+        assert_eq!(missing, smtp, "the mail access never reaches a run");
         vault.put(&c, "GITHUB_TOKEN_NO_MERGE", "no-merge", Who::SYSTEM).unwrap();
         materialize(&vault, &c, &names, &dir.path().join("r2"), Who::SYSTEM, false).unwrap();
         assert_eq!(

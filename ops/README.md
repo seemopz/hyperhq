@@ -52,6 +52,10 @@ Runs authenticate with a long-lived token, not with a shared login file (see `do
 
 Store two fine-grained tokens as company secrets: `GITHUB_TOKEN` (may merge) and `GITHUB_TOKEN_NO_MERGE` (contents and pull requests write, no merge or administration). Agents without `may_merge: true` that list `GITHUB_TOKEN` (as a secret or through a connector's `secret:GITHUB_TOKEN`) receive the merge-less one under the same name; if it is missing they get none.
 
+### Mail (hard lock)
+
+Agents only write drafts (`send_mail`); a person sends or discards each one in the inbox. Sending uses the company secrets `MAIL_SMTP_URL` (with TLS, e.g. `smtps://user:password@mail.example.org:465`) and `MAIL_FROM`; runs never receive these two, even if an AGENT.md lists them.
+
 Sharing one subscription across a team is not allowed; team members bring their own seat or the company uses an API key.
 
 ## Acceptance checklist

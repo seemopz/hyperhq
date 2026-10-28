@@ -114,6 +114,8 @@ pub fn tools() -> Vec<Value> {
                        "person": {"type": "string", "description": "A person (member name) instead of an agent"},
                        "after": {"type": "array", "items": {"type": "integer"}, "description": "Indexes of earlier steps this one waits for"}},
                        "required": ["title"]}}}), &["summary", "steps"])}),
+        json!({"name": "send_mail", "description": "Write an e-mail. It is saved as a draft and goes out only when a person sends it; you are not told the outcome, so do not wait for it.",
+               "inputSchema": schema(json!({"to": {"type": "array", "items": {"type": "string"}, "minItems": 1}, "subject": {"type": "string"}, "body": {"type": "string"}}), &["to", "subject", "body"])}),
         json!({"name": "read_knowledge", "description": "Read the company's documents (wiki). With `id` or `title`: the page, its revision and open passage comments. With `query`: matching pages. With neither: all page titles.",
                "inputSchema": schema(json!({"id": {"type": "string"}, "title": {"type": "string"}, "query": {"type": "string"}}), &[])}),
         json!({"name": "write_knowledge", "description": "Create or update a document. A new page belongs to this task's project (or the company if the task has none) and is attached to this task. To update, pass `base_revision` from read_knowledge; if someone changed the page meanwhile, read it again and merge.",
@@ -420,6 +422,39 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
         }
         "approve" => approve(st, caller, args).await,
         "propose_plan" => propose_plan(st, caller, args).await,
+        "send_mail" => {
+            if caller.mentioned {
+                return Err(ApiError::Forbidden);
+            }
+            let to: Vec<String> = args
+                .get("to")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default();
+            let subject = required(&args, "subject")?;
+            let body = args.get("body").and_then(Value::as_str).unwrap_or_default().to_owned();
+            let c2 = caller.clone();
+            db(st, move |c| {
+                let tx = c.transaction()?;
+                let m = super::mail::draft(&tx, &c2.task_id, &c2.agent_id, &to, &subject, &body)
+                    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+                let note = format!("Mail draft to {}: {}", m.to.join(", "), m.subject);
+                store::insert_comment(&tx, &c2.task_id, "agent", Some(&c2.agent_id), &note)?;
+                store::upsert_inbox(
+                    &tx,
+                    "mail",
+                    Some(&c2.task_id),
+                    Some(&c2.run_id),
+                    &format!("{} wants to send a mail: {}", c2.agent_name, m.subject),
+                )?;
+                audit::record(&tx, c2.actor().who(), "mail.draft", &m.id, &json!({"to": m.to}))?;
+                tx.commit()?;
+                Ok(json!(
+                    "Saved as a draft. A person decides whether it is sent; carry on without waiting."
+                ))
+            })
+            .await
+        }
         "propose_agent_change" => propose_agent_change(st, caller, args).await,
         other => Err(ApiError::BadRequest(format!("unknown tool {other:?}"))),
     }

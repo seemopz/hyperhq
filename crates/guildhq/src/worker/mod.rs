@@ -9,6 +9,7 @@ pub mod chat;
 pub mod connectors;
 pub mod documents;
 pub mod domain;
+pub mod mail;
 pub mod mcp;
 pub mod notify;
 pub mod ratelimit;

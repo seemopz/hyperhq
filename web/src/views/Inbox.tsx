@@ -33,6 +33,17 @@ interface Plan {
   created_ms: number;
 }
 
+interface Mail {
+  id: string;
+  task_id: string;
+  to: string[];
+  subject: string;
+  body: string;
+  status: string;
+  error: string | null;
+  created_ms: number;
+}
+
 interface Proposal {
   id: string;
   from: string;
@@ -47,17 +58,19 @@ export function Inbox({ slug }: { slug: string }) {
   const call = co(slug);
   const { data, error, reload } = usePoll(
     async () => {
-      const [items, approvals, proposals, plans, me, tasks] = await Promise.all([
+      const [items, approvals, proposals, plans, mails, me, tasks] = await Promise.all([
         call("GET", "/inbox") as Promise<InboxItem[]>,
         call("GET", "/approvals") as Promise<Approval[]>,
         call("GET", "/proposals") as Promise<Proposal[]>,
         call("GET", "/plans") as Promise<Plan[]>,
+        call("GET", "/mails") as Promise<Mail[]>,
         call("GET", "/me") as Promise<{ user_id: string }>,
         call("GET", "/tasks") as Promise<Task[]>,
       ]);
       return {
         mine: tasks.filter((t) => t.assignee_user_id === me.user_id && !t.held && !["done", "cancelled"].includes(t.status)),
-        items: items.filter((i) => !["approval", "agent_change", "plan"].includes(i.kind)),
+        items: items.filter((i) => !["approval", "agent_change", "plan", "mail"].includes(i.kind)),
+        mails: mails.filter((m) => m.status === "draft"),
         approvals: approvals.filter((a) => a.status === "pending"),
         plans: plans.filter((p) => p.status === "pending"),
         proposals: proposals.filter((p) => p.status === "pending"),
@@ -66,7 +79,7 @@ export function Inbox({ slug }: { slug: string }) {
     10_000,
     [slug],
   );
-  const empty = data && data.items.length + data.approvals.length + data.proposals.length + data.plans.length === 0;
+  const empty = data && data.items.length + data.approvals.length + data.proposals.length + data.plans.length + data.mails.length === 0;
   return (
     <section>
       <h2>Waiting for you</h2>
@@ -88,6 +101,7 @@ export function Inbox({ slug }: { slug: string }) {
       )}
       {data?.approvals.map((a) => <ApprovalCard key={a.id} slug={slug} a={a} done={reload} />)}
       {data?.plans.map((p) => <PlanCard key={p.id} slug={slug} p={p} done={reload} />)}
+      {data?.mails.map((m) => <MailCard key={m.id} slug={slug} m={m} done={reload} />)}
       {data?.proposals.map((p) => <ProposalCard key={p.id} slug={slug} p={p} done={reload} />)}
       {data?.items.map((i) => (
         <article key={i.id} className={`card inbox k-${i.kind}`}>
@@ -154,6 +168,29 @@ export function Release({ slug, task, done }: { slug: string; task: string; done
       <button className="danger" onClick={() => release(false)} disabled={act.busy}>Reject</button>
       <ErrorLine error={act.error} />
     </>
+  );
+}
+
+function MailCard({ slug, m, done }: { slug: string; m: Mail; done: () => void }) {
+  const act = useAction();
+  const decide = (send: boolean) => act.run(() => co(slug)("POST", `/mails/${m.id}/decide`, { send }), done);
+  return (
+    <article className="card inbox k-mail">
+      <div className="row">
+        <strong>Mail to {m.to.join(", ")}</strong>
+        <span className="spacer" />
+        <span className="muted small">{when(m.created_ms)}</span>
+      </div>
+      <p><strong>{m.subject}</strong></p>
+      <pre className="doc">{m.body}</pre>
+      {m.error && <p className="error small">Last attempt failed: {m.error}</p>}
+      <div className="row wrap">
+        <button onClick={() => decide(true)} disabled={act.busy}>Send</button>
+        <button className="danger" onClick={() => decide(false)} disabled={act.busy}>Discard</button>
+        <a href={href({ view: "task", slug, id: m.task_id })}>Task →</a>
+      </div>
+      <ErrorLine error={act.error} />
+    </article>
   );
 }
 

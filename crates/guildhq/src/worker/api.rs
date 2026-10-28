@@ -335,6 +335,8 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/routines/{id}/webhook", post(enable_webhook).delete(disable_webhook))
         .route("/internal/routines/{id}/webhook", post(webhook_fire))
         .route("/budgets/{scope}/{id}", put(set_budget).delete(delete_budget))
+        .route("/mails", get(list_mails))
+        .route("/mails/{id}/decide", post(decide_mail))
         .route("/connectors", get(list_connectors))
         .route("/connectors/{name}", put(put_connector).delete(delete_connector))
         .route("/secrets", get(list_secrets))
@@ -2194,6 +2196,127 @@ pub(crate) fn may_use_agent(c: &Connection, actor: &Actor, agent_id: &str) -> Ap
     if ok { Ok(()) } else { Err(ApiError::Forbidden) }
 }
 
+// ---- mail drafts (spec §7 hard lock) ----------------------------------------------------------
+
+use super::mail;
+
+async fn list_mails(State(st): S, actor: Actor) -> ApiResult<Json<Vec<mail::Mail>>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        let mut out = Vec::new();
+        for m in mail::list(c)? {
+            let project = store::get_task(c, &m.task_id)?.and_then(|t| t.project_id);
+            if check(c, &actor, Permission::Read, project.as_deref()).is_ok() {
+                out.push(m);
+            }
+        }
+        Ok(Json(out))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MailDecision {
+    send: bool,
+}
+
+/// A person sends an agent's draft (over the company's SMTP access) or discards it.
+async fn decide_mail(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(d): Json<MailDecision>,
+) -> ApiResult<Json<mail::Mail>> {
+    if actor.kind != ActorKind::Human {
+        return Err(ApiError::Forbidden);
+    }
+    let vault = st.sched.vault().cloned();
+    let (a, i) = (actor.clone(), id.clone());
+    // Claim the draft first, so two people clicking at once never send it twice.
+    let (m, smtp) = db(&st, move |c| {
+        let m = mail::get(c, &i)?.ok_or_else(|| ApiError::NotFound(format!("mail {i}")))?;
+        let task = task_or_404(c, &m.task_id)?;
+        check(c, &a, Permission::WriteTasks, task.project_id.as_deref())?;
+        if m.status != "draft" {
+            return Err(bad("this mail was already decided"));
+        }
+        if !d.send {
+            mail::decide(c, &i, "discarded", &a.id, None)?;
+            return Ok((m, None));
+        }
+        let who = a.who();
+        let secret = |name: &str| -> ApiResult<String> {
+            vault
+                .as_ref()
+                .and_then(|v| v.read(c, name, who).transpose())
+                .transpose()?
+                .ok_or_else(|| bad(format!("set the company secret {name} to send mail")))
+        };
+        let smtp = (secret("MAIL_SMTP_URL")?, secret("MAIL_FROM")?);
+        if !mail::decide(c, &i, "sending", &a.id, None)? {
+            return Err(bad("this mail was already decided"));
+        }
+        Ok((m, Some(smtp)))
+    })
+    .await?;
+    let outcome = match &smtp {
+        Some((url, from)) => mail::send(url, from, &m)
+            .await
+            .map(|_| "sent")
+            .map_err(|e| format!("{e:#}")),
+        None => Ok("discarded"),
+    };
+    let (a, mid, tid, to) = (actor.clone(), m.id.clone(), m.task_id.clone(), m.to.join(", "));
+    db(&st, move |c| {
+        let tx = c.transaction()?;
+        let note = match &outcome {
+            Ok("sent") => {
+                mail::decide(&tx, &mid, "sent", &a.id, None)?;
+                format!("Mail sent to {to} by {}.", a.name)
+            }
+            Ok(_) => format!("Mail draft discarded by {}.", a.name),
+            // A failed send goes back to a draft that can be sent again.
+            Err(e) => {
+                tx.execute("UPDATE mails SET status='draft', error=?2 WHERE id=?1", params![mid, e])?;
+                format!("Sending the mail failed: {e}")
+            }
+        };
+        store::insert_comment(&tx, &tid, "system", Some(&a.id), &note)?;
+        let drafts: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mails WHERE task_id=?1 AND status='draft')",
+            [&tid],
+            |r| r.get(0),
+        )?;
+        if !drafts {
+            tx.execute(
+                "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='mail' AND resolved_ms IS NULL",
+                params![tid, now_ms()],
+            )?;
+        }
+        audit::record(
+            &tx,
+            a.who(),
+            "mail.decide",
+            &mid,
+            &json!({"send": d.send, "ok": outcome.is_ok()}),
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await?;
+    let id2 = id.clone();
+    let m = db(&st, move |c| Ok(mail::get(c, &id2)?))
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("mail {id}")))?;
+    if let Some(e) = &m.error
+        && m.status == "draft"
+    {
+        return Err(bad(format!("sending failed: {e}")));
+    }
+    Ok(Json(m))
+}
+
 // ---- connectors (spec §9) ---------------------------------------------------------------------
 
 use super::connectors;
@@ -3888,6 +4011,38 @@ mod tests {
             call(&app, "DELETE", "/connectors/github", json!(null)).await.0,
             StatusCode::NO_CONTENT
         );
+    }
+
+    #[tokio::test]
+    async fn agent_mail_waits_for_a_person_and_goes_out_once() {
+        let (app, st, _d) = app();
+        let a = agent_id(&app, "writer").await;
+        let (_, t) = call(&app, "POST", "/tasks", json!({"title": "t"})).await;
+        let tid = t["id"].as_str().unwrap().to_owned();
+        let (a2, t2) = (a.clone(), tid.clone());
+        let m = st
+            .sched
+            .db()
+            .call(move |c| mail::draft(c, &t2, &a2, &["kim@example.org".into()], "Offer", "Hello Kim"))
+            .await
+            .unwrap();
+        let decide = format!("/mails/{}/decide", m.id);
+        let (s, e) = call(&app, "POST", &decide, json!({"send": true})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "no SMTP access set up: {e}");
+        let (url, server) = crate::worker::mail::tests::fake_smtp().await;
+        call(&app, "PUT", "/secrets/MAIL_SMTP_URL", json!({"value": url})).await;
+        call(
+            &app,
+            "PUT",
+            "/secrets/MAIL_FROM",
+            json!({"value": "GuildHQ <hq@example.org>"}),
+        )
+        .await;
+        let (s, sent) = call(&app, "POST", &decide, json!({"send": true})).await;
+        assert_eq!((s, sent["status"].as_str()), (StatusCode::OK, Some("sent")), "{sent}");
+        assert!(server.await.unwrap().contains("Hello Kim"));
+        let (s, _) = call(&app, "POST", &decide, json!({"send": true})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "sent once");
     }
 
     #[tokio::test]
