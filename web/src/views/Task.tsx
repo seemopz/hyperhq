@@ -68,8 +68,15 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
           </select>
         </label>
         {task.held && <><span className="badge">awaiting approval</span><Release slug={slug} task={task.id} done={reload} /></>}
-        {task.due_ms && <span className="muted small">due {when(task.due_ms)}</span>}
-        <span className="badge">{task.priority}</span>
+        <label>Priority
+          <select value={task.priority} onChange={(e) => update({ priority: e.target.value })}>
+            {["low", "normal", "high", "urgent"].map((p) => <option key={p}>{p}</option>)}
+          </select>
+        </label>
+        <label>Due
+          <input type="datetime-local" value={localInput(task.due_ms)}
+            onChange={(e) => e.target.value && update({ due_ms: new Date(e.target.value).getTime() })} />
+        </label>
         {task.labels.map((l) => <span key={l} className="badge label">{l}</span>)}
       </div>
       <ErrorLine error={error ?? act.error} />
@@ -99,6 +106,13 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
       </ol>
     </section>
   );
+}
+
+/// A time as the value of a `datetime-local` input (local time, minutes).
+function localInput(ms: number | null): string {
+  if (!ms) return "";
+  const d = new Date(ms);
+  return new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 }
 
 /// Title and description, shown as text until someone edits them.
