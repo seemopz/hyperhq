@@ -85,6 +85,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | Spec gap §9: company skill library, per-run skills via `--add-dir`, `admin skills-import` | `67f07b9` |
 | Spec gaps: board/documents switches in the UI; Web Push channel | `78297a0`, `28f2d7b` |
 | M9 review (subagent): 11 of 12 findings fixed | `c1edb47` |
+| Quality: snapshot age in `/health`; leaving members (personal agents paused, admins told); Deck mirror compares by content | `34795a9`, `41122cc`, `95c96ab` |
 
 ## Decisions and questions
 
@@ -111,6 +112,9 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 ## Blocked
 
 - **Linux verification (needs the owner):** `ops/spikes/sandbox-check.sh` on `vm-agents` (or another Debian 13 host). Until then bwrap behaviour, the systemd unit properties and SIGINT through bwrap are reasoned from documentation only.
+- **Push and repository (needs the owner):** no remote exists; creating `seemopz/guildhq` and pushing need the owner's OK. Before the first push, expire the reflog (see Findings: purged test records).
+- **Real external systems (needs the owner's accounts):** Telegram bot, SMTP, LLDAP, Nextcloud Deck/WebDAV, a Torwart gate and Web Push were tested only against in-process fakes of their protocols.
+- **License:** no license chosen yet (owner's decision).
 
 ## Findings
 
@@ -148,3 +152,7 @@ M1 review by a fresh subagent (read-only). Fixed in `a22b98e`:
 12. Daemonised tools escape the process group → stderr reader no longer leaks; real fix is a cgroup per run (M4).
 
 ## Next
+
+- Owner: run `ops/spikes/sandbox-check.sh` on the Debian host, choose a license, create the repository, then follow `ops/CUTOVER.md` (test company first).
+- Known small gaps: chats have no GuildHQ tools (turn a chat into a task for that); the front's notify endpoint does not check that recipients belong to the sending company; Web Push serves one device per person.
+- A real-CLI smoke run of the new tools (`read_knowledge`, `propose_plan`, `send_mail`, `request_approval`) with a cheap model would confirm the tool descriptions work for an agent.
