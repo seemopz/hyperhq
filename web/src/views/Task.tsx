@@ -184,7 +184,8 @@ function Due({ ms, save }: { ms: number | null; save: (ms: number) => Promise<bo
   };
   return (
     <label>Due
-      <input type="datetime-local" value={draft ?? localInput(ms)} onChange={(e) => setDraft(e.target.value)} onBlur={commit} />
+      <input type="datetime-local" value={draft ?? localInput(ms)} onChange={(e) => setDraft(e.target.value)}
+        onBlur={(e) => (e.currentTarget.validity.badInput ? setDraft(null) : commit())} />
     </label>
   );
 }
@@ -199,13 +200,21 @@ function localInput(ms: number | null): string {
 /// Title and description, shown as text until someone edits them.
 function EditableText({ task, save, busy }: { task: Task; save: (patch: Record<string, unknown>) => Promise<boolean>; busy: boolean }) {
   const [edit, setEdit] = useState<{ title: string; description: string } | null>(null);
+  // The text when editing began: compared against it, not the polled task, so someone else's
+  // change meanwhile to the field not touched here survives.
+  const [base, setBase] = useState({ title: "", description: "" });
+  const start = () => {
+    const b = { title: task.title, description: task.description };
+    setBase(b);
+    setEdit(b);
+  };
   if (!edit) {
     return (
       <>
         <div className="row">
           <h2>{task.title}</h2>
           <span className="spacer" />
-          <button className="link" onClick={() => setEdit({ title: task.title, description: task.description })}>Edit</button>
+          <button className="link" onClick={start}>Edit</button>
         </div>
         {task.description && <p className="pre">{task.description}</p>}
       </>
@@ -214,8 +223,7 @@ function EditableText({ task, save, busy }: { task: Task; save: (patch: Record<s
   return (
     <form className="form" onSubmit={async (e) => {
       e.preventDefault();
-      // Only what changed: an untouched field must not undo someone else's edit of it.
-      const patch = Object.fromEntries(Object.entries(edit).filter(([k, v]) => v !== task[k as "title" | "description"]));
+      const patch = Object.fromEntries(Object.entries(edit).filter(([k, v]) => v !== base[k as keyof typeof base]));
       if (Object.keys(patch).length === 0 || (await save(patch))) setEdit(null);
     }}>
       <label>Title <input value={edit.title} onChange={(e) => setEdit({ ...edit, title: e.target.value })} required /></label>

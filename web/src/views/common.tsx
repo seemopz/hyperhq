@@ -15,14 +15,20 @@ export function useAction() {
     setError(null);
     try {
       await fn();
-      await done?.();
-      return true;
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+      setBusy(false);
       return false;
+    }
+    // fn went through: the result is true even if `done` fails, so a form never invites a resend.
+    try {
+      await done?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
+    return true;
   };
   return { error, busy, run };
 }

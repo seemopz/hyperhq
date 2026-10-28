@@ -118,11 +118,13 @@ function Skills({ slug }: { slug: string }) {
     });
   const save = () =>
     act.run(async () => {
-      if (!edit!.existing && data?.some((s) => s.name === edit!.name)) {
+      // Checked against a fresh list: the page's copy may be old, or missing after a failed load.
+      const names = ((await call("GET", "/skills")) as { name: string }[]).map((s) => s.name);
+      if (!edit!.existing && names.includes(edit!.name)) {
         throw new Error(`a skill named ${edit!.name} exists; open it from the list to change it`);
       }
       await call("PUT", `/skills/${edit!.name}`, { files: { ...edit!.other, "SKILL.md": edit!.md } });
-    }, () => { setEdit(null); reload(); });
+    }, () => { setEdit(null); return reload(); });
   return (
     <>
       <h3>Skills</h3>
@@ -165,10 +167,12 @@ export function AgentView({ slug, id }: { slug: string; id: string }) {
   const path = `/api/companies/${encodeURIComponent(slug)}/agents/${encodeURIComponent(id)}`;
   const { data, error, reload } = usePoll(
     async () => {
-      const [agent, md, revisions, memory] = await Promise.all([
+      // Revisions before the text: if one lands in between, the text is newer than the base and a
+      // save fails safely instead of undoing it.
+      const revisions = (await call("GET", `/agents/${id}/revisions`)) as Revision[];
+      const [agent, md, memory] = await Promise.all([
         call("GET", `/agents/${id}`) as Promise<Agent>,
         apiText(`${path}/agent.md`),
-        call("GET", `/agents/${id}/revisions`) as Promise<Revision[]>,
         call("GET", `/agents/${id}/memory`) as Promise<{ name: string; bytes: number }[]>,
       ]);
       return { agent, md, revisions, memory };
@@ -177,13 +181,18 @@ export function AgentView({ slug, id }: { slug: string; id: string }) {
     [slug, id],
   );
   const [draft, setDraft] = useState<string | null>(null);
+  // The revision the draft started from; a newer one (an applied suggestion, say) makes the save fail.
+  const [base, setBase] = useState<number | undefined>();
   const act = useAction();
   if (!data) return <ErrorLine error={error} />;
   const text = draft ?? data.md;
-  // The newest revision this page loaded: a newer one (an applied suggestion, say) makes the save fail.
+  const edit = (v: string) => {
+    if (draft === null) setBase(data.revisions[0]?.rev);
+    setDraft(v);
+  };
   const save = () => act.run(
-    () => call("PUT", `/agents/${id}/agent.md`, { agent_md: text, base_revision: data.revisions[0]?.rev }),
-    () => { setDraft(null); reload(); },
+    () => call("PUT", `/agents/${id}/agent.md`, { agent_md: text, base_revision: base }),
+    () => { setDraft(null); return reload(); },
   );
   return (
     <section>
@@ -201,7 +210,7 @@ export function AgentView({ slug, id }: { slug: string; id: string }) {
         </button>
       </div>
       <label>AGENT.md
-        <textarea className="code" rows={18} value={text} onChange={(e) => setDraft(e.target.value)} />
+        <textarea className="code" rows={18} value={text} onChange={(e) => edit(e.target.value)} />
       </label>
       <ErrorLine error={act.error} />
       <button onClick={save} disabled={act.busy || draft === null}>Save as new revision</button>
@@ -211,7 +220,7 @@ export function AgentView({ slug, id }: { slug: string; id: string }) {
           <li key={r.rev}>
             #{r.rev} by {r.actor_kind} {r.actor_id.slice(0, 8)} · {when(r.ts_ms)}{" "}
             {r.rev !== data.revisions[0]?.rev && (
-              <button className="link" disabled={act.busy} onClick={() => act.run(() => call("POST", `/agents/${id}/revisions/${r.rev}/restore`), () => { setDraft(null); reload(); })}>restore</button>
+              <button className="link" disabled={act.busy} onClick={() => act.run(() => call("POST", `/agents/${id}/revisions/${r.rev}/restore`), () => { setDraft(null); return reload(); })}>restore</button>
             )}
           </li>
         ))}
