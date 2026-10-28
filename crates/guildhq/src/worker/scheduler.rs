@@ -261,6 +261,23 @@ impl Scheduler {
                 })
                 .await?;
             env.extend(secret_env);
+            if self.account.is_paused(now_ms()) {
+                let (vault, aid) = (setup.vault.clone(), agent_id.to_owned());
+                let key = self
+                    .db
+                    .call(move |c| {
+                        let who = Who {
+                            kind: "agent",
+                            id: &aid,
+                        };
+                        vault.read(c, super::secrets::FALLBACK_API_KEY, who)
+                    })
+                    .await?;
+                if let Some(key) = key {
+                    env.retain(|(k, _)| !super::secrets::ENV_SECRETS.contains(&k.as_str()));
+                    env.push(("ANTHROPIC_API_KEY".into(), key));
+                }
+            }
             let files: Vec<&String> = secret_names
                 .iter()
                 .filter(|n| !super::secrets::ENV_SECRETS.contains(&n.as_str()) && !missing.contains(n))
@@ -528,7 +545,8 @@ impl Scheduler {
             return Ok(0);
         }
         let now = now_ms();
-        if self.account.is_paused(now) {
+        // A rate-limited subscription stops the company, unless it switches to its API key.
+        if self.account.is_paused(now) && !self.db.call(|c| super::secrets::has_fallback(c)).await? {
             self.last_tick_ms.store(now, Ordering::SeqCst);
             return Ok(0);
         }
@@ -922,7 +940,10 @@ impl Scheduler {
                         )?;
                     }
                     Outcome::RateLimited => {
-                        store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(&run.trigger, "rate_limit_resume"), run.attempt, paused_until)?;
+                        // With an API key to switch to, the work goes on after a minute (that also
+                        // keeps a rate-limited key from looping).
+                        let at = if super::secrets::has_fallback(&tx)? { now_ms() + MIN_PAUSE_MS } else { paused_until };
+                        store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(&run.trigger, "rate_limit_resume"), run.attempt, at)?;
                     }
                     Outcome::Interrupted => {
                         store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(&run.trigger, "resume_after_shutdown"), run.attempt, now_ms())?;
@@ -1637,6 +1658,40 @@ mod tests {
         assert_eq!(f.s.stop_task_runs(&t, Some("someone-else")).await, 1);
         wait_idle(&f.s).await;
         assert_eq!(runs(&f.s, &t).await[0].outcome.as_deref(), Some("stopped"));
+    }
+
+    #[tokio::test]
+    async fn a_paused_subscription_switches_to_the_fallback_api_key() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.account.pause_until(now_ms() + 600_000);
+        assert_eq!(f.s.tick().await.unwrap(), 0, "paused without a key to switch to");
+        let vault = f.s.vault().unwrap().clone();
+        f.s.db
+            .call(move |c| {
+                vault.put(c, "CLAUDE_CODE_OAUTH_TOKEN", "sk-oauth", Who::SYSTEM)?;
+                vault.put(c, super::super::secrets::FALLBACK_API_KEY, "sk-api", Who::SYSTEM)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        wait_idle(&f.s).await;
+        let dir = f.s.cfg.tasks_dir.join(&t).join(".fake-claude");
+        let rec: serde_json::Value = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .map(|e| serde_json::from_slice(&std::fs::read(e.path()).unwrap()).unwrap())
+            .unwrap();
+        assert_eq!(rec["env"]["ANTHROPIC_API_KEY"], "sk-api");
+        assert!(
+            rec["env"].get("CLAUDE_CODE_OAUTH_TOKEN").is_none(),
+            "the paused subscription is not used"
+        );
+        assert!(rec["env"].get("ANTHROPIC_API_KEY_FALLBACK").is_none());
     }
 
     #[tokio::test]

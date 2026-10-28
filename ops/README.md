@@ -52,6 +52,7 @@ Runs authenticate with a long-lived token, not with a shared login file (see `do
 1. On any machine with a browser: `claude setup-token` (one year, model requests only).
 2. Store it as the company secret `CLAUDE_CODE_OAUTH_TOKEN`: `PUT /api/companies/home/secrets/CLAUDE_CODE_OAUTH_TOKEN` with `{"value": "…"}` (instance admin). Every run of the company receives it in its environment; nothing else does.
 3. For an API-key company, store `ANTHROPIC_API_KEY` instead.
+4. Optional: with the secret `ANTHROPIC_API_KEY_FALLBACK`, the company keeps working while its subscription is rate-limited — its runs use that key (billed per token) until the limit resets; without it they wait. Runs receive it only during such a pause, as `ANTHROPIC_API_KEY`.
 
 ### Skills
 

@@ -139,7 +139,24 @@ pub fn delete(c: &Connection, name: &str, who: Who) -> anyhow::Result<bool> {
 pub const MERGE_SECRETS: &[(&str, &str)] = &[("GITHUB_TOKEN", "GITHUB_TOKEN_NO_MERGE")];
 
 /// Secrets only GuildHQ itself uses (sending approved mail); no run ever receives them.
-pub const WORKER_ONLY_SECRETS: &[&str] = &["MAIL_SMTP_URL", "MAIL_FROM", "NEXTCLOUD_MIRROR_PASSWORD"];
+pub const WORKER_ONLY_SECRETS: &[&str] = &[
+    "MAIL_SMTP_URL",
+    "MAIL_FROM",
+    "NEXTCLOUD_MIRROR_PASSWORD",
+    FALLBACK_API_KEY,
+];
+
+/// An API key the company's runs switch to while its subscription is rate-limited (spec §6.3).
+/// Runs receive it only as `ANTHROPIC_API_KEY`, and only during such a pause.
+pub const FALLBACK_API_KEY: &str = "ANTHROPIC_API_KEY_FALLBACK";
+
+pub fn has_fallback(c: &Connection) -> anyhow::Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM secrets WHERE name=?1)",
+        [FALLBACK_API_KEY],
+        |r| r.get(0),
+    )?)
+}
 
 /// Whether no run may receive `name`: the fixed worker-only secrets and every gate's token (an
 /// agent holding it could approve its own requests at the gate).
