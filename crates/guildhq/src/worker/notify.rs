@@ -9,7 +9,7 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 
 use crate::db::{Db, new_id, now_ms};
-use crate::uds::Client;
+use crate::uds::{Client, Response};
 
 const REPEAT_WINDOW_MS: i64 = 60 * 60 * 1000;
 const BATCH: i64 = 50;
@@ -109,31 +109,35 @@ pub async fn drain_loop(db: Db, front: Client, slug: String) {
                 &serde_json::json!({ "items": batch }),
             )
             .await;
-        // The front names the items that reached none of their person's channels; everything
-        // else is done. Without an answer, the whole batch is tried again later.
-        // 202 (an older front) means all done; a 200 must name what to retry, or all is retried.
-        let retry: Option<Vec<String>> = match &res {
-            Ok(r) if r.status.as_u16() == 202 => Some(Vec::new()),
-            Ok(r) if r.status.is_success() => r
-                .json::<serde_json::Value>()
-                .ok()
-                .and_then(|v| serde_json::from_value(v["retry"].clone()).ok()),
-            _ => None,
-        };
+        let retry = retry_of(&res);
         let ok = retry.is_some();
         if !ok && !warned {
             tracing::warn!(company = %slug, "front did not take notifications; retrying with backoff");
         }
         warned = !ok;
-        let _ = db
-            .call(move |c| {
-                let retry = retry.unwrap_or_else(|| ids.clone());
-                let (again, done): (Vec<String>, Vec<String>) = ids.into_iter().partition(|i| retry.contains(i));
-                mark_sent(c, &done, now_ms())?;
-                mark_failed(c, &again, now_ms())
-            })
-            .await;
+        let _ = db.call(move |c| settle(c, ids, retry, now_ms())).await;
     }
+}
+
+/// The front names the items that reached none of their person's channels; everything else is
+/// done. 202 (an older front) means all done; a 200 must name what to retry. `None`: no usable
+/// answer, so the whole batch is tried again later.
+fn retry_of(res: &anyhow::Result<Response>) -> Option<Vec<String>> {
+    match res {
+        Ok(r) if r.status.as_u16() == 202 => Some(Vec::new()),
+        Ok(r) if r.status.is_success() => r
+            .json::<serde_json::Value>()
+            .ok()
+            .and_then(|v| serde_json::from_value(v["retry"].clone()).ok()),
+        _ => None,
+    }
+}
+
+fn settle(c: &Connection, ids: Vec<String>, retry: Option<Vec<String>>, now: i64) -> anyhow::Result<()> {
+    let retry = retry.unwrap_or_else(|| ids.clone());
+    let (again, done): (Vec<String>, Vec<String>) = ids.into_iter().partition(|i| retry.contains(i));
+    mark_sent(c, &done, now)?;
+    mark_failed(c, &again, now)
 }
 
 #[cfg(test)]
@@ -161,5 +165,53 @@ mod tests {
         assert_eq!(pending(&c, now_ms()).unwrap().len(), 1, "the failed one waits");
         mark_sent(&c, &ids[1..], now_ms()).unwrap();
         assert!(pending(&c, now_ms() + REPEAT_WINDOW_MS).unwrap().len() == 1);
+    }
+    #[test]
+    fn only_the_items_the_front_names_are_tried_again() {
+        let reply = |status: u16, body: &str| -> anyhow::Result<Response> {
+            Ok(Response {
+                status: axum::http::StatusCode::from_u16(status).unwrap(),
+                content_type: None,
+                passed: Vec::new(),
+                body: body.to_owned().into(),
+            })
+        };
+        assert_eq!(
+            retry_of(&reply(202, "")),
+            Some(vec![]),
+            "an older front took everything"
+        );
+        assert_eq!(
+            retry_of(&reply(200, r#"{"retry":["n2"]}"#)),
+            Some(vec!["n2".to_owned()])
+        );
+        assert_eq!(retry_of(&reply(200, "{}")), None, "a 200 must name what to retry");
+        assert_eq!(retry_of(&reply(500, r#"{"retry":[]}"#)), None);
+        assert_eq!(retry_of(&Err(anyhow::anyhow!("front down"))), None);
+
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        c.execute(
+            "INSERT INTO members(user_id, name, role, created_ms) VALUES('m1', 'Max', 'member', 0)",
+            [],
+        )
+        .unwrap();
+        queue(&c, Some("m1"), "task_assigned", Some("t1"), "a").unwrap();
+        queue(&c, Some("m1"), "task_assigned", Some("t2"), "b").unwrap();
+        let ids: Vec<String> = pending(&c, now_ms()).unwrap().into_iter().map(|o| o.id).collect();
+        settle(&c, ids.clone(), Some(vec![ids[1].clone()]), now_ms()).unwrap();
+        assert!(pending(&c, now_ms()).unwrap().is_empty(), "the retried one backs off");
+        let later: Vec<String> = pending(&c, now_ms() + 60_000)
+            .unwrap()
+            .into_iter()
+            .map(|o| o.id)
+            .collect();
+        assert_eq!(later, [ids[1].clone()], "the delivered one is never sent again");
+        settle(&c, later.clone(), None, now_ms() + 60_000).unwrap();
+        let attempts: i64 = c
+            .query_row("SELECT attempts FROM notifications WHERE id=?1", [&later[0]], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(attempts, 2, "no answer counts as a failure for the whole batch");
     }
 }
