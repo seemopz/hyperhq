@@ -186,3 +186,5 @@ M1 review by a fresh subagent (read-only). Fixed in `a22b98e`:
 
 - Owner: run `ops/spikes/sandbox-check.sh` on the Debian host, choose a license, create the repository, then follow `ops/CUTOVER.md` (test company first).
 - The real CLI lists every GuildHQ tool (smoke test, Haiku); whether agents use the newer ones (`read_knowledge`, `propose_plan`, `send_mail`, `request_approval`) well is for the test company to show.
+- In the test company, exercise once what only the real host and accounts can show: two agents in one repository project (separate worktrees, pushing their own branches), a Deck board with a few dozen cards, Web Push on a phone (drop the subscription and see the channel switch off), the fallback API key during a rate limit, and `admin update` twice (old update snapshots pruned).
+- Still a judgement call for the owner: the global task-run limit is per company (worker), not per instance; with one company that is the same.
