@@ -475,18 +475,21 @@ pub fn enqueue_run(
         // A queued run takes over a review or a person's decision, which allow more than other
         // wakes (moving a reviewed task on; running on a task blocked for that decision).
         if matches!(trigger, "review" | "approval") {
+            // A person's decision does not wait out a retry's backoff either.
             c.execute(
-                "UPDATE runs SET trigger=?3 WHERE agent_id=?1 AND task_id=?2 AND status='queued'
-                   AND trigger NOT IN ('review', 'approval')",
-                params![agent_id, task_id, trigger],
+                "UPDATE runs SET trigger=?3, not_before_ms=MIN(not_before_ms, ?4)
+                 WHERE agent_id=?1 AND task_id=?2 AND status='queued' AND trigger NOT IN ('review', 'approval')",
+                params![agent_id, task_id, trigger, not_before_ms],
             )?;
         }
         // A person stepping in while a retry waits out its backoff: the agent runs now, and as a
-        // run that person caused (which starts a new failure streak).
+        // run that person caused (which starts a new failure streak). A mentioned agent's retry is
+        // taken over by a new mention only: its trigger is what limits it to answering.
         if matches!(trigger, "assignment" | "comment" | "mention" | "reopened") {
             c.execute(
                 "UPDATE runs SET trigger=?3, not_before_ms=MIN(not_before_ms, ?4)
-                 WHERE agent_id=?1 AND task_id=?2 AND status='queued' AND trigger='retry'",
+                 WHERE agent_id=?1 AND task_id=?2 AND status='queued'
+                   AND (trigger='retry' OR (trigger='mention_retry' AND ?3='mention'))",
                 params![agent_id, task_id, trigger, not_before_ms],
             )?;
         }
@@ -739,6 +742,26 @@ mod tests {
         assert!(enqueue_run(&c, &a.id, &t.id, "comment", 1, now).unwrap().is_none());
         let r = get_run(&c, &id).unwrap().unwrap();
         assert_eq!((r.trigger.as_str(), r.not_before_ms), ("comment", now));
+        // A mentioned agent's retry: a comment leaves it (and its limits) alone, a new mention runs it now.
+        c.execute(
+            "UPDATE runs SET trigger='mention_retry', not_before_ms=?2 WHERE id=?1",
+            params![id, later],
+        )
+        .unwrap();
+        assert!(enqueue_run(&c, &a.id, &t.id, "comment", 1, now).unwrap().is_none());
+        assert_eq!(get_run(&c, &id).unwrap().unwrap().trigger, "mention_retry");
+        assert!(enqueue_run(&c, &a.id, &t.id, "mention", 1, now).unwrap().is_none());
+        let r = get_run(&c, &id).unwrap().unwrap();
+        assert_eq!((r.trigger.as_str(), r.not_before_ms), ("mention", now));
+        // A person's approval also starts a waiting run now.
+        c.execute(
+            "UPDATE runs SET trigger='retry', not_before_ms=?2 WHERE id=?1",
+            params![id, later],
+        )
+        .unwrap();
+        assert!(enqueue_run(&c, &a.id, &t.id, "approval", 1, now).unwrap().is_none());
+        let r = get_run(&c, &id).unwrap().unwrap();
+        assert_eq!((r.trigger.as_str(), r.not_before_ms), ("approval", now));
     }
 
     #[test]
