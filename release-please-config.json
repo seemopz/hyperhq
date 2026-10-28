@@ -1,0 +1,11 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "plugins": ["cargo-workspace"],
+  "bump-minor-pre-major": true,
+  "include-component-in-tag": false,
+  "packages": {
+    "crates/guildhq": {
+      "release-type": "rust"
+    }
+  }
+}
