@@ -102,6 +102,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | Spec gaps, continued: review gate by an agent then a person (`agent:<name>+human`; also closed a check that let a personal agent be named reviewer that way); project default connectors (company admins only, they carry secrets); fallback API key while the subscription is rate-limited (`ANTHROPIC_API_KEY_FALLBACK`) | `99aecd9`, `bc8d794`, `afdc462` |
 | Review of the spec-gap work (subagent): all 6 findings fixed | `04bd00d`, `918b2c0`, `0f51fa6`, `8d3c9be`, `f2ce482`, `72fe9a8` |
 | Last spec gap: a company can stay on its own claude CLI version (`admin cli-pin`) | `453b040` |
+| Reliability audit (subagent, operations rather than security): all findings fixed | `307eeb0`, `bccaf06`, `55b1f6c`, `e1261cb`, `2376612`, `440e8a1`, `afa7c87`, `1e61b51` |
 
 ## Decisions and questions
 
@@ -138,6 +139,8 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 - **License:** no license chosen yet (owner's decision).
 
 ## Findings
+
+Reliability audit (subagent; months of operation, not security), all fixed. The serious one: **a second task in the same repository project destroyed the first task's unpushed branch, and an agent pushing its branch blocked every later task of the project** — the worker fetched straight into the local branches the worktrees had checked out; now it fetches into `refs/remotes/origin/*` and starts each task from the remote default branch (reproduced in a test first). Also: the Deck mirror created a duplicate task and card every minute once a linked task left the listing window (more than 1000 tasks, or held); the board silently dropped old open tasks; one broken notification channel made everyone's messages repeat up to 20 times, and dropped push subscriptions never switched off; disk use grew without bound (28 snapshot copies per company, every update snapshot kept, chat folders kept, 180-day protocols); a run whose failure could not be recorded (full disk) blocked its agent until restart; the scheduler loop logged every second while the database was broken; a chat failing to start held a chat slot; reminders scanned all tasks every second without an index.
 
 Spec-gap review (subagent), all fixed. Medium: **an agent's result file could freeze a reviewer's browser tab** (backtracking regexes in the new Markdown preview; now bounded, with a size cap and a timing test); **an instance admin could reset their own password without the current one** (a stolen session was enough to lock the owner out). Also: a rate-limited fallback key paused the subscription for every company and requeued every minute for ever; a longer chat idle time was not treated as a widening; personal agents received project connectors (and their secrets) through project rights a project manager grants; a result preview could show another file's text; resending the same due date reset reminders; stranded-task flags stayed when rights came back.
 
