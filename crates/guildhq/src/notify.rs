@@ -503,6 +503,30 @@ async fn notify(
     if !speaks_for(peer, &slug) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    // A worker only writes to its own company's people (a compromised one cannot message others).
+    let members: std::collections::HashSet<String> = match crate::front::system_request(
+        &st,
+        &slug,
+        "notify",
+        axum::http::Method::GET,
+        "/members",
+        Default::default(),
+    )
+    .await
+    .and_then(|r| r.json::<Vec<serde_json::Value>>())
+    {
+        Ok(list) => list
+            .iter()
+            .filter_map(|m| m["user_id"].as_str().map(str::to_owned))
+            .collect(),
+        Err(e) => {
+            tracing::warn!(company = %slug, "notifications held: members unknown ({e:#})");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
+    let b = Batch {
+        items: b.items.into_iter().filter(|o| members.contains(&o.user_id)).collect(),
+    };
     // Answered after sending, so the worker keeps (and retries) a batch a channel did not take;
     // a retry may repeat a message on a channel that did work, which beats losing it.
     let mut failed = false;

@@ -317,22 +317,8 @@ async fn directory_login(
     tokio::spawn(async move {
         for (company, role) in roles {
             let body = serde_json::to_vec(&json!({"name": u.name, "role": role})).unwrap_or_default();
-            let ident = identity_headers(
-                &st,
-                &Caller::User(User {
-                    id: "system:ldap".into(),
-                    email: String::new(),
-                    name: "LDAP".into(),
-                    instance_admin: true,
-                }),
-            );
-            let mut headers: Vec<(&str, &str)> = ident.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            headers.push(("content-type", "application/json"));
             let uri = format!("/members/{}/sync", u.id);
-            match worker(&st, &company)
-                .request(Method::PUT, &uri, &headers, body.into())
-                .await
-            {
+            match system_request(&st, &company, "ldap", Method::PUT, &uri, body.into()).await {
                 Ok(r) if r.status.is_success() => {}
                 Ok(r) => tracing::warn!(%company, "LDAP role sync refused: {}", r.status),
                 Err(e) => tracing::warn!(%company, "LDAP role sync failed: {e:#}"),
@@ -560,6 +546,29 @@ pub async fn serve(st: Arc<FrontState>, shutdown: impl Future<Output = ()> + Sen
     a?;
     b?;
     Ok(())
+}
+
+/// A request to a worker as the front itself (`system:<who>`, instance admin).
+pub(crate) async fn system_request(
+    st: &FrontState,
+    slug: &str,
+    who: &str,
+    method: Method,
+    uri: &str,
+    body: Bytes,
+) -> anyhow::Result<crate::uds::Response> {
+    let ident = identity_headers(
+        st,
+        &Caller::User(User {
+            id: format!("system:{who}"),
+            email: String::new(),
+            name: who.to_owned(),
+            instance_admin: true,
+        }),
+    );
+    let mut headers: Vec<(&str, &str)> = ident.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    headers.push(("content-type", "application/json"));
+    worker(st, slug).request(method, uri, &headers, body).await
 }
 
 fn worker(st: &FrontState, slug: &str) -> Client {
@@ -1046,8 +1055,16 @@ mod tests {
             })
             .await
             .unwrap();
-        let body = json!({"items": [{"id": "n1", "user_id": uid, "kind": "question", "task_id": "t1", "message": "Which disk?"}]})
-            .to_string();
+        // The company's worker knows who its members are; "mallory" is not one of them.
+        let members = json!([{"user_id": uid}]);
+        let wapp = Router::new().route("/members", get(move || async move { Json(members) }));
+        std::fs::create_dir_all(&st.cfg.run_dir).unwrap();
+        let sock = tokio::net::UnixListener::bind(st.cfg.worker_socket("one")).unwrap();
+        tokio::spawn(async move { axum::serve(sock, wapp).await });
+        let body = json!({"items": [
+            {"id": "n0", "user_id": "mallory", "kind": "question", "task_id": "t1", "message": "Phish"},
+            {"id": "n1", "user_id": uid, "kind": "question", "task_id": "t1", "message": "Which disk?"}]})
+        .to_string();
         let stranger = internal_router(st.clone()).layer(axum::extract::connect_info::MockConnectInfo(Peer { uid: 1 }));
         assert_eq!(
             send(stranger, "POST", "/internal/companies/one/notify", &body).await.0,
@@ -1068,6 +1085,7 @@ mod tests {
             (v["company"].as_str(), v["text"].as_str()),
             (Some("one"), Some("Which disk?"))
         );
+        assert!(rx.try_recv().is_err(), "nothing went to a non-member");
     }
 
     async fn send(router: Router, method: &str, uri: &str, body: &str) -> (StatusCode, serde_json::Value) {
