@@ -99,6 +99,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | Review of everything since the audit (subagent): all 4 findings fixed | `c0d39f1`, `9c7c944`, `3b2b5bb` |
 | Lowered rights (role, project right, LDAP sync) flag the person's stranded open tasks in the admins' inbox once; reassigning resolves the flag | `217748b` |
 | Spec-vs-code gap check (subagent): 14 gaps, mostly UI for existing API. Closed so far: LDAP uid login field; task project/goal/labels, board project filter, unassign, clear due date (and any reassignment now stops the old agent); project edit with repo/folder and per-project rights; goal status/parent; budgets; audit log view; routines UI with webhook; password change and admin reset; per-agent chat idle (`limits.chat_idle_min`); Markdown preview of result files | `79ed401`, `8e14e1e`, `e9437bf`, `a9150b7`, `0a95b94`, `edcf3bf`, `3914ca7`, `ed197aa`, `9244cb8`, `67e0c68`, `78f3172` |
+| Spec gaps, continued: review gate by an agent then a person (`agent:<name>+human`; also closed a check that let a personal agent be named reviewer that way); project default connectors (company admins only, they carry secrets); fallback API key while the subscription is rate-limited (`ANTHROPIC_API_KEY_FALLBACK`) | `99aecd9`, `bc8d794`, `afdc462` |
 
 ## Decisions and questions
 
@@ -121,6 +122,10 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 - **Run protocols are removed after 180 days** (`protocol_keep_days`, 0 keeps them): every stream line of every run would otherwise grow the company database for good; reports, outcomes and usage stay.
 - **UI polls instead of streaming** (1 s for a running run, 10 s for boards); SSE only if that proves too slow.
 - **Separate MCP socket for sandboxed runs (planned, M4):** today the bridge reaches the worker's main socket. In M4 only an MCP-only socket is mounted into the sandbox, so a run cannot even try the people API.
+- **Spec gap left open: the claude CLI version is pinned per instance, not per company** (§6.10). It only matters once a second company runs; moving `cli_versions` into each company is a medium change.
+- **Readings of ambiguous spec lines:** "global" task-run limit = per worker (company); the briefing's "short summary" = the why-chain, description and latest comments; "autonomy per project" = the per-project overrides of plan approval and review; connectors are generic MCP slots (no built-in Vaultwarden); passage comments only on documents, not on result files.
+- **Fallback API key is opt-in by the secret's presence** and handed to runs only while the subscription is paused; a run rate-limited on that key retries after a minute instead of waiting for the subscription.
+- **Documents stay raw text in the UI; only result files get the Markdown preview**, because passage comments quote the document's source text.
 - **Spike finding that changed the design:** the CLI can emit a `result` and keep running while background tasks finish; SIGTERM then gives exit 143 after a success result. The outcome is the last `result`; runs end at process exit.
 
 ## Blocked
