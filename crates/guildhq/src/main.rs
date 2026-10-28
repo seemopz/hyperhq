@@ -29,7 +29,7 @@ enum Cmd {
         #[arg(long)]
         token_file: PathBuf,
     },
-    /// Administrative commands that write the instance database.
+    /// Administrative commands (accounts, companies, users, CLI versions, updates, snapshots).
     Admin {
         #[command(subcommand)]
         cmd: AdminCmd,
@@ -87,7 +87,7 @@ enum AdminCmd {
         company: String,
         from: PathBuf,
     },
-    /// Copy every database into data_dir/snapshots/<label>/ (kept until removed by hand).
+    /// Copy every database into data_dir/admin-snapshots/<label>/ (kept until removed by hand).
     Snapshot {
         #[arg(long, default_value = "manual")]
         label: String,
