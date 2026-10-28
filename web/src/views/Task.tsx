@@ -78,10 +78,7 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
             {["low", "normal", "high", "urgent"].map((p) => <option key={p}>{p}</option>)}
           </select>
         </label>
-        <label>Due
-          <input type="datetime-local" value={localInput(task.due_ms)}
-            onChange={(e) => update({ due_ms: e.target.value ? new Date(e.target.value).getTime() : 0 })} />
-        </label>
+        <Due ms={task.due_ms} save={(due_ms) => update({ due_ms })} />
         <label>Project
           <select value={task.project_id ?? ""} onChange={(e) => update({ project_id: e.target.value })}>
             <option value="">none</option>
@@ -94,7 +91,7 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
             {data.goals.filter((g) => g.status === "active" || g.id === task.goal_id).map((g) => <option key={g.id} value={g.id}>{g.title}</option>)}
           </select>
         </label>
-        <Labels labels={task.labels} save={(labels) => update({ labels })} />
+        <Labels labels={task.labels} save={(labels) => update({ labels })} busy={act.busy} />
       </div>
       <ErrorLine error={error ?? act.error} />
       <Related slug={slug} task={task} dependsOn={data.depends_on} children={data.children} tasks={data.tasks} done={reload} />
@@ -158,9 +155,8 @@ function Related(
   );
 }
 
-/// A time as the value of a `datetime-local` input (local time, minutes).
 /// Labels as badges; editing turns them into one comma-separated field.
-function Labels({ labels, save }: { labels: string[]; save: (labels: string[]) => void }) {
+function Labels({ labels, save, busy }: { labels: string[]; save: (labels: string[]) => Promise<boolean>; busy: boolean }) {
   const [text, setText] = useState<string | null>(null);
   if (text === null) {
     return (
@@ -171,14 +167,29 @@ function Labels({ labels, save }: { labels: string[]; save: (labels: string[]) =
     );
   }
   return (
-    <form className="row" onSubmit={(e) => { e.preventDefault(); save(splitLabels(text)); setText(null); }}>
+    <form className="row" onSubmit={async (e) => { e.preventDefault(); if (await save(splitLabels(text))) setText(null); }}>
       <input aria-label="Labels" value={text} onChange={(e) => setText(e.target.value)} placeholder="comma separated" autoFocus />
-      <button type="submit">Save</button>
+      <button type="submit" disabled={busy}>Save</button>
       <button type="button" className="link" onClick={() => setText(null)}>Cancel</button>
     </form>
   );
 }
 
+/// Saved when the field loses focus: saving on every change would send half-typed dates.
+function Due({ ms, save }: { ms: number | null; save: (ms: number) => Promise<boolean> }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const commit = async () => {
+    if (draft === null) return;
+    if (draft === localInput(ms) || (await save(draft ? new Date(draft).getTime() : 0))) setDraft(null);
+  };
+  return (
+    <label>Due
+      <input type="datetime-local" value={draft ?? localInput(ms)} onChange={(e) => setDraft(e.target.value)} onBlur={commit} />
+    </label>
+  );
+}
+
+/// A time as the value of a `datetime-local` input (local time, minutes).
 function localInput(ms: number | null): string {
   if (!ms) return "";
   const d = new Date(ms);
@@ -186,7 +197,7 @@ function localInput(ms: number | null): string {
 }
 
 /// Title and description, shown as text until someone edits them.
-function EditableText({ task, save, busy }: { task: Task; save: (patch: Record<string, unknown>) => void; busy: boolean }) {
+function EditableText({ task, save, busy }: { task: Task; save: (patch: Record<string, unknown>) => Promise<boolean>; busy: boolean }) {
   const [edit, setEdit] = useState<{ title: string; description: string } | null>(null);
   if (!edit) {
     return (
@@ -201,7 +212,12 @@ function EditableText({ task, save, busy }: { task: Task; save: (patch: Record<s
     );
   }
   return (
-    <form className="form" onSubmit={(e) => { e.preventDefault(); save(edit); setEdit(null); }}>
+    <form className="form" onSubmit={async (e) => {
+      e.preventDefault();
+      // Only what changed: an untouched field must not undo someone else's edit of it.
+      const patch = Object.fromEntries(Object.entries(edit).filter(([k, v]) => v !== task[k as "title" | "description"]));
+      if (Object.keys(patch).length === 0 || (await save(patch))) setEdit(null);
+    }}>
       <label>Title <input value={edit.title} onChange={(e) => setEdit({ ...edit, title: e.target.value })} required /></label>
       <label>Description <textarea rows={6} value={edit.description} onChange={(e) => setEdit({ ...edit, description: e.target.value })} /></label>
       <div className="row">
@@ -365,13 +381,21 @@ function Protocol({ slug, run }: { slug: string; run: Run }) {
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
     let alive = true;
+    let loading = false;
     after.current = -1;
     setLines([]);
     const load = async () => {
-      const evs: { seq: number; event: string }[] = await co(slug)("GET", `/runs/${run.id}/events?after=${after.current}&limit=500`);
-      if (!alive || evs.length === 0) return;
-      after.current = evs[evs.length - 1].seq;
-      setLines((l) => [...l, ...evs.flatMap((e) => describe(e.event))]);
+      // A slow answer must not overlap the next tick: both would append the same events.
+      if (loading) return;
+      loading = true;
+      try {
+        const evs: { seq: number; event: string }[] = await co(slug)("GET", `/runs/${run.id}/events?after=${after.current}&limit=500`);
+        if (!alive || evs.length === 0) return;
+        after.current = evs[evs.length - 1].seq;
+        setLines((l) => [...l, ...evs.flatMap((e) => describe(e.event))]);
+      } finally {
+        loading = false;
+      }
     };
     load();
     const t = run.status === "running" ? setInterval(() => !document.hidden && load(), 1000) : undefined;

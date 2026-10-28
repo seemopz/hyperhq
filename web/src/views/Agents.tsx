@@ -107,16 +107,22 @@ Steps…`;
 function Skills({ slug }: { slug: string }) {
   const call = co(slug);
   const { data, error, reload } = usePoll(() => call("GET", "/skills") as Promise<{ name: string; description: string }[]>, 0, [slug]);
-  const [edit, setEdit] = useState<{ name: string; md: string; other: Record<string, string> } | null>(null);
+  // `existing`: opened from the list. A new one may not take a name in use: saving replaces a skill whole.
+  const [edit, setEdit] = useState<{ name: string; md: string; other: Record<string, string>; existing: boolean } | null>(null);
   const act = useAction();
   const open = (name: string) =>
     act.run(async () => {
       const s = await call("GET", `/skills/${name}`);
       const { "SKILL.md": md, ...other } = s.files as Record<string, string>;
-      setEdit({ name, md, other });
+      setEdit({ name, md, other, existing: true });
     });
   const save = () =>
-    act.run(() => call("PUT", `/skills/${edit!.name}`, { files: { ...edit!.other, "SKILL.md": edit!.md } }), () => { setEdit(null); reload(); });
+    act.run(async () => {
+      if (!edit!.existing && data?.some((s) => s.name === edit!.name)) {
+        throw new Error(`a skill named ${edit!.name} exists; open it from the list to change it`);
+      }
+      await call("PUT", `/skills/${edit!.name}`, { files: { ...edit!.other, "SKILL.md": edit!.md } });
+    }, () => { setEdit(null); reload(); });
   return (
     <>
       <h3>Skills</h3>
@@ -132,7 +138,7 @@ function Skills({ slug }: { slug: string }) {
       </ul>
       {edit ? (
         <div className="card form">
-          <label>Name <input value={edit.name} onChange={(e) => setEdit({ ...edit, name: e.target.value })} /></label>
+          <label>Name <input value={edit.name} readOnly={edit.existing} onChange={(e) => setEdit({ ...edit, name: e.target.value })} /></label>
           <label>SKILL.md<textarea className="code" rows={12} value={edit.md} onChange={(e) => setEdit({ ...edit, md: e.target.value })} /></label>
           {Object.keys(edit.other).length > 0 && <p className="muted small">Also: {Object.keys(edit.other).join(", ")}</p>}
           <div className="row">
@@ -141,7 +147,7 @@ function Skills({ slug }: { slug: string }) {
           </div>
         </div>
       ) : (
-        <button onClick={() => setEdit({ name: "new-skill", md: SKILL, other: {} })}>New skill</button>
+        <button onClick={() => setEdit({ name: "new-skill", md: SKILL, other: {}, existing: false })}>New skill</button>
       )}
     </>
   );
@@ -174,7 +180,11 @@ export function AgentView({ slug, id }: { slug: string; id: string }) {
   const act = useAction();
   if (!data) return <ErrorLine error={error} />;
   const text = draft ?? data.md;
-  const save = () => act.run(() => call("PUT", `/agents/${id}/agent.md`, { agent_md: text }), () => { setDraft(null); reload(); });
+  // The newest revision this page loaded: a newer one (an applied suggestion, say) makes the save fail.
+  const save = () => act.run(
+    () => call("PUT", `/agents/${id}/agent.md`, { agent_md: text, base_revision: data.revisions[0]?.rev }),
+    () => { setDraft(null); reload(); },
+  );
   return (
     <section>
       <p><a href={href({ view: "agents", slug })}>← Agents</a></p>
@@ -182,11 +192,11 @@ export function AgentView({ slug, id }: { slug: string; id: string }) {
         <h2>{data.agent.name}</h2>
         <span className="muted">{data.agent.model} · effort {data.agent.effort}</span>
         <span className="spacer" />
-        <button onClick={() => act.run(async () => {
+        <button disabled={act.busy} onClick={() => act.run(async () => {
           const c = await call("POST", "/chats", { agent_id: id });
           location.hash = href({ view: "chat", slug, id: c.id });
         })}>Chat</button>
-        <button onClick={() => act.run(() => call("PATCH", `/agents/${id}`, { paused: !data.agent.paused }), reload)}>
+        <button disabled={act.busy} onClick={() => act.run(() => call("PATCH", `/agents/${id}`, { paused: !data.agent.paused }), reload)}>
           {data.agent.paused ? "Resume" : "Pause"}
         </button>
       </div>
@@ -201,7 +211,7 @@ export function AgentView({ slug, id }: { slug: string; id: string }) {
           <li key={r.rev}>
             #{r.rev} by {r.actor_kind} {r.actor_id.slice(0, 8)} · {when(r.ts_ms)}{" "}
             {r.rev !== data.revisions[0]?.rev && (
-              <button className="link" onClick={() => act.run(() => call("POST", `/agents/${id}/revisions/${r.rev}/restore`), () => { setDraft(null); reload(); })}>restore</button>
+              <button className="link" disabled={act.busy} onClick={() => act.run(() => call("POST", `/agents/${id}/revisions/${r.rev}/restore`), () => { setDraft(null); reload(); })}>restore</button>
             )}
           </li>
         ))}

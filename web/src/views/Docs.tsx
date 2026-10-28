@@ -42,7 +42,8 @@ export function Docs({ slug }: { slug: string }) {
           </li>
         ))}
       </ul>
-      {data && <NewDoc slug={slug} projects={data.projects} done={reload} />}
+      {/* Outside `data`: a search reloads the list and must not throw away a title being typed. */}
+      <NewDoc slug={slug} projects={data?.projects ?? []} done={reload} />
     </section>
   );
 }
@@ -97,7 +98,7 @@ export function DocView({ slug, id }: { slug: string; id: string }) {
     },
     // No background reload while editing: the editor keeps its base revision.
     editing ? 0 : 15_000,
-    [slug, id, editing],
+    [slug, id],
   );
   const [quote, setQuote] = useState("");
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -123,7 +124,7 @@ export function DocView({ slug, id }: { slug: string; id: string }) {
             <h2>{d.title}</h2>
             <span className="muted small">rev {d.revision} · {when(d.updated_ms)}</span>
             <span className="spacer" />
-            <button onClick={() => setEditing(true)}>Edit</button>
+            <button onClick={() => reload().then(() => setEditing(true))}>Edit</button>
           </div>
           <ErrorLine error={error} />
           <div className="pre card doc-body" ref={bodyRef} onMouseUp={pick} onTouchEnd={pick}>

@@ -35,12 +35,12 @@ export function ChatView({ slug, id }: { slug: string; id: string }) {
         {data?.chat.task_id ? (
           <a href={href({ view: "task", slug, id: data.chat.task_id })}>Task →</a>
         ) : (
-          <button className="link" onClick={() => act.run(async () => {
+          <button className="link" disabled={act.busy} onClick={() => act.run(async () => {
             const t = await call("POST", `/chats/${id}/task`);
             location.hash = href({ view: "task", slug, id: t.id });
           })}>Turn into task</button>
         )}
-        {data?.live && <button className="link" onClick={() => act.run(() => call("POST", `/chats/${id}/close`), reload)}>End chat</button>}
+        {data?.live && <button className="link" disabled={act.busy} onClick={() => act.run(() => call("POST", `/chats/${id}/close`), reload)}>End chat</button>}
       </div>
       <ErrorLine error={error ?? act.error} />
       <ol className="thread chat">

@@ -77,10 +77,14 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
   const [off, setOff] = useState<Set<string>>(new Set());
   useEffect(() => {
     if (!slug) return;
+    let alive = true; // a slow answer for the previous company must not set this one's views
     co(slug)("GET", "/settings")
       .then((s: { company: Record<string, string> }) =>
-        setOff(new Set(["board", "documents"].filter((k) => s.company[k] === "off"))))
-      .catch(() => setOff(new Set()));
+        alive && setOff(new Set(["board", "documents"].filter((k) => s.company[k] === "off"))))
+      .catch(() => alive && setOff(new Set()));
+    return () => {
+      alive = false;
+    };
   }, [slug]);
   const nav = slug
     ? ([
@@ -115,19 +119,20 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
         <a className="small" href={href({ view: "me" })} aria-current={route.view === "me" ? "page" : undefined}>{user.name}</a>
         <button className="link" onClick={logout}>Log out</button>
       </header>
+      {/* Keyed by company and item: switching never carries a draft over to the next one. */}
       <main className="page">
         {companies && companies.length === 0 && <p className="muted">You are not a member of any company yet. An admin can add you.</p>}
         {route.view === "me" && <Notifications />}
-        {route.view === "inbox" && <Inbox slug={route.slug} />}
-        {route.view === "board" && <Board slug={route.slug} />}
-        {route.view === "task" && <TaskView slug={route.slug} id={route.id} />}
-        {route.view === "agents" && <Agents slug={route.slug} />}
-        {route.view === "agent" && <AgentView slug={route.slug} id={route.id} />}
-        {route.view === "company" && <CompanyView slug={route.slug} />}
-        {route.view === "costs" && <Costs slug={route.slug} />}
-        {route.view === "chat" && <ChatView slug={route.slug} id={route.id} />}
-        {route.view === "docs" && <Docs slug={route.slug} />}
-        {route.view === "doc" && <DocView slug={route.slug} id={route.id} />}
+        {route.view === "inbox" && <Inbox key={route.slug} slug={route.slug} />}
+        {route.view === "board" && <Board key={route.slug} slug={route.slug} />}
+        {route.view === "task" && <TaskView key={`${route.slug}/${route.id}`} slug={route.slug} id={route.id} />}
+        {route.view === "agents" && <Agents key={route.slug} slug={route.slug} />}
+        {route.view === "agent" && <AgentView key={`${route.slug}/${route.id}`} slug={route.slug} id={route.id} />}
+        {route.view === "company" && <CompanyView key={route.slug} slug={route.slug} />}
+        {route.view === "costs" && <Costs key={route.slug} slug={route.slug} />}
+        {route.view === "chat" && <ChatView key={`${route.slug}/${route.id}`} slug={route.slug} id={route.id} />}
+        {route.view === "docs" && <Docs key={route.slug} slug={route.slug} />}
+        {route.view === "doc" && <DocView key={`${route.slug}/${route.id}`} slug={route.slug} id={route.id} />}
       </main>
     </>
   );

@@ -444,12 +444,18 @@ function Connectors({ slug }: { slug: string }) {
   const call = co(slug);
   const { data, error, reload } = usePoll(() => call("GET", "/connectors") as Promise<Record<string, unknown>[]>, 0, [slug]);
   const [text, setText] = useState<string | null>(null);
+  // The connector being edited; saving under another name in use would replace that one.
+  const [from, setFrom] = useState<string | null>(null);
   const act = useAction();
+  const edit = (t: string | null, name: string | null) => { setText(t); setFrom(name); };
   const save = () =>
     act.run(async () => {
       const k = JSON.parse(text ?? "");
+      if (k.name !== from && data?.some((d) => d.name === k.name)) {
+        throw new Error(`a connector named ${k.name} exists; edit that one to change it`);
+      }
       await call("PUT", `/connectors/${encodeURIComponent(String(k.name))}`, k);
-    }, () => { setText(null); reload(); });
+    }, () => { edit(null, null); reload(); });
   return (
     <>
       <h3>Connectors</h3>
@@ -460,19 +466,19 @@ function Connectors({ slug }: { slug: string }) {
           <li key={String(k.name)} className="row wrap">
             <strong>{String(k.name)}</strong> <span className="muted small">{String(k.kind)} {String(k.command ?? k.url ?? "")}</span>
             <span className="spacer" />
-            {"env" in k && <button className="link" onClick={() => setText(JSON.stringify(k, null, 2))}>Edit</button>}
+            {"env" in k && <button className="link" onClick={() => edit(JSON.stringify(k, null, 2), String(k.name))}>Edit</button>}
             {"env" in k && <button className="link" disabled={act.busy} onClick={() => act.run(() => call("DELETE", `/connectors/${encodeURIComponent(String(k.name))}`), reload)}>Remove</button>}
           </li>
         ))}
       </ul>
       {text === null ? (
-        <button onClick={() => setText(CONNECTOR)}>New connector</button>
+        <button onClick={() => edit(CONNECTOR, null)}>New connector</button>
       ) : (
         <div className="form card">
           <label>Connector (JSON)<textarea className="code" rows={10} value={text} onChange={(e) => setText(e.target.value)} /></label>
           <div className="row">
             <button disabled={act.busy} onClick={save}>Save</button>
-            <button className="link" onClick={() => setText(null)}>Cancel</button>
+            <button className="link" onClick={() => edit(null, null)}>Cancel</button>
           </div>
         </div>
       )}
@@ -716,16 +722,16 @@ function Members(
         {members.map((m) => (
           <li key={m.user_id} className="row wrap">
             <span>{m.name}</span>
-            <select aria-label={`Role of ${m.name}`} value={m.role} onChange={(e) => set(m, { role: e.target.value })}>
+            <select aria-label={`Role of ${m.name}`} value={m.role} disabled={act.busy} onChange={(e) => set(m, { role: e.target.value })}>
               {ROLES.map((r) => <option key={r}>{r}</option>)}
             </select>
             <label className="inline small">team lead
-              <select value={m.reports_to ?? ""} onChange={(e) => set(m, { reports_to: e.target.value || null })}>
+              <select value={m.reports_to ?? ""} disabled={act.busy} onChange={(e) => set(m, { reports_to: e.target.value || null })}>
                 <option value="">none</option>
                 {members.filter((o) => o.user_id !== m.user_id).map((o) => <option key={o.user_id} value={o.user_id}>{o.name}</option>)}
               </select>
             </label>
-            <button className="link" onClick={() => act.run(() => co(slug)("DELETE", `/members/${encodeURIComponent(m.user_id)}`), done)}>remove</button>
+            <button className="link" disabled={act.busy} onClick={() => act.run(() => co(slug)("DELETE", `/members/${encodeURIComponent(m.user_id)}`), done)}>remove</button>
             {m.user_id !== me && users?.some((u) => u.id === m.user_id && !u.directory) && <ResetPassword user={m.user_id} />}
           </li>
         ))}
