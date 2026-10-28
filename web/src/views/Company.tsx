@@ -26,7 +26,8 @@ export function CompanyView({ slug }: { slug: string }) {
         settle(call("GET", "/agents") as Promise<{ name: string }[]>),
       ]);
       const users = await api<InstanceUser[]>("GET", "/api/users").catch(() => null);
-      return { mission, goals, projects, members, secrets, keys, settings, agents, users };
+      const me = await api<{ user: { id: string } }>("GET", "/auth/me").then((r) => r.user.id).catch(() => "");
+      return { mission, goals, projects, members, secrets, keys, settings, agents, users, me };
     },
     0,
     [slug],
@@ -62,7 +63,7 @@ export function CompanyView({ slug }: { slug: string }) {
       <SimpleCreate label="New project" field="name" onCreate={(name) => call("POST", "/projects", { name })} done={reload} />
       <h3>Members</h3>
       <ErrorLine error={data.members.err} />
-      <Members slug={slug} members={data.members.ok ?? []} users={data.users} done={reload} />
+      <Members slug={slug} members={data.members.ok ?? []} users={data.users} me={data.me} done={reload} />
       <Settings slug={slug} values={data.settings.ok?.company ?? null} error={data.settings.err} agents={data.agents.ok ?? []} done={reload} />
       <Routines slug={slug} projects={data.projects.ok ?? []} />
       <Templates slug={slug} done={reload} />
@@ -692,7 +693,10 @@ function Settings(
 }
 
 /// Members with role and team lead; instance admins can add people of the instance and create users.
-function Members({ slug, members, users, done }: { slug: string; members: Member[]; users: InstanceUser[] | null; done: () => void }) {
+function Members(
+  { slug, members, users, me, done }:
+  { slug: string; members: Member[]; users: InstanceUser[] | null; me: string; done: () => void },
+) {
   const act = useAction();
   const [pick, setPick] = useState("");
   const names = new Map(members.map((m) => [m.user_id, m.name]));
@@ -716,7 +720,7 @@ function Members({ slug, members, users, done }: { slug: string; members: Member
               </select>
             </label>
             <button className="link" onClick={() => act.run(() => co(slug)("DELETE", `/members/${encodeURIComponent(m.user_id)}`), done)}>remove</button>
-            {users?.some((u) => u.id === m.user_id && !u.directory) && <ResetPassword user={m.user_id} />}
+            {m.user_id !== me && users?.some((u) => u.id === m.user_id && !u.directory) && <ResetPassword user={m.user_id} />}
           </li>
         ))}
       </ul>
