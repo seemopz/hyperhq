@@ -286,9 +286,20 @@ impl Scheduler {
         let first = history_briefing(&history);
 
         let dir = self.layout().company_dir.join("chats").join(&chat.id);
-        tokio::fs::create_dir_all(&dir).await?;
-        let setup = match self.process_setup(&run_id, &agent.id).await {
-            Ok(s) => s,
+        // Everything that can fail between the run row and the process: any failure finishes the
+        // run, so it never holds a chat slot as "running".
+        let prepared = async {
+            tokio::fs::create_dir_all(&dir).await?;
+            let setup = self.process_setup(&run_id, &agent.id).await?;
+            let prompt_file = setup.private.join("prompt.md");
+            tokio::fs::write(&prompt_file, format!("{}{}", agent.prompt, setup.prompt_note)).await?;
+            // GuildHQ's tools as in every run (spec §8), limited to reading in a chat (see `mcp`).
+            let mcp = self.write_mcp_config(&setup, &run_id, &agent.id, None).await?;
+            anyhow::Ok((setup, prompt_file, mcp))
+        }
+        .await;
+        let (setup, prompt_file, (mcp_config, programs)) = match prepared {
+            Ok(p) => p,
             Err(e) => {
                 let rid = run_id.clone();
                 let detail = format!("{e:#}");
@@ -310,10 +321,6 @@ impl Scheduler {
                 return Err(e);
             }
         };
-        let prompt_file = setup.private.join("prompt.md");
-        tokio::fs::write(&prompt_file, format!("{}{}", agent.prompt, setup.prompt_note)).await?;
-        // GuildHQ's tools as in every run (spec §8), limited to reading in a chat (see `mcp`).
-        let (mcp_config, programs) = self.write_mcp_config(&setup, &run_id, &agent.id, None).await?;
         let mut spec = RunSpec {
             run_id: run_id.clone(),
             workdir: dir.clone(),
