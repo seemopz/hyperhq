@@ -1,5 +1,5 @@
-//! End-to-end: real front and worker processes, fake claude CLI. One test per spec §17 scenario
-//! and per Paperclip failure mode (spec §18) that M1 covers.
+//! End-to-end: real front and worker processes, fake claude CLI, one test per spec §17 scenario.
+//! The Paperclip failure modes (spec §18) are in `paperclip_regressions.rs`.
 
 mod support;
 
@@ -41,37 +41,6 @@ async fn task_run_succeeds_and_stores_events() {
     assert_eq!(health["workers"][0]["reachable"], true);
 }
 
-/// Paperclip: `spawn E2BIG` — the whole comment history went into one environment variable.
-#[tokio::test]
-async fn oversized_history_runs_via_stdin() {
-    let s = Stack::start(ONE, "").await;
-    let a = s.agent("lab", "worker", "fake:success", Value::Null).await;
-    let t = s.task("lab", None).await;
-    for i in 0..600 {
-        let body = json!({"body": format!("{i}: {}", "x".repeat(1000))});
-        s.api("lab", "POST", &format!("/tasks/{t}/comments"), body).await;
-    }
-    s.api("lab", "PATCH", &format!("/tasks/{t}"), json!({"assignee_agent_id": a}))
-        .await;
-    let run = s.wait_run_outcome("lab", &t).await;
-    assert_eq!(run["outcome"], "success");
-    let recs = fake_records(&s.task_dir("lab", &t));
-    assert_eq!(recs.len(), 1);
-    let rec = &recs[0];
-    let stdin = rec["stdin_bytes"].as_u64().unwrap();
-    assert!(stdin > 0 && stdin <= 32 * 1024, "briefing on stdin, capped: {stdin}");
-    for (k, v) in rec["env"].as_object().unwrap() {
-        assert!(v.as_str().unwrap().len() < 4096, "env {k} too large");
-        assert!(
-            !k.contains("BRIEF") && !k.contains("WAKE"),
-            "context leaked into env {k}"
-        );
-    }
-    for arg in rec["argv"].as_array().unwrap() {
-        assert!(arg.as_str().unwrap().len() < 4096, "argv element too large");
-    }
-}
-
 #[tokio::test]
 async fn hang_is_detected_and_human_notified() {
     let s = Stack::start(ONE, "").await;
@@ -83,29 +52,6 @@ async fn hang_is_detected_and_human_notified() {
     assert_eq!(inbox[0]["kind"], "run_failed");
     let task = s.api("lab", "GET", &format!("/tasks/{t}"), Value::Null).await;
     assert_eq!(task["task"]["status"], "blocked");
-}
-
-/// Paperclip: a clean run killed with SIGTERM (exit 143) was counted as `adapter_failed`.
-#[tokio::test]
-async fn exit_143_after_result_counts_as_success() {
-    let s = Stack::start(ONE, "").await;
-    let a = s.agent("lab", "a", "fake:exit143_after_success", Value::Null).await;
-    let t = s.task("lab", Some(&a)).await;
-    let run = s.wait_run_outcome("lab", &t).await;
-    assert_eq!(
-        (run["outcome"].clone(), run["exit_code"].clone()),
-        (json!("success"), json!(143))
-    );
-}
-
-/// Paperclip: "please log in" in a tool's output raised a false `claude_auth_required`.
-#[tokio::test]
-async fn tool_text_never_triggers_auth() {
-    let s = Stack::start(ONE, "").await;
-    let a = s.agent("lab", "a", "fake:login_text_in_tool_output", Value::Null).await;
-    let t = s.task("lab", Some(&a)).await;
-    assert_eq!(s.wait_run_outcome("lab", &t).await["outcome"], "success");
-    assert_eq!(s.api("lab", "GET", "/inbox", Value::Null).await, json!([]));
 }
 
 #[tokio::test]
@@ -215,15 +161,6 @@ async fn second_worker_for_same_company_refuses_to_start() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("in use"));
 }
 
-/// Paperclip: silent port drift.
-#[tokio::test]
-async fn second_front_on_busy_port_fails() {
-    let s = Stack::start(ONE, "").await;
-    let out = s.spawn(&["front"]).wait_with_output().unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("busy"));
-}
-
 #[tokio::test]
 async fn user_stop_interrupts_with_sigint() {
     let s = Stack::start(ONE, "").await;
@@ -293,38 +230,6 @@ async fn smoke_real_claude_success() {
         )
         .await;
     assert_eq!(run["outcome"], "success", "{run}\n{events}");
-}
-
-/// Paperclip: a timer could not write with an agent key, so a 30-day board key was used.
-#[tokio::test]
-async fn scoped_service_key_works_through_front() {
-    let s = Stack::start(ONE, "").await;
-    let key = s
-        .api(
-            "lab",
-            "POST",
-            "/service-keys",
-            json!({"name": "deck-sync", "scopes": ["tasks:read", "tasks:write"]}),
-        )
-        .await;
-    let token = key["token"].as_str().unwrap().to_owned();
-    let stream = tokio::net::TcpStream::connect(("127.0.0.1", s.port)).await.unwrap();
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
-        .await
-        .unwrap();
-    tokio::spawn(conn);
-    let req = hyper::Request::builder()
-        .method("POST")
-        .uri("/api/companies/lab/tasks")
-        .header("host", "localhost")
-        .header("content-type", "application/json")
-        .header("authorization", format!("Bearer {token}"))
-        .body(http_body_util::Full::new(hyper::body::Bytes::from(
-            r#"{"title":"from the timer"}"#,
-        )))
-        .unwrap();
-    let resp = sender.send_request(req).await.unwrap();
-    assert_eq!(resp.status(), 201);
 }
 
 #[tokio::test]
