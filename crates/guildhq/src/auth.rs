@@ -173,16 +173,22 @@ pub enum Lookup {
     Candidate(Candidate),
 }
 
-/// Step 1 of a login (fast, needs the database).
+/// Step 1 of a login (fast, needs the database). Counts the attempt as failed right away, in the
+/// same step as the check, so parallel attempts cannot all pass it; a success clears the count.
 pub fn login_lookup(c: &Connection, email: &str) -> anyhow::Result<Lookup> {
+    let now = now_ms();
     let failures: i64 = c.query_row(
         "SELECT COUNT(*) FROM login_failures WHERE email=?1 AND ts_ms>?2",
-        params![email, now_ms() - FAILURE_WINDOW_MS],
+        params![email, now - FAILURE_WINDOW_MS],
         |r| r.get(0),
     )?;
     if failures >= MAX_FAILURES {
         return Ok(Lookup::Throttled);
     }
+    c.execute(
+        "INSERT INTO login_failures(email, ts_ms) VALUES(?1, ?2)",
+        params![email, now],
+    )?;
     let row = c
         .query_row(
             "SELECT id,email,name,instance_admin,password_hash,disabled FROM users WHERE email=?1",
@@ -225,14 +231,11 @@ fn session_ttl(c: &Connection, user: &str) -> anyhow::Result<i64> {
     })
 }
 
-/// Step 3 (fast, needs the database): open a session, or count the failure.
+/// Step 3 (fast, needs the database): open a session (clearing the failures), or leave the
+/// attempt counted.
 pub fn login_record(c: &Connection, email: &str, user: Option<User>) -> anyhow::Result<Login> {
     let now = now_ms();
     let Some(user) = user else {
-        c.execute(
-            "INSERT INTO login_failures(email, ts_ms) VALUES(?1, ?2)",
-            params![email, now],
-        )?;
         c.execute("DELETE FROM login_failures WHERE ts_ms < ?1", [now - FAILURE_WINDOW_MS])?;
         return Ok(Login::Invalid);
     };
@@ -342,6 +345,27 @@ mod tests {
             login(&c, "ada@example.org", "correct horse battery").unwrap(),
             Login::Throttled
         ));
+    }
+
+    #[test]
+    fn parallel_attempts_count_before_their_passwords_are_checked() {
+        let c = db();
+        add_user(&c, "ada@example.org", "Ada", "correct horse battery", false).unwrap();
+        // Ten attempts at once: every lookup happens before any password check finishes.
+        let passed = (0..10)
+            .filter(|_| matches!(login_lookup(&c, "ada@example.org").unwrap(), Lookup::Candidate(_)))
+            .count();
+        assert_eq!(passed, MAX_FAILURES as usize);
+        // A success clears the count.
+        c.execute("DELETE FROM login_failures", []).unwrap();
+        assert!(matches!(
+            login(&c, "ada@example.org", "correct horse battery").unwrap(),
+            Login::Ok { .. }
+        ));
+        let left: i64 = c
+            .query_row("SELECT COUNT(*) FROM login_failures", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]
