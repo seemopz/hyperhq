@@ -82,12 +82,12 @@ Sharing one subscription across a team is not allowed; team members bring their 
 - [ ] Wrong password five times → the sixth login answers 429.
 - [ ] A test agent with `model: claude-haiku-5-5` finishes a task "Reply with: ok"; its report is in the thread.
 - [ ] As `wb-home`, `ls /var/lib/guildhq` and `cat /var/lib/guildhq/instance.db` are denied; as `guildhq`, `ls /var/lib/guildhq/companies/home` is denied.
-- [ ] Inside a run (ask the agent to run `ls /var/lib/guildhq/companies/home`): only its task folder is visible.
+- [ ] Inside a run (ask the agent to run `ls /var/lib/guildhq/companies/home` and `ls /var/lib/guildhq/companies/home/tasks`): besides system paths it sees only its own task folder, its agent's memory, its private run folder and, read-only, its project's repository and the CLI — no other task, no database, no `secret.key`.
 - [ ] `systemctl restart guildhq-worker@home` during a run → the run ends `interrupted` and is requeued; nothing counts as failed.
 - [ ] `systemctl stop guildhq-front` → `/health` monitor alarms; workers keep running their queues.
 - [ ] `/health` shows `snapshot_age_ms` for every worker and `instance_snapshot_age_ms` below 6 h after a day of running.
 - [ ] A person enables a notification channel (Notifications page, "Send a test") and gets the test message.
-- [ ] An agent without `may_merge` that lists `GITHUB_TOKEN` gets the merge-less token (check `gh auth status` inside a run).
+- [ ] An agent without `may_merge` that lists `GITHUB_TOKEN` gets the merge-less token: its secret file `GITHUB_TOKEN` (the prompt names the folder) holds the `GITHUB_TOKEN_NO_MERGE` value; check with `GH_TOKEN=$(cat <folder>/GITHUB_TOKEN) gh api user` and a merge attempt that GitHub refuses.
 - [ ] `sudo guildhq admin update target/release/guildhq` with a fresh build ends "updated and healthy"; `admin rollback` brings the previous binary back.
 - [ ] A routine created in Company → Routines stays disabled until enabled; "run now" creates its task; its webhook (`curl -X POST -H 'X-GuildHQ-Token: …' https://…/hooks/home/<id>`) does too, and answers 401 while the routine is disabled.
 - [ ] Changing your password on the profile page logs out your other browsers.
