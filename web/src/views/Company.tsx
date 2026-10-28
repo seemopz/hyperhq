@@ -1,9 +1,10 @@
 import { useState } from "react";
-import { co } from "../api";
+import { api, co } from "../api";
 import { usePoll } from "../poll";
 import { ErrorLine, useAction, when } from "./common";
 
-interface Member { user_id: string; name: string; role: string }
+interface Member { user_id: string; name: string; role: string; reports_to: string | null }
+interface InstanceUser { id: string; email: string; name: string; instance_admin: boolean; disabled: boolean }
 interface Project { id: string; name: string; description: string; repo_url: string | null; folder: string | null }
 interface Goal { id: string; title: string; parent_goal_id: string | null; status: string }
 interface Secret { name: string; updated_ms: number; updated_by: string }
@@ -24,7 +25,8 @@ export function CompanyView({ slug }: { slug: string }) {
         settle(call("GET", "/secrets") as Promise<Secret[]>),
         settle(call("GET", "/service-keys") as Promise<Key[]>),
       ]);
-      return { mission, goals, projects, members, secrets, keys };
+      const users = await api<InstanceUser[]>("GET", "/api/users").catch(() => null);
+      return { mission, goals, projects, members, secrets, keys, users };
     },
     0,
     [slug],
@@ -44,10 +46,75 @@ export function CompanyView({ slug }: { slug: string }) {
       <SimpleCreate label="New project" field="name" onCreate={(name) => call("POST", "/projects", { name })} done={reload} />
       <h3>Members</h3>
       <ErrorLine error={data.members.err} />
-      <ul>{data.members.ok?.map((m) => <li key={m.user_id}>{m.name} <span className="badge">{m.role}</span></li>)}</ul>
+      <Members slug={slug} members={data.members.ok ?? []} users={data.users} done={reload} />
       <Secrets slug={slug} list={data.secrets.ok} error={data.secrets.err} done={reload} />
       <Keys slug={slug} list={data.keys.ok} error={data.keys.err} done={reload} />
     </section>
+  );
+}
+
+const ROLES = ["viewer", "member", "admin"];
+
+/// Members with role and team lead; instance admins can add people of the instance and create users.
+function Members({ slug, members, users, done }: { slug: string; members: Member[]; users: InstanceUser[] | null; done: () => void }) {
+  const act = useAction();
+  const [pick, setPick] = useState("");
+  const names = new Map(members.map((m) => [m.user_id, m.name]));
+  const set = (m: Member, patch: Partial<Member>) =>
+    act.run(() => co(slug)("PUT", `/members/${encodeURIComponent(m.user_id)}`, { name: m.name, role: m.role, reports_to: m.reports_to, ...patch }), done);
+  const candidates = (users ?? []).filter((u) => !u.disabled && !names.has(u.id));
+  return (
+    <>
+      <ErrorLine error={act.error} />
+      <ul className="members">
+        {members.map((m) => (
+          <li key={m.user_id} className="row wrap">
+            <span>{m.name}</span>
+            <select aria-label={`Role of ${m.name}`} value={m.role} onChange={(e) => set(m, { role: e.target.value })}>
+              {ROLES.map((r) => <option key={r}>{r}</option>)}
+            </select>
+            <label className="inline small">team lead
+              <select value={m.reports_to ?? ""} onChange={(e) => set(m, { reports_to: e.target.value || null })}>
+                <option value="">none</option>
+                {members.filter((o) => o.user_id !== m.user_id).map((o) => <option key={o.user_id} value={o.user_id}>{o.name}</option>)}
+              </select>
+            </label>
+            <button className="link" onClick={() => act.run(() => co(slug)("DELETE", `/members/${encodeURIComponent(m.user_id)}`), done)}>remove</button>
+          </li>
+        ))}
+      </ul>
+      {users && (
+        <div className="row wrap">
+          <select aria-label="Person to add" value={pick} onChange={(e) => setPick(e.target.value)}>
+            <option value="">add a person…</option>
+            {candidates.map((u) => <option key={u.id} value={u.id}>{u.name} ({u.email})</option>)}
+          </select>
+          <button disabled={!pick} onClick={() => {
+            const u = users.find((x) => x.id === pick)!;
+            act.run(() => co(slug)("PUT", `/members/${encodeURIComponent(u.id)}`, { name: u.name, role: "member" }), () => { setPick(""); done(); });
+          }}>Add as member</button>
+        </div>
+      )}
+      {users && <NewUser done={done} />}
+    </>
+  );
+}
+
+function NewUser({ done }: { done: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [email, setEmail] = useState("");
+  const [name, setName] = useState("");
+  const [password, setPassword] = useState("");
+  const act = useAction();
+  if (!open) return <button className="link" onClick={() => setOpen(true)}>Create a login for someone new</button>;
+  return (
+    <form className="card form" onSubmit={(e) => { e.preventDefault(); act.run(() => api("POST", "/api/users", { email, name, password }), () => { setOpen(false); done(); }); }}>
+      <label>E-mail<input type="email" value={email} onChange={(e) => setEmail(e.target.value)} required /></label>
+      <label>Name<input value={name} onChange={(e) => setName(e.target.value)} required /></label>
+      <label>First password (at least 12 characters)<input type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} minLength={12} required /></label>
+      <ErrorLine error={act.error} />
+      <button type="submit" disabled={act.busy}>Create login</button>
+    </form>
   );
 }
 

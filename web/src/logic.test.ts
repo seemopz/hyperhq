@@ -19,7 +19,7 @@ suite("router", () => {
 });
 
 const task = (id: string, status: string, priority = "normal", updated_ms = 0): Task => ({
-  id, title: id, description: "", status, assignee_agent_id: null, project_id: null, goal_id: null,
+  id, title: id, description: "", status, assignee_agent_id: null, assignee_user_id: null, held: false, project_id: null, goal_id: null,
   parent_task_id: null, labels: [], priority, due_ms: null, created_ms: 0, updated_ms,
 });
 

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { co, type Agent, type Task } from "../api";
+import { co, type Agent, type Member, type Task } from "../api";
 import { COLUMNS, groupByStatus, label } from "../board";
 import { href } from "../router";
 import { usePoll } from "../poll";
@@ -12,13 +12,18 @@ export function Board({ slug }: { slug: string }) {
   const [showCancelled, setShowCancelled] = useState(false);
   const { data, error, reload } = usePoll(
     async () => {
-      const [tasks, agents] = await Promise.all([call("GET", "/tasks") as Promise<Task[]>, call("GET", "/agents") as Promise<Agent[]>]);
-      return { tasks, agents };
+      const [tasks, agents, members] = await Promise.all([
+        call("GET", "/tasks") as Promise<Task[]>,
+        call("GET", "/agents") as Promise<Agent[]>,
+        (call("GET", "/members") as Promise<Member[]>).catch(() => [] as Member[]),
+      ]);
+      return { tasks, agents, members };
     },
     10_000,
     [slug],
   );
   const names = new Map(data?.agents.map((a) => [a.id, a.name]));
+  const people = new Map(data?.members.map((m) => [m.user_id, m.name]));
   const cols = groupByStatus(data?.tasks ?? [], showCancelled);
   const act = useAction();
   const move = (t: Task, status: string) => act.run(() => call("PATCH", `/tasks/${t.id}`, { status }), reload);
@@ -31,7 +36,7 @@ export function Board({ slug }: { slug: string }) {
           <input type="checkbox" checked={showCancelled} onChange={(e) => setShowCancelled(e.target.checked)} /> show cancelled
         </label>
       </div>
-      <NewTask slug={slug} agents={data?.agents ?? []} done={reload} />
+      <NewTask slug={slug} agents={data?.agents ?? []} members={data?.members ?? []} done={reload} />
       <ErrorLine error={error ?? act.error} />
       <div className="board">
         {[...COLUMNS, ...(showCancelled ? ["cancelled"] : [])].map((c) => (
@@ -44,6 +49,9 @@ export function Board({ slug }: { slug: string }) {
                 <a href={href({ view: "task", slug, id: t.id })} className="title">{t.title}</a>
                 <div className="row wrap small">
                   {t.assignee_agent_id && <span className="muted">@{names.get(t.assignee_agent_id) ?? "agent"}</span>}
+                  {t.assignee_user_id && <span className="muted">👤 {people.get(t.assignee_user_id) ?? "person"}</span>}
+                  {t.held && <span className="badge">awaiting approval</span>}
+                  {t.due_ms && <span className="muted">due {new Date(t.due_ms).toLocaleDateString()}</span>}
                   {t.priority !== "normal" && <span className="badge">{t.priority}</span>}
                   {t.labels.map((l) => (
                     <span key={l} className="badge label">{l}</span>
@@ -63,17 +71,29 @@ export function Board({ slug }: { slug: string }) {
   );
 }
 
-function NewTask({ slug, agents, done }: { slug: string; agents: Agent[]; done: () => void }) {
+function NewTask({ slug, agents, members, done }: { slug: string; agents: Agent[]; members: Member[]; done: () => void }) {
   const [open, setOpen] = useState(false);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [assignee, setAssignee] = useState("");
   const [priority, setPriority] = useState("normal");
+  const [due, setDue] = useState("");
   const act = useAction();
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
     act.run(
-      () => co(slug)("POST", "/tasks", { title, description, assignee_agent_id: assignee || undefined, priority }),
+      () => {
+        // "a:<id>" is an agent, "u:<id>" a person.
+        const [kind, id] = assignee ? [assignee.slice(0, 1), assignee.slice(2)] : ["", ""];
+        return co(slug)("POST", "/tasks", {
+          title,
+          description,
+          assignee_agent_id: kind === "a" ? id : undefined,
+          assignee_user_id: kind === "u" ? id : undefined,
+          priority,
+          due_ms: due ? new Date(due).getTime() : undefined,
+        });
+      },
       () => {
         setTitle("");
         setDescription("");
@@ -91,10 +111,20 @@ function NewTask({ slug, agents, done }: { slug: string; agents: Agent[]; done: 
         <label>Assignee
           <select value={assignee} onChange={(e) => setAssignee(e.target.value)}>
             <option value="">nobody yet</option>
-            {agents.map((a) => (
-              <option key={a.id} value={a.id}>{a.name}</option>
-            ))}
+            <optgroup label="Agents">
+              {agents.map((a) => (
+                <option key={a.id} value={`a:${a.id}`}>{a.name}</option>
+              ))}
+            </optgroup>
+            <optgroup label="People">
+              {members.map((m) => (
+                <option key={m.user_id} value={`u:${m.user_id}`}>{m.name}</option>
+              ))}
+            </optgroup>
           </select>
+        </label>
+        <label>Due
+          <input type="datetime-local" value={due} onChange={(e) => setDue(e.target.value)} />
         </label>
         <label>Priority
           <select value={priority} onChange={(e) => setPriority(e.target.value)}>

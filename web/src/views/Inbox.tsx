@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { co, type InboxItem } from "../api";
+import { co, type InboxItem, type Task } from "../api";
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { ErrorLine, useAction, when } from "./common";
@@ -28,12 +28,15 @@ export function Inbox({ slug }: { slug: string }) {
   const call = co(slug);
   const { data, error, reload } = usePoll(
     async () => {
-      const [items, approvals, proposals] = await Promise.all([
+      const [items, approvals, proposals, me, tasks] = await Promise.all([
         call("GET", "/inbox") as Promise<InboxItem[]>,
         call("GET", "/approvals") as Promise<Approval[]>,
         call("GET", "/proposals") as Promise<Proposal[]>,
+        call("GET", "/me") as Promise<{ user_id: string }>,
+        call("GET", "/tasks") as Promise<Task[]>,
       ]);
       return {
+        mine: tasks.filter((t) => t.assignee_user_id === me.user_id && !t.held && !["done", "cancelled"].includes(t.status)),
         items: items.filter((i) => i.kind !== "approval" && i.kind !== "agent_change"),
         approvals: approvals.filter((a) => a.status === "pending"),
         proposals: proposals.filter((p) => p.status === "pending"),
@@ -48,6 +51,20 @@ export function Inbox({ slug }: { slug: string }) {
       <h2>Waiting for you</h2>
       <ErrorLine error={error} />
       {empty && <p className="muted">Nothing is waiting. Good.</p>}
+      {data && data.mine.length > 0 && (
+        <>
+          <h3>My tasks</h3>
+          <ul>
+            {data.mine.map((t) => (
+              <li key={t.id}>
+                <a href={href({ view: "task", slug, id: t.id })}>{t.title}</a>{" "}
+                <span className="muted small">{t.status.replace(/_/g, " ")}{t.due_ms ? ` · due ${when(t.due_ms)}` : ""}</span>
+              </li>
+            ))}
+          </ul>
+          <h3>Notices</h3>
+        </>
+      )}
       {data?.approvals.map((a) => <ApprovalCard key={a.id} slug={slug} a={a} done={reload} />)}
       {data?.proposals.map((p) => <ProposalCard key={p.id} slug={slug} p={p} done={reload} />)}
       {data?.items.map((i) => (

@@ -52,11 +52,21 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
           </select>
         </label>
         <label>Assignee
-          <select value={task.assignee_agent_id ?? ""} onChange={(e) => e.target.value && update({ assignee_agent_id: e.target.value })}>
+          <select
+            value={task.assignee_agent_id ? `a:${task.assignee_agent_id}` : task.assignee_user_id ? `u:${task.assignee_user_id}` : ""}
+            onChange={(e) => {
+              const v = e.target.value;
+              if (v.startsWith("a:")) update({ assignee_agent_id: v.slice(2) });
+              if (v.startsWith("u:")) update({ assignee_user_id: v.slice(2) });
+            }}
+          >
             <option value="">nobody</option>
-            {agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+            <optgroup label="Agents">{agents.map((a) => <option key={a.id} value={`a:${a.id}`}>{a.name}</option>)}</optgroup>
+            <optgroup label="People">{data.members.map((m) => <option key={m.user_id} value={`u:${m.user_id}`}>{m.name}</option>)}</optgroup>
           </select>
         </label>
+        {task.held && <span className="badge">awaiting approval</span>}
+        {task.due_ms && <span className="muted small">due {when(task.due_ms)}</span>}
         <span className="badge">{task.priority}</span>
         {task.labels.map((l) => <span key={l} className="badge label">{l}</span>)}
       </div>

@@ -55,6 +55,8 @@ export interface Task {
   description: string;
   status: string;
   assignee_agent_id: string | null;
+  assignee_user_id: string | null;
+  held: boolean;
   project_id: string | null;
   goal_id: string | null;
   parent_task_id: string | null;
@@ -106,4 +108,11 @@ export interface InboxItem {
   message: string;
   count: number;
   updated_ms: number;
+}
+
+export interface Member {
+  user_id: string;
+  name: string;
+  role: string;
+  reports_to: string | null;
 }
