@@ -110,7 +110,8 @@ async fn routine_hook(State(st): S, Path((slug, routine)): Path<(String, String)
             *resp.status_mut() = r.status;
             resp
         }
-        Err(_) => error(StatusCode::BAD_GATEWAY, "company worker unreachable"),
+        // The same answer as a wrong token: callers learn nothing about which companies exist.
+        Err(_) => error(StatusCode::UNAUTHORIZED, "token required"),
     }
 }
 

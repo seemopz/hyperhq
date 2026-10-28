@@ -524,7 +524,8 @@ pub fn consecutive_failures(c: &Connection, agent_id: &str, task_id: &str) -> an
         let (outcome, trigger) = row?;
         match outcome.as_deref() {
             Some(o) if FAILURE_OUTCOMES.contains(&o) => n += 1,
-            Some("stopped" | "interrupted" | "rate_limited") => {}
+            // Neither success nor failure: they neither count nor end the streak.
+            Some("stopped" | "interrupted" | "rate_limited" | "resume_failed" | "waiting_human") => {}
             _ => break,
         }
         if matches!(

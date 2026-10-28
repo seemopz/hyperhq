@@ -52,7 +52,7 @@ pub struct Limit {
 }
 
 /// The budgets that apply to a run of `agent` on `task`.
-pub fn limits_for(c: &Connection, agent: &str, task: &str) -> anyhow::Result<Vec<Limit>> {
+pub fn limits_for(c: &Connection, agent: &str, task: Option<&str>) -> anyhow::Result<Vec<Limit>> {
     let mut out = Vec::new();
     if let Some(doc) = super::agents::doc_of(c, agent)?
         && let Some(t) = doc.front.budget.and_then(|b| b.monthly_tokens)
@@ -63,7 +63,11 @@ pub fn limits_for(c: &Connection, agent: &str, task: &str) -> anyhow::Result<Vec
             monthly_tokens: t as i64,
         });
     }
-    let project = store::get_task(c, task)?.and_then(|t| t.project_id);
+    // A chat has no task, so only the agent and company budgets apply to it.
+    let project = match task {
+        Some(t) => store::get_task(c, t)?.and_then(|t| t.project_id),
+        None => None,
+    };
     let budget = |scope: &str, id: &str| -> anyhow::Result<Option<i64>> {
         Ok(c.query_row(
             "SELECT monthly_tokens FROM budgets WHERE scope=?1 AND scope_id=?2",
@@ -122,7 +126,7 @@ fn describe(l: &Limit) -> String {
 }
 
 /// Why a run must not start now (a budget is used up), if so. Files one notice per scope and month.
-pub fn exhausted(c: &Connection, agent: &str, task: &str, now: i64) -> anyhow::Result<Option<String>> {
+pub fn exhausted(c: &Connection, agent: &str, task: Option<&str>, now: i64) -> anyhow::Result<Option<String>> {
     let (y, m) = year_month(now);
     let (from, to) = month_range(y, m);
     for l in limits_for(c, agent, task)? {
@@ -139,7 +143,7 @@ pub fn exhausted(c: &Connection, agent: &str, task: &str, now: i64) -> anyhow::R
 }
 
 /// After a run: one warning per scope and month once 80 % are used.
-pub fn warn_if_close(c: &Connection, agent: &str, task: &str, now: i64) -> anyhow::Result<()> {
+pub fn warn_if_close(c: &Connection, agent: &str, task: Option<&str>, now: i64) -> anyhow::Result<()> {
     let (y, m) = year_month(now);
     let (from, to) = month_range(y, m);
     for l in limits_for(c, agent, task)? {
@@ -259,19 +263,19 @@ mod tests {
         let now = month_range(2026, 10).0 + 1000;
         run_with_tokens(&c, &a, &t, 700, now);
         run_with_tokens(&c, &a, &t, 999_999, month_range(2026, 9).0 + 5); // last month: ignored
-        warn_if_close(&c, &a, &t, now).unwrap();
+        warn_if_close(&c, &a, Some(&t), now).unwrap();
         assert!(store::open_inbox(&c).unwrap().is_empty(), "70 % is fine");
         run_with_tokens(&c, &a, &t, 150, now);
-        warn_if_close(&c, &a, &t, now).unwrap();
-        warn_if_close(&c, &a, &t, now).unwrap();
+        warn_if_close(&c, &a, Some(&t), now).unwrap();
+        warn_if_close(&c, &a, Some(&t), now).unwrap();
         let inbox = store::open_inbox(&c).unwrap();
         assert_eq!(inbox.len(), 1, "one warning per month");
         assert!(inbox[0].kind.starts_with("budget_warning:agent:"));
-        assert_eq!(exhausted(&c, &a, &t, now).unwrap(), None);
+        assert_eq!(exhausted(&c, &a, Some(&t), now).unwrap(), None);
         run_with_tokens(&c, &a, &t, 200, now);
-        assert!(exhausted(&c, &a, &t, now).unwrap().is_some());
+        assert!(exhausted(&c, &a, Some(&t), now).unwrap().is_some());
         assert!(
-            exhausted(&c, &a, &t, month_range(2026, 11).0).unwrap().is_none(),
+            exhausted(&c, &a, Some(&t), month_range(2026, 11).0).unwrap().is_none(),
             "a new month starts fresh"
         );
         c.execute(

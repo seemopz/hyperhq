@@ -12,7 +12,7 @@ pub const FALLBACK_TRIGGER: &str = "resume_fallback";
 /// The outcome recorded for a run whose resume failed.
 pub const FAILED_OUTCOME: &str = "resume_failed";
 
-/// The session to resume for this run, if the agent wants it and one exists.
+/// The session to resume for this run, if the agent wants it and a successful run left one.
 pub fn session_to_resume(
     c: &Connection,
     mode: Option<&str>,
@@ -24,7 +24,8 @@ pub fn session_to_resume(
         return Ok(None);
     }
     Ok(c.query_row(
-        "SELECT session_id FROM runs WHERE agent_id=?1 AND task_id=?2 AND status='finished' AND session_id IS NOT NULL
+        "SELECT session_id FROM runs WHERE agent_id=?1 AND task_id=?2 AND status='finished' AND outcome='success'
+           AND session_id IS NOT NULL
          ORDER BY ended_ms DESC LIMIT 1",
         params![agent, task],
         |r| r.get(0),
@@ -48,4 +49,37 @@ pub fn fall_back(c: &Connection, run_id: &str, agent: &str, task: &str, attempt:
     )?;
     crate::worker::store::enqueue_run(c, agent, task, FALLBACK_TRIGGER, attempt, crate::db::now_ms())?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{COMPANY_MIGRATIONS, open_memory};
+    use crate::worker::{agents, audit::Who, store};
+
+    #[test]
+    fn only_a_successful_run_is_resumed() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let doc = agents::parse("---\nname: a\nmodel: m\nsession: resume\n---\n").unwrap();
+        let a = agents::save(&c, None, &doc, Who::SYSTEM).unwrap().id;
+        let t = store::insert_simple_task(&c, "t", "d", Some(&a)).unwrap().id;
+        let finished = |outcome: &str, session: &str, ended: i64| {
+            let id = store::enqueue_run(&c, &a, &t, "x", 1, 0).unwrap().unwrap();
+            store::mark_running(&c, &id).unwrap();
+            c.execute(
+                "UPDATE runs SET status='finished', outcome=?2, session_id=?3, ended_ms=?4 WHERE id=?1",
+                params![id, outcome, session, ended],
+            )
+            .unwrap();
+        };
+        finished("success", "good", 1);
+        // A later failed run (e.g. a broken resume) must not become the session to resume.
+        finished("error", "broken", 2);
+        let s = session_to_resume(&c, Some("resume"), &a, &t, "comment").unwrap();
+        assert_eq!(s.as_deref(), Some("good"));
+        assert_eq!(
+            session_to_resume(&c, Some("resume"), &a, &t, FALLBACK_TRIGGER).unwrap(),
+            None
+        );
+    }
 }

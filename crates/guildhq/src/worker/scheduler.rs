@@ -57,6 +57,17 @@ pub struct SecretSetup {
     pub root: PathBuf,
 }
 
+/// See [`Scheduler::process_setup`].
+pub(super) struct ProcessSetup {
+    pub private: PathBuf,
+    pub env: super::secrets::EnvVars,
+    /// Appended to the agent's prompt (where its secret files are).
+    pub prompt_note: String,
+    pub settings_file: PathBuf,
+    pub memory: PathBuf,
+    pub session_mode: Option<String>,
+}
+
 /// The `guildhq` binary and the worker socket the `mcp-stdio` bridge connects to.
 #[derive(Debug, Clone)]
 pub struct McpSetup {
@@ -187,6 +198,119 @@ impl Scheduler {
         self.cfg.secrets.as_ref().map(|s| &s.vault)
     }
 
+    /// What every agent process needs besides its task, in its private directory (readable by this
+    /// run only, removed when it ends): the CLI credential and the agent's secrets, a CLI config
+    /// dir of its own in the sandbox, and the agent's rights as permission rules with its memory.
+    pub(super) async fn process_setup(&self, run_id: &str, agent_id: &str) -> anyhow::Result<ProcessSetup> {
+        let private = self.run_private_dir(run_id);
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&private)?;
+        }
+        // The agent's document: its rights become permission rules, its `secrets:` list decides
+        // which secrets this run receives (spec §7).
+        let aid = agent_id.to_owned();
+        let front = self
+            .db
+            .call(move |c| Ok(super::agents::doc_of(c, &aid)?.map(|d| d.front)))
+            .await?;
+        let (perms, secret_names, session_mode) =
+            front.map(|f| (f.permissions, f.secrets, f.session)).unwrap_or_default();
+        let mut env = self.cfg.env.clone();
+        let mut prompt_note = String::new();
+        if let Some(setup) = &self.cfg.secrets {
+            let dir = private.join("secrets");
+            // The company's CLI credential (subscription token or API key) goes to every run.
+            let mut names = secret_names.clone();
+            for n in super::secrets::ENV_SECRETS {
+                if !names.iter().any(|x| x == n) {
+                    names.push((*n).to_owned());
+                }
+            }
+            let (vault, d, aid) = (setup.vault.clone(), dir.clone(), agent_id.to_owned());
+            let (secret_env, missing) = self
+                .db
+                .call(move |c| {
+                    super::secrets::materialize(
+                        &vault,
+                        c,
+                        &names,
+                        &d,
+                        Who {
+                            kind: "agent",
+                            id: &aid,
+                        },
+                    )
+                })
+                .await?;
+            env.extend(secret_env);
+            let files: Vec<&String> = secret_names
+                .iter()
+                .filter(|n| !super::secrets::ENV_SECRETS.contains(&n.as_str()) && !missing.contains(n))
+                .collect();
+            if !files.is_empty() {
+                prompt_note.push_str(&format!(
+                    "\n\nYour secrets are files in {} ({}). Read them only when a task needs them and never print them.",
+                    dir.display(),
+                    files.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                ));
+            }
+            let missing: Vec<&String> = missing.iter().filter(|m| secret_names.contains(m)).collect();
+            if !missing.is_empty() {
+                tracing::warn!(run = %run_id, ?missing, "agent lists secrets that do not exist");
+            }
+        }
+        // In the sandbox the CLI gets a fresh config dir and home of its own (spike recipe): no
+        // user settings, hooks or plugins, and nothing shared between runs.
+        if self.cfg.sandbox.is_some() {
+            let (cfg_dir, home) = (private.join("claude-config"), private.join("home"));
+            tokio::fs::create_dir_all(&cfg_dir).await?;
+            tokio::fs::create_dir_all(&home).await?;
+            env.retain(|(k, _)| k != "HOME" && k != "CLAUDE_CONFIG_DIR");
+            env.push(("CLAUDE_CONFIG_DIR".into(), cfg_dir.display().to_string()));
+            env.push(("HOME".into(), home.display().to_string()));
+        }
+        // Permission rules from the agent's rights (spec §7) and Claude Code's auto-memory, one
+        // directory per agent (spec §10).
+        let settings_file = private.join("settings.json");
+        let mut settings = super::agents::permission_rules(&perms);
+        let memory = self.agent_memory_dir(agent_id);
+        tokio::fs::create_dir_all(&memory).await?;
+        settings["autoMemoryDirectory"] = serde_json::json!(memory);
+        tokio::fs::write(&settings_file, settings.to_string()).await?;
+        Ok(ProcessSetup {
+            private,
+            env,
+            prompt_note,
+            settings_file,
+            memory,
+            session_mode,
+        })
+    }
+
+    /// The bubblewrap plan for one process, if the company runs sandboxed.
+    pub(super) fn sandbox_plan(
+        &self,
+        setup: &ProcessSetup,
+        task_dir: &std::path::Path,
+        workdir: &std::path::Path,
+        rw_paths: Vec<PathBuf>,
+    ) -> Option<crate::run::sandbox::SandboxPlan> {
+        self.cfg.sandbox.as_ref().map(|sb| crate::run::sandbox::SandboxPlan {
+            bwrap: sb.bwrap.clone(),
+            task_dir: task_dir.to_owned(),
+            memory_dir: setup.memory.clone(),
+            private_dir: setup.private.clone(),
+            mcp_socket: self.cfg.mcp.as_ref().map(|m| m.socket.clone()),
+            ro_paths: sb.ro_paths.clone(),
+            rw_paths,
+            workdir: workdir.to_owned(),
+        })
+    }
+
     pub fn last_tick_ms(&self) -> i64 {
         self.last_tick_ms.load(Ordering::SeqCst)
     }
@@ -270,8 +394,11 @@ impl Scheduler {
             .await?;
         let mut per_agent: HashMap<String, u32> = HashMap::new();
         let mut per_kind: HashMap<String, u32> = HashMap::new();
+        // An open chat must not block the agent's task work, so only task runs count per agent.
         for r in &running {
-            *per_agent.entry(r.agent_id.clone()).or_default() += 1;
+            if r.kind != "chat" {
+                *per_agent.entry(r.agent_id.clone()).or_default() += 1;
+            }
             *per_kind.entry(r.kind.clone()).or_default() += 1;
         }
         let mut started = 0;
@@ -281,7 +408,7 @@ impl Scheduler {
             } else {
                 self.cfg.limits.global_tasks
             };
-            if per_agent.get(&run.agent_id).copied().unwrap_or(0) >= self.cfg.limits.per_agent
+            if (run.kind != "chat" && per_agent.get(&run.agent_id).copied().unwrap_or(0) >= self.cfg.limits.per_agent)
                 || per_kind.get(&run.kind).copied().unwrap_or(0) >= pool
             {
                 continue;
@@ -293,7 +420,7 @@ impl Scheduler {
                 .db
                 .call(move |c| {
                     if let Some(t) = &task
-                        && super::usage::exhausted(c, &agent, t, now_ms())?.is_some()
+                        && super::usage::exhausted(c, &agent, Some(t), now_ms())?.is_some()
                     {
                         return Ok(false);
                     }
@@ -303,7 +430,9 @@ impl Scheduler {
             if !claimed {
                 continue;
             }
-            *per_agent.entry(run.agent_id.clone()).or_default() += 1;
+            if run.kind != "chat" {
+                *per_agent.entry(run.agent_id.clone()).or_default() += 1;
+            }
             *per_kind.entry(run.kind.clone()).or_default() += 1;
             self.start(run).await;
             started += 1;
@@ -435,26 +564,10 @@ impl Scheduler {
         };
         let brief = briefing::build(&tv, &views, BRIEFING_CAP);
         tokio::fs::write(meta.join(format!("briefing-{}.md", run.id)), &brief).await?;
-        // Prompt, token, MCP config, settings and secrets of this run: readable by this run only
-        // (the M4 sandbox mounts just this directory), removed when the run ends.
-        let private = self.run_private_dir(&run.id);
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&private)?;
-        }
-        // The agent's document: its rights become permission rules, its `secrets:` list decides
-        // which secrets this run receives (spec §7).
-        let aid = agent.id.clone();
-        let front = self
-            .db
-            .call(move |c| Ok(super::agents::doc_of(c, &aid)?.map(|d| d.front)))
-            .await?;
-        let (perms, secret_names, session_mode) =
-            front.map(|f| (f.permissions, f.secrets, f.session)).unwrap_or_default();
+        let setup = self.process_setup(&run.id, &agent.id).await?;
+        let private = setup.private.clone();
         let (aid, tid, trig, rid) = (agent.id.clone(), task.id.clone(), run.trigger.clone(), run.id.clone());
+        let session_mode = setup.session_mode.clone();
         let resume = self
             .db
             .call(move |c| {
@@ -465,64 +578,9 @@ impl Scheduler {
                 Ok(s)
             })
             .await?;
-        let mut env = self.cfg.env.clone();
+        let env = setup.env.clone();
         let mut prompt = agent.prompt.clone();
-        let secret_dir = match &self.cfg.secrets {
-            Some(setup) => {
-                let dir = private.join("secrets");
-                // The company's CLI credential (subscription token or API key) goes to every run.
-                let mut names = secret_names.clone();
-                for n in super::secrets::ENV_SECRETS {
-                    if !names.iter().any(|x| x == n) {
-                        names.push((*n).to_owned());
-                    }
-                }
-                let (vault, d, aid) = (setup.vault.clone(), dir.clone(), agent.id.clone());
-                let (secret_env, missing) = self
-                    .db
-                    .call(move |c| {
-                        super::secrets::materialize(
-                            &vault,
-                            c,
-                            &names,
-                            &d,
-                            Who {
-                                kind: "agent",
-                                id: &aid,
-                            },
-                        )
-                    })
-                    .await?;
-                env.extend(secret_env);
-                let files: Vec<&String> = secret_names
-                    .iter()
-                    .filter(|n| !super::secrets::ENV_SECRETS.contains(&n.as_str()) && !missing.contains(n))
-                    .collect();
-                if !files.is_empty() {
-                    prompt.push_str(&format!(
-                        "\n\nYour secrets are files in {} ({}). Read them only when a task needs them and never print them.",
-                        dir.display(),
-                        files.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
-                    ));
-                }
-                let missing: Vec<&String> = missing.iter().filter(|m| secret_names.contains(m)).collect();
-                if !missing.is_empty() {
-                    tracing::warn!(run = %run.id, ?missing, "agent lists secrets that do not exist");
-                }
-                Some(dir)
-            }
-            None => None,
-        };
-        // In the sandbox the CLI gets a fresh config dir and home of its own (spike recipe): no
-        // user settings, hooks or plugins, and nothing shared between runs.
-        if self.cfg.sandbox.is_some() {
-            let (cfg_dir, home) = (private.join("claude-config"), private.join("home"));
-            tokio::fs::create_dir_all(&cfg_dir).await?;
-            tokio::fs::create_dir_all(&home).await?;
-            env.retain(|(k, _)| k != "HOME" && k != "CLAUDE_CONFIG_DIR");
-            env.push(("CLAUDE_CONFIG_DIR".into(), cfg_dir.display().to_string()));
-            env.push(("HOME".into(), home.display().to_string()));
-        }
+        prompt.push_str(&setup.prompt_note);
         let pid = task.project_id.clone();
         let language = self
             .db
@@ -567,14 +625,6 @@ impl Scheduler {
             }
             None => None,
         };
-        // Permission rules from the agent's rights (spec §7).
-        let settings_file = private.join("settings.json");
-        let mut settings = super::agents::permission_rules(&perms);
-        // Claude Code's auto-memory, one directory per agent (spec §10).
-        let memory = self.agent_memory_dir(&agent.id);
-        tokio::fs::create_dir_all(&memory).await?;
-        settings["autoMemoryDirectory"] = serde_json::json!(memory);
-        tokio::fs::write(&settings_file, settings.to_string()).await?;
         let spec = RunSpec {
             run_id: run.id.clone(),
             workdir: workdir.clone(),
@@ -584,22 +634,18 @@ impl Scheduler {
             prompt_file,
             env,
             mcp_config,
-            settings_file: Some(settings_file),
+            settings_file: Some(setup.settings_file.clone()),
             chat: false,
             resume,
-            sandbox: self.cfg.sandbox.as_ref().map(|sb| crate::run::sandbox::SandboxPlan {
-                bwrap: sb.bwrap.clone(),
-                task_dir: task_dir.clone(),
-                memory_dir: memory.clone(),
-                private_dir: private.clone(),
-                mcp_socket: self.cfg.mcp.as_ref().map(|m| m.socket.clone()),
-                ro_paths: sb.ro_paths.clone(),
-                rw_paths: project
+            sandbox: self.sandbox_plan(
+                &setup,
+                &task_dir,
+                &workdir,
+                project
                     .as_ref()
                     .map(|p| self.layout().project_paths(p))
                     .unwrap_or_default(),
-                workdir: workdir.clone(),
-            }),
+            ),
         };
         let minutes = |m: u32| (m > 0).then(|| self.cfg.minute * m);
         let timeouts = Timeouts {
@@ -653,7 +699,6 @@ impl Scheduler {
         .await;
         drop(ev_tx);
         let _ = writer.await;
-        let _ = secret_dir;
         let _ = tokio::fs::remove_dir_all(&private).await;
         let report = report?;
 
@@ -721,14 +766,20 @@ impl Scheduler {
                     return Ok(());
                 }
                 let tid = task_id.as_str();
-                // Usage counts whatever the outcome: a failed run cost tokens too (spec §13).
-                if let Some(r) = &report.result {
-                    tx.execute(
-                        "UPDATE runs SET tokens=?2, cost_usd=?3, model=?4, session_id=?5 WHERE id=?1",
-                        rusqlite::params![run.id, r.budget_tokens(), r.total_cost_usd, r.main_model(), r.session_id],
-                    )?;
-                    super::usage::warn_if_close(&tx, &run.agent_id, tid, now_ms())?;
-                }
+                // Usage counts whatever the outcome: a stopped or crashed run cost tokens too
+                // (spec §13), even when its `result` reports none.
+                let r = report.result.as_ref();
+                tx.execute(
+                    "UPDATE runs SET tokens=?2, cost_usd=?3, model=?4, session_id=?5 WHERE id=?1",
+                    rusqlite::params![
+                        run.id,
+                        report.charged_tokens(),
+                        r.and_then(|r| r.total_cost_usd),
+                        r.and_then(|r| r.main_model()),
+                        r.and_then(|r| r.session_id.clone())
+                    ],
+                )?;
+                super::usage::warn_if_close(&tx, &run.agent_id, Some(tid), now_ms())?;
                 match &outcome {
                     Outcome::Success => {
                         // The agent's short report goes into the thread (spec §6.2).
@@ -754,7 +805,12 @@ impl Scheduler {
                     }
                     // The tool that asked the person already blocked the task and filed the inbox item.
                     Outcome::Stopped | Outcome::WaitingHuman => {}
-                    failed if crate::run::resume::fall_back(&tx, &run.id, &run.agent_id, tid, run.attempt)? => {
+                    // Only an error or crash can be the resume itself failing; a timeout is the
+                    // agent's own and goes through the retry policy.
+                    failed
+                        if matches!(failed, Outcome::Error { .. } | Outcome::Crashed)
+                            && crate::run::resume::fall_back(&tx, &run.id, &run.agent_id, tid, run.attempt)? =>
+                    {
                         let _ = failed;
                     }
                     failed => {
@@ -1607,6 +1663,40 @@ mod tests {
             Err(crate::worker::chat::ChatError::Busy)
         ));
         assert!(f.s.chat_close(&c1.id).await);
+        // A refused message is not kept: the next attempt must not show it twice.
+        let c2id = c2.id.clone();
+        let stored: i64 =
+            f.s.db
+                .call(move |c| {
+                    Ok(
+                        c.query_row("SELECT COUNT(*) FROM chat_messages WHERE chat_id=?1", [c2id], |r| {
+                            r.get(0)
+                        })?,
+                    )
+                })
+                .await
+                .unwrap();
+        assert_eq!(stored, 0);
+    }
+
+    #[tokio::test]
+    async fn chat_refused_while_agent_paused() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let a1 = a.clone();
+        let chat =
+            f.s.db
+                .call(move |c| {
+                    c.execute("UPDATE agents SET paused=1 WHERE id=?1", [&a1])?;
+                    crate::worker::chat::create(c, &a1, "u")
+                })
+                .await
+                .unwrap();
+        assert!(matches!(
+            f.s.chat_send(&chat.id, "u", "hi").await,
+            Err(crate::worker::chat::ChatError::Refused(_))
+        ));
+        assert!(!f.s.chat_is_live(&chat.id).await);
     }
 
     #[tokio::test]

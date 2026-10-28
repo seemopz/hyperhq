@@ -198,9 +198,18 @@ pub async fn supervise_with_input(
     let mut stdout_open = true;
     let mut stop_open = true;
 
+    let mut per_message: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
     let mut handle = |line: &[u8], report: &mut RunReport, watchdog: &mut Watchdog, seq: &mut u64| {
         let ev = parse_line(line);
         watchdog.on_line(&ev);
+        if let StreamEvent::Assistant {
+            usage: Some((id, n)), ..
+        } = &ev
+        {
+            let e = per_message.entry(id.clone()).or_insert(0);
+            *e = (*e).max(*n);
+            report.streamed_tokens = per_message.values().sum();
+        }
         match &ev {
             StreamEvent::Result(r) => report.result = Some(r.clone()),
             StreamEvent::Assistant {
@@ -536,6 +545,7 @@ pub(crate) mod tests {
         w.on_line(&StreamEvent::Assistant {
             tool_uses: vec!["t".into()],
             api_error: None,
+            usage: None,
         });
         assert_eq!(
             w.deadline(),

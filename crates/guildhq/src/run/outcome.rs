@@ -25,6 +25,9 @@ pub struct RunReport {
     /// The last top-level `error` of an assistant event.
     pub api_error: Option<String>,
     pub stderr_tail: String,
+    /// Budget tokens seen in streamed assistant messages: what an aborted or crashed run cost
+    /// even when its `result` reports nothing.
+    pub streamed_tokens: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +73,16 @@ pub fn decide(r: &RunReport) -> Outcome {
             subtype: res.subtype.clone(),
         },
         None => Outcome::Crashed,
+    }
+}
+
+impl RunReport {
+    /// Tokens to charge: the result's figure, or what was streamed if that is more.
+    pub fn charged_tokens(&self) -> i64 {
+        self.result
+            .as_ref()
+            .map_or(0, ResultEvent::budget_tokens)
+            .max(self.streamed_tokens)
     }
 }
 

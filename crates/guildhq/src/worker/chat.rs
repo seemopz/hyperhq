@@ -23,8 +23,11 @@ use crate::stream::StreamEvent;
 const HISTORY: usize = 30;
 
 pub struct ChatSession {
+    /// The run of this process; a finishing process only removes its own session.
+    run_id: String,
     input: mpsc::Sender<Vec<u8>>,
     last: Arc<std::sync::Mutex<Instant>>,
+    stop: Arc<watch::Sender<Option<StopReason>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,6 +54,8 @@ pub struct Message {
 pub enum ChatError {
     Busy,
     NotFound,
+    /// The agent is paused or a budget is used up (the reason).
+    Refused(String),
     Other(anyhow::Error),
 }
 
@@ -129,6 +134,29 @@ fn add_message(c: &Connection, chat: &str, role: &str, author: Option<&str>, bod
     Ok(())
 }
 
+/// The first message of a fresh process: the latest history (newest kept first, within the
+/// briefing cap) and the new message.
+fn history_briefing(history: &[Message]) -> String {
+    let Some((new, before)) = history.split_last() else {
+        return String::new();
+    };
+    let mut budget = crate::run::briefing::BRIEFING_CAP.saturating_sub(new.body.len());
+    let mut lines: Vec<String> = Vec::new();
+    for m in before.iter().rev().take(HISTORY) {
+        let line = format!("{}: {}\n", m.role, m.body);
+        if line.len() > budget {
+            break;
+        }
+        budget -= line.len();
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        return new.body.clone();
+    }
+    lines.reverse();
+    format!("Conversation so far:\n{}\nNew message:\n{}", lines.concat(), new.body)
+}
+
 fn user_line(text: &str) -> Vec<u8> {
     let mut v = json!({"type": "user", "message": {"role": "user", "content": text}})
         .to_string()
@@ -144,35 +172,68 @@ impl Scheduler {
 
     /// Posts a person's message: to the live process, or by starting one with the history.
     pub async fn chat_send(self: &Arc<Self>, chat_id: &str, user: &str, text: &str) -> Result<(), ChatError> {
-        let (cid, u, t) = (chat_id.to_owned(), user.to_owned(), text.to_owned());
-        let chat = self
+        let cid = chat_id.to_owned();
+        let (chat, refused, running) = self
             .db()
             .call(move |c| {
                 let Some(chat) = get(c, &cid)? else { return Ok(None) };
-                add_message(c, &cid, "user", Some(&u), &t)?;
-                Ok(Some(chat))
+                // The same gates as task runs: a paused agent or a used-up budget takes no work.
+                let refused = match store::get_agent(c, &chat.agent_id)? {
+                    Some(a) if a.paused => Some(format!("agent {} is paused", a.name)),
+                    _ => super::usage::exhausted(c, &chat.agent_id, None, now_ms())?,
+                };
+                // Closed chats whose process has not ended yet still hold their slot.
+                let running: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM runs WHERE kind='chat' AND status='running'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(Some((chat, refused, running as usize)))
             })
             .await?
             .ok_or(ChatError::NotFound)?;
+        if let Some(why) = refused {
+            return Err(ChatError::Refused(why));
+        }
         let mut sessions = self.chats.lock().await;
         if let Some(s) = sessions.get(chat_id) {
             *s.last.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
+            self.store_user_message(chat_id, user, text).await?;
             if s.input.send(user_line(text)).await.is_ok() {
                 return Ok(());
             }
             sessions.remove(chat_id);
-        }
-        if sessions.len() >= self.cfg.limits.chat_pool as usize {
-            return Err(ChatError::Busy);
+        } else {
+            if running.max(sessions.len()) >= self.cfg.limits.chat_pool as usize {
+                return Err(ChatError::Busy);
+            }
+            self.store_user_message(chat_id, user, text).await?;
         }
         let session = self.start_chat(&chat).await?;
         sessions.insert(chat_id.to_owned(), session);
         Ok(())
     }
 
-    /// Ends a live chat: its stdin closes and the CLI finishes.
+    async fn store_user_message(&self, chat: &str, user: &str, text: &str) -> anyhow::Result<()> {
+        let (cid, u, t) = (chat.to_owned(), user.to_owned(), text.to_owned());
+        self.db()
+            .call(move |c| add_message(c, &cid, "user", Some(&u), &t))
+            .await
+    }
+
+    /// Ends a live chat: its stdin closes and the CLI finishes its answer; SIGINT if it has not
+    /// ended after a grace period.
     pub async fn chat_close(&self, chat_id: &str) -> bool {
-        self.chats.lock().await.remove(chat_id).is_some()
+        let Some(s) = self.chats.lock().await.remove(chat_id) else {
+            return false;
+        };
+        drop(s.input);
+        let grace = Duration::from_secs(30).min(self.cfg.chat_idle * 2);
+        tokio::spawn(async move {
+            tokio::time::sleep(grace).await;
+            let _ = s.stop.send(Some(StopReason::User));
+        });
+        true
     }
 
     async fn start_chat(self: &Arc<Self>, chat: &Chat) -> anyhow::Result<ChatSession> {
@@ -193,48 +254,57 @@ impl Scheduler {
             .await?;
         // The first line carries the history (spec §6.8: the next message after a close starts a
         // fresh run with the chat history as its briefing).
-        let start = history.len().saturating_sub(HISTORY);
-        let mut first = String::new();
-        if history.len() > 1 {
-            first.push_str("Conversation so far:\n");
-            for m in &history[start..history.len() - 1] {
-                first.push_str(&format!("{}: {}\n", m.role, m.body));
-            }
-            first.push_str("\nNew message:\n");
-        }
-        first.push_str(&history.last().map(|m| m.body.clone()).unwrap_or_default());
+        let first = history_briefing(&history);
 
         let dir = self.layout().company_dir.join("chats").join(&chat.id);
         tokio::fs::create_dir_all(&dir).await?;
-        let private = self.run_private_dir(&run_id);
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&private)?;
-        }
-        let prompt_file = private.join("prompt.md");
-        tokio::fs::write(&prompt_file, &agent.prompt).await?;
+        let setup = match self.process_setup(&run_id, &agent.id).await {
+            Ok(s) => s,
+            Err(e) => {
+                let rid = run_id.clone();
+                let detail = format!("{e:#}");
+                let _ = self
+                    .db()
+                    .call(move |c| {
+                        let f = Finish {
+                            outcome: "error",
+                            detail: Some(&detail),
+                            exit_code: None,
+                            signal: None,
+                            usage: None,
+                            report: None,
+                        };
+                        store::finish_run(c, &rid, &f)
+                    })
+                    .await;
+                let _ = tokio::fs::remove_dir_all(self.run_private_dir(&run_id)).await;
+                return Err(e);
+            }
+        };
+        let prompt_file = setup.private.join("prompt.md");
+        tokio::fs::write(&prompt_file, format!("{}{}", agent.prompt, setup.prompt_note)).await?;
         let spec = RunSpec {
             run_id: run_id.clone(),
-            workdir: dir,
+            workdir: dir.clone(),
             briefing: user_line(&first),
             model: agent.model.clone(),
             effort: agent.effort.clone(),
             prompt_file,
-            env: self.cfg.env.clone(),
+            env: setup.env.clone(),
             // shortcut: chats have no GuildHQ tools (no task to scope a run token to); turn the
             // chat into a task for that.
             mcp_config: None,
-            settings_file: None,
+            settings_file: Some(setup.settings_file.clone()),
             chat: true,
             resume: None,
-            sandbox: None,
+            sandbox: self.sandbox_plan(&setup, &dir, &dir, Vec::new()),
         };
+        let max_run = (agent.config.limits.max_run_min > 0).then(|| self.cfg.minute * agent.config.limits.max_run_min);
         let (tx, rx) = mpsc::channel::<Vec<u8>>(16);
         let last = Arc::new(std::sync::Mutex::new(Instant::now()));
         let (stop_tx, stop_rx) = watch::channel(None);
+        let stop = Arc::new(stop_tx);
+        let agent_id = agent.id.clone();
         let this = self.clone();
         let (cid, rid, last2) = (chat.id.clone(), run_id.clone(), last.clone());
         tokio::spawn(async move {
@@ -245,7 +315,7 @@ impl Scheduler {
                 &spec,
                 Timeouts {
                     silence: None,
-                    max_run: None,
+                    max_run,
                     sigint_grace: this.cfg.sigint_grace,
                     sigterm_grace: this.cfg.sigterm_grace,
                 },
@@ -278,13 +348,19 @@ impl Scheduler {
                 },
             )
             .await;
-            this.chats.lock().await.remove(&cid);
+            {
+                let mut chats = this.chats.lock().await;
+                if chats.get(&cid).is_some_and(|s| s.run_id == rid) {
+                    chats.remove(&cid);
+                }
+            }
             let _ = tokio::fs::remove_dir_all(this.run_private_dir(&rid)).await;
             let report = report.unwrap_or_else(|e| RunReport {
                 stderr_tail: format!("{e:#}"),
                 ..Default::default()
             });
             let outcome = decide(&report);
+            let aid = agent_id.clone();
             let _ = this
                 .db()
                 .call(move |c| {
@@ -297,35 +373,48 @@ impl Scheduler {
                         report: None,
                     };
                     store::finish_run(c, &rid, &f)?;
-                    if let Some(r) = &report.result {
-                        c.execute(
-                            "UPDATE runs SET tokens=?2, cost_usd=?3, model=?4 WHERE id=?1",
-                            params![rid, r.budget_tokens(), r.total_cost_usd, r.main_model()],
-                        )?;
-                    }
-                    Ok(())
+                    let r = report.result.as_ref();
+                    c.execute(
+                        "UPDATE runs SET tokens=?2, cost_usd=?3, model=?4 WHERE id=?1",
+                        params![
+                            rid,
+                            report.charged_tokens(),
+                            r.and_then(|r| r.total_cost_usd),
+                            r.and_then(|r| r.main_model())
+                        ],
+                    )?;
+                    super::usage::warn_if_close(c, &aid, None, now_ms())
                 })
                 .await;
         });
-        // Closes the chat after a quiet spell; SIGINT if the CLI does not finish by itself.
-        let (this, cid, idle, last3) = (self.clone(), chat.id.clone(), self.cfg.chat_idle, last.clone());
+        // Closes the chat after a quiet spell (`chat_close` sends SIGINT if the CLI lingers).
+        let (this, cid, rid, idle, last3) = (
+            self.clone(),
+            chat.id.clone(),
+            run_id.clone(),
+            self.cfg.chat_idle,
+            last.clone(),
+        );
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(idle.min(Duration::from_secs(30)).max(Duration::from_millis(50))).await;
                 let quiet = last3.lock().unwrap_or_else(|p| p.into_inner()).elapsed();
-                if quiet < idle {
-                    if !this.chat_is_live(&cid).await {
-                        return;
-                    }
-                    continue;
+                let mine = this.chats.lock().await.get(&cid).is_some_and(|s| s.run_id == rid);
+                if !mine {
+                    return;
                 }
-                this.chat_close(&cid).await;
-                tokio::time::sleep(Duration::from_secs(30).min(idle * 2)).await;
-                let _ = stop_tx.send(Some(StopReason::User));
-                return;
+                if quiet >= idle {
+                    this.chat_close(&cid).await;
+                    return;
+                }
             }
         });
-        Ok(ChatSession { input: tx, last })
+        Ok(ChatSession {
+            run_id,
+            input: tx,
+            last,
+            stop,
+        })
     }
 }
 
@@ -343,5 +432,31 @@ pub fn to_task_fields(chat: &Chat, msgs: &[Message]) -> store::NewTask {
         description: format!("From a chat:\n\n{transcript}"),
         assignee_agent_id: Some(chat.agent_id.clone()),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(role: &str, body: &str) -> Message {
+        Message {
+            id: String::new(),
+            role: role.into(),
+            author_id: None,
+            body: body.into(),
+            created_ms: 0,
+        }
+    }
+
+    #[test]
+    fn history_briefing_keeps_the_newest_within_the_cap() {
+        let mut h = vec![msg("user", &"x".repeat(40_000)), msg("agent", "recent answer")];
+        h.push(msg("user", "new question"));
+        let b = history_briefing(&h);
+        assert!(b.len() <= crate::run::briefing::BRIEFING_CAP, "{}", b.len());
+        assert!(b.contains("agent: recent answer"));
+        assert!(b.ends_with("New message:\nnew question"));
+        assert_eq!(history_briefing(&[msg("user", "only")]), "only");
     }
 }

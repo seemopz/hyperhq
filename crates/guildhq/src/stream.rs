@@ -19,6 +19,9 @@ pub enum StreamEvent {
     Assistant {
         tool_uses: Vec<String>,
         api_error: Option<String>,
+        /// (message id, budget tokens so far) from `message.usage`; one message streams as
+        /// several events, so callers keep the largest value per id.
+        usage: Option<(String, i64)>,
     },
     /// Ids of tool_result blocks, each closing a tool_use.
     User {
@@ -134,6 +137,17 @@ pub fn parse_line(line: &[u8]) -> StreamEvent {
         (Some("assistant"), _) => StreamEvent::Assistant {
             tool_uses: content_ids(&v, "tool_use", "id"),
             api_error: str_field(&v, "error"),
+            usage: v
+                .pointer("/message/id")
+                .and_then(Value::as_str)
+                .zip(v.pointer("/message/usage"))
+                .map(|(id, u)| {
+                    let n = |k: &str| u.get(k).and_then(Value::as_i64).unwrap_or(0);
+                    (
+                        id.to_owned(),
+                        n("input_tokens") + n("output_tokens") + n("cache_creation_input_tokens"),
+                    )
+                }),
         },
         (Some("user"), _) => StreamEvent::User {
             tool_results: content_ids(&v, "tool_result", "tool_use_id"),
@@ -214,6 +228,14 @@ mod tests {
         let evs = events(include_str!("../../fake-claude/fixtures/real/auth_error.jsonl"));
         assert!(evs.iter().any(|e| matches!(e,
             StreamEvent::Assistant { api_error: Some(err), .. } if err == "authentication_failed")));
+        // An aborted turn's result reports no usage, but the streamed message does.
+        let aborted = events(include_str!("../../fake-claude/fixtures/real/sigint_midturn.jsonl"));
+        assert_eq!(last_result(&aborted).budget_tokens(), 0);
+        assert!(
+            aborted
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Assistant { usage: Some((_, n)), .. } if *n > 0))
+        );
         let r = last_result(&evs);
         assert_eq!(r.subtype, "success");
         assert!(!r.is_success());

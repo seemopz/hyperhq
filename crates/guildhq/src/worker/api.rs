@@ -1490,6 +1490,7 @@ async fn post_chat_message(
     match st.sched.chat_send(&id, &actor.id, &b.body).await {
         Ok(()) => Ok(StatusCode::ACCEPTED),
         Err(ChatError::Busy) => Err(bad("all chat slots are busy; try again in a moment")),
+        Err(ChatError::Refused(why)) => Err(ApiError::BadRequest(why)),
         Err(ChatError::NotFound) => Err(ApiError::NotFound(format!("chat {id}"))),
         Err(ChatError::Other(e)) => Err(ApiError::Internal(e)),
     }
@@ -1592,6 +1593,8 @@ async fn delete_routine(State(st): S, actor: Actor, Path(id): Path<String>) -> A
     .await
 }
 
+const WEBHOOK_MIN_INTERVAL_MS: i64 = 60_000;
+
 async fn fire_and_wake(
     st: &WorkerState,
     id: String,
@@ -1602,6 +1605,13 @@ async fn fire_and_wake(
         let r = routines::get(c, &id)?.ok_or_else(|| ApiError::NotFound(format!("routine {id}")))?;
         if let Some(a) = &actor {
             check(c, a, Permission::WriteTasks, r.project_id.as_deref())?;
+        }
+        if !r.enabled {
+            return Err(bad("this routine is disabled"));
+        }
+        // A leaked token or a sender stuck in a retry loop cannot create a flood of tasks.
+        if how == "webhook" && r.last_fired_ms.is_some_and(|t| now_ms() - t < WEBHOOK_MIN_INTERVAL_MS) {
+            return Err(ApiError::BadRequest("fired less than a minute ago".into()));
         }
         let tx = c.transaction()?;
         let f = routines::fire(&tx, &r, how)?;
@@ -3127,6 +3137,17 @@ mod tests {
         let (_, w) = call(&app, "POST", &format!("/routines/{id}/webhook"), json!(null)).await;
         let token = w["token"].as_str().unwrap().to_owned();
         assert_eq!(hook("wrong").await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let resp = hook(&token).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "fired by hand a moment ago: too soon"
+        );
+        st.sched
+            .db()
+            .call(|c| Ok(c.execute("UPDATE routines SET last_fired_ms=0", [])?))
+            .await
+            .unwrap();
         let resp = hook(&token).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body: serde_json::Value =

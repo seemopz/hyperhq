@@ -1,8 +1,6 @@
 //! Routines (spec §6.6): recurring work. Each firing — by cron, by hand, or by an optional
 //! webhook — creates a task; the overlap policy decides what happens while the last one is open.
 
-use std::str::FromStr;
-
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -43,7 +41,12 @@ pub struct RoutineFields {
 
 /// The next time `cron` matches after `after_ms`, in the server's local time zone.
 pub fn next_fire(cron: &str, after_ms: i64) -> anyhow::Result<i64> {
-    let c = croner::Cron::from_str(cron).map_err(|e| anyhow::anyhow!("invalid cron {cron:?}: {e}"))?;
+    // Five fields only: a seconds field would let a routine fire every second.
+    let c = croner::parser::CronParser::builder()
+        .seconds(croner::parser::Seconds::Disallowed)
+        .build()
+        .parse(cron)
+        .map_err(|e| anyhow::anyhow!("invalid cron {cron:?} (five fields: minute hour day month weekday): {e}"))?;
     let after = chrono::DateTime::from_timestamp_millis(after_ms)
         .ok_or_else(|| anyhow::anyhow!("bad time"))?
         .with_timezone(&chrono::Local);
@@ -145,6 +148,14 @@ pub fn save(c: &Connection, id: Option<&str>, f: &RoutineFields) -> anyhow::Resu
     }
     if let Some(e) = f.enabled {
         c.execute("UPDATE routines SET enabled=?2 WHERE id=?1", params![id, e])?;
+        // Re-enabling starts from now; it never fires for the slots it missed while off.
+        let cron: Option<String> = c.query_row("SELECT cron FROM routines WHERE id=?1", [&id], |r| r.get(0))?;
+        if let (true, Some(cron)) = (e, cron) {
+            c.execute(
+                "UPDATE routines SET next_fire_ms=?2 WHERE id=?1",
+                params![id, next_fire(&cron, now_ms())?],
+            )?;
+        }
     }
     if let Some(cron) = &f.cron {
         if cron.trim().is_empty() {
