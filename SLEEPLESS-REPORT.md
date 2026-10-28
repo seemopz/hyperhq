@@ -93,6 +93,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | Spec gap §8: chats get GuildHQ's tools (reading only; changes go through a task) | `680766a` |
 | UI: edit a task's title, description, priority and due date; dependencies by title | `13942dd`, `00ac556`, `173d437` |
 | Cross-milestone security audit (subagent): all 11 findings fixed | `9e2b507`, `c34e54f`, `b88e7ff`, `a609ab2` |
+| After the audit: sandbox check script covers the new masks; personal agents lead nobody; chat e2e; run protocols kept 180 days (`protocol_keep_days`) | `2ba4a1a`, `416cf2e`, `60ef0ca`, `a877357` |
 
 ## Decisions and questions
 
@@ -112,6 +113,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 - **Plan decisions need write access to the task's project** (any member, not only team leads), and only people decide. Approved sub-tasks are created as the proposing agent's, so it can manage them.
 - **Templates are any `AGENT.md` in the source repository** (name = front matter); a source must be pinned to a full 40-character commit, never a branch. Fetching runs only on add, preview and pin (and when the worker has no copy yet).
 - **Personal agents** are off by default; defaults when switched on: 2 per person, 2,000,000 tokens a month each. Owners cannot edit their agent's AGENT.md (it stays the approved template); agent managers can.
+- **Run protocols are removed after 180 days** (`protocol_keep_days`, 0 keeps them): every stream line of every run would otherwise grow the company database for good; reports, outcomes and usage stay.
 - **UI polls instead of streaming** (1 s for a running run, 10 s for boards); SSE only if that proves too slow.
 - **Separate MCP socket for sandboxed runs (planned, M4):** today the bridge reaches the worker's main socket. In M4 only an MCP-only socket is mounted into the sandbox, so a run cannot even try the people API.
 - **Spike finding that changed the design:** the CLI can emit a `result` and keep running while background tasks finish; SIGTERM then gives exit 143 after a success result. The outcome is the last `result`; runs end at process exit.
