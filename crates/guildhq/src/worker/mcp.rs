@@ -294,6 +294,9 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                     return Err(ApiError::Forbidden);
                 }
                 let project = task_or_404(c, &caller.task_id)?.project_id;
+                // As for reading: documents switched off in the task's project stay off, whichever
+                // page the title leads to.
+                api::documents_on(c, project.as_deref())?;
                 // Found the way read_knowledge finds it: the project's page, else the company's.
                 let existing = match arg_str(&args, "id") {
                     Some(id) => Some(api::document_or_404(c, &id)?),
@@ -1233,6 +1236,16 @@ mod tests {
         assert!(s.is_success());
         let (_, v) = call(&fx, &fx.token, "read_knowledge", json!({"id": did})).await;
         assert_eq!(v["isError"], true, "{v}");
+        // Nor can an agent whose task is in that project write the company page by title.
+        human(&fx, "PATCH", &format!("/tasks/{}", fx.task), json!({"project_id": pid})).await;
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "write_knowledge",
+            json!({"title": "Runbook", "body": "x", "base_revision": 3}),
+        )
+        .await;
+        assert_eq!(v["isError"], true, "documents are off in the task's project: {v}");
     }
 
     #[tokio::test]
