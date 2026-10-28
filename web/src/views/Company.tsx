@@ -24,7 +24,7 @@ export function CompanyView({ slug }: { slug: string }) {
         settle(call("GET", "/members") as Promise<Member[]>),
         settle(call("GET", "/secrets") as Promise<Secret[]>),
         settle(call("GET", "/service-keys") as Promise<Key[]>),
-        settle(call("GET", "/settings") as Promise<{ company: Record<string, string> }>),
+        settle(call("GET", "/settings") as Promise<{ company: Record<string, string>; projects: { key: string; project_id: string; value: string }[] }>),
         settle(call("GET", "/agents") as Promise<{ name: string }[]>),
       ]);
       const users = await api<InstanceUser[]>("GET", "/api/users").catch(() => null);
@@ -44,7 +44,22 @@ export function CompanyView({ slug }: { slug: string }) {
       <SimpleCreate label="New goal" field="title" onCreate={(title) => call("POST", "/goals", { title })} done={reload} />
       <h3>Projects</h3>
       <ErrorLine error={data.projects.err} />
-      <ul>{data.projects.ok?.map((p) => <li key={p.id}>{p.name} <span className="muted small">{p.repo_url ?? p.folder ?? ""}</span></li>)}</ul>
+      <ul>
+        {data.projects.ok?.map((p) => (
+          <li key={p.id}>
+            {p.name} <span className="muted small">{p.repo_url ?? p.folder ?? ""}</span>
+            {data.settings.ok && (
+              <ProjectSettings
+                slug={slug}
+                project={p.id}
+                company={data.settings.ok.company}
+                overrides={data.settings.ok.projects.filter((o) => o.project_id === p.id)}
+                done={reload}
+              />
+            )}
+          </li>
+        ))}
+      </ul>
       <SimpleCreate label="New project" field="name" onCreate={(name) => call("POST", "/projects", { name })} done={reload} />
       <h3>Members</h3>
       <ErrorLine error={data.members.err} />
@@ -70,6 +85,49 @@ const SWITCHES: [string, string][] = [
   ["board", "Board"],
   ["personal_agents", "People may create personal agents from approved templates"],
 ];
+
+const OVERRIDABLE = ["review_before_delivery", "review_after_completion", "plan_approval", "review_gate", "documents", "board"];
+
+/// A project may differ from the company in these settings; "company" removes the override.
+function ProjectSettings(
+  { slug, project, company, overrides, done }:
+  { slug: string; project: string; company: Record<string, string>; overrides: { key: string; value: string }[]; done: () => void },
+) {
+  const [open, setOpen] = useState(false);
+  const act = useAction();
+  const call = co(slug);
+  const own = new Map(overrides.map((o) => [o.key, o.value]));
+  const set = (key: string, value: string) =>
+    act.run(
+      () => (value === "" ? call("DELETE", `/projects/${project}/settings/${key}`) : call("PUT", `/settings/${key}`, { value, project_id: project })),
+      done,
+    );
+  return (
+    <>
+      {" "}
+      <button className="link small" onClick={() => setOpen(!open)} aria-expanded={open}>
+        settings{own.size > 0 ? ` (${own.size} own)` : ""}
+      </button>
+      {open && (
+        <div className="form card small">
+          <ErrorLine error={act.error} />
+          {OVERRIDABLE.map((key) => (
+            <label key={key} className="inline">
+              {key.replace(/_/g, " ")}
+              <select value={own.get(key) ?? ""} disabled={act.busy} onChange={(e) => set(key, e.target.value)}>
+                <option value="">company ({company[key]})</option>
+                {key === "review_gate"
+                  ? ["none", "human"].map((v) => <option key={v} value={v}>{v}</option>)
+                  : ["on", "off"].map((v) => <option key={v} value={v}>{v}</option>)}
+                {key === "review_gate" && own.get(key)?.startsWith("agent:") && <option value={own.get(key)}>{own.get(key)}</option>}
+              </select>
+            </label>
+          ))}
+        </div>
+      )}
+    </>
+  );
+}
 
 function Limit({ label, value, save }: { label: string; value: string; save: (v: string) => void }) {
   const [v, setV] = useState<string | null>(null);

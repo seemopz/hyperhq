@@ -301,6 +301,10 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/tasks/{id}/documents", post(attach_document))
         .route("/tasks/{id}/documents/{doc}", axum::routing::delete(detach_document))
         .route("/settings/{key}", put(put_setting))
+        .route(
+            "/projects/{id}/settings/{key}",
+            axum::routing::delete(delete_project_setting),
+        )
         .route("/tasks/{id}/dependencies", post(add_dependency))
         .route(
             "/tasks/{id}/dependencies/{dep}",
@@ -1134,6 +1138,22 @@ async fn get_settings(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::
 struct SettingBody {
     value: String,
     project_id: Option<String>,
+}
+
+/// Ends a project's override: the project follows the company value again.
+async fn delete_project_setting(
+    State(st): S,
+    actor: Actor,
+    Path((id, key)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        domain::get_project(c, &id)?.ok_or_else(|| ApiError::NotFound(format!("project {id}")))?;
+        check(c, &actor, Permission::ManageProject, Some(&id))?;
+        c.execute("DELETE FROM settings WHERE key=?1 AND project_id=?2", params![key, id])?;
+        audit::record(c, actor.who(), "setting.inherit", &key, &json!({"project": id}))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 async fn put_setting(
@@ -4639,6 +4659,32 @@ mod tests {
         assert_eq!(list[0]["description"], "Checks backups");
         let (_, s) = call_as(&app, m, "GET", "/skills/backup-check", json!(null)).await;
         assert!(s["files"]["SKILL.md"].as_str().unwrap().contains("Run the check."));
+    }
+
+    #[tokio::test]
+    async fn a_project_overrides_a_setting_and_inherits_it_again() {
+        let (app, _st, _d) = app();
+        let (_, p) = call(&app, "POST", "/projects", json!({"name": "infra"})).await;
+        let pid = p["id"].as_str().unwrap().to_owned();
+        call(
+            &app,
+            "PUT",
+            "/settings/plan_approval",
+            json!({"value": "off", "project_id": pid}),
+        )
+        .await;
+        let (_, s) = call(&app, "GET", "/settings", json!(null)).await;
+        assert_eq!(s["projects"][0]["value"], "off");
+        let (st, _) = call(
+            &app,
+            "DELETE",
+            &format!("/projects/{pid}/settings/plan_approval"),
+            json!(null),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        let (_, s) = call(&app, "GET", "/settings", json!(null)).await;
+        assert_eq!(s["projects"], json!([]));
     }
 
     #[tokio::test]
