@@ -208,10 +208,14 @@ Concurrency review (subagent), all fixed (see Done). The serious one: **the logi
 
 ## Next
 
-- After the first push: the `ci` workflow is the Linux test run; for release-please, allow GitHub Actions to create pull requests (Settings → Actions → General). When the test company has run its week, a commit with the footer `Release-As: 1.0.0` makes the release PR propose 1.0.0.
+In order:
 
-- Owner: run `ops/spikes/sandbox-check.sh` on the Debian host, choose a license, create the repository, then follow `ops/CUTOVER.md` (test company first).
-- The real CLI lists every GuildHQ tool (smoke test, Haiku); whether agents use the newer ones (`read_knowledge`, `propose_plan`, `send_mail`, `request_approval`) well is for the test company to show.
-- In the test company, exercise once what only the real host and accounts can show: two agents in one repository project (separate clones, pushing their own branches), a Deck board with a few dozen cards, Web Push on a phone (drop the subscription and see the channel switch off), the fallback API key during a rate limit, and `admin update` twice (old update snapshots pruned).
-- Still a judgement call for the owner: the global task-run limit is per company (worker), not per instance; with one company that is the same.
-- First thing on Linux (vm-devbox is enough, before vm-agents): `cargo test --workspace` and a release build. Everything ran on macOS only; there is no Linux-only code behind `cfg`, TLS is rustls (no OpenSSL), and task clones need git 2.28+.
+1. **Linux first** (vm-devbox is enough, before vm-agents): `cargo test --workspace` and a release build. Everything ran on macOS only; there is no Linux-only code behind `cfg`, TLS is rustls (no OpenSSL), and task clones need git 2.28+. After the first push the `ci` workflow does the same on Ubuntu.
+2. **Repository and license**: choose a license, create `seemopz/guildhq`, push (expire the reflog first: earlier history held nothing secret, but it is cleaner). For release-please, allow GitHub Actions to create pull requests (Settings → Actions → General).
+3. **Sandbox on the real host**: `ops/spikes/sandbox-check.sh` on the Debian host (after `install.sh --company test`, as `ops/CUTOVER.md` says). The bwrap mounts — task folder writable, the project's repository read-only, `.claude/` masked — have only been checked as argument lists, never run.
+4. **Cutover**, following `ops/CUTOVER.md` with the acceptance checklist in `ops/README.md`. In the test company, exercise once what only the real host and accounts can show: two agents in one repository project (separate clones, each pushing its own branch), a Deck board with a few dozen cards, Web Push on a phone (drop the subscription and see the channel switch off), the fallback API key during a rate limit, a chat during a rate-limit pause (refused), and `admin update` twice (old update snapshots pruned). Whether agents use the newer tools well (`read_knowledge`/`write_knowledge`, `propose_plan`, `send_mail`, `request_approval`) is for the test company to show.
+5. **1.0**: when the test company has run its week, a commit with the footer `Release-As: 1.0.0` makes the release PR propose 1.0.0.
+
+Still a judgement call for the owner: the global task-run limit is per company (worker), not per instance; with one company that is the same.
+
+For people who use or maintain GuildHQ: `docs/manual.md` (every feature) and `docs/architecture.md` (how it is built).
