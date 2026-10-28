@@ -3,11 +3,13 @@ import { useEffect, useState } from "react";
 // Hash routes: #/c/<slug>/<view>[/<id>]
 export type Route =
   | { view: "home" }
+  | { view: "me" }
   | { view: "inbox" | "board" | "agents" | "company" | "costs" | "docs"; slug: string }
   | { view: "task" | "agent" | "chat" | "doc"; slug: string; id: string };
 
 export function parse(hash: string): Route {
   const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
+  if (parts[0] === "me") return { view: "me" };
   if (parts[0] !== "c" || !parts[1]) return { view: "home" };
   const slug = parts[1];
   switch (parts[2]) {
@@ -31,6 +33,7 @@ export function parse(hash: string): Route {
 
 export function href(route: Route): string {
   if (route.view === "home") return "#/";
+  if (route.view === "me") return "#/me";
   const base = `#/c/${encodeURIComponent(route.slug)}`;
   switch (route.view) {
     case "task":

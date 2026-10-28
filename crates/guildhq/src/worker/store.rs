@@ -600,6 +600,7 @@ pub fn upsert_inbox(
             params![new_id(), kind, task_id, run_id, message, now],
         )?;
     }
+    super::notify::queue(c, None, kind, task_id, message)?;
     Ok(())
 }
 
@@ -617,6 +618,7 @@ pub fn notify_user(c: &Connection, user: &str, kind: &str, task_id: Option<&str>
             params![new_id(), kind, task_id, message, now, user],
         )?;
     }
+    super::notify::queue(c, Some(user), kind, task_id, message)?;
     Ok(())
 }
 

@@ -5,6 +5,7 @@ pub mod config;
 pub mod db;
 pub mod front;
 pub mod mcp_stdio;
+pub mod notify;
 pub mod run;
 pub mod stream;
 pub mod uds;

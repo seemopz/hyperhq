@@ -19,3 +19,15 @@ per_agent = 1
 # 2 while GuildHQ runs next to Paperclip on the same subscription (spec §19), 4 afterwards.
 global_tasks = 2
 chat_pool = 2
+
+# Notifications (spec §12). Secrets live in files only the guildhq user can read, never here:
+# this file is readable by the workers' group.
+# [notify]
+# public_url = "https://guildhq.example.ts.net"
+# telegram_bot_token_file = "/var/lib/guildhq/telegram.token"
+# [notify.smtp]
+# host = "smtp.example.org"
+# port = 587
+# username = "guildhq@example.org"
+# password_file = "/var/lib/guildhq/smtp.password"
+# from = "GuildHQ <guildhq@example.org>"

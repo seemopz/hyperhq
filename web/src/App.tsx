@@ -9,6 +9,7 @@ import { CompanyView } from "./views/Company";
 import { Costs } from "./views/Costs";
 import { ChatView } from "./views/Chat";
 import { Docs, DocView } from "./views/Docs";
+import { Notifications } from "./views/Notifications";
 
 export function App() {
   const [user, setUser] = useState<User | null | undefined>(undefined);
@@ -71,7 +72,7 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
     await api("POST", "/auth/logout").catch(() => undefined);
     onLogout();
   };
-  const slug = route.view === "home" ? null : route.slug;
+  const slug = "slug" in route ? route.slug : null;
   const nav = slug
     ? ([
         ["inbox", "Inbox"],
@@ -102,11 +103,12 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
           ))}
         </nav>
         <span className="spacer" />
-        <span className="muted small">{user.name}</span>
+        <a className="small" href={href({ view: "me" })} aria-current={route.view === "me" ? "page" : undefined}>{user.name}</a>
         <button className="link" onClick={logout}>Log out</button>
       </header>
       <main className="page">
         {companies && companies.length === 0 && <p className="muted">You are not a member of any company yet. An admin can add you.</p>}
+        {route.view === "me" && <Notifications />}
         {route.view === "inbox" && <Inbox slug={route.slug} />}
         {route.view === "board" && <Board slug={route.slug} />}
         {route.view === "task" && <TaskView slug={route.slug} id={route.id} />}

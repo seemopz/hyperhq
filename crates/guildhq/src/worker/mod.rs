@@ -9,6 +9,7 @@ pub mod chat;
 pub mod documents;
 pub mod domain;
 pub mod mcp;
+pub mod notify;
 pub mod ratelimit;
 pub mod routines;
 pub mod scheduler;
@@ -112,6 +113,11 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
         tracing::warn!(recovered, "requeued runs interrupted by the last stop");
     }
     let state = Arc::new(api::WorkerState::new(slug.clone(), sched.clone()));
+    tokio::spawn(notify::drain_loop(
+        state.sched.db().clone(),
+        front.clone(),
+        slug.clone(),
+    ));
     tokio::spawn(learn_account(front, slug.clone(), state.clone(), cli));
     tokio::spawn(sched.clone().run_loop(Duration::from_millis(cfg.tick_ms)));
     let (cleaner, days) = (sched.clone(), cfg.task_cleanup_days);

@@ -26,12 +26,19 @@ pub struct FrontState {
     /// Proves to workers that identity headers come from the front (spec §7: agent runs share the
     /// worker's OS user and could otherwise reach its socket and claim to be anyone).
     pub secret: String,
+    pub notifier: crate::notify::Notifier,
 }
 
 impl FrontState {
     pub fn new(cfg: Config, db: Db) -> anyhow::Result<Self> {
         let secret = load_or_create_secret(&cfg.data_dir.join("front.secret"))?;
-        Ok(FrontState { cfg, db, secret })
+        let notifier = crate::notify::Notifier::new(&cfg.notify)?;
+        Ok(FrontState {
+            cfg,
+            db,
+            secret,
+            notifier,
+        })
     }
 }
 
@@ -76,6 +83,7 @@ pub fn public_router(st: Arc<FrontState>) -> Router {
         .route("/api/users/{id}", axum::routing::patch(update_user))
         .route("/api/companies/{slug}/{*rest}", any(proxy))
         .route("/hooks/{slug}/{routine}", post(routine_hook))
+        .merge(crate::notify::routes())
         .route(
             "/api/{*rest}",
             any(|| async { error(StatusCode::NOT_FOUND, "not found") }),
@@ -129,7 +137,7 @@ fn web_app(dir: &std::path::Path) -> axum::routing::MethodRouter {
     axum::routing::get_service(ServeDir::new(dir).fallback(index))
 }
 
-fn error(status: StatusCode, msg: &str) -> Response {
+pub(crate) fn error(status: StatusCode, msg: &str) -> Response {
     (status, Json(json!({ "error": msg }))).into_response()
 }
 
@@ -138,7 +146,7 @@ fn session_token(headers: &HeaderMap) -> Option<String> {
     auth::cookie(header, auth::SESSION_COOKIE).map(str::to_owned)
 }
 
-async fn current_user(st: &FrontState, headers: &HeaderMap) -> Option<User> {
+pub(crate) async fn current_user(st: &FrontState, headers: &HeaderMap) -> Option<User> {
     let token = session_token(headers)?;
     st.db.call(move |c| auth::session_user(c, &token)).await.ok().flatten()
 }
@@ -153,7 +161,7 @@ const MUTATING: &[Method] = &[Method::POST, Method::PUT, Method::PATCH, Method::
 
 /// Cookie-authenticated writes must be JSON and, when the browser says where they come from,
 /// come from this host. Together with `SameSite=Lax` this stops cross-site request forgery.
-fn csrf_ok(method: &Method, headers: &HeaderMap) -> bool {
+pub(crate) fn csrf_ok(method: &Method, headers: &HeaderMap) -> bool {
     if !MUTATING.contains(method) {
         return true;
     }
@@ -436,6 +444,7 @@ pub fn internal_router(st: Arc<FrontState>) -> Router {
     Router::new()
         .route("/internal/companies/{slug}/account", get(company_account))
         .route("/internal/accounts/{id}/pause", post(pause_account))
+        .merge(crate::notify::internal_routes())
         .with_state(st)
 }
 
@@ -632,7 +641,7 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, toki
 
 /// Companies a caller may speak for: all of them for root or the front's own user (single-user
 /// setups, admin tools), else only the one whose worker user it is (`wb-<slug>`).
-fn speaks_for(peer: Peer, slug: &str) -> bool {
+pub(crate) fn speaks_for(peer: Peer, slug: &str) -> bool {
     let me = nix::unistd::getuid().as_raw();
     if peer.uid == 0 || peer.uid == me {
         return true;
@@ -919,6 +928,60 @@ mod tests {
         assert_eq!(s, StatusCode::FORBIDDEN);
         let (s, _) = send(stranger, "POST", "/internal/accounts/a/pause", r#"{"until_ms":123}"#).await;
         assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn worker_notifications_reach_a_persons_webhook() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let app = Router::new().fallback(move |body: String| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(body);
+                StatusCode::OK
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let cfg =
+            json!({"kind": "webhook", "url": format!("http://{addr}/h"), "secret": "0123456789abcdef"}).to_string();
+        let uid = st
+            .db
+            .call(move |c| {
+                let uid: String =
+                    c.query_row("SELECT id FROM users WHERE email='ada@example.org'", [], |r| r.get(0))?;
+                c.execute(
+                    "INSERT INTO user_channels(user_id, kind, config) VALUES(?1, 'webhook', ?2)",
+                    rusqlite::params![uid, cfg],
+                )?;
+                Ok(uid)
+            })
+            .await
+            .unwrap();
+        let body = json!({"items": [{"id": "n1", "user_id": uid, "kind": "question", "task_id": "t1", "message": "Which disk?"}]})
+            .to_string();
+        let stranger = internal_router(st.clone()).layer(axum::extract::connect_info::MockConnectInfo(Peer { uid: 1 }));
+        assert_eq!(
+            send(stranger, "POST", "/internal/companies/one/notify", &body).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(internal(st), "POST", "/internal/companies/one/notify", &body)
+                .await
+                .0,
+            StatusCode::ACCEPTED
+        );
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&got).unwrap();
+        assert_eq!(
+            (v["company"].as_str(), v["text"].as_str()),
+            (Some("one"), Some("Which disk?"))
+        );
     }
 
     async fn send(router: Router, method: &str, uri: &str, body: &str) -> (StatusCode, serde_json::Value) {

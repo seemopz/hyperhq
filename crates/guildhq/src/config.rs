@@ -42,6 +42,9 @@ pub struct Config {
     /// The built web UI (`web/dist`).
     #[serde(default = "default_web_dir")]
     pub web_dir: PathBuf,
+    /// Notification channels of the instance (spec §12).
+    #[serde(default)]
+    pub notify: crate::notify::NotifyConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
