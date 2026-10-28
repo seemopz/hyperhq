@@ -569,7 +569,6 @@ subscription pause is not extended. `admin account-unpause` clears the pause eve
 | project folder (folder projects) | read-write | `project_paths`, refused if inside or above `data_dir` |
 | `<slug>.mcp.sock` | bind | The only GuildHQ socket visible |
 | `.claude/` in the task folder and work dir | empty tmpfs, remounted read-only | No planted settings/hooks load |
-| `ro_overlays` (`config`, `hooks` of a writable bare repo) | read-only over the bind | Only applies if a writable path looks like a bare repo |
 
 Flags: `--unshare-all --share-net --die-with-parent`, **no** `--new-session` (the CLI must stay in
 the process group the supervisor signals; bwrap does not forward signals), `--chdir <workdir>`.

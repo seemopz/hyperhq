@@ -28,9 +28,6 @@ pub struct SandboxPlan {
     pub ro_paths: Vec<PathBuf>,
     /// Extra writable paths: the project's folder.
     pub rw_paths: Vec<PathBuf>,
-    /// Read-only views laid over writable paths: a bare repository's `config` and `hooks`, which
-    /// the worker's own git would otherwise run with the agent's changes.
-    pub ro_overlays: Vec<PathBuf>,
     /// Directories hidden behind an empty read-only tmpfs: `.claude/` in the folders the agent
     /// writes, so no run loads settings (hooks, env) another agent planted there.
     pub masks: Vec<PathBuf>,
@@ -89,9 +86,6 @@ pub fn bwrap_args(plan: &SandboxPlan, program: &Path, program_args: &[OsString])
     if let Some(sock) = &plan.mcp_socket {
         push(&mut a, &[&"--bind", sock, sock]);
     }
-    for p in &plan.ro_overlays {
-        push(&mut a, &[&"--ro-bind-try", p, p]);
-    }
     for m in &plan.masks {
         push(&mut a, &[&"--tmpfs", m, &"--remount-ro", m]);
     }
@@ -114,7 +108,6 @@ mod tests {
             mcp_socket: Some("/run/guildhq/home.mcp.sock".into()),
             ro_paths: vec!["/opt/claude/2.1.312".into()],
             rw_paths: vec![],
-            ro_overlays: vec!["/r/p.git/config".into()],
             masks: vec!["/t/.claude".into()],
             workdir: "/var/lib/gh/companies/home/tasks/t1/repo".into(),
         }
@@ -156,9 +149,9 @@ mod tests {
         assert_eq!(args[sep + 1], "/opt/claude/2.1.312/bin/claude");
         assert_eq!(args[sep + 2], "-p");
         assert_eq!(pairs(&args, "--chdir"), ["/var/lib/gh/companies/home/tasks/t1/repo"]);
-        // The overlay and the mask come after the writable binds, so they win.
+        // The mask comes after the writable binds, so it wins.
         let pos = |x: &str| args.iter().position(|a| a == x).unwrap();
-        assert!(pos("/r/p.git/config") > args.iter().rposition(|a| a == "--bind").unwrap());
+        assert!(pos("/t/.claude") > args.iter().rposition(|a| a == "--bind").unwrap());
         assert_eq!(pairs(&args, "--remount-ro"), ["/t/.claude"]);
         assert!(pos("--tmpfs") < pos("--remount-ro"));
     }
