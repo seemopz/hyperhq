@@ -117,12 +117,17 @@ fn notify_once(c: &Connection, kind: &str, message: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
-fn describe(l: &Limit) -> String {
-    match l.scope {
-        "agent" => format!("agent {}", l.id),
-        "project" => format!("project {}", l.id),
-        _ => "the company".into(),
-    }
+/// The budget's scope as people know it: by name, not by id.
+fn describe(c: &Connection, l: &Limit) -> anyhow::Result<String> {
+    let table = match l.scope {
+        "agent" => "agents",
+        "project" => "projects",
+        _ => return Ok("the company".into()),
+    };
+    let name: Option<String> = c
+        .query_row(&format!("SELECT name FROM {table} WHERE id=?1"), [&l.id], |r| r.get(0))
+        .optional()?;
+    Ok(format!("{} {}", l.scope, name.unwrap_or_else(|| l.id.clone())))
 }
 
 /// Why a run must not start now (a budget is used up), if so. Files one notice per scope and month.
@@ -133,7 +138,7 @@ pub fn exhausted(c: &Connection, agent: &str, task: Option<&str>, now: i64) -> a
         if spent(c, &l, from, to)? >= l.monthly_tokens {
             let why = format!(
                 "The monthly token budget of {} is used up; runs wait until next month or a higher budget.",
-                describe(&l)
+                describe(c, &l)?
             );
             notify_once(c, &format!("budget_exhausted:{}:{}:{y:04}-{m:02}", l.scope, l.id), &why)?;
             return Ok(Some(why));
@@ -151,7 +156,7 @@ pub fn warn_if_close(c: &Connection, agent: &str, task: Option<&str>, now: i64) 
         if used * 100 >= l.monthly_tokens * 80 {
             let msg = format!(
                 "{} has used {} % of its monthly token budget ({used} of {}).",
-                describe(&l),
+                describe(c, &l)?,
                 used * 100 / l.monthly_tokens,
                 l.monthly_tokens
             );
@@ -276,6 +281,7 @@ mod tests {
         let inbox = store::open_inbox(&c).unwrap();
         assert_eq!(inbox.len(), 1, "one warning per month");
         assert!(inbox[0].kind.starts_with("budget_warning:agent:"));
+        assert!(inbox[0].message.starts_with("agent a has used"), "{}", inbox[0].message);
         assert_eq!(exhausted(&c, &a, Some(&t), now).unwrap(), None);
         run_with_tokens(&c, &a, &t, 200, now);
         assert!(exhausted(&c, &a, Some(&t), now).unwrap().is_some());
