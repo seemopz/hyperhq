@@ -1482,6 +1482,11 @@ mod tests {
             .to_owned();
         let (s, _) = human(&fx, "POST", &format!("/proposals/{id}/decide"), json!({"apply": true})).await;
         assert_eq!(s, StatusCode::NO_CONTENT);
+        let (_, inbox) = human(&fx, "GET", "/inbox", Value::Null).await;
+        assert!(
+            inbox.to_string().contains("agent_change"),
+            "the other proposal still waits in the inbox: {inbox}"
+        );
         let doc = fx
             .st
             .sched

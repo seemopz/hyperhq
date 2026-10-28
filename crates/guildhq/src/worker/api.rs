@@ -3772,8 +3772,10 @@ async fn decide_proposal(
             params![id, if d.apply { "applied" } else { "rejected" }, actor.id, now_ms()],
         )?;
         if let Some(t) = task {
+            // One inbox item covers the task's proposals: it stays until the last one is decided.
             tx.execute(
-                "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='agent_change' AND resolved_ms IS NULL",
+                "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='agent_change' AND resolved_ms IS NULL
+                   AND NOT EXISTS(SELECT 1 FROM proposals WHERE task_id=?1 AND status='pending')",
                 params![t, now_ms()],
             )?;
         }
