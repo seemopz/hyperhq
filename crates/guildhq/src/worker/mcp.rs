@@ -294,10 +294,20 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                     return Err(ApiError::Forbidden);
                 }
                 let project = task_or_404(c, &caller.task_id)?.project_id;
+                // Found the way read_knowledge finds it: the project's page, else the company's.
                 let existing = match arg_str(&args, "id") {
                     Some(id) => Some(api::document_or_404(c, &id)?),
-                    None => documents::by_title(c, project.as_deref(), &title)?,
+                    None => match documents::by_title(c, project.as_deref(), &title)? {
+                        Some(d) => Some(d),
+                        None if project.is_some() => documents::by_title(c, None, &title)?,
+                        None => None,
+                    },
                 };
+                if existing.is_none() && base.is_some() {
+                    return Err(ApiError::NotFound(format!(
+                        "no page titled {title:?} to update; leave out base_revision to create it"
+                    )));
+                }
                 let who = Who {
                     kind: "agent",
                     id: &caller.agent_id,
@@ -1154,6 +1164,36 @@ mod tests {
         );
         let (_, v) = call(&fx, &fx.token, "read_knowledge", json!({"query": "php"})).await;
         assert!(text(&v).contains("Runbook"));
+        // In a project task, the company page read by title is the one written back.
+        let (_, ops) = human(&fx, "POST", "/projects", json!({"name": "ops"})).await;
+        let ops = ops["id"].as_str().unwrap().to_owned();
+        human(&fx, "PATCH", &format!("/tasks/{}", fx.task), json!({"project_id": ops})).await;
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "write_knowledge",
+            json!({"title": "Runbook", "body": "restart nginx, php, then redis", "base_revision": 2}),
+        )
+        .await;
+        assert_eq!(v["isError"], false, "{v}");
+        let (_, v) = call(&fx, &fx.token, "read_knowledge", json!({"title": "Runbook"})).await;
+        let page: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(
+            (page["revision"].as_i64(), page["project_id"].is_null()),
+            (Some(3), true),
+            "no shadow copy in the project"
+        );
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "write_knowledge",
+            json!({"title": "Nowhere", "body": "x", "base_revision": 1}),
+        )
+        .await;
+        assert_eq!(
+            v["isError"], true,
+            "an update of a page that does not exist is an error: {v}"
+        );
         // A page of a project with documents switched off stays closed, even by id.
         let (_, p) = human(&fx, "POST", "/projects", json!({"name": "hr"})).await;
         let pid = p["id"].as_str().unwrap().to_owned();
