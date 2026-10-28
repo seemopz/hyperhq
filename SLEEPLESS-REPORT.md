@@ -103,7 +103,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | Review of the spec-gap work (subagent): all 6 findings fixed | `04bd00d`, `918b2c0`, `0f51fa6`, `8d3c9be`, `f2ce482`, `72fe9a8` |
 | Last spec gap: a company can stay on its own claude CLI version (`admin cli-pin`) | `453b040` |
 | Reliability audit (subagent, operations rather than security): all findings fixed | `307eeb0`, `bccaf06`, `55b1f6c`, `e1261cb`, `2376612`, `440e8a1`, `afa7c87`, `1e61b51` |
-| Review of the reliability fixes (subagent): empty repositories, renamed default branches, stale local branches, a chat-folder race, unreadable notify answers, shutdown wait; plus one task at a time per repository | `3336c2f`, `06ea560`, and the commit after it |
+| Review of the reliability fixes (subagent): empty repositories, renamed default branches, stale local branches, a chat-folder race, unreadable notify answers, shutdown wait; plus one task at a time per repository | `3336c2f`, `06ea560`, `362ba4f` |
 
 ## Decisions and questions
 
