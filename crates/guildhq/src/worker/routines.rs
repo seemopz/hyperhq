@@ -113,8 +113,9 @@ pub fn save(c: &Connection, id: Option<&str>, f: &RoutineFields) -> anyhow::Resu
                 anyhow::bail!("name and task_title are required")
             };
             let id = new_id();
+            // New routines start switched off, however they are created; `enabled` turns one on.
             c.execute(
-                "INSERT INTO routines(id, name, task_title, created_ms) VALUES(?1, ?2, ?3, ?4)",
+                "INSERT INTO routines(id, name, task_title, enabled, created_ms) VALUES(?1, ?2, ?3, 0, ?4)",
                 params![id, name, title, now_ms()],
             )?;
             id
@@ -301,6 +302,7 @@ mod tests {
                 task_title: Some("Check the media server".into()),
                 assignee_agent_id: Some(agent.into()),
                 overlap: Some(overlap.into()),
+                enabled: Some(true),
                 ..Default::default()
             },
         )

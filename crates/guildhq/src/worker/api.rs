@@ -3271,7 +3271,9 @@ async fn fire_and_wake(
         if let Some(a) = &actor {
             check(c, a, Permission::WriteTasks, r.project_id.as_deref())?;
         }
-        if !r.enabled {
+        // "run now" by a person works on a disabled routine too (trying it before switching it on);
+        // a webhook never fires one.
+        if !r.enabled && how != "manual" {
             return Err(bad("this routine is disabled"));
         }
         // A leaked token or a sender stuck in a retry loop cannot create a flood of tasks.
@@ -5975,6 +5977,7 @@ mod tests {
         assert_eq!(s, StatusCode::CREATED, "{r}");
         let id = r["id"].as_str().unwrap().to_owned();
         assert_eq!(r["webhook"], false, "webhooks are off by default");
+        assert_eq!(r["enabled"], false, "new routines start switched off");
         assert_eq!(
             call(
                 &app,
@@ -6006,6 +6009,13 @@ mod tests {
         );
         let (_, w) = call(&app, "POST", &format!("/routines/{id}/webhook"), json!(null)).await;
         let token = w["token"].as_str().unwrap().to_owned();
+        assert_eq!(
+            hook(&token).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED,
+            "a disabled routine's webhook does nothing"
+        );
+        let (s, _) = call(&app, "PATCH", &format!("/routines/{id}"), json!({"enabled": true})).await;
+        assert!(s.is_success());
         assert_eq!(hook("wrong").await.unwrap().status(), StatusCode::UNAUTHORIZED);
         let resp = hook(&token).await.unwrap();
         assert_eq!(
