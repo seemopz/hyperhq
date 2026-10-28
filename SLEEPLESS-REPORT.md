@@ -111,6 +111,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | Web UI state review (subagent): 10 findings, all fixed — a failed save closed the task editor and lost the text (and saved untouched fields over others' edits); double clicks made two chats or two tasks from one chat (also refused by the API now); AGENT.md saves silently undid a newer revision (now `base_revision`, 409); "New skill"/"New connector" with a name in use replaced that one whole; member selects stayed usable mid-save; the due date was saved per keystroke; the live protocol could show lines twice; drafts carried over to another agent or document; a slow settings answer from the previous company; doc drafts lost on search or edit. Checked in the browser on the dev stack | `ab4caa8`, `0f111b5` |
 | Review of those fixes (subagent): edits now compare with the state they started from (the polled task or a reload mid-draft could still undo someone else's change), AGENT.md loads revisions before the text, two simultaneous chat-to-task calls make one task (test fails without the lock), skill and connector names are checked against a fresh list, a half-typed date is not saved as "no date", and a failed reload after a successful save no longer reports the save as failed. Checked in the browser | `5e41c73`, `320b814` |
 | Member changes send only the changed field (`PATCH /members/{id}`; `reports_to: ""` clears the team lead), so two admins no longer undo each other; checked in the browser from a stale page | `7556337` |
+| A new skill or connector is saved with `?create=true`; the API refuses a name in use (409), so nothing is replaced even when two people save at once | `e24de49` |
 
 ## Decisions and questions
 
@@ -189,7 +190,7 @@ M1 review by a fresh subagent (read-only). Fixed in `a22b98e`:
 11. `--strict-mcp-config` was missing → added.
 12. Daemonised tools escape the process group → stderr reader no longer leaks; real fix is a cgroup per run (M4).
 
-Web UI state review (subagent), all ten fixed (see Done). The worst: **a failed save of a task's title or description closed the editor and threw the typed text away**, and **"New skill" or "New connector" under a name already in use replaced that skill or connector whole** without asking. Also left: skill and connector names are checked in the browser against a fresh list just before saving, not by the API (the PUT stays an upsert). Member changes now send only the changed field (`7556337`).
+Web UI state review (subagent), all ten fixed (see Done). The worst: **a failed save of a task's title or description closed the editor and threw the typed text away**, and **"New skill" or "New connector" under a name already in use replaced that skill or connector whole** without asking. New skills and connectors are saved with `?create=true`, which the API refuses for a name in use. Member changes now send only the changed field (`7556337`).
 
 ## Next
 
