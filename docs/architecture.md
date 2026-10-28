@@ -720,7 +720,7 @@ Soft rules (CLI permission rules from AGENT.md flags, `src/worker/agents.rs:392`
 - Per company key `companies/<slug>/secret.key` (32 random bytes, 0600, created on first start).
 - XChaCha20-Poly1305 with a random 24-byte nonce; the secret's **name is the associated data**, so
   ciphertexts cannot be swapped between names.
-- Every `put`, `read` and `delete` writes an audit row (`secret.write`/`secret.read`/`secret.delete`).
+- Every `put`, `read` and `delete` writes an audit row (`secret.write`/`secret.read`/`secret.delete`), except GuildHQ's own reads as `system` (the Nextcloud mirror and gate polls).
 - API: `GET /secrets` lists names only; `PUT/DELETE /secrets/{name}` need `ManageCompany`.
 - Per run (`materialize`, line 190): names from the agent's `secrets:` plus `CLAUDE_CODE_OAUTH_TOKEN`
   and `ANTHROPIC_API_KEY`; worker-only and invalid names are skipped; the two CLI credentials go

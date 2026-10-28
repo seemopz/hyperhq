@@ -196,16 +196,18 @@ impl Deck {
 
     /// Replaces the card's text; its due date and position stay as they are (the API replaces every
     /// field, so they are sent back unchanged).
+    /// `order`: the card's position, its own unless it just moved to another stack.
     async fn update(
         &self,
         board: i64,
         stack: i64,
         card: &Card,
+        order: i64,
         title: &str,
         description: &str,
     ) -> anyhow::Result<Card> {
         // `owner` is not documented for updates but older Deck versions require it.
-        let body = json!({"title": deck_title(title), "type": "plain", "order": card.order, "description": description,
+        let body = json!({"title": deck_title(title), "type": "plain", "order": order, "description": description,
                           "duedate": card.duedate, "owner": self.user});
         self.send(
             self.req(
@@ -328,11 +330,15 @@ async fn push(
     from: i64,
 ) -> anyhow::Result<()> {
     let to = stack_for(map, &task.status);
-    if to != from {
+    // Moved to another stack, the card goes to its end (where `move_to` put it); else it stays put.
+    let order = if to != from {
         deck.move_to(map.board_id, from, card.id, to).await?;
-    }
+        999
+    } else {
+        card.order
+    };
     let card = deck
-        .update(map.board_id, to, card, &task.title, &task.description)
+        .update(map.board_id, to, card, order, &task.title, &task.description)
         .await?;
     let fp = fingerprint(&task.title, &task.description, &task.status);
     save_link(st, &task.id, fp, map.board_id, &card, to).await
