@@ -116,6 +116,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | The two places the concurrency review left out: template sources now fetch one at a time and clone into a side folder moved in whole (two first fetches at once failed, and a half-done clone counted as the worker's copy; test fails without the fix); LDAP role pushes examined and left as they are (see Findings) | `ac6e9a9` |
 | Ops docs checked against the code (subagent): 11 mismatches fixed — the cutover never got `home` running (the front needs a restart to join a new worker's group, and nothing started `guildhq-worker@home`); it pointed at a "First start" that creates `home` instead of `test`; stored the token before the services ran; ran the sandbox check before its user existed; changed limits without the restart they need. Also: the `/health` fields, the `ls` acceptance check, the skills import from a home folder `guildhq` cannot read, `sudo` for rollback, the LDAP account-linking note, and `tailscale serve` in its 1.52+ form (checked in Tailscale's docs) | `a2c1d10`, `0644fca` |
 | An ended session (directory logins last 12 hours) left every view showing "log in first"; now a login form opens over the page, which stays as it was, so a half-written comment or edit survives. Checked in the browser | `4cea6a3` |
+| CI and releases, ready for the first push: `.github/workflows/ci.yml` runs fmt, clippy, the full test suite and a release build on Ubuntu 24.04 (the first Linux run of everything), plus the web typecheck, tests and build; `release-please` with a manifest for `crates/guildhq` (starts at 0.0.0, minor bumps before 1.0, tags `vX.Y.Z`). Action versions looked up on GitHub (checkout v7, setup-node v7, pnpm/action-setup v6, release-please-action v4). Not run: there is no remote yet | `fbdf3a3` |
 
 ## Decisions and questions
 
@@ -199,6 +200,8 @@ Web UI state review (subagent), all ten fixed (see Done). The worst: **a failed 
 Concurrency review (subagent), all fixed (see Done). The serious one: **the login throttle counted a failure only after the slow password check**, so an attacker sending many attempts at once got as many guesses as requests, not five. Left as is: in the Nextcloud task pull, a person's edit landing in the few milliseconds between the recheck and the write is overwritten by Deck's value (the reviewer judged the window too small to matter); LDAP role pushes run in the background per login; if a person logs in twice within moments and their groups change in between, the older push can land last and the old role stays until their next login. A sync timestamp per member (a migration) would close it; judged too rare for now.
 
 ## Next
+
+- After the first push: the `ci` workflow is the Linux test run; for release-please, allow GitHub Actions to create pull requests (Settings → Actions → General). When the test company has run its week, a commit with the footer `Release-As: 1.0.0` makes the release PR propose 1.0.0.
 
 - Owner: run `ops/spikes/sandbox-check.sh` on the Debian host, choose a license, create the repository, then follow `ops/CUTOVER.md` (test company first).
 - The real CLI lists every GuildHQ tool (smoke test, Haiku); whether agents use the newer ones (`read_knowledge`, `propose_plan`, `send_mail`, `request_approval`) well is for the test company to show.
