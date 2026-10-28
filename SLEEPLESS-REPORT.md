@@ -71,6 +71,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | M8 plan; M8 8.1 notifications (outbox, webhook, Telegram, e-mail, Notifications page) | `296d8bf`, `f679f09` |
 | M8 8.2: connector library (stdio/http MCP servers, secret references, rendered per run) | `1753b02` |
 | M8 8.4: hard locks: merge-less GitHub token without `may_merge`; mail only as drafts a person sends | `4f3ea44`, `bd40268` |
+| M8 8.3: approval-gate interface v1 (`docs/approval-gate-interface.md`), `request_approval`/`get_approval`, inbox decisions; checked in the browser | `f54a85a` |
 
 ## Decisions and questions
 
