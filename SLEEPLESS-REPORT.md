@@ -66,6 +66,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | M7 7.3: documents with revisions, passage comments, attachments, `read_knowledge`/`write_knowledge`, Docs UI; checked in the browser (conflict merge, passage comment, 375 px) | `bc50c33` |
 | M7 7.4: review gate (person or agent), plan approval with `propose_plan`, settings UI, release buttons; checked in the browser | `c649b2c` |
 | M7 7.5: artifacts (results list, previews, downloads; links never followed, sandbox CSP); checked in the browser | `8ef050e` |
+| M7 7.6: agent templates from git pinned to commits (diff before update), personal agents with limits; checked in the browser | `dbf5962` |
 
 ## Decisions and questions
 
@@ -83,6 +84,8 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 - **Documents show their Markdown source as text**, not rendered HTML: no Markdown/sanitizer dependency yet, and passage comments anchor exactly on the selected source text. Rendering can come with the artifact previews (M7 Task 5).
 - **Agents write documents of their task's project and company-wide ones**; updating needs the revision they read (`base_revision`), new pages attach to their task.
 - **Plan decisions need write access to the task's project** (any member, not only team leads), and only people decide. Approved sub-tasks are created as the proposing agent's, so it can manage them.
+- **Templates are any `AGENT.md` in the source repository** (name = front matter); a source must be pinned to a full 40-character commit, never a branch. Fetching runs only on add, preview and pin (and when the worker has no copy yet).
+- **Personal agents** are off by default; defaults when switched on: 2 per person, 2,000,000 tokens a month each. Owners cannot edit their agent's AGENT.md (it stays the approved template); agent managers can.
 - **UI polls instead of streaming** (1 s for a running run, 10 s for boards); SSE only if that proves too slow.
 - **Separate MCP socket for sandboxed runs (planned, M4):** today the bridge reaches the worker's main socket. In M4 only an MCP-only socket is mounted into the sandbox, so a run cannot even try the people API.
 - **Spike finding that changed the design:** the CLI can emit a `result` and keep running while background tasks finish; SIGTERM then gives exit 143 after a success result. The outcome is the last `result`; runs end at process exit.
