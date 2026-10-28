@@ -107,7 +107,12 @@ pub async fn authenticate(cfg: &LdapConfig, login: &str, password: &str) -> anyh
             &cfg.base_dn,
             Scope::Subtree,
             &filter,
-            vec![cfg.mail_attribute.as_str(), cfg.name_attribute.as_str(), "memberOf"],
+            vec![
+                cfg.mail_attribute.as_str(),
+                cfg.name_attribute.as_str(),
+                "cn",
+                "memberOf",
+            ],
         )
         .await?
         .success()?;
@@ -126,7 +131,10 @@ pub async fn authenticate(cfg: &LdapConfig, login: &str, password: &str) -> anyh
     let email = first(&cfg.mail_attribute).context("the LDAP entry has no e-mail")?;
     ensure!(email.contains('@'), "the LDAP e-mail {email:?} is not an address");
     Ok(Some(DirUser {
-        name: first(&cfg.name_attribute).unwrap_or_else(|| email.clone()),
+        // LLDAP keeps the display name in `cn` too (Authelia's LLDAP defaults read it there).
+        name: first(&cfg.name_attribute)
+            .or_else(|| first("cn"))
+            .unwrap_or_else(|| email.clone()),
         email,
         groups: e.attrs.get("memberOf").cloned().unwrap_or_default(),
     }))
@@ -267,9 +275,10 @@ mod tests {
                                                 vs.iter().flat_map(|v| tlv(0x04, v.as_bytes())).collect();
                                             tlv(0x30, &[tlv(0x04, k.as_bytes()), tlv(0x31, &set)].concat())
                                         };
+                                        // As LLDAP answers per Authelia's guide: the name in `cn`.
                                         let attrs = [
                                             attr("mail", &[p.mail]),
-                                            attr("displayName", &[p.name]),
+                                            attr("cn", &[p.name]),
                                             attr("memberOf", p.groups),
                                         ]
                                         .concat();
