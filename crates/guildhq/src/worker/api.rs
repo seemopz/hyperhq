@@ -262,6 +262,7 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/members/{user_id}/sync", put(sync_member))
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/{id}", get(get_project).patch(update_project))
+        .route("/projects/{id}/rights", get(list_project_rights))
         .route(
             "/projects/{id}/rights/{user_id}",
             put(set_project_right).delete(remove_project_right),
@@ -652,6 +653,29 @@ async fn update_project(
 #[serde(deny_unknown_fields)]
 struct RightBody {
     right: ProjectRight,
+}
+
+#[derive(serde::Serialize)]
+struct RightRow {
+    user_id: String,
+    right: String,
+}
+
+async fn list_project_rights(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<Vec<RightRow>>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, Some(&id))?;
+        let rows = c
+            .prepare("SELECT user_id, right FROM project_rights WHERE project_id=?1 ORDER BY user_id")?
+            .query_map([&id], |r| {
+                Ok(RightRow {
+                    user_id: r.get(0)?,
+                    right: r.get(1)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(Json(rows))
+    })
+    .await
 }
 
 async fn set_project_right(
@@ -1806,12 +1830,17 @@ async fn inbox(State(st): S, actor: Actor) -> ApiResult<Json<Vec<store::InboxIte
 #[derive(Deserialize)]
 struct AuditQuery {
     after: Option<i64>,
+    /// Reads backwards instead: the 200 entries before this sequence number, newest first.
+    before: Option<i64>,
 }
 
 async fn audit_log(State(st): S, actor: Actor, Query(q): Query<AuditQuery>) -> ApiResult<Json<Vec<audit::Entry>>> {
     db(&st, move |c| {
         check(c, &actor, Permission::ManageCompany, None)?;
-        Ok(Json(audit::after(c, q.after.unwrap_or(0), 1000)?))
+        Ok(Json(match q.before {
+            Some(b) => audit::before(c, b, 200)?,
+            None => audit::after(c, q.after.unwrap_or(0), 1000)?,
+        }))
     })
     .await
 }
@@ -4254,6 +4283,11 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::CREATED, "a project right lifts a viewer");
+        let (_, rights) = call(&app, "GET", &format!("/projects/{pid}/rights"), json!(null)).await;
+        assert_eq!(
+            rights,
+            json!([{"user_id": "m", "right": "read"}, {"user_id": "v", "right": "write"}])
+        );
         let open_flags = |inbox: &serde_json::Value| {
             inbox
                 .as_array()

@@ -39,9 +39,18 @@ pub struct Entry {
 }
 
 pub fn after(c: &Connection, seq: i64, limit: i64) -> anyhow::Result<Vec<Entry>> {
-    let mut st = c.prepare(
-        "SELECT seq, ts_ms, actor_kind, actor_id, action, target, detail FROM audit WHERE seq > ?1 ORDER BY seq LIMIT ?2",
-    )?;
+    entries(c, "WHERE seq > ?1 ORDER BY seq LIMIT ?2", seq, limit)
+}
+
+/// The newest entries before `seq`, newest first (for reading the log backwards).
+pub fn before(c: &Connection, seq: i64, limit: i64) -> anyhow::Result<Vec<Entry>> {
+    entries(c, "WHERE seq < ?1 ORDER BY seq DESC LIMIT ?2", seq, limit)
+}
+
+fn entries(c: &Connection, filter: &str, seq: i64, limit: i64) -> anyhow::Result<Vec<Entry>> {
+    let mut st = c.prepare(&format!(
+        "SELECT seq, ts_ms, actor_kind, actor_id, action, target, detail FROM audit {filter}"
+    ))?;
     Ok(st
         .query_map(params![seq, limit], |r| {
             Ok(Entry {
@@ -73,5 +82,18 @@ mod tests {
         assert!(c.execute("UPDATE audit SET action='y'", []).is_err());
         assert!(c.execute("DELETE FROM audit", []).is_err());
         assert_eq!(count(&c).unwrap(), 1);
+    }
+
+    #[test]
+    fn reads_forwards_and_backwards() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        for a in ["a", "b", "c"] {
+            record(&c, Who::SYSTEM, a, "t", &serde_json::json!({})).unwrap();
+        }
+        let actions = |v: Vec<Entry>| v.into_iter().map(|e| e.action).collect::<Vec<_>>();
+        assert_eq!(actions(after(&c, 0, 10).unwrap()), ["a", "b", "c"]);
+        assert_eq!(actions(before(&c, i64::MAX, 2).unwrap()), ["c", "b"]);
+        let second = after(&c, 0, 10).unwrap()[1].seq;
+        assert_eq!(actions(before(&c, second, 10).unwrap()), ["a"]);
     }
 }
