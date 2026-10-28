@@ -104,6 +104,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | Last spec gap: a company can stay on its own claude CLI version (`admin cli-pin`) | `453b040` |
 | Reliability audit (subagent, operations rather than security): all findings fixed | `307eeb0`, `bccaf06`, `55b1f6c`, `e1261cb`, `2376612`, `440e8a1`, `afa7c87`, `1e61b51` |
 | Review of the reliability fixes (subagent): empty repositories, renamed default branches, stale local branches, a chat-folder race, unreadable notify answers, shutdown wait; plus one task at a time per repository | `3336c2f`, `06ea560`, `362ba4f` |
+| UI–API contract check (subagent): every call matched except two, both fixed — result files with spaces, umlauts or `?` in their names could not be opened (the front forwarded decoded paths), and personal agents were offered as reviewers; also a prompt note on the task worktree layout | `e8a9ba0`, `839c7af`, `11bd058` |
 
 ## Decisions and questions
 
