@@ -521,19 +521,30 @@ fn member_left(c: &Connection, user: &str) -> ApiResult<()> {
 }
 
 /// After a person's rights changed: each open task of theirs in a place they may no longer work
-/// goes to the admins' inbox once, to be reassigned. The task stays assigned until then.
+/// goes to the admins' inbox once, to be reassigned. The task stays assigned until then; the item
+/// goes away by itself when the rights come back.
 fn flag_stranded_tasks(c: &Connection, user: &str) -> ApiResult<()> {
-    let tasks: Vec<(String, String, Option<String>)> = c
+    let tasks: Vec<(String, String, Option<String>, bool)> = c
         .prepare(
-            "SELECT id, title, project_id FROM tasks WHERE assignee_user_id=?1 AND status NOT IN ('done', 'cancelled')
-             AND NOT EXISTS(SELECT 1 FROM inbox i WHERE i.task_id=tasks.id AND i.kind='assignee_without_rights' AND i.resolved_ms IS NULL)",
+            "SELECT id, title, project_id, EXISTS(SELECT 1 FROM inbox i WHERE i.task_id=tasks.id
+               AND i.kind='assignee_without_rights' AND i.resolved_ms IS NULL)
+             FROM tasks WHERE assignee_user_id=?1 AND status NOT IN ('done', 'cancelled')",
         )?
-        .query_map([user], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([user], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<Result<_, _>>()?;
-    for (id, title, project) in tasks {
-        if !may_take_tasks(c, user, project.as_deref())? {
-            let msg = format!("{title}: its assignee may no longer work on tasks here; reassign it.");
-            store::upsert_inbox(c, "assignee_without_rights", Some(&id), None, &msg)?;
+    for (id, title, project, flagged) in tasks {
+        match (may_take_tasks(c, user, project.as_deref())?, flagged) {
+            (false, false) => {
+                let msg = format!("{title}: its assignee may no longer work on tasks here; reassign it.");
+                store::upsert_inbox(c, "assignee_without_rights", Some(&id), None, &msg)?;
+            }
+            (true, true) => {
+                c.execute(
+                    "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='assignee_without_rights' AND resolved_ms IS NULL",
+                    params![id, now_ms()],
+                )?;
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -1555,7 +1566,13 @@ pub(crate) async fn update_task_as(
         }
         if let Some(d) = u.due_ms {
             // 0 removes the due date; a new date gets its reminders again.
-            tx.execute("UPDATE tasks SET due_ms=NULLIF(?2, 0), reminded_before=0, reminded_due=0, updated_ms=?3 WHERE id=?1", params![id, d, now])?;
+            tx.execute(
+                "UPDATE tasks SET due_ms=NULLIF(?2, 0), updated_ms=?3,
+                   reminded_before=CASE WHEN due_ms IS NULLIF(?2, 0) THEN reminded_before ELSE 0 END,
+                   reminded_due=CASE WHEN due_ms IS NULLIF(?2, 0) THEN reminded_due ELSE 0 END
+                 WHERE id=?1",
+                params![id, d, now],
+            )?;
         }
         let mut wakes = Vec::new();
         let (status, gate_wake) = review_gate(&tx, &actor, &before, u.status.clone())?;
@@ -4209,7 +4226,7 @@ mod tests {
 
     #[tokio::test]
     async fn tasks_can_be_unassigned_and_lose_their_due_date() {
-        let (app, _st, _d) = app();
+        let (app, st, _d) = app();
         member(&app, "m", "member").await;
         let (s, t) = call(
             &app,
@@ -4220,6 +4237,33 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::CREATED, "an empty agent is no agent: {t}");
         let tid = t["id"].as_str().unwrap().to_owned();
+        // The same date again keeps the reminders already sent; a new date gets them again.
+        let reminded = |tid: String| {
+            let st = st.clone();
+            async move {
+                st.sched
+                    .db()
+                    .call(move |c| {
+                        Ok(
+                            c.query_row("SELECT reminded_before FROM tasks WHERE id=?1", [tid], |r| {
+                                r.get::<_, bool>(0)
+                            })?,
+                        )
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+        let t2 = tid.clone();
+        st.sched
+            .db()
+            .call(move |c| Ok(c.execute("UPDATE tasks SET reminded_before=1 WHERE id=?1", [t2])?))
+            .await
+            .unwrap();
+        call(&app, "PATCH", &format!("/tasks/{tid}"), json!({"due_ms": 5})).await;
+        assert!(reminded(tid.clone()).await);
+        call(&app, "PATCH", &format!("/tasks/{tid}"), json!({"due_ms": 6})).await;
+        assert!(!reminded(tid.clone()).await);
         let (s, t) = call(
             &app,
             "PATCH",
@@ -4337,6 +4381,15 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         let (_, inbox) = call(&app, "GET", "/inbox", json!(null)).await;
         assert_eq!(open_flags(&inbox), 1, "reassigning resolves the flag: {inbox}");
+        call(
+            &app,
+            "PUT",
+            &format!("/projects/{pid}/rights/v"),
+            json!({"right": "write"}),
+        )
+        .await;
+        let (_, inbox) = call(&app, "GET", "/inbox", json!(null)).await;
+        assert_eq!(open_flags(&inbox), 0, "restored rights resolve the flag: {inbox}");
     }
 
     #[tokio::test]
