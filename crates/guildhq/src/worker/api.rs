@@ -937,6 +937,18 @@ async fn patch_agent(
 
 // ---- tasks ------------------------------------------------------------------------------------
 
+/// Whether a member may be a task's assignee: they need write access to tasks in its project.
+fn may_take_tasks(c: &Connection, user_id: &str, project: Option<&str>) -> ApiResult<bool> {
+    let person = Actor {
+        kind: ActorKind::Human,
+        id: user_id.to_owned(),
+        name: String::new(),
+        role: authz::member_role(c, user_id)?,
+        scopes: Vec::new(),
+    };
+    Ok(check(c, &person, Permission::WriteTasks, project).is_ok())
+}
+
 fn validate_refs(c: &Connection, n: &NewTask) -> ApiResult<()> {
     if let Some(a) = &n.assignee_agent_id
         && store::get_agent(c, a)?.is_none()
@@ -949,6 +961,9 @@ fn validate_refs(c: &Connection, n: &NewTask) -> ApiResult<()> {
         }
         if authz::member_role(c, u)?.is_none() {
             return Err(bad("the person is not a member of this company"));
+        }
+        if !may_take_tasks(c, u, n.project_id.as_deref())? {
+            return Err(bad("the person may not work on tasks in this project"));
         }
     }
     if let Some(p) = &n.project_id
@@ -1397,10 +1412,20 @@ pub(crate) async fn update_task_as(
             // Moving a task into a project needs write access there too.
             check(c, &actor, Permission::WriteTasks, Some(p))?;
         }
+        // A person assignee is checked against the project the task ends up in, also when it moves.
+        let project = match u.project_id.as_deref() {
+            Some(p) => Some(p.to_owned()).filter(|p| !p.is_empty()),
+            None => before.project_id.clone(),
+        };
+        let person = match (&u.assignee_user_id, &u.assignee_agent_id) {
+            (Some(p), _) => Some(p.clone()),
+            (None, None) if u.project_id.is_some() => before.assignee_user_id.clone(),
+            _ => None,
+        };
         let refs = NewTask {
             assignee_agent_id: u.assignee_agent_id.clone(),
-            assignee_user_id: u.assignee_user_id.clone(),
-            project_id: u.project_id.clone().filter(|p| !p.is_empty()),
+            assignee_user_id: person,
+            project_id: project,
             goal_id: u.goal_id.clone().filter(|g| !g.is_empty()),
             priority: u.priority.clone(),
             ..Default::default()
@@ -3404,17 +3429,13 @@ async fn decide_plan(
                         i + 1
                     )));
                 }
-                if let Some(p) = step["assignee_user_id"].as_str() {
-                    let member: bool =
-                        c.query_row("SELECT EXISTS(SELECT 1 FROM members WHERE user_id=?1)", [p], |r| {
-                            r.get(0)
-                        })?;
-                    if !member {
-                        return Err(bad(format!(
-                            "step {}: its person left the company; reject the plan",
-                            i + 1
-                        )));
-                    }
+                if let Some(p) = step["assignee_user_id"].as_str()
+                    && !may_take_tasks(c, p, task.project_id.as_deref())?
+                {
+                    return Err(bad(format!(
+                        "step {}: its person left the company or may not work in this project; reject the plan",
+                        i + 1
+                    )));
                 }
             }
         }
@@ -4113,6 +4134,56 @@ mod tests {
                 .0,
             StatusCode::CREATED
         );
+    }
+
+    #[tokio::test]
+    async fn a_person_assignee_needs_write_access_to_the_project() {
+        let (app, _st, _d) = app();
+        member(&app, "v", "viewer").await;
+        member(&app, "m", "member").await;
+        let (_, p) = call(&app, "POST", "/projects", json!({"name": "infra"})).await;
+        let pid = p["id"].as_str().unwrap().to_owned();
+        call(
+            &app,
+            "PUT",
+            &format!("/projects/{pid}/rights/m"),
+            json!({"right": "read"}),
+        )
+        .await;
+        let (s, _) = call(&app, "POST", "/tasks", json!({"title": "t", "assignee_user_id": "v"})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "a viewer cannot work on tasks");
+        let (s, t) = call(&app, "POST", "/tasks", json!({"title": "t", "assignee_user_id": "m"})).await;
+        assert_eq!(s, StatusCode::CREATED);
+        let tid = t["id"].as_str().unwrap().to_owned();
+        let (s, _) = call(&app, "PATCH", &format!("/tasks/{tid}"), json!({"project_id": pid})).await;
+        assert_eq!(
+            s,
+            StatusCode::BAD_REQUEST,
+            "moving the task where its person only reads"
+        );
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/tasks",
+            json!({"title": "t", "project_id": pid, "assignee_user_id": "m"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        call(
+            &app,
+            "PUT",
+            &format!("/projects/{pid}/rights/v"),
+            json!({"right": "write"}),
+        )
+        .await;
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/tasks",
+            json!({"title": "t", "project_id": pid, "assignee_user_id": "v"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "a project right lifts a viewer");
     }
 
     #[tokio::test]
