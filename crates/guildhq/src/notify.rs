@@ -747,6 +747,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_email_channel_sends_one_short_subject_and_the_text() {
+        let (url, server) = crate::worker::mail::tests::fake_smtp().await;
+        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        let mut n = notifier_for_tests("http://127.0.0.1:1".into());
+        // The fake server speaks plain SMTP; real instances use STARTTLS (`Notifier::new`).
+        n.smtp = Some((
+            lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::builder_dangerous("127.0.0.1")
+                .port(port)
+                .build(),
+            "GuildHQ <hq@example.org>".parse().unwrap(),
+        ));
+        let m = Message {
+            company: "home".into(),
+            kind: "question".into(),
+            text: format!("heimdall asks: Which disk? {}", "x".repeat(300)),
+            task_id: Some("t1".into()),
+            link: Some("https://hq.example.org".into()),
+        };
+        n.send(
+            &Channel::Email {
+                address: "ada@example.org".into(),
+            },
+            &m,
+        )
+        .await
+        .unwrap();
+        let seen = server.await.unwrap();
+        assert!(seen.contains("RCPT TO:<ada@example.org>"), "{seen}");
+        let subject = seen.lines().find(|l| l.starts_with("Subject:")).unwrap();
+        assert!(subject.contains("[home] heimdall asks"), "{subject}");
+        assert!(
+            subject.chars().count() <= "Subject: ".len() + 120,
+            "one short line: {subject}"
+        );
+        assert!(seen.contains("Which disk?"));
+    }
+
+    #[tokio::test]
     async fn push_messages_are_encrypted_and_signed() {
         use base64ct::Encoding;
         use web_push_native::jwt_simple::algorithms::{ECDSAP256PublicKeyLike, ES256KeyPair};
