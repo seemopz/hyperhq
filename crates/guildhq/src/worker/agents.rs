@@ -285,10 +285,11 @@ pub fn save(c: &Connection, id: Option<&str>, doc: &AgentDoc, who: Who) -> Resul
             let old_name: Option<String> = c
                 .query_row("SELECT name FROM agents WHERE id=?1", [id], |r| r.get(0))
                 .optional()?;
-            // Renamed: the agents reporting to it follow (`doc_of` reads the column).
+            // Renamed: the agents reporting to it follow, in the column and in their stored AGENT.md.
             if let Some(old) = old_name.filter(|o| *o != f.name) {
                 c.execute(
-                    "UPDATE agents SET reports_to=?2 WHERE reports_to=?1 AND id!=?3",
+                    "UPDATE agents SET reports_to=?2, front=json_set(front, '$.reports_to', ?2)
+                     WHERE reports_to=?1 AND id!=?3",
                     params![old, f.name, id],
                 )?;
             }
