@@ -34,18 +34,26 @@ global_tasks = 1
 TOML
 
 guildhq() { "$bin" --config "$dir/guildhq.toml" "$@"; }
-if [ ! -e "$dir/data/instance.db" ]; then
+# First start, one step at a time, each only if the database lacks it: a step that failed (a
+# password too short, say) is simply done again on the next start.
+command -v sqlite3 >/dev/null || { echo "sqlite3 is needed (macOS has it; on Debian: apt install sqlite3)" >&2; exit 1; }
+has() { [ -e "$dir/data/instance.db" ] && [ -n "$(sqlite3 "$dir/data/instance.db" "$1")" ]; }
+has "SELECT 1 FROM accounts WHERE id='main'" || guildhq admin account-add main --kind subscription
+has "SELECT 1 FROM companies WHERE slug='home'" || guildhq admin company-add home --account main
+if ! has "SELECT 1 FROM users LIMIT 1"; then
     printf 'Your e-mail for the login: '
     read -r email
     printf 'Your name: '
     read -r name
-    printf 'Choose a password (at least 12 characters): '
-    stty -echo 2>/dev/null || true
-    read -r password
-    stty echo 2>/dev/null || true
-    echo
-    guildhq admin account-add main --kind subscription
-    guildhq admin company-add home --account main
+    while :; do
+        printf 'Choose a password (at least 12 characters; it is not shown): '
+        stty -echo 2>/dev/null || true
+        read -r password
+        stty echo 2>/dev/null || true
+        echo
+        [ "${#password}" -ge 12 ] && break
+        echo "That is ${#password} characters; at least 12, please."
+    done
     # As instance admin you may act in every company, `home` included.
     printf '%s\n' "$password" | guildhq admin user-add "$email" --name "$name" --instance-admin
 fi
