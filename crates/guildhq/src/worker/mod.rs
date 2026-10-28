@@ -139,13 +139,19 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
             cleaner.clean_task_folders(days, &mut gate).await;
             if keep > 0 {
                 let before = crate::db::now_ms() - i64::from(keep) * 86_400_000;
-                while let Ok(n) = cleaner
-                    .db()
-                    .call(move |c| store::prune_protocols(c, before, 5_000))
-                    .await
-                    && n > 0
-                {
-                    tokio::task::yield_now().await;
+                loop {
+                    match cleaner
+                        .db()
+                        .call(move |c| store::prune_protocols(c, before, 5_000))
+                        .await
+                    {
+                        Ok(0) => break,
+                        Ok(_) => tokio::task::yield_now().await,
+                        Err(e) => {
+                            tracing::warn!("removing old run protocols failed: {e:#}");
+                            break;
+                        }
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_secs(3600)).await;
