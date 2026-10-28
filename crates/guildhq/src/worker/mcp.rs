@@ -570,6 +570,7 @@ async fn propose_plan(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiR
     }
     let c2 = caller.clone();
     db(st, move |c| {
+        let project = api::task_or_404(c, &c2.task_id)?.project_id;
         let mut steps = Vec::new();
         for (i, step) in raw.iter().enumerate() {
             let title = arg_str(step, "title").ok_or_else(|| ApiError::BadRequest(format!("step {i} needs a title")))?;
@@ -597,6 +598,11 @@ async fn propose_plan(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiR
             };
             if agent.is_some() && person.is_some() {
                 return Err(ApiError::BadRequest(format!("step {i}: an agent or a person, not both")));
+            }
+            if let Some(p) = &person
+                && !api::may_take_tasks(c, p, project.as_deref())?
+            {
+                return Err(ApiError::BadRequest(format!("step {i}: that person may not work on tasks in this project")));
             }
             let after: Vec<usize> = step
                 .get("after")
@@ -1759,6 +1765,18 @@ mod tests {
         )
         .await;
         assert_eq!(v["isError"], true, "a step cannot wait for itself");
+        human(&fx, "PUT", "/members/vic", json!({"name": "Vic", "role": "viewer"})).await;
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "propose_plan",
+            json!({"summary": "s", "steps": [{"title": "a", "person": "Vic"}]}),
+        )
+        .await;
+        assert!(
+            text(&v).contains("may not work on tasks"),
+            "a viewer takes no step: {v}"
+        );
         let plan = json!({"summary": "Split the migration", "steps": [
             {"title": "Export", "assignee": "helper"},
             {"title": "Import", "assignee": "helper", "after": [0]}]});

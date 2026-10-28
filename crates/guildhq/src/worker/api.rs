@@ -938,7 +938,7 @@ async fn patch_agent(
 // ---- tasks ------------------------------------------------------------------------------------
 
 /// Whether a member may be a task's assignee: they need write access to tasks in its project.
-fn may_take_tasks(c: &Connection, user_id: &str, project: Option<&str>) -> ApiResult<bool> {
+pub(crate) fn may_take_tasks(c: &Connection, user_id: &str, project: Option<&str>) -> ApiResult<bool> {
     let person = Actor {
         kind: ActorKind::Human,
         id: user_id.to_owned(),
@@ -1417,8 +1417,9 @@ pub(crate) async fn update_task_as(
             Some(p) => Some(p.to_owned()).filter(|p| !p.is_empty()),
             None => before.project_id.clone(),
         };
-        let person = match (&u.assignee_user_id, &u.assignee_agent_id) {
-            (Some(p), _) => Some(p.clone()),
+        // An empty person changes nothing (only a new agent clears the person), so it is no assignee.
+        let person = match (u.assignee_user_id.as_deref().filter(|p| !p.is_empty()), &u.assignee_agent_id) {
+            (Some(p), _) => Some(p.to_owned()),
             (None, None) if u.project_id.is_some() => before.assignee_user_id.clone(),
             _ => None,
         };
@@ -4161,6 +4162,14 @@ mod tests {
             StatusCode::BAD_REQUEST,
             "moving the task where its person only reads"
         );
+        let (s, _) = call(
+            &app,
+            "PATCH",
+            &format!("/tasks/{tid}"),
+            json!({"project_id": pid, "assignee_user_id": ""}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "an empty person does not skip the check");
         let (s, _) = call(
             &app,
             "POST",
