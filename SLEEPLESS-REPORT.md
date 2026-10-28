@@ -90,6 +90,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | Quality: snapshot age in `/health`; leaving members (personal agents paused, admins told); Deck mirror compares by content; real-CLI smoke checks every tool is listed; notifications only to the company's members; webhooks and push only to public addresses; README | `34795a9`, `41122cc`, `95c96ab`, `f14bd13`, `bd2fbd6`, `6df4833`, `bd8a25f` |
 | Quality: project-level setting overrides in the UI; `install.sh --web` installs the UI (was missing from deployment) | `a33bf3e`, `66102ea` |
 | Quality: Web Push on several devices per person; acceptance checklist extended | `1c1a655`, `bd38701` |
+| Spec gap §8: chats get GuildHQ's tools (reading only; changes go through a task) | `680766a` |
 
 ## Decisions and questions
 
@@ -103,7 +104,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 - **No license field** in Cargo.toml: choosing a license is the owner's decision (open question).
 - **Real CLI used for fixtures and one smoke test** on the owner's subscription (about ten tiny Haiku runs, cents of API-equivalent usage).
 - **Budget tokens = input + output + cache writes**, over every model of a run (subagents included); cache reads are left out because they would dominate every budget at a tenth of the price. Cost is the CLI's own `total_cost_usd` estimate, so there is no price table to maintain.
-- **Chat runs have no GuildHQ tools** (a run token is scoped to a task); "Turn into task" gives the agent its tools. Chats do not count against the per-agent run limit, only against the chat pool.
+- **Chat runs get GuildHQ's tools for reading only** (tasks, comments, documents); anything that changes work goes through "Turn into task". Chats do not count against the per-agent run limit, only against the chat pool.
 - **Documents show their Markdown source as text**, not rendered HTML: no Markdown/sanitizer dependency yet, and passage comments anchor exactly on the selected source text. Rendering can come with the artifact previews (M7 Task 5).
 - **Agents write documents of their task's project and company-wide ones**; updating needs the revision they read (`base_revision`), new pages attach to their task.
 - **Plan decisions need write access to the task's project** (any member, not only team leads), and only people decide. Approved sub-tasks are created as the proposing agent's, so it can manage them.
@@ -158,5 +159,4 @@ M1 review by a fresh subagent (read-only). Fixed in `a22b98e`:
 ## Next
 
 - Owner: run `ops/spikes/sandbox-check.sh` on the Debian host, choose a license, create the repository, then follow `ops/CUTOVER.md` (test company first).
-- Known small gap: chats have no GuildHQ tools (turn a chat into a task for that).
 - The real CLI lists every GuildHQ tool (smoke test, Haiku); whether agents use the newer ones (`read_knowledge`, `propose_plan`, `send_mail`, `request_approval`) well is for the test company to show.
