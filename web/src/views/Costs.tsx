@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { co } from "../api";
+import { co, type Project } from "../api";
 import { usePoll } from "../poll";
-import { ErrorLine } from "./common";
+import { ErrorLine, useAction } from "./common";
 
 interface Row { key: string | null; name: string | null; tokens: number; cost_usd: number; runs: number }
 interface Budget { scope: string; id: string; name?: string; monthly_tokens: number; used: number }
@@ -18,7 +18,8 @@ function thisMonth(): string {
 /// Usage is always visible (anti-goal 3): tokens and the CLI's API-equivalent cost estimate.
 export function Costs({ slug }: { slug: string }) {
   const [month, setMonth] = useState(thisMonth);
-  const { data, error } = usePoll(() => co(slug)("GET", `/usage?month=${month}`) as Promise<Report>, 30_000, [slug, month]);
+  const { data, error, reload } = usePoll(() => co(slug)("GET", `/usage?month=${month}`) as Promise<Report>, 30_000, [slug, month]);
+  const act = useAction();
   const table = (title: string, rows: Row[]) => (
     <>
       <h3>{title}</h3>
@@ -58,6 +59,9 @@ export function Costs({ slug }: { slug: string }) {
                   <span>{b.scope === "company" ? "Company" : `${b.scope} ${b.name ?? b.id.slice(-6)}`}</span>
                   <span className="spacer" />
                   <span>{fmt(b.used)} / {fmt(b.monthly_tokens)} ({pct} %)</span>
+                  {b.scope !== "agent" && (
+                    <button className="link" disabled={act.busy} onClick={() => act.run(() => co(slug)("DELETE", `/budgets/${b.scope}/${b.id}`), reload)}>remove</button>
+                  )}
                 </div>
                 <div className="bar" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}>
                   <div className={pct >= 100 ? "full" : pct >= 80 ? "warn" : ""} style={{ width: `${pct}%` }} />
@@ -65,11 +69,48 @@ export function Costs({ slug }: { slug: string }) {
               </div>
             );
           })}
+          <ErrorLine error={act.error} />
+          <BudgetForm slug={slug} done={reload} />
           {table("By agent", data.agents)}
           {table("By project", data.projects)}
           {table("By model", data.models)}
         </>
       )}
     </section>
+  );
+}
+
+/// Monthly token limits for the company or a project (spec §13); agents' limits live in their AGENT.md.
+function BudgetForm({ slug, done }: { slug: string; done: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [scope, setScope] = useState("company/company");
+  const [tokens, setTokens] = useState("");
+  const act = useAction();
+  if (!open) {
+    return (
+      <button className="link" onClick={() => {
+        setOpen(true);
+        (co(slug)("GET", "/projects") as Promise<Project[]>).then(setProjects).catch(() => {});
+      }}>Set a budget</button>
+    );
+  }
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    act.run(() => co(slug)("PUT", `/budgets/${scope}`, { monthly_tokens: Number(tokens) }), () => { setOpen(false); setTokens(""); done(); });
+  };
+  return (
+    <form className="row wrap" onSubmit={submit}>
+      <select aria-label="Budget for" value={scope} onChange={(e) => setScope(e.target.value)}>
+        <option value="company/company">the company</option>
+        {projects.map((p) => <option key={p.id} value={`project/${p.id}`}>project {p.name}</option>)}
+      </select>
+      <label className="inline">tokens a month
+        <input inputMode="numeric" pattern="[0-9]+" value={tokens} onChange={(e) => setTokens(e.target.value)} required size={12} />
+      </label>
+      <button type="submit" disabled={act.busy}>Save</button>
+      <button type="button" className="link" onClick={() => setOpen(false)}>Cancel</button>
+      <ErrorLine error={act.error} />
+    </form>
   );
 }

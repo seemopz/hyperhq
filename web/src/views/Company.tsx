@@ -38,7 +38,7 @@ export function CompanyView({ slug }: { slug: string }) {
       <Mission slug={slug} text={data.mission.ok?.text ?? ""} error={data.mission.err} done={reload} />
       <h3>Goals</h3>
       <ErrorLine error={data.goals.err} />
-      <ul>{data.goals.ok?.map((g) => <li key={g.id}>{g.title} <span className="muted small">{g.status}</span></li>)}</ul>
+      <ul>{data.goals.ok?.map((g) => <GoalItem key={g.id} slug={slug} goal={g} goals={data.goals.ok ?? []} done={reload} />)}</ul>
       <SimpleCreate label="New goal" field="title" onCreate={(title) => call("POST", "/goals", { title })} done={reload} />
       <h3>Projects</h3>
       <ErrorLine error={data.projects.err} />
@@ -46,6 +46,7 @@ export function CompanyView({ slug }: { slug: string }) {
         {data.projects.ok?.map((p) => (
           <li key={p.id}>
             {p.name} <span className="muted small">{p.repo_url ?? p.folder ?? ""}</span>
+            <ProjectEdit slug={slug} project={p} members={data.members.ok ?? []} done={reload} />
             {data.settings.ok && (
               <ProjectSettings
                 slug={slug}
@@ -69,11 +70,145 @@ export function CompanyView({ slug }: { slug: string }) {
       <NextcloudMirror slug={slug} projects={data.projects.ok ?? []} />
       <Secrets slug={slug} list={data.secrets.ok} error={data.secrets.err} done={reload} />
       <Keys slug={slug} list={data.keys.ok} error={data.keys.err} done={reload} />
+      <AuditLog slug={slug} members={data.members.ok ?? []} />
     </section>
   );
 }
 
 const ROLES = ["viewer", "member", "admin"];
+
+/// A goal's status and its parent goal (spec §4: mission → goals → tasks).
+function GoalItem({ slug, goal, goals, done }: { slug: string; goal: Goal; goals: Goal[]; done: () => void }) {
+  const act = useAction();
+  const set = (patch: Partial<Goal>) => act.run(() => co(slug)("PATCH", `/goals/${goal.id}`, patch), done);
+  return (
+    <li className="row wrap">
+      <span>{goal.title}</span>
+      <select aria-label={`Status of ${goal.title}`} value={goal.status} onChange={(e) => set({ status: e.target.value })}>
+        {["active", "achieved", "dropped"].map((s) => <option key={s}>{s}</option>)}
+      </select>
+      <label className="inline small">part of
+        <select value={goal.parent_goal_id ?? ""} onChange={(e) => set({ parent_goal_id: e.target.value })}>
+          <option value="">nothing</option>
+          {goals.filter((g) => g.id !== goal.id).map((g) => <option key={g.id} value={g.id}>{g.title}</option>)}
+        </select>
+      </label>
+      <ErrorLine error={act.error} />
+    </li>
+  );
+}
+
+const RIGHTS = ["read", "write", "manage"];
+
+/// Name, description, repository or folder (company admins only), and per-project rights (spec §14).
+function ProjectEdit({ slug, project, members, done }: { slug: string; project: Project; members: Member[]; done: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [f, setF] = useState(project);
+  const [rights, setRights] = useState<{ user_id: string; right: string }[] | null>(null);
+  const act = useAction();
+  const call = co(slug);
+  const loadRights = () => (call("GET", `/projects/${project.id}/rights`) as Promise<{ user_id: string; right: string }[]>).then(setRights);
+  const toggle = () => {
+    if (!open) {
+      setF(project);
+      act.run(loadRights, () => {});
+    }
+    setOpen(!open);
+  };
+  const changed = (k: keyof Project) => (f[k] ?? "") !== (project[k] ?? "");
+  const save = (e: React.FormEvent) => {
+    e.preventDefault();
+    const patch: Record<string, string> = {};
+    for (const k of ["name", "description", "repo_url", "folder"] as const) if (changed(k)) patch[k] = f[k] ?? "";
+    act.run(() => call("PATCH", `/projects/${project.id}`, patch), () => { setOpen(false); done(); });
+  };
+  const setRight = (user: string, right: string) =>
+    act.run(
+      () => (right ? call("PUT", `/projects/${project.id}/rights/${encodeURIComponent(user)}`, { right }) : call("DELETE", `/projects/${project.id}/rights/${encodeURIComponent(user)}`)),
+      loadRights,
+    );
+  const own = new Map(rights?.map((r) => [r.user_id, r.right]));
+  return (
+    <>
+      {" "}
+      <button className="link small" onClick={toggle} aria-expanded={open}>edit</button>
+      {open && (
+        <div className="card form small">
+          <form className="form" onSubmit={save}>
+            <label>Name<input value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} required /></label>
+            <label>Description<textarea rows={2} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} /></label>
+            <label>Repository (git URL; a worktree per task)<input value={f.repo_url ?? ""} onChange={(e) => setF({ ...f, repo_url: e.target.value })} /></label>
+            <label>Folder on the server (linked into each task)<input value={f.folder ?? ""} onChange={(e) => setF({ ...f, folder: e.target.value })} /></label>
+            <div className="row">
+              <button type="submit" disabled={act.busy}>Save</button>
+              <button type="button" className="link" onClick={() => setOpen(false)}>Cancel</button>
+            </div>
+          </form>
+          <ErrorLine error={act.error} />
+          <h4>Rights in this project</h4>
+          <p className="muted">{members.length ? "Without an entry the company role applies." : "The company has no members yet."}</p>
+          <ul className="members">
+            {members.map((m) => (
+              <li key={m.user_id} className="row wrap">
+                <span>{m.name} <span className="muted">({m.role})</span></span>
+                <select aria-label={`Right of ${m.name} in ${project.name}`} value={own.get(m.user_id) ?? ""} disabled={act.busy || rights === null}
+                  onChange={(e) => setRight(m.user_id, e.target.value)}>
+                  <option value="">company role</option>
+                  {RIGHTS.map((r) => <option key={r}>{r}</option>)}
+                </select>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </>
+  );
+}
+
+interface AuditEntry { seq: number; ts_ms: number; actor_kind: string; actor_id: string; action: string; target: string; detail: unknown }
+
+/// The append-only audit log (spec §14), newest first, 200 at a time. Company admins only.
+function AuditLog({ slug, members }: { slug: string; members: Member[] }) {
+  const [entries, setEntries] = useState<AuditEntry[] | null>(null);
+  const [more, setMore] = useState(true);
+  const act = useAction();
+  const names = new Map(members.map((m) => [m.user_id, m.name]));
+  const load = () => {
+    const before = entries?.length ? entries[entries.length - 1].seq : Number.MAX_SAFE_INTEGER;
+    return act.run(
+      async () => {
+        const page = (await co(slug)("GET", `/audit?before=${before}`)) as AuditEntry[];
+        setEntries([...(entries ?? []), ...page]);
+        setMore(page.length === 200);
+      },
+      () => {},
+    );
+  };
+  return (
+    <>
+      <h3>Audit log</h3>
+      <ErrorLine error={act.error} />
+      {entries === null ? <button className="link" onClick={load}>Show the audit log</button> : (
+        <>
+          <table className="table small">
+            <thead><tr><th scope="col">When</th><th scope="col">Who</th><th scope="col">What</th><th scope="col">Detail</th></tr></thead>
+            <tbody>
+              {entries.map((e) => (
+                <tr key={e.seq}>
+                  <td>{when(e.ts_ms)}</td>
+                  <td>{names.get(e.actor_id) ?? `${e.actor_kind === "human" ? "person" : e.actor_kind} …${e.actor_id.slice(-6)}`}</td>
+                  <td>{e.action}</td>
+                  <td className="pre">{JSON.stringify(e.detail)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {more && <button className="link" disabled={act.busy} onClick={load}>older entries</button>}
+        </>
+      )}
+    </>
+  );
+}
 
 const SWITCHES: [string, string][] = [
   ["review_before_delivery", "Agents' tasks for people wait for the team lead's approval"],
