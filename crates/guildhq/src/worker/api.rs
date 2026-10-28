@@ -3085,6 +3085,9 @@ async fn close_chat(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiRe
 
 /// Turns a chat into a task for its agent (spec §6.8).
 async fn chat_task(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<(StatusCode, Json<store::Task>)> {
+    // Check, create and link are separate steps; one turn at a time, so two clicks make one task.
+    static TURNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turning = TURNING.lock().await;
     let (i, a) = (id.clone(), actor.clone());
     let fields = db(&st, move |c| {
         let chat = own_chat(c, &a, &i, Permission::WriteTasks)?;
@@ -4690,13 +4693,16 @@ mod tests {
         assert_eq!(call_as(&app, o, "GET", "/chats", json!(null)).await.1, json!([]));
         // A chat becomes one task; a second click does not make another.
         let turn = format!("/chats/{cid}/task");
-        assert_eq!(
-            call_as(&app, m, "POST", &turn, json!(null)).await.0,
-            StatusCode::CREATED
+        let (one, two) = tokio::join!(
+            call_as(&app, m, "POST", &turn, json!(null)),
+            call_as(&app, m, "POST", &turn, json!(null))
         );
+        let mut got = [one.0, two.0];
+        got.sort();
         assert_eq!(
-            call_as(&app, m, "POST", &turn, json!(null)).await.0,
-            StatusCode::CONFLICT
+            got,
+            [StatusCode::CREATED, StatusCode::CONFLICT],
+            "even at the same moment"
         );
         // Naming it in a comment does not wake it for someone else.
         let (_, t) = call_as(&app, o, "POST", "/tasks", json!({"title": "x"})).await;
