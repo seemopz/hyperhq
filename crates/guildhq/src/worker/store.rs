@@ -464,6 +464,15 @@ pub fn enqueue_run(
         |r| r.get(0),
     )?;
     if exists {
+        // A queued run takes over a review or a person's decision, which allow more than other
+        // wakes (moving a reviewed task on; running on a task blocked for that decision).
+        if matches!(trigger, "review" | "approval") {
+            c.execute(
+                "UPDATE runs SET trigger=?3 WHERE agent_id=?1 AND task_id=?2 AND status='queued'
+                   AND trigger NOT IN ('review', 'approval')",
+                params![agent_id, task_id, trigger],
+            )?;
+        }
         return Ok(None);
     }
     let id = new_id();

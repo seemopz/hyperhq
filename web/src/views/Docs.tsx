@@ -110,7 +110,7 @@ export function DocView({ slug, id }: { slug: string; id: string }) {
     const sel = getSelection();
     if (!sel || sel.isCollapsed || !bodyRef.current?.contains(sel.anchorNode)) return;
     const text = sel.toString();
-    if (text.trim() && d.body.includes(text)) setQuote(text.slice(0, 2000));
+    if (text.trim() && d.body.includes(text)) setQuote(text);
   };
   return (
     <section>
@@ -156,16 +156,18 @@ export function DocView({ slug, id }: { slug: string; id: string }) {
 function Editor({ slug, doc, done }: { slug: string; doc: Doc; done: () => void }) {
   const [title, setTitle] = useState(doc.title);
   const [body, setBody] = useState(doc.body);
+  // The revision this edit started from: a reload of the page underneath must not move it.
+  const [base] = useState(doc.revision);
   // After a conflict: the version saved meanwhile, which the next save is based on.
   const [theirs, setTheirs] = useState<Doc | null>(null);
   const act = useAction();
   const call = co(slug);
   const save = (e: React.FormEvent) => {
     e.preventDefault();
-    const base = theirs?.revision ?? doc.revision;
+    const from = theirs?.revision ?? base;
     act.run(async () => {
       try {
-        await call("PUT", `/documents/${doc.id}`, { title, body, base_revision: base });
+        await call("PUT", `/documents/${doc.id}`, { title, body, base_revision: from });
       } catch (err) {
         if (err instanceof ApiError && err.status === 409) setTheirs(((await call("GET", `/documents/${doc.id}`)) as DocDetail).document);
         throw err;

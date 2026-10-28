@@ -312,6 +312,7 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/runs/{id}/events", get(run_events))
         .route("/runs/{id}/stop", post(stop_run))
         .route("/inbox", get(inbox))
+        .route("/inbox/{id}/dismiss", post(dismiss_inbox))
         .route("/approvals", get(list_approvals))
         .route("/approvals/{id}/decide", post(decide_approval))
         .route("/proposals", get(list_proposals))
@@ -403,6 +404,14 @@ async fn set_member(
     db(&st, move |c| {
         check(c, &actor, Permission::ManageCompany, None)?;
         let role = serde_json::to_value(b.role).map_err(anyhow::Error::from)?;
+        if let Some(lead) = b.reports_to.as_deref() {
+            let member: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM members WHERE user_id=?1)", [lead], |r| {
+                r.get(0)
+            })?;
+            if !member || lead == user_id {
+                return Err(bad("the team lead must be another member of this company"));
+            }
+        }
         let tx = c.transaction()?;
         tx.execute(
             "INSERT INTO members(user_id, name, role, created_ms, reports_to) VALUES(?1, ?2, ?3, ?4, ?5)
@@ -428,6 +437,7 @@ async fn remove_member(State(st): S, actor: Actor, Path(user_id): Path<String>) 
         let tx = c.transaction()?;
         let n = tx.execute("DELETE FROM members WHERE user_id=?1", [&user_id])?;
         tx.execute("DELETE FROM project_rights WHERE user_id=?1", [&user_id])?;
+        tx.execute("UPDATE members SET reports_to=NULL WHERE reports_to=?1", [&user_id])?;
         if n == 0 {
             return Err(ApiError::NotFound(format!("member {user_id}")));
         }
@@ -907,14 +917,14 @@ pub(crate) async fn create_task_as(st: &WorkerState, actor: Actor, mut n: NewTas
             // Review before delivery (spec §4): an agent's task for a person waits for a person.
             if actor.kind == ActorKind::Agent && domain::is_on(&tx, "review_before_delivery", t.project_id.as_deref())? {
                 tx.execute("UPDATE tasks SET held=1 WHERE id=?1", [&t.id])?;
-                for approver in domain::delivery_approvers(&tx, p)? {
-                    store::notify_user(
-                        &tx,
-                        &approver,
-                        "delivery_review",
-                        Some(&t.id),
-                        &format!("An agent wants to give a task to a person: {}", t.title),
-                    )?;
+                let msg = format!("An agent wants to give a task to a person: {}", t.title);
+                let approvers = domain::delivery_approvers(&tx, p)?;
+                // Nobody to ask by name (no lead, no admin member): everyone who may act sees it.
+                if approvers.is_empty() {
+                    store::upsert_inbox(&tx, "delivery_review", Some(&t.id), None, &msg)?;
+                }
+                for approver in approvers {
+                    store::notify_user(&tx, &approver, "delivery_review", Some(&t.id), &msg)?;
                 }
             } else {
                 store::notify_user(&tx, p, "task_assigned", Some(&t.id), &format!("New task for you: {}", t.title))?;
@@ -960,16 +970,22 @@ async fn release_task(
     Path(id): Path<String>,
     Json(r): Json<Release>,
 ) -> ApiResult<StatusCode> {
-    db(&st, move |c| {
+    let wakes = db(&st, move |c| {
         let task = task_or_404(c, &id)?;
+        // Leads decide for their reports, but must still be members who can see the task.
+        check(c, &actor, Permission::Read, task.project_id.as_deref())?;
         if !task.held {
             return Err(bad("this task is not waiting for approval"));
         }
-        let person = task.assignee_user_id.clone().unwrap_or_default();
-        let is_lead = domain::delivery_approvers(c, &person)?.contains(&actor.id);
+        let person = task.assignee_user_id.clone();
+        let is_lead = match &person {
+            Some(p) => domain::delivery_approvers(c, p)?.contains(&actor.id),
+            None => false,
+        };
         if !is_lead {
             check(c, &actor, Permission::ManageProject, task.project_id.as_deref())?;
         }
+        let mut wakes = Vec::new();
         let tx = c.transaction()?;
         tx.execute(
             "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='delivery_review' AND resolved_ms IS NULL",
@@ -980,15 +996,21 @@ async fn release_task(
                 "UPDATE tasks SET held=0, updated_ms=?2 WHERE id=?1",
                 params![id, now_ms()],
             )?;
-            store::notify_user(
-                &tx,
-                &person,
-                "task_assigned",
-                Some(&id),
-                &format!("New task for you: {}", task.title),
-            )?;
+            if let Some(p) = &person {
+                store::notify_user(
+                    &tx,
+                    p,
+                    "task_assigned",
+                    Some(&id),
+                    &format!("New task for you: {}", task.title),
+                )?;
+            }
         } else {
+            // Cancelled like any other task: whoever waits on it hears of it.
             store::set_task_status(&tx, actor.who(), &id, "cancelled")?;
+            tx.execute("UPDATE tasks SET held=0 WHERE id=?1", [&id])?;
+            wakes = domain::wakes_after_status(&tx, &id, "cancelled")?;
+            domain::block_dependents_of_cancelled(&tx, actor.who(), &id)?;
             store::insert_comment(
                 &tx,
                 &id,
@@ -999,9 +1021,13 @@ async fn release_task(
         }
         audit::record(&tx, actor.who(), "task.release", &id, &json!({"approve": r.approve}))?;
         tx.commit()?;
-        Ok(StatusCode::NO_CONTENT)
+        Ok(wakes)
     })
-    .await
+    .await?;
+    for w in wakes {
+        st.sched.enqueue(&w.agent_id, &w.task_id, w.trigger).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn get_settings(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::Value>> {
@@ -1041,6 +1067,15 @@ async fn put_setting(
                 check(c, &actor, Permission::ManageProject, Some(p))?
             }
             None => check(c, &actor, Permission::ManageCompany, None)?,
+        }
+        if let Some(name) = b.value.strip_prefix("agent:") {
+            let personal: bool = c
+                .query_row("SELECT owner_user_id IS NOT NULL FROM agents WHERE name=?1", [name], |r| r.get(0))
+                .optional()?
+                .unwrap_or(false);
+            if personal {
+                return Err(bad("a personal agent cannot be the company's reviewer"));
+            }
         }
         let tx = c.transaction()?;
         tx.execute(
@@ -1253,12 +1288,28 @@ pub(crate) async fn update_task_as(
                 params![id, a, now],
             )?;
         }
+        let reassigned = u.assignee_agent_id.is_some() || u.assignee_user_id.as_deref().is_some_and(|p| !p.is_empty());
+        if reassigned {
+            // The previous person's notices go; a person choosing the assignee also decides a held task.
+            tx.execute(
+                "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND resolved_ms IS NULL
+                   AND kind IN ('task_assigned', 'reminder')",
+                params![id, now],
+            )?;
+            if actor.kind == ActorKind::Human && before.held {
+                tx.execute("UPDATE tasks SET held=0 WHERE id=?1", [&id])?;
+                tx.execute(
+                    "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='delivery_review' AND resolved_ms IS NULL",
+                    params![id, now],
+                )?;
+            }
+        }
         if let Some(p) = u.assignee_user_id.as_deref().filter(|p| !p.is_empty()) {
             tx.execute(
                 "UPDATE tasks SET assignee_user_id=?2, assignee_agent_id=NULL, updated_ms=?3 WHERE id=?1",
                 params![id, p, now],
             )?;
-            if p != actor.id && !before.held {
+            if p != actor.id && (!before.held || actor.kind == ActorKind::Human) {
                 store::notify_user(&tx, p, "task_assigned", Some(&id), &format!("New task for you: {}", before.title))?;
             }
         }
@@ -1305,6 +1356,14 @@ pub(crate) async fn update_task_as(
             }
             if s == "cancelled" {
                 domain::block_dependents_of_cancelled(&tx, actor.who(), &id)?;
+            }
+            // Nothing about a finished task waits for anyone any more.
+            if matches!(s, "done" | "cancelled") {
+                tx.execute(
+                    "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND resolved_ms IS NULL
+                       AND kind IN ('task_assigned', 'reminder', 'delivery_review', 'review')",
+                    params![id, now],
+                )?;
             }
         }
         let detail = json!({
@@ -1364,6 +1423,7 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
     if body.trim().is_empty() {
         return Err(bad("body is required"));
     }
+    let mentioner = actor.clone();
     let (task, comment) = db(st, move |c| {
         let task = task_or_404(c, &id)?;
         check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
@@ -1408,9 +1468,11 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
         let mentioned = db(st, move |c| {
             let mut ids = Vec::new();
             for n in names {
+                // Someone else's personal agent cannot be pulled in by naming it.
                 if let Some(id) = c
                     .query_row("SELECT id FROM agents WHERE name=?1", [&n], |r| r.get::<_, String>(0))
                     .optional()?
+                    && may_use_agent(c, &mentioner, &id).is_ok()
                 {
                     ids.push(id);
                 }
@@ -1433,6 +1495,36 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
 }
 
 // ---- runs, inbox, audit -------------------------------------------------------------------------
+
+/// A person clears a notice from their inbox. Shared items need company management; questions
+/// and approvals are answered, not dismissed.
+async fn dismiss_inbox(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        let row: Option<(Option<String>, String)> = c
+            .query_row(
+                "SELECT user_id, kind FROM inbox WHERE id=?1 AND resolved_ms IS NULL",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (user, kind) = row.ok_or_else(|| ApiError::NotFound(format!("inbox item {id}")))?;
+        if matches!(
+            kind.as_str(),
+            "question" | "approval" | "plan" | "delivery_review" | "agent_change"
+        ) {
+            return Err(bad("answer or decide this one instead"));
+        }
+        match user {
+            Some(u) if u == actor.id => {}
+            None => check(c, &actor, Permission::ManageCompany, None)?,
+            Some(_) => return Err(ApiError::NotFound(format!("inbox item {id}"))),
+        }
+        c.execute("UPDATE inbox SET resolved_ms=?2 WHERE id=?1", params![id, now_ms()])?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
 
 /// The project a run's task belongs to, for permission checks.
 fn run_project(c: &Connection, run_id: &str) -> ApiResult<(store::Run, Option<String>)> {
@@ -1890,16 +1982,16 @@ async fn pin_template_source(
     .await
 }
 
-/// The template's text; fetches the source again if this worker has no copy of it yet.
+/// The template's text; fetches the source only if this worker has no copy of it yet (reading is
+/// open to every member; a network fetch is not something they can trigger at will).
 async fn template_text(st: &WorkerState, source: &templates::Source, path: &str) -> ApiResult<String> {
     let layout = st.sched.layout();
-    if let Ok(t) = templates::read(&layout, &source.id, &source.commit, path).await {
-        return Ok(t);
-    }
     let fail = |e: anyhow::Error| bad(format!("{e:#}"));
-    templates::fetch(&layout, &source.id, &source.url, &source.commit)
-        .await
-        .map_err(fail)?;
+    if !templates::has_copy(&layout, &source.id) {
+        templates::fetch(&layout, &source.id, &source.url, &source.commit)
+            .await
+            .map_err(fail)?;
+    }
     templates::read(&layout, &source.id, &source.commit, path)
         .await
         .map_err(fail)
@@ -1919,7 +2011,7 @@ async fn list_templates(State(st): S, actor: Actor) -> ApiResult<Json<Vec<templa
             continue;
         };
         for path in paths.into_iter().take(200) {
-            let front = templates::read(&layout, &s.id, &s.commit, &path)
+            let front = templates::show(&layout, &s.id, &s.commit, &path)
                 .await
                 .ok()
                 .and_then(|t| agents::parse(&t).ok())
@@ -2199,10 +2291,26 @@ async fn create_chat(State(st): S, actor: Actor, Json(b): Json<NewChat>) -> ApiR
     .await
 }
 
+/// A chat belongs to the person who started it; agent managers may look in for oversight.
+fn own_chat(c: &Connection, actor: &Actor, id: &str, p: Permission) -> ApiResult<chat::Chat> {
+    check(c, actor, p, None)?;
+    let chat = chat::get(c, id)?.ok_or_else(|| ApiError::NotFound(format!("chat {id}")))?;
+    if chat.created_by != actor.id && !actor.can(Permission::ManageAgents, None) {
+        return Err(ApiError::NotFound(format!("chat {id}")));
+    }
+    Ok(chat)
+}
+
 async fn list_chats(State(st): S, actor: Actor) -> ApiResult<Json<Vec<chat::Chat>>> {
     db(&st, move |c| {
         check(c, &actor, Permission::Read, None)?;
-        Ok(Json(chat::list(c)?))
+        let all = actor.can(Permission::ManageAgents, None);
+        Ok(Json(
+            chat::list(c)?
+                .into_iter()
+                .filter(|ch| all || ch.created_by == actor.id)
+                .collect(),
+        ))
     })
     .await
 }
@@ -2210,8 +2318,7 @@ async fn list_chats(State(st): S, actor: Actor) -> ApiResult<Json<Vec<chat::Chat
 async fn get_chat(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
     let i = id.clone();
     let (c, msgs) = db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
-        let chat = chat::get(c, &i)?.ok_or_else(|| ApiError::NotFound(format!("chat {i}")))?;
+        let chat = own_chat(c, &actor, &i, Permission::Read)?;
         Ok((chat, chat::messages(c, &i)?))
     })
     .await?;
@@ -2234,8 +2341,8 @@ async fn post_chat_message(
     if b.body.trim().is_empty() {
         return Err(bad("body is required"));
     }
-    let a = actor.clone();
-    db(&st, move |c| check(c, &a, Permission::WriteTasks, None)).await?;
+    let (a, i) = (actor.clone(), id.clone());
+    db(&st, move |c| own_chat(c, &a, &i, Permission::WriteTasks)).await?;
     match st.sched.chat_send(&id, &actor.id, &b.body).await {
         Ok(()) => Ok(StatusCode::ACCEPTED),
         Err(ChatError::Busy) => Err(bad("all chat slots are busy; try again in a moment")),
@@ -2246,16 +2353,17 @@ async fn post_chat_message(
 }
 
 async fn close_chat(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
-    db(&st, move |c| check(c, &actor, Permission::WriteTasks, None)).await?;
+    let i = id.clone();
+    db(&st, move |c| own_chat(c, &actor, &i, Permission::WriteTasks)).await?;
     st.sched.chat_close(&id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// Turns a chat into a task for its agent (spec §6.8).
 async fn chat_task(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<(StatusCode, Json<store::Task>)> {
-    let i = id.clone();
+    let (i, a) = (id.clone(), actor.clone());
     let fields = db(&st, move |c| {
-        let chat = chat::get(c, &i)?.ok_or_else(|| ApiError::NotFound(format!("chat {i}")))?;
+        let chat = own_chat(c, &a, &i, Permission::WriteTasks)?;
         Ok(chat::to_task_fields(&chat, &chat::messages(c, &i)?))
     })
     .await?;
@@ -2677,6 +2785,41 @@ async fn decide_plan(
         if status != "pending" {
             return Err(bad("this plan was already decided"));
         }
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&steps).map_err(anyhow::Error::from)?;
+        if d.approve {
+            // Everything that could stop a sub-task from being created is checked first, so an
+            // approval never leaves half a plan behind (the plan stays pending instead).
+            let a = store::get_agent(c, &agent_id)?.ok_or_else(|| bad("the proposing agent is gone"))?;
+            let proposer = Actor {
+                kind: ActorKind::Agent,
+                id: a.id,
+                name: a.name,
+                role: None,
+                scopes: Vec::new(),
+            };
+            for (i, step) in parsed.iter().enumerate() {
+                if let Some(ag) = step["assignee_agent_id"].as_str()
+                    && (store::get_agent(c, ag)?.is_none() || may_use_agent(c, &proposer, ag).is_err())
+                {
+                    return Err(bad(format!(
+                        "step {}: its agent cannot take it any more; reject the plan",
+                        i + 1
+                    )));
+                }
+                if let Some(p) = step["assignee_user_id"].as_str() {
+                    let member: bool =
+                        c.query_row("SELECT EXISTS(SELECT 1 FROM members WHERE user_id=?1)", [p], |r| {
+                            r.get(0)
+                        })?;
+                    if !member {
+                        return Err(bad(format!(
+                            "step {}: its person left the company; reject the plan",
+                            i + 1
+                        )));
+                    }
+                }
+            }
+        }
         let tx = c.transaction()?;
         let verdict = if d.approve { "approved" } else { "rejected" };
         tx.execute(
@@ -2700,11 +2843,7 @@ async fn decide_plan(
             &json!({"approve": d.approve, "reason": d.reason}),
         )?;
         tx.commit()?;
-        let steps: Vec<serde_json::Value> = if d.approve {
-            serde_json::from_str(&steps).map_err(anyhow::Error::from)?
-        } else {
-            Vec::new()
-        };
+        let steps = if d.approve { parsed } else { Vec::new() };
         Ok((task, agent_id, steps))
     })
     .await?;
@@ -2725,8 +2864,25 @@ async fn decide_plan(
         }
     })
     .await?;
+    let created = create_plan_steps(&st, agent_actor, &task, &steps).await;
+    // The agent hears of the decision in any case, also when creating a step failed.
+    st.sched.enqueue(&agent, &task.id, "approval").await?;
+    if let Err(e) = created {
+        let (tid, msg) = (task.id.clone(), format!("Creating the plan's sub-tasks stopped: {e:?}"));
+        db(&st, move |c| Ok(store::insert_comment(c, &tid, "system", None, &msg)?)).await?;
+        return Err(e);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn create_plan_steps(
+    st: &WorkerState,
+    agent_actor: Actor,
+    task: &store::Task,
+    steps: &[serde_json::Value],
+) -> ApiResult<()> {
     let mut created: Vec<String> = Vec::new();
-    for step in &steps {
+    for step in steps {
         let depends_on = step["after"]
             .as_array()
             .map(|a| {
@@ -2746,10 +2902,9 @@ async fn decide_plan(
             depends_on,
             ..Default::default()
         };
-        created.push(create_task_as(&st, agent_actor.clone(), n).await?.id);
+        created.push(create_task_as(st, agent_actor.clone(), n).await?.id);
     }
-    st.sched.enqueue(&agent, &task.id, "approval").await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 async fn list_proposals(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::Value>> {
@@ -3604,6 +3759,49 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert_eq!(call_as(&app, m, "POST", "/tasks", task).await.0, StatusCode::CREATED);
+        // Its chats stay with its person; others cannot read or drive them.
+        let o = Some(("o", false));
+        let (s, chat) = call_as(&app, m, "POST", "/chats", json!({"agent_id": pid})).await;
+        assert_eq!(s, StatusCode::CREATED);
+        let cid = chat["id"].as_str().unwrap();
+        assert_eq!(
+            call_as(&app, o, "POST", "/chats", json!({"agent_id": pid})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call_as(&app, o, "GET", &format!("/chats/{cid}"), json!(null)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let msg = json!({"body": "hi"});
+        assert_eq!(
+            call_as(&app, o, "POST", &format!("/chats/{cid}/messages"), msg).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(call_as(&app, o, "GET", "/chats", json!(null)).await.1, json!([]));
+        // Naming it in a comment does not wake it for someone else.
+        let (_, t) = call_as(&app, o, "POST", "/tasks", json!({"title": "x"})).await;
+        let tid = t["id"].as_str().unwrap().to_owned();
+        call_as(
+            &app,
+            o,
+            "POST",
+            &format!("/tasks/{tid}/comments"),
+            json!({"body": "@m-rev look"}),
+        )
+        .await;
+        let runs = st
+            .sched
+            .db()
+            .call(move |c| crate::worker::store::runs_for_task(c, &tid))
+            .await
+            .unwrap();
+        assert!(runs.is_empty());
+        assert_eq!(
+            call(&app, "PUT", "/settings/review_gate", json!({"value": "agent:m-rev"}))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]
@@ -4347,5 +4545,27 @@ mod tests {
             (t2["assignee_user_id"].clone(), t2["assignee_agent_id"].clone()),
             (json!(null), json!(a))
         );
+        let (_, bea) = call_as(&app, Some(("bea", false)), "GET", "/inbox", json!(null)).await;
+        assert_eq!(bea, json!([]), "reassigned: the notice goes");
+        // Notices can be dismissed by their person only.
+        call(
+            &app,
+            "POST",
+            "/tasks",
+            json!({"title": "Read this", "assignee_user_id": "bea"}),
+        )
+        .await;
+        let (_, bea) = call_as(&app, Some(("bea", false)), "GET", "/inbox", json!(null)).await;
+        let item = format!("/inbox/{}/dismiss", bea[0]["id"].as_str().unwrap());
+        assert_eq!(
+            call_as(&app, Some(("cem", false)), "POST", &item, json!(null)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call_as(&app, Some(("bea", false)), "POST", &item, json!(null)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let (_, bea) = call_as(&app, Some(("bea", false)), "GET", "/inbox", json!(null)).await;
+        assert_eq!(bea, json!([]));
     }
 }

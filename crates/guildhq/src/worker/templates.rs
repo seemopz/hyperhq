@@ -81,11 +81,21 @@ pub async fn files(layout: &Layout, id: &str, commit: &str) -> anyhow::Result<Ve
         .collect())
 }
 
+/// Whether this worker has a copy of the source (else it must be fetched once).
+pub fn has_copy(layout: &Layout, id: &str) -> bool {
+    repo(layout, id).is_dir()
+}
+
 /// One template file at `commit`; `path` must be one of [`files`].
 pub async fn read(layout: &Layout, id: &str, commit: &str, path: &str) -> anyhow::Result<String> {
     if !files(layout, id, commit).await?.iter().any(|p| p == path) {
         bail!("no template {path:?} at this commit");
     }
+    show(layout, id, commit, path).await
+}
+
+/// A file at `commit` whose path came from [`files`].
+pub async fn show(layout: &Layout, id: &str, commit: &str, path: &str) -> anyhow::Result<String> {
     let text = git(&["show", &format!("{commit}:{path}")], Some(&repo(layout, id))).await?;
     if text.len() > MAX_TEXT {
         bail!("template {path:?} is larger than 256 KiB");

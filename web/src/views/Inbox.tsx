@@ -101,6 +101,7 @@ export function Inbox({ slug }: { slug: string }) {
           <div className="row wrap">
             {i.kind === "delivery_review" && i.task_id && <Release slug={slug} task={i.task_id} done={reload} />}
             {i.task_id && <a href={href({ view: "task", slug, id: i.task_id })}>Open task →</a>}
+            {!["question", "delivery_review"].includes(i.kind) && <Dismiss slug={slug} id={i.id} done={reload} />}
           </div>
         </article>
       ))}
@@ -130,6 +131,16 @@ function ApprovalCard({ slug, a, done }: { slug: string; a: Approval; done: () =
       </div>
       <ErrorLine error={act.error} />
     </article>
+  );
+}
+
+function Dismiss({ slug, id, done }: { slug: string; id: string; done: () => void }) {
+  const act = useAction();
+  return (
+    <>
+      <button className="link" disabled={act.busy} onClick={() => act.run(() => co(slug)("POST", `/inbox/${id}/dismiss`), done)}>Dismiss</button>
+      <ErrorLine error={act.error} />
+    </>
   );
 }
 

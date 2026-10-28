@@ -462,6 +462,10 @@ async fn propose_plan(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiR
                 ),
                 None => None,
             };
+            if let Some(a) = &agent {
+                api::may_use_agent(c, &c2.actor(), a)
+                    .map_err(|_| ApiError::BadRequest(format!("step {i}: that agent is someone's personal agent")))?;
+            }
             let person = match arg_str(step, "person") {
                 Some(n) => Some(
                     c.query_row("SELECT user_id FROM members WHERE name=?1 OR user_id=?1", [&n], |r| {
@@ -1377,14 +1381,15 @@ mod tests {
     #[tokio::test]
     async fn agent_task_for_person_is_held_until_released() {
         let fx = fx().await;
-        human(
+        human(&fx, "PUT", "/members/lea", json!({"name": "Lea", "role": "member"})).await;
+        let (s, _) = human(
             &fx,
             "PUT",
             "/members/bea",
             json!({"name": "Bea", "role": "member", "reports_to": "lea"}),
         )
         .await;
-        human(&fx, "PUT", "/members/lea", json!({"name": "Lea", "role": "member"})).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
         let (_, v) = call(
             &fx,
             &fx.token,
@@ -1430,6 +1435,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(triggers, ["review"]);
+        // A rejected task is cancelled like any other: the delegating agent hears its sub-tasks are over.
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "create_subtask",
+            json!({"title": "Second form", "person": "Bea"}),
+        )
+        .await;
+        let sub2: Value = serde_json::from_str(&text(&v)).unwrap();
+        let sub2 = sub2["task_id"].as_str().unwrap();
+        let (s, _) = human(
+            &fx,
+            "POST",
+            &format!("/tasks/{sub2}/release"),
+            json!({"approve": false}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert!(!queued_triggers(&fx).await.is_empty(), "the parent's agent is woken");
     }
 
     /// A running run of `agent` (by name) on the fixture's task, and its token.

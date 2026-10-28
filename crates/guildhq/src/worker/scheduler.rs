@@ -789,7 +789,7 @@ impl Scheduler {
                         }
                     }
                     Outcome::AuthFailure => {
-                        store::set_task_status(&tx, Who::SYSTEM, tid, "blocked")?;
+                        block_unless_finished(&tx, tid)?;
                         store::upsert_inbox(
                             &tx,
                             "auth_failure",
@@ -826,7 +826,7 @@ impl Scheduler {
                                 }
                             }
                             Next::Block => {
-                                store::set_task_status(&tx, Who::SYSTEM, tid, "blocked")?;
+                                block_unless_finished(&tx, tid)?;
                                 let msg = format!("Run failed {n} times (last: {why}); the task is blocked.");
                                 store::upsert_inbox(&tx, "run_failed", Some(tid), Some(&run.id), &msg)?;
                             }
@@ -938,9 +938,10 @@ fn not_runnable(task: &store::Task, agent_id: &str, trigger: &str, waiting_on_de
     if matches!(task.status.as_str(), "done" | "cancelled") && trigger != "review" {
         return Some("task is done or cancelled");
     }
-    // A mentioned agent works on a task it is not assigned to; everyone else must be the assignee.
+    // A mentioned agent or a reviewer works on a task it is not assigned to; everyone else must be
+    // the assignee.
     if task.assignee_agent_id.as_deref() != Some(agent_id)
-        && !matches!(trigger, "mention" | "agent_mention" | "mention_retry")
+        && !matches!(trigger, "mention" | "agent_mention" | "mention_retry" | "review")
     {
         return Some("task is no longer assigned to this agent");
     }
@@ -959,8 +960,20 @@ fn not_runnable(task: &store::Task, agent_id: &str, trigger: &str, waiting_on_de
 fn requeue_trigger<'a>(original: &str, default: &'a str) -> &'a str {
     match original {
         "mention" | "agent_mention" => "mention_retry",
+        // A review stays a review, so the retry may still move the task on.
+        "review" => "review",
         _ => default,
     }
+}
+
+/// A failing run blocks its task for a person, unless the task is already finished (a failing
+/// review must not take back a `done`).
+fn block_unless_finished(c: &rusqlite::Connection, task: &str) -> anyhow::Result<()> {
+    let status: String = c.query_row("SELECT status FROM tasks WHERE id=?1", [task], |r| r.get(0))?;
+    if !matches!(status.as_str(), "done" | "cancelled") {
+        store::set_task_status(c, Who::SYSTEM, task, "blocked")?;
+    }
+    Ok(())
 }
 
 /// Writes a file only the owner can read (run tokens).
@@ -1075,6 +1088,30 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("runs did not finish");
+    }
+
+    #[tokio::test]
+    async fn a_reviewer_runs_on_a_task_it_is_not_assigned_to() {
+        let f = fixture(Limits::default());
+        let worker = agent(&f.s, "worker", "fake:success", RetryPolicy::default()).await;
+        let reviewer = agent(&f.s, "reviewer", "fake:success", RetryPolicy::default()).await;
+        let t = task(&f.s, &worker).await;
+        let t2 = t.clone();
+        f.s.db
+            .call(move |c| Ok(c.execute("UPDATE tasks SET status='in_review' WHERE id=?1", [t2])?))
+            .await
+            .unwrap();
+        // A queued mention is taken over by the review wake, not the other way round.
+        f.s.enqueue(&reviewer, &t, "agent_mention").await.unwrap();
+        f.s.enqueue(&reviewer, &t, "review").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let r = runs(&f.s, &t).await;
+        assert_eq!(r.len(), 1);
+        assert_eq!(
+            (r[0].trigger.as_str(), r[0].outcome.as_deref()),
+            ("review", Some("success"))
+        );
     }
 
     #[tokio::test]
