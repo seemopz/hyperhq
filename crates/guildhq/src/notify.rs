@@ -382,14 +382,23 @@ pub fn internal_routes() -> Router<Arc<FrontState>> {
     Router::new().route("/internal/companies/{slug}/notify", post(notify))
 }
 
-fn channels_of(c: &rusqlite::Connection, user: &str) -> anyhow::Result<Vec<(Channel, bool)>> {
-    let mut q = c.prepare("SELECT config, enabled FROM user_channels WHERE user_id=?1 ORDER BY kind")?;
-    let rows: Vec<(String, bool)> = q
-        .query_map([user], |r| Ok((r.get(0)?, r.get(1)?)))?
+/// Where a channel is stored: one row per kind, except push, where each device has its own.
+fn slot(ch: &Channel) -> String {
+    match ch {
+        Channel::Push { endpoint, .. } => format!("push-{}", &crate::auth::sha256_hex(endpoint)[..12]),
+        other => other.kind().to_owned(),
+    }
+}
+
+/// A person's channels: (slot, channel, enabled).
+fn channels_of(c: &rusqlite::Connection, user: &str) -> anyhow::Result<Vec<(String, Channel, bool)>> {
+    let mut q = c.prepare("SELECT kind, config, enabled FROM user_channels WHERE user_id=?1 ORDER BY kind")?;
+    let rows: Vec<(String, String, bool)> = q
+        .query_map([user], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
     Ok(rows
         .into_iter()
-        .filter_map(|(cfg, on)| serde_json::from_str(&cfg).ok().map(|ch| (ch, on)))
+        .filter_map(|(slot, cfg, on)| serde_json::from_str(&cfg).ok().map(|ch| (slot, ch, on)))
         .collect())
 }
 
@@ -409,8 +418,9 @@ async fn list_channels(State(st): S, headers: HeaderMap) -> Response {
         Ok(list) => {
             let channels: Vec<serde_json::Value> = list
                 .into_iter()
-                .map(|(ch, on)| {
+                .map(|(slot, ch, on)| {
                     let mut v = serde_json::to_value(&ch).unwrap_or_default();
+                    v["id"] = json!(slot);
                     // The webhook secret is write-only.
                     if let Some(o) = v.as_object_mut() {
                         o.remove("secret");
@@ -462,6 +472,7 @@ async fn put_channel(
         return error(StatusCode::BAD_REQUEST, &format!("{e:#}"));
     }
     let cfg = serde_json::to_string(&b.channel).unwrap_or_default();
+    let kind = slot(&b.channel);
     let res = st
         .db
         .call(move |c| {
@@ -509,7 +520,7 @@ async fn test_channel(State(st): S, headers: HeaderMap, Path(kind): Path<String>
         return error(StatusCode::UNAUTHORIZED, "log in first");
     };
     let list = st.db.call(move |c| channels_of(c, &u.id)).await.unwrap_or_default();
-    let Some((ch, _)) = list.into_iter().find(|(ch, _)| ch.kind() == kind) else {
+    let Some((_, ch, _)) = list.into_iter().find(|(slot, _, _)| *slot == kind) else {
         return error(StatusCode::NOT_FOUND, "no such channel");
     };
     let m = Message {
@@ -587,7 +598,7 @@ async fn notify(
             text: o.message,
             task_id: o.task_id,
         };
-        for (ch, _) in channels.iter().filter(|(_, on)| *on) {
+        for (_, ch, _) in channels.iter().filter(|(_, _, on)| *on) {
             if let Err(e) = st.notifier.send(ch, &m).await {
                 tracing::warn!(user = %o.user_id, channel = ch.kind(), "notification failed: {e:#}");
                 failed = true;
@@ -774,5 +785,23 @@ mod tests {
     async fn names_pointing_inside_are_refused() {
         let r = reqwest::dns::Resolve::resolve(&PublicOnly, "localhost".parse().unwrap()).await;
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn each_push_device_has_its_own_slot() {
+        let dev = |e: &str| Channel::Push {
+            endpoint: e.into(),
+            p256dh: String::new(),
+            auth: String::new(),
+        };
+        assert_ne!(
+            slot(&dev("https://push.example/a")),
+            slot(&dev("https://push.example/b"))
+        );
+        assert_eq!(
+            slot(&dev("https://push.example/a")),
+            slot(&dev("https://push.example/a"))
+        );
+        assert_eq!(slot(&Channel::Telegram { chat_id: "1".into() }), "telegram");
     }
 }

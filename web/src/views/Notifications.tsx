@@ -6,6 +6,7 @@ import { ErrorLine, useAction } from "./common";
 type Kind = "webhook" | "telegram" | "email" | "push";
 
 interface Channel {
+  id: string;
   kind: Kind;
   enabled: boolean;
   url?: string;
@@ -23,7 +24,7 @@ const FIELDS: Record<Kind, { key: string; label: string; placeholder: string; se
   ],
 };
 
-const TITLES: Record<Kind, string> = { push: "Push on this device", telegram: "Telegram", email: "E-mail", webhook: "Webhook" };
+const TITLES: Record<Kind, string> = { push: "Push to browsers and phones", telegram: "Telegram", email: "E-mail", webhook: "Webhook" };
 
 /// Where GuildHQ tells you that something waits for you (spec §12).
 export function Notifications() {
@@ -39,7 +40,7 @@ export function Notifications() {
       <ErrorLine error={error} />
       {data?.available.map((k) =>
         k === "push" ? (
-          <PushForm key={k} current={data.channels.find((c) => c.kind === k)} done={reload} />
+          <PushForm key={k} devices={data.channels.filter((c) => c.kind === k)} done={reload} />
         ) : (
           <ChannelForm key={k} kind={k} current={data.channels.find((c) => c.kind === k)} done={reload} />
         ),
@@ -53,8 +54,8 @@ function urlKey(b64: string): ArrayBuffer {
   return Uint8Array.from(raw, (c) => c.charCodeAt(0)).buffer;
 }
 
-/// Web Push for this browser (one device per person: subscribing here replaces the last one).
-function PushForm({ current, done }: { current?: Channel; done: () => void }) {
+/// Web Push, one subscription per browser or phone the person enabled.
+function PushForm({ devices, done }: { devices: Channel[]; done: () => void }) {
   const act = useAction();
   const [tested, setTested] = useState(false);
   const supported = "serviceWorker" in navigator && "PushManager" in window;
@@ -72,14 +73,18 @@ function PushForm({ current, done }: { current?: Channel; done: () => void }) {
     <div className="card form">
       <strong>{TITLES.push}</strong>
       {!supported && <p className="muted small">This browser cannot receive push messages.</p>}
-      {current && <p className="small">Push is set up{current.enabled ? "" : " (off)"}.</p>}
+      <ul className="list small">
+        {devices.map((d, i) => (
+          <li key={d.id} className="row wrap">
+            Device {i + 1}
+            <button className="link" disabled={act.busy} onClick={() => act.run(() => api("POST", `/api/me/channels/${d.id}/test`), () => setTested(true))}>Send a test</button>
+            <button className="link" disabled={act.busy} onClick={() => act.run(() => api("DELETE", `/api/me/channels/${d.id}`), done)}>Remove</button>
+          </li>
+        ))}
+      </ul>
       <ErrorLine error={act.error} />
       {tested && !act.error && <p className="small">Test sent.</p>}
-      <div className="row wrap">
-        <button disabled={act.busy || !supported} onClick={enable}>{current ? "Use this device instead" : "Enable on this device"}</button>
-        {current && <button disabled={act.busy} onClick={() => act.run(() => api("POST", "/api/me/channels/push/test"), () => setTested(true))}>Send a test</button>}
-        {current && <button className="link" disabled={act.busy} onClick={() => act.run(() => api("DELETE", "/api/me/channels/push"), done)}>Remove</button>}
-      </div>
+      <button disabled={act.busy || !supported} onClick={enable}>Enable on this device</button>
     </div>
   );
 }
@@ -102,7 +107,7 @@ function ChannelForm({ kind, current, done }: { kind: Kind; current?: Channel; d
         {current && (
           <label className="inline small">
             <input type="checkbox" checked={current.enabled} disabled={act.busy || kind === "webhook"}
-              onChange={(e) => act.run(() => api("PUT", path, { channel: { ...current, enabled: undefined }, enabled: e.target.checked }), done)} />
+              onChange={(e) => act.run(() => api("PUT", path, { channel: { ...current, enabled: undefined, id: undefined }, enabled: e.target.checked }), done)} />
             on
           </label>
         )}
