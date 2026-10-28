@@ -68,6 +68,8 @@ pub(super) struct ProcessSetup {
     pub session_mode: Option<String>,
     /// The agent's `connectors:` list.
     pub connectors: Vec<String>,
+    /// Whether the agent may merge (decides which GitHub token it gets).
+    pub may_merge: bool,
 }
 
 /// The `guildhq` binary and the worker socket the `mcp-stdio` bridge connects to.
@@ -222,6 +224,7 @@ impl Scheduler {
         let (perms, secret_names, session_mode, connectors) = front
             .map(|f| (f.permissions, f.secrets, f.session, f.connectors))
             .unwrap_or_default();
+        let may_merge = perms.get("may_merge").copied().unwrap_or(false);
         let mut env = self.cfg.env.clone();
         let mut prompt_note = String::new();
         if let Some(setup) = &self.cfg.secrets {
@@ -246,6 +249,7 @@ impl Scheduler {
                             kind: "agent",
                             id: &aid,
                         },
+                        may_merge,
                     )
                 })
                 .await?;
@@ -292,6 +296,7 @@ impl Scheduler {
             memory,
             session_mode,
             connectors,
+            may_merge,
         })
     }
 
@@ -606,6 +611,7 @@ impl Scheduler {
         // The run's own token for GuildHQ's tools; it is only valid while the run is running. It
         // lives in the run's private directory, never in the task folder other runs share.
         let setup_conn = setup.connectors.clone();
+        let may_merge = setup.may_merge;
         let mut connector_programs: Vec<PathBuf> = Vec::new();
         let mcp_config = match &self.cfg.mcp {
             Some(setup) => {
@@ -623,7 +629,7 @@ impl Scheduler {
                             kind: "agent",
                             id: &aid,
                         };
-                        let r = super::connectors::render(c, vault.as_deref(), &names, who)?;
+                        let r = super::connectors::render(c, vault.as_deref(), &names, who, may_merge)?;
                         if !r.problems.is_empty() {
                             let msg = format!(
                                 "Some connectors of this agent are not available: {}",

@@ -134,6 +134,21 @@ pub fn delete(c: &Connection, name: &str, who: Who) -> anyhow::Result<bool> {
     Ok(n > 0)
 }
 
+/// Hard lock (spec §7): a secret that can merge is replaced by its merge-less twin for agents
+/// without `may_merge`. The twin must exist; the merging one is never handed out instead.
+pub const MERGE_SECRETS: &[(&str, &str)] = &[("GITHUB_TOKEN", "GITHUB_TOKEN_NO_MERGE")];
+
+/// The secret actually read when an agent asks for `name`.
+pub fn locked_name(name: &str, may_merge: bool) -> &str {
+    if may_merge {
+        return name;
+    }
+    MERGE_SECRETS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or(name, |(_, twin)| twin)
+}
+
 /// Name/value pairs for a run's environment.
 pub type EnvVars = Vec<(String, String)>;
 
@@ -145,6 +160,7 @@ pub fn materialize(
     names: &[String],
     dir: &Path,
     who: Who,
+    may_merge: bool,
 ) -> anyhow::Result<(EnvVars, Vec<String>)> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
@@ -155,7 +171,7 @@ pub fn materialize(
             missing.push(name.clone());
             continue;
         }
-        match vault.read(c, name, who)? {
+        match vault.read(c, locked_name(name, may_merge), who)? {
             Some(v) if ENV_SECRETS.contains(&name.as_str()) => env.push((name.clone(), v)),
             Some(v) => {
                 let mut f = std::fs::OpenOptions::new()
@@ -230,7 +246,7 @@ mod tests {
             "CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
             "nope".to_owned(),
         ];
-        let (env, missing) = materialize(&vault, &c, &names, &out, Who::SYSTEM).unwrap();
+        let (env, missing) = materialize(&vault, &c, &names, &out, Who::SYSTEM, true).unwrap();
         assert_eq!(env, [("CLAUDE_CODE_OAUTH_TOKEN".to_owned(), "sk-oauth".to_owned())]);
         assert_eq!(missing, ["nope"]);
         assert_eq!(std::fs::read_to_string(out.join("github:token")).unwrap(), "ghp");
@@ -241,5 +257,28 @@ mod tests {
             })
             .unwrap();
         assert_eq!(reads, 2, "every access is audited");
+    }
+
+    #[test]
+    fn agents_without_may_merge_get_the_merge_less_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let vault = Vault::open(&dir.path().join("k")).unwrap();
+        vault.put(&c, "GITHUB_TOKEN", "can-merge", Who::SYSTEM).unwrap();
+        let names = vec!["GITHUB_TOKEN".to_owned()];
+        // No twin yet: the merging token is not handed out instead.
+        let (_, missing) = materialize(&vault, &c, &names, &dir.path().join("r1"), Who::SYSTEM, false).unwrap();
+        assert_eq!(missing, names);
+        vault.put(&c, "GITHUB_TOKEN_NO_MERGE", "no-merge", Who::SYSTEM).unwrap();
+        materialize(&vault, &c, &names, &dir.path().join("r2"), Who::SYSTEM, false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("r2/GITHUB_TOKEN")).unwrap(),
+            "no-merge"
+        );
+        materialize(&vault, &c, &names, &dir.path().join("r3"), Who::SYSTEM, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("r3/GITHUB_TOKEN")).unwrap(),
+            "can-merge"
+        );
     }
 }

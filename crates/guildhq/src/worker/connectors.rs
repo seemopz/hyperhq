@@ -109,9 +109,10 @@ pub fn delete(c: &Connection, name: &str) -> anyhow::Result<bool> {
     Ok(c.execute("DELETE FROM connectors WHERE name=?1", [name])? > 0)
 }
 
-fn resolve(c: &Connection, vault: Option<&Vault>, value: &str, who: Who) -> anyhow::Result<String> {
+fn resolve(c: &Connection, vault: Option<&Vault>, value: &str, who: Who, may_merge: bool) -> anyhow::Result<String> {
     match value.strip_prefix("secret:") {
         Some(name) => {
+            let name = super::secrets::locked_name(name, may_merge);
             let vault = vault.context("this worker has no secret store")?;
             vault
                 .read(c, name, who)?
@@ -132,7 +133,13 @@ pub struct Rendered {
     pub problems: Vec<String>,
 }
 
-pub fn render(c: &Connection, vault: Option<&Vault>, names: &[String], who: Who) -> anyhow::Result<Rendered> {
+pub fn render(
+    c: &Connection,
+    vault: Option<&Vault>,
+    names: &[String],
+    who: Who,
+    may_merge: bool,
+) -> anyhow::Result<Rendered> {
     let mut out = Rendered::default();
     for name in names {
         let Some(k) = get(c, name)? else {
@@ -141,7 +148,7 @@ pub fn render(c: &Connection, vault: Option<&Vault>, names: &[String], who: Who)
         };
         let resolved = |m: &BTreeMap<String, String>| -> anyhow::Result<Map<String, Value>> {
             m.iter()
-                .map(|(key, v)| Ok((key.clone(), Value::String(resolve(c, vault, v, who)?))))
+                .map(|(key, v)| Ok((key.clone(), Value::String(resolve(c, vault, v, who, may_merge)?))))
                 .collect()
         };
         let entry = match k.kind {
@@ -194,7 +201,7 @@ mod tests {
         };
         save(&c, &web).unwrap();
         let names = vec!["github".into(), "docs".into(), "nope".into()];
-        let r = render(&c, Some(&vault), &names, Who::SYSTEM).unwrap();
+        let r = render(&c, Some(&vault), &names, Who::SYSTEM, true).unwrap();
         assert_eq!(r.servers["github"]["env"]["GITHUB_TOKEN"], "ghp_x");
         assert_eq!(r.programs, [std::path::PathBuf::from("/usr/local/bin/github-mcp")]);
         assert!(!r.servers.contains_key("docs"));
