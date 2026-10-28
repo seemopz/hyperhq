@@ -23,7 +23,7 @@ export function CompanyView({ slug }: { slug: string }) {
         settle(call("GET", "/secrets") as Promise<Secret[]>),
         settle(call("GET", "/service-keys") as Promise<Key[]>),
         settle(call("GET", "/settings") as Promise<{ company: Record<string, string>; projects: { key: string; project_id: string; value: string }[] }>),
-        settle(call("GET", "/agents") as Promise<{ name: string }[]>),
+        settle(call("GET", "/agents") as Promise<{ name: string; owner_user_id: string | null }[]>),
       ]);
       const users = await api<InstanceUser[]>("GET", "/api/users").catch(() => null);
       const me = await api<{ user: { id: string } }>("GET", "/auth/me").then((r) => r.user.id).catch(() => "");
@@ -64,7 +64,13 @@ export function CompanyView({ slug }: { slug: string }) {
       <h3>Members</h3>
       <ErrorLine error={data.members.err} />
       <Members slug={slug} members={data.members.ok ?? []} users={data.users} me={data.me} done={reload} />
-      <Settings slug={slug} values={data.settings.ok?.company ?? null} error={data.settings.err} agents={data.agents.ok ?? []} done={reload} />
+      <Settings
+        slug={slug}
+        values={data.settings.ok?.company ?? null}
+        error={data.settings.err}
+        agents={(data.agents.ok ?? []).filter((a) => !a.owner_user_id)}
+        done={reload}
+      />
       <Routines slug={slug} projects={data.projects.ok ?? []} />
       <Templates slug={slug} done={reload} />
       <Connectors slug={slug} />
@@ -490,11 +496,11 @@ function Gates({ slug }: { slug: string }) {
           <li key={g.name} className="row wrap">
             <strong>{g.name}</strong> <span className="muted small break">{g.url} · token from {g.token_secret}</span>
             <span className="spacer" />
-            <button className="link" disabled={act.busy} onClick={() => act.run(() => call("DELETE", `/gates/${g.name}`), reload)}>Remove</button>
+            <button className="link" disabled={act.busy} onClick={() => act.run(() => call("DELETE", `/gates/${encodeURIComponent(g.name)}`), reload)}>Remove</button>
           </li>
         ))}
       </ul>
-      <form className="row wrap" onSubmit={(e) => { e.preventDefault(); act.run(() => call("PUT", `/gates/${form.name}`, form), () => { setForm({ name: "", url: "", token_secret: "" }); reload(); }); }}>
+      <form className="row wrap" onSubmit={(e) => { e.preventDefault(); act.run(() => call("PUT", `/gates/${encodeURIComponent(form.name)}`, form), () => { setForm({ name: "", url: "", token_secret: "" }); reload(); }); }}>
         <input aria-label="Gate name" placeholder="name, e.g. torwart" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} required />
         <input aria-label="Gate URL" placeholder="https://…" value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} required />
         <input aria-label="Token secret" placeholder="secret with the token" value={form.token_secret} onChange={(e) => setForm({ ...form, token_secret: e.target.value })} required />
