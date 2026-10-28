@@ -106,6 +106,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | Review of the reliability fixes (subagent): empty repositories, renamed default branches, stale local branches, a chat-folder race, unreadable notify answers, shutdown wait; plus one task at a time per repository | `3336c2f`, `06ea560`, `362ba4f` |
 | UI–API contract check (subagent): every call matched except two, both fixed — result files with spaces, umlauts or `?` in their names could not be opened (the front forwarded decoded paths), and personal agents were offered as reviewers; also a prompt note on the task worktree layout | `e8a9ba0`, `839c7af`, `11bd058` |
 | Quality: build and host requirements in the ops docs (Linux build, git 2.42+, npm); the run limit is per company (cutover note); e2e for unassigning a running task; unused dependency removed; full suite three times without a flaky test; real-CLI smoke test green again | `43fc87c`, `4f49afa`, `3791c6a`, `e7b7b35`, `7c82057`, `f529ec5`, `95d994a` |
+| Quality: tests for code that had none — approval-gate housekeeping (requests that never reached the gate, expired credentials removed from the vault) and the worker's notification retry (only what the front names is sent again; no answer retries the batch), the latter extracted from the drain loop | `b27f42c`, `6c34f80` |
 
 ## Decisions and questions
 
