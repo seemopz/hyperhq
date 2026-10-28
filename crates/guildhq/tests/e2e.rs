@@ -191,6 +191,30 @@ async fn user_stop_interrupts_with_sigint() {
     );
 }
 
+#[tokio::test]
+async fn unassigning_a_task_stops_its_running_agent() {
+    let s = Stack::start(ONE, "").await;
+    let a = s
+        .agent(
+            "lab",
+            "a",
+            "fake:sigint_graceful",
+            json!({"limits": {"silence_timeout_min": 0, "max_run_min": 0}}),
+        )
+        .await;
+    let t = s.task("lab", Some(&a)).await;
+    let (me, tr) = (&s, &t);
+    wait_for("run running", || async move {
+        me.runs("lab", tr).await.into_iter().find(|r| r["status"] == "running")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    s.api("lab", "PATCH", &format!("/tasks/{t}"), json!({"assignee_agent_id": ""}))
+        .await;
+    let run = s.wait_run_outcome("lab", &t).await;
+    assert_eq!(run["outcome"], "stopped");
+}
+
 /// Real CLI smoke test: `cargo test -p guildhq --test e2e -- --ignored smoke`.
 #[tokio::test]
 #[ignore = "uses the real claude CLI and its login"]
