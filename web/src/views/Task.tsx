@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { co, type Agent, type Comment, type DocSummary, type Goal, type Project, type Run, type Task } from "../api";
+import { apiText, co, type Agent, type Comment, type DocSummary, type Goal, type Project, type Run, type Task } from "../api";
 import { label } from "../board";
 import { describe, type Line } from "../events";
 import { href } from "../router";
@@ -312,7 +312,7 @@ function Results({ slug, id }: { slug: string; id: string }) {
     setOpen(p);
     setText(null);
     if (kind(p) !== "text") return;
-    const body = await fetch(url(p), { credentials: "same-origin" }).then((r) => (r.ok ? r.text() : `Could not load (${r.status}).`));
+    const body = await apiText(url(p)).catch((e) => `Could not load: ${e instanceof Error ? e.message : e}.`);
     // Another file may have been opened meanwhile; its text must not be replaced by this one.
     if (shown.current === p) setText(body);
   };
