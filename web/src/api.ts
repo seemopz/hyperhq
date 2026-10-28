@@ -99,6 +99,8 @@ export interface Agent {
   reports_to: string | null;
   description: string;
   paused: boolean;
+  owner_user_id: string | null;
+  template: string | null;
 }
 
 export interface InboxItem {
@@ -155,4 +157,13 @@ export function annotate(comments: DocComment[], body: string) {
   return comments
     .map((c) => ({ ...c, outdated: !body.includes(c.quote) }))
     .sort((a, b) => Number(a.resolved_ms !== null) - Number(b.resolved_ms !== null) || a.created_ms - b.created_ms);
+}
+
+export interface Template {
+  source_id: string;
+  source: string;
+  path: string;
+  name: string | null;
+  description: string | null;
+  personal: boolean;
 }

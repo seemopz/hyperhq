@@ -57,6 +57,10 @@ pub struct Agent {
     pub reports_to: Option<String>,
     /// A paused agent keeps its queue but starts no runs.
     pub paused: bool,
+    /// A personal agent's person: only they (and admins) give it work or chat with it.
+    pub owner_user_id: Option<String>,
+    /// The template it was made from, `<source>@<commit>:<path>`.
+    pub template: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,7 +176,8 @@ pub fn insert_agent(
 pub fn get_agent(c: &Connection, id: &str) -> anyhow::Result<Option<Agent>> {
     let row = c
         .query_row(
-            "SELECT id,name,model,effort,prompt,config,created_ms,description,title,role,reports_to,paused
+            "SELECT id,name,model,effort,prompt,config,created_ms,description,title,role,reports_to,paused,
+                    owner_user_id,template
              FROM agents WHERE id=?1",
             [id],
             |r| {
@@ -195,12 +200,18 @@ pub fn get_agent(c: &Connection, id: &str) -> anyhow::Result<Option<Agent>> {
                         r.get::<_, Option<String>>(10)?,
                         r.get::<_, bool>(11)?,
                     ),
+                    (r.get::<_, Option<String>>(12)?, r.get::<_, Option<String>>(13)?),
                 ))
             },
         )
         .optional()?;
     row.map(
-        |((id, name, model, effort), (prompt, config, created_ms, description), (title, role, reports_to, paused))| {
+        |(
+            (id, name, model, effort),
+            (prompt, config, created_ms, description),
+            (title, role, reports_to, paused),
+            (owner_user_id, template),
+        )| {
             Ok(Agent {
                 id,
                 name,
@@ -214,6 +225,8 @@ pub fn get_agent(c: &Connection, id: &str) -> anyhow::Result<Option<Agent>> {
                 role,
                 reports_to,
                 paused,
+                owner_user_id,
+                template,
             })
         },
     )

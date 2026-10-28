@@ -270,6 +270,16 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/goals/{id}", axum::routing::patch(update_goal))
         .route("/agents", get(list_agents).post(create_agent))
         .route("/agents/import", post(import_agent))
+        .route("/agents/from-template", post(agent_from_template))
+        .route("/templates", get(list_templates))
+        .route(
+            "/templates/sources",
+            get(list_template_sources).post(add_template_source),
+        )
+        .route("/templates/sources/{id}", put(pin_template_source))
+        .route("/templates/sources/{id}/preview", post(preview_template_source))
+        .route("/templates/sources/{id}/file", get(get_template))
+        .route("/templates/sources/{id}/personal", put(approve_template))
         .route("/agents/{id}", get(get_agent).patch(patch_agent))
         .route("/agents/{id}/agent.md", get(get_agent_md).put(put_agent_md))
         .route("/agents/{id}/revisions", get(agent_revisions))
@@ -871,6 +881,9 @@ pub(crate) async fn create_task_as(st: &WorkerState, actor: Actor, mut n: NewTas
         }
         check(c, &actor, Permission::WriteTasks, n.project_id.as_deref())?;
         validate_refs(c, &n)?;
+        if let Some(a) = &n.assignee_agent_id {
+            may_use_agent(c, &actor, a)?;
+        }
         for d in &n.depends_on {
             task_or_404(c, d).map_err(|_| bad(format!("unknown dependency {d}")))?;
         }
@@ -1219,6 +1232,9 @@ pub(crate) async fn update_task_as(
             ..Default::default()
         };
         validate_refs(c, &refs)?;
+        if let Some(a) = &refs.assignee_agent_id {
+            may_use_agent(c, &actor, a)?;
+        }
         let tx = c.transaction()?;
         let now = now_ms();
         if let Some(t) = &u.title {
@@ -1759,6 +1775,331 @@ async fn detach_document(State(st): S, actor: Actor, Path((id, doc)): Path<(Stri
     .await
 }
 
+// ---- templates and personal agents (spec §11, §4) ---------------------------------------------
+
+use super::templates;
+
+fn source_or_404(c: &Connection, id: &str) -> ApiResult<templates::Source> {
+    templates::get(c, id)?.ok_or_else(|| ApiError::NotFound(format!("template source {id}")))
+}
+
+async fn list_template_sources(State(st): S, actor: Actor) -> ApiResult<Json<Vec<templates::Source>>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        Ok(Json(templates::list(c)?))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewSource {
+    name: String,
+    url: String,
+    commit: String,
+}
+
+async fn add_template_source(
+    State(st): S,
+    actor: Actor,
+    Json(n): Json<NewSource>,
+) -> ApiResult<(StatusCode, Json<templates::Source>)> {
+    let a = actor.clone();
+    db(&st, move |c| check(c, &a, Permission::ManageCompany, None)).await?;
+    let id = templates::new_source_id();
+    templates::fetch(&st.sched.layout(), &id, &n.url, &n.commit)
+        .await
+        .map_err(|e| bad(format!("{e:#}")))?;
+    db(&st, move |c| {
+        let tx = c.transaction()?;
+        let s = templates::insert(&tx, &id, &n.name, &n.url, &n.commit).map_err(|e| bad(format!("{e:#}")))?;
+        audit::record(
+            &tx,
+            actor.who(),
+            "template_source.add",
+            &s.id,
+            &json!({"url": s.url, "commit": s.commit}),
+        )?;
+        tx.commit()?;
+        Ok((StatusCode::CREATED, Json(s)))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pin {
+    commit: String,
+}
+
+/// Fetches the source and shows what moving to `commit` changes, without changing anything.
+async fn preview_template_source(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(p): Json<Pin>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let source = db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        source_or_404(c, &id)
+    })
+    .await?;
+    let layout = st.sched.layout();
+    let fail = |e: anyhow::Error| bad(format!("{e:#}"));
+    templates::fetch(&layout, &source.id, &source.url, &p.commit)
+        .await
+        .map_err(fail)?;
+    let diff = templates::diff(&layout, &source.id, &source.commit, &p.commit)
+        .await
+        .map_err(fail)?;
+    let files = templates::files(&layout, &source.id, &p.commit).await.map_err(fail)?;
+    Ok(Json(
+        json!({"from": source.commit, "to": p.commit, "diff": diff, "files": files}),
+    ))
+}
+
+/// Moves the source to `commit` (after the person saw the preview).
+async fn pin_template_source(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(p): Json<Pin>,
+) -> ApiResult<Json<templates::Source>> {
+    let a = actor.clone();
+    let source = db(&st, move |c| {
+        check(c, &a, Permission::ManageCompany, None)?;
+        source_or_404(c, &id)
+    })
+    .await?;
+    templates::fetch(&st.sched.layout(), &source.id, &source.url, &p.commit)
+        .await
+        .map_err(|e| bad(format!("{e:#}")))?;
+    db(&st, move |c| {
+        let tx = c.transaction()?;
+        templates::pin(&tx, &source.id, &p.commit)?;
+        audit::record(
+            &tx,
+            actor.who(),
+            "template_source.pin",
+            &source.id,
+            &json!({"from": source.commit, "to": p.commit}),
+        )?;
+        tx.commit()?;
+        Ok(Json(source_or_404(c, &source.id)?))
+    })
+    .await
+}
+
+/// The template's text; fetches the source again if this worker has no copy of it yet.
+async fn template_text(st: &WorkerState, source: &templates::Source, path: &str) -> ApiResult<String> {
+    let layout = st.sched.layout();
+    if let Ok(t) = templates::read(&layout, &source.id, &source.commit, path).await {
+        return Ok(t);
+    }
+    let fail = |e: anyhow::Error| bad(format!("{e:#}"));
+    templates::fetch(&layout, &source.id, &source.url, &source.commit)
+        .await
+        .map_err(fail)?;
+    templates::read(&layout, &source.id, &source.commit, path)
+        .await
+        .map_err(fail)
+}
+
+async fn list_templates(State(st): S, actor: Actor) -> ApiResult<Json<Vec<templates::Template>>> {
+    let sources = db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        Ok(templates::list(c)?)
+    })
+    .await?;
+    let layout = st.sched.layout();
+    let mut out = Vec::new();
+    for s in sources {
+        // A source that cannot be read right now is left out rather than failing the list.
+        let Ok(paths) = templates::files(&layout, &s.id, &s.commit).await else {
+            continue;
+        };
+        for path in paths.into_iter().take(200) {
+            let front = templates::read(&layout, &s.id, &s.commit, &path)
+                .await
+                .ok()
+                .and_then(|t| agents::parse(&t).ok())
+                .map(|d| d.front);
+            let (sid, p) = (s.id.clone(), path.clone());
+            let personal = db(&st, move |c| Ok(templates::approved(c, &sid, &p)?)).await?;
+            out.push(templates::Template {
+                source_id: s.id.clone(),
+                source: s.name.clone(),
+                path,
+                name: front.as_ref().map(|f| f.name.clone()),
+                description: front.map(|f| f.description).filter(|d| !d.is_empty()),
+                personal,
+            });
+        }
+    }
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct TemplatePath {
+    path: String,
+}
+
+async fn get_template(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Query(q): Query<TemplatePath>,
+) -> ApiResult<Response> {
+    let source = db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        source_or_404(c, &id)
+    })
+    .await?;
+    let text = template_text(&st, &source, &q.path).await?;
+    Ok(([("content-type", "text/plain; charset=utf-8")], text).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Approval {
+    path: String,
+    personal: bool,
+}
+
+/// An admin lets people create personal agents from a template (or stops it).
+async fn approve_template(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(a): Json<Approval>,
+) -> ApiResult<StatusCode> {
+    let who = actor.clone();
+    let source = db(&st, move |c| {
+        check(c, &who, Permission::ManageCompany, None)?;
+        source_or_404(c, &id)
+    })
+    .await?;
+    template_text(&st, &source, &a.path).await?;
+    db(&st, move |c| {
+        templates::set_approved(c, &source.id, &a.path, a.personal)?;
+        audit::record(
+            c,
+            actor.who(),
+            "template.personal",
+            &source.id,
+            &json!({"path": a.path, "personal": a.personal}),
+        )?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FromTemplate {
+    source_id: String,
+    path: String,
+    name: Option<String>,
+    #[serde(default)]
+    personal: bool,
+}
+
+/// A company agent from any template (agent managers), or a personal agent from an approved
+/// template within the company's limits (any member, spec §4).
+async fn agent_from_template(
+    State(st): S,
+    actor: Actor,
+    Json(f): Json<FromTemplate>,
+) -> ApiResult<(StatusCode, Json<store::Agent>)> {
+    let (sid, a) = (f.source_id.clone(), actor.clone());
+    let source = db(&st, move |c| {
+        check(
+            c,
+            &a,
+            if f.personal {
+                Permission::WriteTasks
+            } else {
+                Permission::ManageAgents
+            },
+            None,
+        )?;
+        source_or_404(c, &sid)
+    })
+    .await?;
+    let text = template_text(&st, &source, &f.path).await?;
+    let mut doc = agents::parse(&text).map_err(|e| bad(format!("template {}: {e}", f.path)))?;
+    if let Some(n) = f.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        doc.front.name = n.to_owned();
+    }
+    let origin = format!("{}@{}:{}", source.name, source.commit, f.path);
+    db(&st, move |c| {
+        let tx = c.transaction()?;
+        if f.personal {
+            if actor.kind != ActorKind::Human {
+                return Err(ApiError::Forbidden);
+            }
+            if !domain::is_on(&tx, "personal_agents", None)? {
+                return Err(bad("personal agents are switched off in this company"));
+            }
+            if !templates::approved(&tx, &source.id, &f.path)? {
+                return Err(bad("this template is not approved for personal agents"));
+            }
+            let max: i64 = domain::setting(&tx, "personal_agents_per_person", None)?
+                .parse()
+                .unwrap_or(0);
+            let owned: i64 = tx.query_row("SELECT COUNT(*) FROM agents WHERE owner_user_id=?1", [&actor.id], |r| {
+                r.get(0)
+            })?;
+            if owned >= max {
+                return Err(bad(format!("you have {owned} personal agents; the limit is {max}")));
+            }
+            let cap: u64 = domain::setting(&tx, "personal_agent_monthly_tokens", None)?
+                .parse()
+                .unwrap_or(0);
+            let wanted = doc.front.budget.as_ref().and_then(|b| b.monthly_tokens).unwrap_or(cap);
+            doc.front.budget = Some(agents::Budget {
+                monthly_tokens: Some(wanted.min(cap)),
+            });
+            // A personal agent sits outside the org chart.
+            doc.front.reports_to = None;
+        }
+        let agent = agents::save(&tx, None, &doc, actor.who()).map_err(save_error)?;
+        let owner = f.personal.then(|| actor.id.clone());
+        tx.execute(
+            "UPDATE agents SET owner_user_id=?2, template=?3 WHERE id=?1",
+            params![agent.id, owner, origin],
+        )?;
+        audit::record(
+            &tx,
+            actor.who(),
+            "agent.from_template",
+            &agent.id,
+            &json!({"template": origin, "personal": f.personal}),
+        )?;
+        tx.commit()?;
+        Ok((
+            StatusCode::CREATED,
+            Json(store::get_agent(c, &agent.id)?.expect("just saved")),
+        ))
+    })
+    .await
+}
+
+/// Only its person (or an agent manager), and the agent itself, give a personal agent work.
+pub(crate) fn may_use_agent(c: &Connection, actor: &Actor, agent_id: &str) -> ApiResult<()> {
+    let owner: Option<String> = c
+        .query_row("SELECT owner_user_id FROM agents WHERE id=?1", [agent_id], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let Some(owner) = owner else { return Ok(()) };
+    let ok = match actor.kind {
+        ActorKind::Human => actor.id == owner || actor.can(Permission::ManageAgents, None),
+        ActorKind::Agent => actor.id == agent_id,
+        _ => false,
+    };
+    if ok { Ok(()) } else { Err(ApiError::Forbidden) }
+}
+
 // ---- artifacts (spec §12) ----------------------------------------------------------------------
 
 use super::artifacts;
@@ -1851,6 +2192,7 @@ struct NewChat {
 async fn create_chat(State(st): S, actor: Actor, Json(b): Json<NewChat>) -> ApiResult<(StatusCode, Json<chat::Chat>)> {
     db(&st, move |c| {
         check(c, &actor, Permission::WriteTasks, None)?;
+        may_use_agent(c, &actor, &b.agent_id)?;
         let chat = chat::create(c, &b.agent_id, &actor.id).map_err(|e| bad(format!("{e:#}")))?;
         Ok((StatusCode::CREATED, Json(chat)))
     })
@@ -3137,6 +3479,131 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn templates_and_personal_agents() {
+        let (app, st, d) = app();
+        let body =
+            "---\nname: reviewer\ndescription: checks work\nmodel: m\nbudget: {monthly_tokens: 99000000}\n---\nReview.";
+        let (src, first) = crate::worker::templates::tests::sample_repo(d.path(), body);
+        let (_, second) =
+            crate::worker::templates::tests::sample_repo(d.path(), &body.replace("Review.", "Review twice."));
+        let url = src.to_str().unwrap();
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/templates/sources",
+            json!({"name": "cat", "url": url, "commit": "main"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "a branch is not a pin");
+        let (s, source) = call(
+            &app,
+            "POST",
+            "/templates/sources",
+            json!({"name": "cat", "url": url, "commit": first}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{source}");
+        let sid = source["id"].as_str().unwrap().to_owned();
+        let (_, list) = call(&app, "GET", "/templates", json!(null)).await;
+        assert_eq!(
+            (list[0]["path"].as_str(), list[0]["name"].as_str()),
+            (Some("reviewer/AGENT.md"), Some("reviewer"))
+        );
+        // Updating shows the diff first and changes nothing until pinned.
+        let (_, pre) = call(
+            &app,
+            "POST",
+            &format!("/templates/sources/{sid}/preview"),
+            json!({"commit": second}),
+        )
+        .await;
+        assert!(pre["diff"].as_str().unwrap().contains("+Review twice."), "{pre}");
+        let (s, _) = call(
+            &app,
+            "PUT",
+            &format!("/templates/sources/{sid}"),
+            json!({"commit": second}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        // A company agent from the template.
+        let (s, a) = call(
+            &app,
+            "POST",
+            "/agents/from-template",
+            json!({"source_id": sid, "path": "reviewer/AGENT.md", "name": "rev-1"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{a}");
+        assert!(a["prompt"].as_str().unwrap().contains("twice") && a["owner_user_id"].is_null());
+        // Personal agents: switched on, the template approved, budget capped, one per person here.
+        member(&app, "m", "member").await;
+        member(&app, "o", "member").await;
+        let m = Some(("m", false));
+        let personal = json!({"source_id": sid, "path": "reviewer/AGENT.md", "name": "m-rev", "personal": true});
+        assert_eq!(
+            call_as(&app, m, "POST", "/agents/from-template", personal.clone())
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        call(&app, "PUT", "/settings/personal_agents", json!({"value": "on"})).await;
+        call(
+            &app,
+            "PUT",
+            "/settings/personal_agents_per_person",
+            json!({"value": "1"}),
+        )
+        .await;
+        assert_eq!(
+            call_as(&app, m, "POST", "/agents/from-template", personal.clone())
+                .await
+                .0,
+            StatusCode::BAD_REQUEST,
+            "not approved"
+        );
+        call(
+            &app,
+            "PUT",
+            &format!("/templates/sources/{sid}/personal"),
+            json!({"path": "reviewer/AGENT.md", "personal": true}),
+        )
+        .await;
+        let (s, pa) = call_as(&app, m, "POST", "/agents/from-template", personal.clone()).await;
+        assert_eq!(s, StatusCode::CREATED, "{pa}");
+        assert_eq!(pa["owner_user_id"], "m");
+        let pid = pa["id"].as_str().unwrap().to_owned();
+        let p2 = pid.clone();
+        let doc = st
+            .sched
+            .db()
+            .call(move |c| crate::worker::agents::doc_of(c, &p2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            doc.front.budget.unwrap().monthly_tokens,
+            Some(2_000_000),
+            "capped by the company limit"
+        );
+        let again = json!({"source_id": sid, "path": "reviewer/AGENT.md", "name": "m-rev-2", "personal": true});
+        assert_eq!(
+            call_as(&app, m, "POST", "/agents/from-template", again).await.0,
+            StatusCode::BAD_REQUEST,
+            "limit"
+        );
+        // Only its person gives it work.
+        let task = json!({"title": "t", "assignee_agent_id": pid});
+        assert_eq!(
+            call_as(&app, Some(("o", false)), "POST", "/tasks", task.clone())
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(call_as(&app, m, "POST", "/tasks", task).await.0, StatusCode::CREATED);
     }
 
     #[tokio::test]

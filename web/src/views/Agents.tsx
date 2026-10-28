@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api, co, type Agent } from "../api";
+import { api, co, type Agent, type Template } from "../api";
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { ErrorLine, useAction, when } from "./common";
@@ -17,6 +17,7 @@ export function Agents({ slug }: { slug: string }) {
       <a href={href({ view: "agent", slug, id: a.id })}>{a.name}</a>
       {a.title && <span className="muted"> — {a.title}</span>}
       {a.paused && <span className="badge">paused</span>}
+      {a.owner_user_id && <span className="badge">personal</span>}
       {a.reports_to && !names.has(a.reports_to) && <span className="muted small"> (reports to {a.reports_to})</span>}
       {!seen.has(a.name) && children(a.name).length > 0 && (
         <ul>{children(a.name).map((c) => node(c, new Set([...seen, a.name])))}</ul>
@@ -29,7 +30,10 @@ export function Agents({ slug }: { slug: string }) {
       <ErrorLine error={error} />
       {data && agents.length === 0 && <p className="muted">No agents yet.</p>}
       <ul className="tree">{roots.map((a) => node(a, new Set()))}</ul>
-      <NewAgent slug={slug} done={reload} />
+      <div className="row wrap">
+        <NewAgent slug={slug} done={reload} />
+      </div>
+      <FromTemplate slug={slug} done={reload} />
     </section>
   );
 }
@@ -56,6 +60,39 @@ function NewAgent({ slug, done }: { slug: string; done: () => void }) {
         <button className="link" onClick={() => setOpen(false)}>Cancel</button>
       </div>
     </div>
+  );
+}
+
+/// Agents from the company's template catalogue (spec §11); personal ones from approved templates.
+function FromTemplate({ slug, done }: { slug: string; done: () => void }) {
+  const { data, error } = usePoll(() => co(slug)("GET", "/templates") as Promise<Template[]>, 0, [slug]);
+  const [names, setNames] = useState<Record<string, string>>({});
+  const act = useAction();
+  if (!data || data.length === 0) return <ErrorLine error={error} />;
+  const key = (t: Template) => `${t.source_id}:${t.path}`;
+  const create = (t: Template, personal: boolean) =>
+    act.run(
+      () => co(slug)("POST", "/agents/from-template", { source_id: t.source_id, path: t.path, name: names[key(t)] || undefined, personal }),
+      done,
+    );
+  return (
+    <>
+      <h3>From a template</h3>
+      <ErrorLine error={act.error} />
+      <ul className="list">
+        {data.map((t) => (
+          <li key={key(t)} className="row wrap">
+            <span><strong>{t.name ?? t.path}</strong> <span className="muted small">{t.source} · {t.path}</span></span>
+            {t.description && <span className="muted small">{t.description}</span>}
+            <span className="spacer" />
+            <input aria-label={`Name for the agent from ${t.path}`} placeholder={t.name ?? "name"} value={names[key(t)] ?? ""} size={12}
+              onChange={(e) => setNames({ ...names, [key(t)]: e.target.value })} />
+            <button disabled={act.busy} onClick={() => create(t, false)}>Create</button>
+            {t.personal && <button disabled={act.busy} onClick={() => create(t, true)}>Create for me</button>}
+          </li>
+        ))}
+      </ul>
+    </>
   );
 }
 

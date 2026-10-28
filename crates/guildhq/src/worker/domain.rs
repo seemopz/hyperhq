@@ -311,6 +311,9 @@ pub const SETTINGS: &[(&str, &str, &[&str])] = &[
     ("documents", "on", &["on", "off"]),
     ("board", "on", &["on", "off"]),
     ("agent_language", "en", &[]),
+    ("personal_agents", "off", &["on", "off"]),
+    ("personal_agents_per_person", "2", &[]),
+    ("personal_agent_monthly_tokens", "2000000", &[]),
 ];
 
 pub fn check_setting(key: &str, value: &str) -> anyhow::Result<()> {
@@ -327,6 +330,9 @@ pub fn check_setting(key: &str, value: &str) -> anyhow::Result<()> {
             value == "none" || value == "human" || value.strip_prefix("agent:").is_some_and(|n| !n.is_empty()),
             "review_gate is none, human or agent:<name>"
         );
+    }
+    if key.starts_with("personal_agent") && key != "personal_agents" {
+        anyhow::ensure!(value.parse::<u64>().is_ok(), "{key} is a whole number");
     }
     if key == "agent_language" {
         anyhow::ensure!(

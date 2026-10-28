@@ -12,7 +12,8 @@ use super::domain::Project;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 
-async fn git(args: &[&str], cwd: Option<&Path>) -> anyhow::Result<()> {
+/// Runs git without prompts and returns its standard output.
+pub(super) async fn git(args: &[&str], cwd: Option<&Path>) -> anyhow::Result<String> {
     let mut cmd = Command::new("git");
     cmd.args(args).kill_on_drop(true).env("GIT_TERMINAL_PROMPT", "0");
     if let Some(d) = cwd {
@@ -28,7 +29,7 @@ async fn git(args: &[&str], cwd: Option<&Path>) -> anyhow::Result<()> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 pub struct Layout {

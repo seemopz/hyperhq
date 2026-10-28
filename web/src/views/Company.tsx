@@ -50,6 +50,7 @@ export function CompanyView({ slug }: { slug: string }) {
       <ErrorLine error={data.members.err} />
       <Members slug={slug} members={data.members.ok ?? []} users={data.users} done={reload} />
       <Settings slug={slug} values={data.settings.ok?.company ?? null} error={data.settings.err} agents={data.agents.ok ?? []} done={reload} />
+      <Templates slug={slug} done={reload} />
       <Secrets slug={slug} list={data.secrets.ok} error={data.secrets.err} done={reload} />
       <Keys slug={slug} list={data.keys.ok} error={data.keys.err} done={reload} />
     </section>
@@ -64,7 +65,91 @@ const SWITCHES: [string, string][] = [
   ["plan_approval", "Manager agents propose plans of sub-tasks for approval"],
   ["documents", "Documents"],
   ["board", "Board"],
+  ["personal_agents", "People may create personal agents from approved templates"],
 ];
+
+function Limit({ label, value, save }: { label: string; value: string; save: (v: string) => void }) {
+  const [v, setV] = useState<string | null>(null);
+  return (
+    <form className="row" onSubmit={(e) => { e.preventDefault(); if (v !== null) save(v); }}>
+      <label>{label}<input inputMode="numeric" value={v ?? value} onChange={(e) => setV(e.target.value)} size={10} /></label>
+      <button type="submit" disabled={v === null || v === value}>Save</button>
+    </form>
+  );
+}
+
+interface Source { id: string; name: string; url: string; commit: string; updated_ms: number }
+interface Tpl { source_id: string; path: string; name: string | null; personal: boolean }
+
+/// Template sources pinned to commits (spec §11): moving to a new commit shows the diff first.
+function Templates({ slug, done }: { slug: string; done: () => void }) {
+  const call = co(slug);
+  const { data, error, reload } = usePoll(
+    async () => {
+      const [sources, templates] = await Promise.all([call("GET", "/templates/sources") as Promise<Source[]>, call("GET", "/templates") as Promise<Tpl[]>]);
+      return { sources, templates };
+    },
+    0,
+    [slug],
+  );
+  const [form, setForm] = useState({ name: "", url: "", commit: "" });
+  const [update, setUpdate] = useState<{ id: string; commit: string; diff?: string } | null>(null);
+  const act = useAction();
+  const refresh = () => { reload(); done(); };
+  return (
+    <>
+      <h3>Agent templates</h3>
+      <ErrorLine error={error ?? act.error} />
+      {data?.sources.map((s) => (
+        <div key={s.id} className="card">
+          <div className="row wrap">
+            <strong>{s.name}</strong>
+            <span className="muted small break">{s.url} @ {s.commit.slice(0, 12)}</span>
+            <span className="spacer" />
+            <button className="link" onClick={() => setUpdate(update?.id === s.id ? null : { id: s.id, commit: "" })}>Update…</button>
+          </div>
+          {update?.id === s.id && (
+            <div className="form">
+              <label>New commit
+                <input value={update.commit} onChange={(e) => setUpdate({ id: s.id, commit: e.target.value.trim() })} placeholder="40-character commit hash" />
+              </label>
+              <div className="row">
+                <button disabled={act.busy || !update.commit} onClick={() => act.run(async () => {
+                  const r = await call("POST", `/templates/sources/${s.id}/preview`, { commit: update.commit });
+                  setUpdate({ ...update, diff: r.diff || "(no template changes)" });
+                })}>Show diff</button>
+                {update.diff !== undefined && (
+                  <button disabled={act.busy} onClick={() => act.run(() => call("PUT", `/templates/sources/${s.id}`, { commit: update.commit }), () => { setUpdate(null); refresh(); })}>
+                    Pin this commit
+                  </button>
+                )}
+              </div>
+              {update.diff !== undefined && <pre className="doc">{update.diff}</pre>}
+            </div>
+          )}
+          <ul className="list small">
+            {data.templates.filter((t) => t.source_id === s.id).map((t) => (
+              <li key={t.path}>
+                <label className="inline">
+                  <input type="checkbox" checked={t.personal} disabled={act.busy}
+                    onChange={(e) => act.run(() => call("PUT", `/templates/sources/${s.id}/personal`, { path: t.path, personal: e.target.checked }), refresh)} />
+                  {t.name ?? t.path} <span className="muted">— people may use it for personal agents</span>
+                </label>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
+      <form className="form card" onSubmit={(e) => { e.preventDefault(); act.run(() => call("POST", "/templates/sources", form), () => { setForm({ name: "", url: "", commit: "" }); refresh(); }); }}>
+        <strong>Add a source</strong>
+        <label>Name <input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} required /></label>
+        <label>Git URL <input value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} placeholder="https://…" required /></label>
+        <label>Commit <input value={form.commit} onChange={(e) => setForm({ ...form, commit: e.target.value.trim() })} placeholder="40-character commit hash" required /></label>
+        <button type="submit" disabled={act.busy}>Add</button>
+      </form>
+    </>
+  );
+}
 
 /// Company-wide settings (spec §4, §12); projects can override them through the API.
 function Settings(
@@ -95,6 +180,8 @@ function Settings(
             )}
           </select>
         </label>
+        <Limit label="Personal agents per person" value={values.personal_agents_per_person} save={(v) => put("personal_agents_per_person", v)} />
+        <Limit label="Monthly tokens per personal agent" value={values.personal_agent_monthly_tokens} save={(v) => put("personal_agent_monthly_tokens", v)} />
         <form className="row" onSubmit={(e) => { e.preventDefault(); if (language) put("agent_language", language); }}>
           <label>Language of agents' texts for people
             <input value={language ?? values.agent_language} onChange={(e) => setLanguage(e.target.value)} placeholder="en" size={6} />
