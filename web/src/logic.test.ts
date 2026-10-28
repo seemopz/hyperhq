@@ -1,6 +1,7 @@
 import { describe as suite, expect, it } from "vitest";
 import { href, parse } from "./router";
 import { groupByStatus } from "./board";
+import { splitLabels } from "./views/Board";
 import { describe } from "./events";
 import { annotate, type DocComment, type Task } from "./api";
 
@@ -64,5 +65,12 @@ suite("documents", () => {
   it("puts open comments first and flags changed passages", () => {
     const out = annotate([c("a", "old words", 1, 5), c("b", "kept", 2), c("c", "gone", 3)], "text that kept going");
     expect(out.map((x) => [x.id, x.outdated])).toEqual([["b", false], ["c", true], ["a", true]]);
+  });
+});
+
+suite("labels", () => {
+  it("splits a comma-separated field", () => {
+    expect(splitLabels(" ops, infra,,  ")).toEqual(["ops", "infra"]);
+    expect(splitLabels("")).toEqual([]);
   });
 });

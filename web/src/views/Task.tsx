@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { co, type Agent, type Comment, type DocSummary, type Run, type Task } from "../api";
+import { co, type Agent, type Comment, type DocSummary, type Goal, type Project, type Run, type Task } from "../api";
 import { label } from "../board";
 import { describe, type Line } from "../events";
 import { href } from "../router";
 import { usePoll } from "../poll";
-import { STATUSES } from "./Board";
+import { splitLabels, STATUSES } from "./Board";
 import { Badge, ErrorLine, useAction, when } from "./common";
 import { Release } from "./Inbox";
 
@@ -20,14 +20,16 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
   const call = co(slug);
   const { data, error, reload } = usePoll(
     async () => {
-      const [detail, runs, agents, members, tasks] = await Promise.all([
+      const [detail, runs, agents, members, tasks, projects, goals] = await Promise.all([
         call("GET", `/tasks/${id}`) as Promise<TaskDetail>,
         call("GET", `/tasks/${id}/runs`) as Promise<Run[]>,
         call("GET", "/agents") as Promise<Agent[]>,
         (call("GET", "/members") as Promise<{ user_id: string; name: string }[]>).catch(() => []),
         (call("GET", "/tasks") as Promise<Task[]>).catch(() => []),
+        (call("GET", "/projects") as Promise<Project[]>).catch(() => []),
+        (call("GET", "/goals") as Promise<Goal[]>).catch(() => []),
       ]);
-      return { ...detail, runs, agents, members, tasks };
+      return { ...detail, runs, agents, members, tasks, projects, goals };
     },
     5_000,
     [slug, id],
@@ -59,6 +61,7 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
             value={task.assignee_agent_id ? `a:${task.assignee_agent_id}` : task.assignee_user_id ? `u:${task.assignee_user_id}` : ""}
             onChange={(e) => {
               const v = e.target.value;
+              if (v === "") update({ assignee_agent_id: "" });
               if (v.startsWith("a:")) update({ assignee_agent_id: v.slice(2) });
               if (v.startsWith("u:")) update({ assignee_user_id: v.slice(2) });
             }}
@@ -76,9 +79,21 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
         </label>
         <label>Due
           <input type="datetime-local" value={localInput(task.due_ms)}
-            onChange={(e) => e.target.value && update({ due_ms: new Date(e.target.value).getTime() })} />
+            onChange={(e) => update({ due_ms: e.target.value ? new Date(e.target.value).getTime() : 0 })} />
         </label>
-        {task.labels.map((l) => <span key={l} className="badge label">{l}</span>)}
+        <label>Project
+          <select value={task.project_id ?? ""} onChange={(e) => update({ project_id: e.target.value })}>
+            <option value="">none</option>
+            {data.projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+        </label>
+        <label>Goal
+          <select value={task.goal_id ?? ""} onChange={(e) => update({ goal_id: e.target.value })}>
+            <option value="">none</option>
+            {data.goals.filter((g) => g.status === "active" || g.id === task.goal_id).map((g) => <option key={g.id} value={g.id}>{g.title}</option>)}
+          </select>
+        </label>
+        <Labels labels={task.labels} save={(labels) => update({ labels })} />
       </div>
       <ErrorLine error={error ?? act.error} />
       <Related slug={slug} task={task} dependsOn={data.depends_on} children={data.children} tasks={data.tasks} done={reload} />
@@ -143,6 +158,26 @@ function Related(
 }
 
 /// A time as the value of a `datetime-local` input (local time, minutes).
+/// Labels as badges; editing turns them into one comma-separated field.
+function Labels({ labels, save }: { labels: string[]; save: (labels: string[]) => void }) {
+  const [text, setText] = useState<string | null>(null);
+  if (text === null) {
+    return (
+      <span className="row wrap">
+        {labels.map((l) => <span key={l} className="badge label">{l}</span>)}
+        <button type="button" className="link" onClick={() => setText(labels.join(", "))}>{labels.length ? "edit labels" : "add labels"}</button>
+      </span>
+    );
+  }
+  return (
+    <form className="row" onSubmit={(e) => { e.preventDefault(); save(splitLabels(text)); setText(null); }}>
+      <input aria-label="Labels" value={text} onChange={(e) => setText(e.target.value)} placeholder="comma separated" autoFocus />
+      <button type="submit">Save</button>
+      <button type="button" className="link" onClick={() => setText(null)}>Cancel</button>
+    </form>
+  );
+}
+
 function localInput(ms: number | null): string {
   if (!ms) return "";
   const d = new Date(ms);

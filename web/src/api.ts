@@ -67,6 +67,22 @@ export interface Task {
   updated_ms: number;
 }
 
+export interface Project {
+  id: string;
+  name: string;
+  description: string;
+  repo_url: string | null;
+  folder: string | null;
+}
+
+export interface Goal {
+  id: string;
+  title: string;
+  description: string;
+  parent_goal_id: string | null;
+  status: string;
+}
+
 export interface Comment {
   id: string;
   author_kind: string;

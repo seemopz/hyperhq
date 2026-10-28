@@ -1,12 +1,10 @@
 import { useState } from "react";
-import { api, co } from "../api";
+import { api, co, type Goal, type Project } from "../api";
 import { usePoll } from "../poll";
 import { ErrorLine, useAction, when } from "./common";
 
 interface Member { user_id: string; name: string; role: string; reports_to: string | null }
 interface InstanceUser { id: string; email: string; name: string; instance_admin: boolean; disabled: boolean }
-interface Project { id: string; name: string; description: string; repo_url: string | null; folder: string | null }
-interface Goal { id: string; title: string; parent_goal_id: string | null; status: string }
 interface Secret { name: string; updated_ms: number; updated_by: string }
 interface Key { id: string; name: string; scopes: string[]; created_ms: number; last_used_ms: number | null; revoked_ms: number | null }
 
