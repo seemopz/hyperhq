@@ -53,6 +53,7 @@ export function CompanyView({ slug }: { slug: string }) {
       <Templates slug={slug} done={reload} />
       <Connectors slug={slug} />
       <Gates slug={slug} />
+      <NextcloudMirror slug={slug} projects={data.projects.ok ?? []} />
       <Secrets slug={slug} list={data.secrets.ok} error={data.secrets.err} done={reload} />
       <Keys slug={slug} list={data.keys.ok} error={data.keys.err} done={reload} />
     </section>
@@ -155,6 +156,58 @@ function Gates({ slug }: { slug: string }) {
         <input aria-label="Token secret" placeholder="secret with the token" value={form.token_secret} onChange={(e) => setForm({ ...form, token_secret: e.target.value })} required />
         <button type="submit" disabled={act.busy}>Add gate</button>
       </form>
+    </>
+  );
+}
+
+interface Mirror {
+  config: { url: string; user: string } | null;
+  boards: { project_id: string; board_id: number; stacks: Record<string, number> }[];
+  password_secret: string;
+}
+
+/// Deck boards mirrored to projects (spec §4). GuildHQ wins conflicts; Deck's version goes to the thread.
+function NextcloudMirror({ slug, projects }: { slug: string; projects: Project[] }) {
+  const call = co(slug);
+  const { data, error, reload } = usePoll(() => call("GET", "/nextcloud") as Promise<Mirror>, 0, [slug]);
+  const [cfg, setCfg] = useState<{ url: string; user: string } | null>(null);
+  const [board, setBoard] = useState({ project: "", board_id: "", stacks: '{"open": 1, "in_progress": 2, "done": 3}' });
+  const [result, setResult] = useState<string | null>(null);
+  const act = useAction();
+  if (error === "not allowed" || !data) return null;
+  const current = cfg ?? data.config ?? { url: "", user: "" };
+  const name = (id: string) => projects.find((p) => p.id === id)?.name ?? id;
+  return (
+    <>
+      <h3>Nextcloud Deck mirror</h3>
+      <p className="muted small">Store the app password as the secret {data.password_secret}.</p>
+      <ErrorLine error={act.error} />
+      <form className="row wrap" onSubmit={(e) => { e.preventDefault(); act.run(() => call("PUT", "/nextcloud", current), () => { setCfg(null); reload(); }); }}>
+        <input aria-label="Nextcloud URL" placeholder="https://cloud.example.org" value={current.url} onChange={(e) => setCfg({ ...current, url: e.target.value })} required />
+        <input aria-label="Nextcloud user" placeholder="user" value={current.user} onChange={(e) => setCfg({ ...current, user: e.target.value })} required />
+        <button type="submit" disabled={act.busy}>Save</button>
+        {data.config && <button type="button" disabled={act.busy} onClick={() => act.run(async () => setResult(`${(await call("POST", "/nextcloud/sync")).changed} changes`))}>Sync now</button>}
+        {result && <span className="small muted">{result}</span>}
+      </form>
+      <ul className="list small">
+        {data.boards.map((b) => (
+          <li key={b.project_id} className="row wrap">
+            {name(b.project_id)} ↔ board {b.board_id} <span className="muted">{JSON.stringify(b.stacks)}</span>
+            <button className="link" disabled={act.busy} onClick={() => act.run(() => call("DELETE", `/projects/${b.project_id}/deck`), reload)}>Unlink</button>
+          </li>
+        ))}
+      </ul>
+      {data.config && (
+        <form className="row wrap" onSubmit={(e) => { e.preventDefault(); act.run(() => call("PUT", `/projects/${board.project}/deck`, { board_id: Number(board.board_id), stacks: JSON.parse(board.stacks) }), reload); }}>
+          <select aria-label="Project" value={board.project} onChange={(e) => setBoard({ ...board, project: e.target.value })} required>
+            <option value="">project…</option>
+            {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+          <input aria-label="Board id" inputMode="numeric" placeholder="board id" size={8} value={board.board_id} onChange={(e) => setBoard({ ...board, board_id: e.target.value })} required />
+          <input aria-label="Status to stack ids (JSON)" className="code" size={40} value={board.stacks} onChange={(e) => setBoard({ ...board, stacks: e.target.value })} />
+          <button type="submit" disabled={act.busy}>Link board</button>
+        </form>
+      )}
     </>
   );
 }

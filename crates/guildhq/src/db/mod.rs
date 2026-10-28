@@ -29,6 +29,7 @@ pub const COMPANY_MIGRATIONS: &[&str] = &[
     include_str!("migrations/company/018_connectors.sql"),
     include_str!("migrations/company/019_mails.sql"),
     include_str!("migrations/company/020_gates.sql"),
+    include_str!("migrations/company/021_nextcloud.sql"),
 ];
 pub const INSTANCE_MIGRATIONS: &[&str] = &[
     include_str!("migrations/instance/001_init.sql"),

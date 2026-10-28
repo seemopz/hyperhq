@@ -12,6 +12,7 @@ pub mod domain;
 pub mod gates;
 pub mod mail;
 pub mod mcp;
+pub mod nextcloud;
 pub mod notify;
 pub mod ratelimit;
 pub mod routines;
@@ -117,6 +118,7 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
     }
     let state = Arc::new(api::WorkerState::new(slug.clone(), sched.clone()));
     tokio::spawn(gates::poll_loop(state.sched.clone()));
+    tokio::spawn(nextcloud::sync_loop(state.clone()));
     tokio::spawn(notify::drain_loop(
         state.sched.db().clone(),
         front.clone(),

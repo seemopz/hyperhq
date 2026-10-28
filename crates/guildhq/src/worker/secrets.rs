@@ -139,7 +139,7 @@ pub fn delete(c: &Connection, name: &str, who: Who) -> anyhow::Result<bool> {
 pub const MERGE_SECRETS: &[(&str, &str)] = &[("GITHUB_TOKEN", "GITHUB_TOKEN_NO_MERGE")];
 
 /// Secrets only GuildHQ itself uses (sending approved mail); no run ever receives them.
-pub const WORKER_ONLY_SECRETS: &[&str] = &["MAIL_SMTP_URL", "MAIL_FROM"];
+pub const WORKER_ONLY_SECRETS: &[&str] = &["MAIL_SMTP_URL", "MAIL_FROM", "NEXTCLOUD_MIRROR_PASSWORD"];
 
 /// The secret actually read when an agent asks for `name`.
 pub fn locked_name(name: &str, may_merge: bool) -> &str {

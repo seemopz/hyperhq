@@ -336,6 +336,12 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/routines/{id}/webhook", post(enable_webhook).delete(disable_webhook))
         .route("/internal/routines/{id}/webhook", post(webhook_fire))
         .route("/budgets/{scope}/{id}", put(set_budget).delete(delete_budget))
+        .route(
+            "/nextcloud",
+            get(get_nextcloud).put(put_nextcloud).delete(delete_nextcloud),
+        )
+        .route("/nextcloud/sync", post(sync_nextcloud))
+        .route("/projects/{id}/deck", put(put_deck_board).delete(delete_deck_board))
         .route("/gates", get(list_gates))
         .route("/gates/{name}", put(put_gate).delete(delete_gate))
         .route("/gate-requests", get(list_gate_requests))
@@ -2239,6 +2245,85 @@ pub(crate) fn may_use_agent(c: &Connection, actor: &Actor, agent_id: &str) -> Ap
         _ => false,
     };
     if ok { Ok(()) } else { Err(ApiError::Forbidden) }
+}
+
+// ---- Nextcloud Deck mirror (spec §4) -----------------------------------------------------------
+
+use super::nextcloud;
+
+async fn get_nextcloud(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::Value>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let boards: Vec<serde_json::Value> = nextcloud::boards(c)?
+            .into_iter()
+            .map(|(p, m)| json!({"project_id": p, "board_id": m.board_id, "stacks": m.stacks}))
+            .collect();
+        Ok(Json(
+            json!({"config": nextcloud::config(c)?, "boards": boards, "password_secret": nextcloud::PASSWORD_SECRET}),
+        ))
+    })
+    .await
+}
+
+async fn put_nextcloud(State(st): S, actor: Actor, Json(cfg): Json<nextcloud::Config>) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        nextcloud::set_config(c, Some(&cfg)).map_err(|e| bad(format!("{e:#}")))?;
+        audit::record(
+            c,
+            actor.who(),
+            "nextcloud.set",
+            "nextcloud",
+            &json!({"url": cfg.url, "user": cfg.user}),
+        )?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn delete_nextcloud(State(st): S, actor: Actor) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        nextcloud::set_config(c, None)?;
+        audit::record(c, actor.who(), "nextcloud.remove", "nextcloud", &json!({}))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn put_deck_board(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(m): Json<nextcloud::BoardMap>,
+) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        domain::get_project(c, &id)?.ok_or_else(|| ApiError::NotFound(format!("project {id}")))?;
+        check(c, &actor, Permission::ManageCompany, None)?;
+        nextcloud::set_board(c, &id, Some(&m)).map_err(|e| bad(format!("{e:#}")))?;
+        audit::record(c, actor.who(), "nextcloud.board", &id, &json!({"board": m.board_id}))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn delete_deck_board(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        nextcloud::set_board(c, &id, None)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+/// Runs one mirror pass now (instead of waiting for the next minute).
+async fn sync_nextcloud(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::Value>> {
+    db(&st, move |c| check(c, &actor, Permission::ManageCompany, None)).await?;
+    match nextcloud::sync(&st).await {
+        Ok(Some(n)) => Ok(Json(json!({"changed": n}))),
+        Ok(None) => Err(bad("the Nextcloud mirror is not set up")),
+        Err(e) => Err(bad(format!("{e:#}"))),
+    }
 }
 
 // ---- approval gates (spec §7) -----------------------------------------------------------------
@@ -4247,6 +4332,98 @@ mod tests {
             serde_json::Value::Null,
             "a removed lead leads nobody"
         );
+    }
+
+    #[tokio::test]
+    async fn deck_mirror_both_ways_and_keeps_both_versions_on_conflict() {
+        let (app, _st, _d) = app();
+        let (url, deck) = crate::worker::nextcloud::tests::fake_deck().await;
+        let (_, p) = call(&app, "POST", "/projects", json!({"name": "home"})).await;
+        let pid = p["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            call(&app, "POST", "/nextcloud/sync", json!(null)).await.0,
+            StatusCode::BAD_REQUEST,
+            "not set up"
+        );
+        call(
+            &app,
+            "PUT",
+            "/secrets/NEXTCLOUD_MIRROR_PASSWORD",
+            json!({"value": "app-pw"}),
+        )
+        .await;
+        assert_eq!(
+            call(&app, "PUT", "/nextcloud", json!({"url": url, "user": "hq"}))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        let map = json!({"board_id": 1, "stacks": {"open": 10, "in_progress": 20, "done": 30}});
+        assert_eq!(
+            call(&app, "PUT", &format!("/projects/{pid}/deck"), map).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let (_, t) = call(
+            &app,
+            "POST",
+            "/tasks",
+            json!({"title": "Renew certs", "project_id": pid}),
+        )
+        .await;
+        let tid = t["id"].as_str().unwrap().to_owned();
+        let sync = || call(&app, "POST", "/nextcloud/sync", json!(null));
+        assert_eq!(sync().await.1["changed"], 1);
+        {
+            let d = deck.lock().unwrap();
+            assert_eq!(
+                (d.cards[0].0, d.cards[0].1["title"].as_str()),
+                (10, Some("Renew certs"))
+            );
+        }
+        assert_eq!(sync().await.1["changed"], 0, "nothing changed, nothing written");
+        // Someone moves the card to Done and renames it in Deck.
+        {
+            let mut d = deck.lock().unwrap();
+            d.cards[0].0 = 30;
+            d.cards[0].1["title"] = json!("Renew TLS certs");
+            d.cards[0].1["lastModified"] = json!(5000);
+        }
+        sync().await;
+        let (_, t) = call(&app, "GET", &format!("/tasks/{tid}"), json!(null)).await;
+        assert_eq!(
+            (t["task"]["title"].as_str(), t["task"]["status"].as_str()),
+            (Some("Renew TLS certs"), Some("done"))
+        );
+        // Both sides change: GuildHQ wins, Deck's text lands in the thread.
+        call(&app, "PATCH", &format!("/tasks/{tid}"), json!({"description": "ours"})).await;
+        {
+            let mut d = deck.lock().unwrap();
+            d.cards[0].1["description"] = json!("theirs");
+            d.cards[0].1["lastModified"] = json!(9000);
+        }
+        sync().await;
+        let (_, t) = call(&app, "GET", &format!("/tasks/{tid}"), json!(null)).await;
+        assert_eq!(t["task"]["description"], "ours");
+        assert!(
+            t["comments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["body"].as_str().unwrap().contains("theirs"))
+        );
+        assert_eq!(deck.lock().unwrap().cards[0].1["description"], "ours");
+        // A card made in Deck becomes a task.
+        deck.lock().unwrap().cards.push((20, json!({"id": 7, "title": "Check UPS", "description": "", "lastModified": 1, "archived": false, "deletedAt": 0})));
+        sync().await;
+        let (_, list) = call(&app, "GET", &format!("/tasks?project_id={pid}"), json!(null)).await;
+        let ups = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["title"] == "Check UPS")
+            .cloned()
+            .unwrap();
+        assert_eq!(ups["status"], "in_progress");
     }
 
     #[tokio::test]
