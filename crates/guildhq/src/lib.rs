@@ -4,6 +4,7 @@ pub mod cli;
 pub mod config;
 pub mod db;
 pub mod front;
+pub mod ldap;
 pub mod mcp_stdio;
 pub mod notify;
 pub mod run;

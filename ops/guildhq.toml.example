@@ -31,3 +31,16 @@ chat_pool = 2
 # username = "guildhq@example.org"
 # password_file = "/var/lib/guildhq/smtp.password"
 # from = "GuildHQ <guildhq@example.org>"
+
+# Sign-in through LLDAP besides local passwords (spec §14). A local user with the same e-mail keeps
+# its id. LDAP decides membership in every company named under [[ldap.groups]].
+# [ldap]
+# url = "ldaps://lldap.example.ts.net:6360"
+# bind_dn = "uid=guildhq,ou=people,dc=example,dc=org"
+# bind_password_file = "/var/lib/guildhq/ldap.password"
+# base_dn = "ou=people,dc=example,dc=org"
+# admin_group = "cn=guildhq_admins,ou=groups,dc=example,dc=org"
+# [[ldap.groups]]
+# group = "cn=homelab,ou=groups,dc=example,dc=org"
+# company = "home"
+# role = "member"

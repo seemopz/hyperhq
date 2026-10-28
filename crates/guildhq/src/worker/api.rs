@@ -259,6 +259,7 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/me", get(me))
         .route("/members", get(list_members))
         .route("/members/{user_id}", put(set_member).delete(remove_member))
+        .route("/members/{user_id}/sync", put(sync_member))
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/{id}", get(get_project).patch(update_project))
         .route(
@@ -433,6 +434,46 @@ async fn set_member(
             &user_id,
             &json!({"name": b.name, "role": role}),
         )?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemberSync {
+    name: String,
+    role: Option<Role>,
+}
+
+/// Membership decided by the directory (LDAP): sets the role and keeps the team lead, or ends the
+/// membership. Only company managers (the front's LDAP sync acts as one) may call it.
+async fn sync_member(
+    State(st): S,
+    actor: Actor,
+    Path(user_id): Path<String>,
+    Json(b): Json<MemberSync>,
+) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let tx = c.transaction()?;
+        match b.role {
+            Some(role) => {
+                let role = serde_json::to_value(role).map_err(anyhow::Error::from)?;
+                tx.execute(
+                    "INSERT INTO members(user_id, name, role, created_ms) VALUES(?1, ?2, ?3, ?4)
+                     ON CONFLICT(user_id) DO UPDATE SET name=?2, role=?3",
+                    params![user_id, b.name, role.as_str(), now_ms()],
+                )?;
+            }
+            None => {
+                tx.execute("DELETE FROM members WHERE user_id=?1", [&user_id])?;
+                tx.execute("DELETE FROM project_rights WHERE user_id=?1", [&user_id])?;
+                tx.execute("UPDATE members SET reports_to=NULL WHERE reports_to=?1", [&user_id])?;
+            }
+        }
+        audit::record(&tx, actor.who(), "member.sync", &user_id, &json!({"role": b.role}))?;
         tx.commit()?;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -4149,6 +4190,63 @@ mod tests {
         assert!(server.await.unwrap().contains("Hello Kim"));
         let (s, _) = call(&app, "POST", &decide, json!({"send": true})).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "sent once");
+    }
+
+    #[tokio::test]
+    async fn directory_sync_sets_roles_and_keeps_the_team_lead() {
+        let (app, _st, _d) = app();
+        member(&app, "lead", "admin").await;
+        call(
+            &app,
+            "PUT",
+            "/members/ada",
+            json!({"name": "Ada", "role": "viewer", "reports_to": "lead"}),
+        )
+        .await;
+        let m = Some(("m", false));
+        assert_eq!(
+            call_as(
+                &app,
+                m,
+                "PUT",
+                "/members/ada/sync",
+                json!({"name": "Ada", "role": "admin"})
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                "/members/ada/sync",
+                json!({"name": "Ada L.", "role": "member"})
+            )
+            .await
+            .0,
+            StatusCode::NO_CONTENT
+        );
+        let (_, list) = call(&app, "GET", "/members", json!(null)).await;
+        let ada = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["user_id"] == "ada")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            (ada["role"].as_str(), ada["reports_to"].as_str()),
+            (Some("member"), Some("lead"))
+        );
+        call(&app, "PUT", "/members/lead/sync", json!({"name": "Lead", "role": null})).await;
+        let (_, list) = call(&app, "GET", "/members", json!(null)).await;
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(
+            list[0]["reports_to"],
+            serde_json::Value::Null,
+            "a removed lead leads nobody"
+        );
     }
 
     #[tokio::test]

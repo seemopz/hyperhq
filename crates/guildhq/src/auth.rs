@@ -87,6 +87,46 @@ pub enum Login {
     Throttled,
 }
 
+/// The user for a person the directory (LDAP) vouched for: the existing one with this e-mail,
+/// keeping its id, or a new one without a usable password. `None` if the user is disabled.
+pub fn directory_user(
+    c: &Connection,
+    email: &str,
+    name: &str,
+    instance_admin: Option<bool>,
+) -> anyhow::Result<Option<User>> {
+    let existing: Option<(String, bool)> = c
+        .query_row("SELECT id, disabled FROM users WHERE email=?1", [email], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let id = match existing {
+        Some((_, true)) => return Ok(None),
+        Some((id, false)) => {
+            c.execute("UPDATE users SET name=?2 WHERE id=?1", params![id, name])?;
+            id
+        }
+        // Nobody can log in locally with this password: it is random and never shown.
+        None => add_user(c, email, name, &new_token().0, false)?.id,
+    };
+    if let Some(admin) = instance_admin {
+        c.execute("UPDATE users SET instance_admin=?2 WHERE id=?1", params![id, admin])?;
+    }
+    Ok(c.query_row(
+        "SELECT id,email,name,instance_admin FROM users WHERE id=?1",
+        [&id],
+        |r| {
+            Ok(User {
+                id: r.get(0)?,
+                email: r.get(1)?,
+                name: r.get(2)?,
+                instance_admin: r.get(3)?,
+            })
+        },
+    )
+    .optional()?)
+}
+
 /// A user row with its password hash and disabled flag, as read for a login.
 pub type Candidate = Option<(User, String, bool)>;
 
@@ -289,5 +329,23 @@ mod tests {
     fn cookie_parsing() {
         assert_eq!(cookie("a=1; guildhq_session=abc; b=2", SESSION_COOKIE), Some("abc"));
         assert_eq!(cookie("guildhq_sessionx=abc", SESSION_COOKIE), None);
+    }
+
+    #[test]
+    fn directory_people_keep_their_local_id_and_disabled_stays_out() {
+        let c = db();
+        let local = add_user(&c, "ada@example.org", "Ada", "a long password", false).unwrap();
+        let u = directory_user(&c, "ada@example.org", "Ada Lovelace", Some(true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (u.id.as_str(), u.name.as_str(), u.instance_admin),
+            (local.id.as_str(), "Ada Lovelace", true)
+        );
+        let fresh = directory_user(&c, "bob@example.org", "Bob", None).unwrap().unwrap();
+        assert!(!fresh.instance_admin);
+        c.execute("UPDATE users SET disabled=1 WHERE id=?1", [&fresh.id])
+            .unwrap();
+        assert!(directory_user(&c, "bob@example.org", "Bob", None).unwrap().is_none());
     }
 }

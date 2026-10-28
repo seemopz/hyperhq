@@ -45,6 +45,9 @@ pub struct Config {
     /// Notification channels of the instance (spec §12).
     #[serde(default)]
     pub notify: crate::notify::NotifyConfig,
+    /// Sign-in through LDAP (LLDAP) besides local passwords (spec §14).
+    #[serde(default)]
+    pub ldap: Option<crate::ldap::LdapConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

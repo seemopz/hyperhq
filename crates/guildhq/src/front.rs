@@ -246,7 +246,18 @@ async fn login(State(st): S, headers: HeaderMap, Json(b): Json<LoginBody>) -> Re
         match st.db.call(move |c| auth::login_lookup(c, &e1)).await? {
             auth::Lookup::Throttled => Ok(auth::Login::Throttled),
             auth::Lookup::Candidate(cand) => {
-                let user = tokio::task::spawn_blocking(move || auth::login_check(cand, &b.password)).await?;
+                let pw = b.password.clone();
+                let mut user = tokio::task::spawn_blocking(move || auth::login_check(cand, &pw)).await?;
+                // Not a local password: the directory may know the person (spec §14).
+                if user.is_none()
+                    && let Some(cfg) = st.cfg.ldap.clone()
+                {
+                    match crate::ldap::authenticate(&cfg, &email, &b.password).await {
+                        Ok(Some(du)) => user = directory_login(&st, &cfg, du).await?,
+                        Ok(None) => {}
+                        Err(e) => tracing::warn!("LDAP sign-in failed: {e:#}"),
+                    }
+                }
                 st.db.call(move |c| auth::login_record(c, &email, user)).await
             }
         }
@@ -277,6 +288,51 @@ async fn login(State(st): S, headers: HeaderMap, Json(b): Json<LoginBody>) -> Re
             error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
         }
     }
+}
+
+/// The local user for a person LDAP vouched for, with company roles from their groups. Roles are
+/// pushed to the workers in the background; a worker that is down catches up at the next login.
+async fn directory_login(
+    st: &Arc<FrontState>,
+    cfg: &crate::ldap::LdapConfig,
+    du: crate::ldap::DirUser,
+) -> anyhow::Result<Option<User>> {
+    let (admin, roles) = crate::ldap::roles(cfg, &du.groups);
+    let (email, name) = (du.email.clone(), du.name.clone());
+    let Some(user) = st
+        .db
+        .call(move |c| auth::directory_user(c, &email, &name, admin))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let (st, u) = (st.clone(), user.clone());
+    tokio::spawn(async move {
+        for (company, role) in roles {
+            let body = serde_json::to_vec(&json!({"name": u.name, "role": role})).unwrap_or_default();
+            let ident = identity_headers(
+                &st,
+                &Caller::User(User {
+                    id: "system:ldap".into(),
+                    email: String::new(),
+                    name: "LDAP".into(),
+                    instance_admin: true,
+                }),
+            );
+            let mut headers: Vec<(&str, &str)> = ident.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            headers.push(("content-type", "application/json"));
+            let uri = format!("/members/{}/sync", u.id);
+            match worker(&st, &company)
+                .request(Method::PUT, &uri, &headers, body.into())
+                .await
+            {
+                Ok(r) if r.status.is_success() => {}
+                Ok(r) => tracing::warn!(%company, "LDAP role sync refused: {}", r.status),
+                Err(e) => tracing::warn!(%company, "LDAP role sync failed: {e:#}"),
+            }
+        }
+    });
+    Ok(Some(user))
 }
 
 async fn logout(State(st): S, headers: HeaderMap) -> Response {
