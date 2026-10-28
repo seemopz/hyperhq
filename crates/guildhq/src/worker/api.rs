@@ -481,6 +481,7 @@ async fn sync_member(
                 tx.execute("DELETE FROM members WHERE user_id=?1", [&user_id])?;
                 tx.execute("DELETE FROM project_rights WHERE user_id=?1", [&user_id])?;
                 tx.execute("UPDATE members SET reports_to=NULL WHERE reports_to=?1", [&user_id])?;
+                member_left(&tx, &user_id)?;
             }
         }
         audit::record(&tx, actor.who(), "member.sync", &user_id, &json!({"role": b.role}))?;
@@ -488,6 +489,28 @@ async fn sync_member(
         Ok(StatusCode::NO_CONTENT)
     })
     .await
+}
+
+/// Someone left the company: their personal agents stop, their notices go, and the admins learn
+/// which of their tasks need a new assignee.
+fn member_left(c: &Connection, user: &str) -> ApiResult<()> {
+    let agents = c.execute("UPDATE agents SET paused=1 WHERE owner_user_id=?1 AND paused=0", [user])?;
+    c.execute(
+        "UPDATE inbox SET resolved_ms=?2 WHERE user_id=?1 AND resolved_ms IS NULL",
+        params![user, now_ms()],
+    )?;
+    let tasks: i64 = c.query_row(
+        "SELECT COUNT(*) FROM tasks WHERE assignee_user_id=?1 AND status NOT IN ('done', 'cancelled')",
+        [user],
+        |r| r.get(0),
+    )?;
+    if tasks > 0 || agents > 0 {
+        let msg = format!(
+            "A member left: {tasks} open task(s) are still assigned to them, and {agents} personal agent(s) were paused. Search the board for their tasks to reassign them."
+        );
+        store::upsert_inbox(c, "member_left", None, None, &msg)?;
+    }
+    Ok(())
 }
 
 async fn remove_member(State(st): S, actor: Actor, Path(user_id): Path<String>) -> ApiResult<StatusCode> {
@@ -500,6 +523,7 @@ async fn remove_member(State(st): S, actor: Actor, Path(user_id): Path<String>) 
         if n == 0 {
             return Err(ApiError::NotFound(format!("member {user_id}")));
         }
+        member_left(&tx, &user_id)?;
         audit::record(&tx, actor.who(), "member.remove", &user_id, &json!({}))?;
         tx.commit()?;
         Ok(StatusCode::NO_CONTENT)
@@ -4314,6 +4338,18 @@ mod tests {
                 .await
                 .0,
             StatusCode::BAD_REQUEST
+        );
+        // When its person leaves, the personal agent stops and the admins hear of the open tasks.
+        assert_eq!(
+            call(&app, "DELETE", "/members/m", json!(null)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let (_, agent) = call(&app, "GET", &format!("/agents/{pid}"), json!(null)).await;
+        assert_eq!(agent["paused"], true);
+        let (_, inbox) = call(&app, "GET", "/inbox", json!(null)).await;
+        assert!(
+            inbox.as_array().unwrap().iter().any(|i| i["kind"] == "member_left"),
+            "{inbox}"
         );
     }
 
