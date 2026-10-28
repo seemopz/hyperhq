@@ -1411,8 +1411,19 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::NO_CONTENT);
-        let ((_, list), _) = send_with(public_router(st), "GET", "/api/me/channels", "", &json_h).await;
+        let ((_, list), _) = send_with(public_router(st.clone()), "GET", "/api/me/channels", "", &json_h).await;
         assert_eq!(list["channels"], json!([]));
+        // The browser asks for the instance's push key before subscribing: an uncompressed P-256
+        // point, base64url, the same on every call.
+        let ((s, k), _) = send_with(public_router(st.clone()), "GET", "/api/push/key", "", &json_h).await;
+        assert_eq!(s, StatusCode::OK);
+        let key = k["key"].as_str().unwrap().to_owned();
+        assert_eq!(key.len(), 87, "{key}");
+        assert!(key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        let ((_, again), _) = send_with(public_router(st.clone()), "GET", "/api/push/key", "", &json_h).await;
+        assert_eq!(again["key"], key);
+        let ((s, _), _) = send_with(public_router(st), "GET", "/api/push/key", "", &[]).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
