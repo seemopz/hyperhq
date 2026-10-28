@@ -13,6 +13,9 @@ use super::domain::Project;
 const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Runs git without prompts and returns its standard output.
+type RepoLocks = std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<tokio::sync::Mutex<()>>>>;
+static REPO_LOCKS: std::sync::LazyLock<RepoLocks> = std::sync::LazyLock::new(Default::default);
+
 pub(super) async fn git(args: &[&str], cwd: Option<&Path>) -> anyhow::Result<String> {
     let mut cmd = Command::new("git");
     // Agents can write into project repositories: never run their hooks or fsmonitor, never
@@ -102,6 +105,14 @@ impl Layout {
                 bail!("repository URL must be https://, ssh:// or user@host:path, got {url:?}");
             }
             let bare = self.bare_repo(&p.id);
+            // One task at a time per repository: concurrent fetches fight over ref locks.
+            let lock = REPO_LOCKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(bare.clone())
+                .or_default()
+                .clone();
+            let _guard = lock.lock().await;
             if !bare.exists() {
                 tokio::fs::create_dir_all(bare.parent().expect("has parent")).await?;
                 git(
@@ -378,6 +389,25 @@ mod tests {
         .await
         .unwrap();
         assert!(heads.lines().all(|r| r.starts_with("refs/heads/task/")), "{heads}");
+    }
+
+    #[tokio::test]
+    async fn tasks_of_one_repository_can_start_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            company_dir: dir.path().join("co"),
+        };
+        let p = project("p1", Some(origin(dir.path()).await), None);
+        let all = tokio::join!(
+            layout.prepare("c1", Some(&p)),
+            layout.prepare("c2", Some(&p)),
+            layout.prepare("c3", Some(&p)),
+            layout.prepare("c4", Some(&p)),
+        );
+        assert!(
+            all.0.is_ok() && all.1.is_ok() && all.2.is_ok() && all.3.is_ok(),
+            "{all:?}"
+        );
     }
 
     #[tokio::test]
