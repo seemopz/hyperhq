@@ -628,7 +628,7 @@ pub fn upsert_inbox(
     let now = now_ms();
     let updated = c.execute(
         "UPDATE inbox SET count=count+1, message=?3, run_id=?4, updated_ms=?5
-         WHERE kind=?1 AND task_id IS ?2 AND resolved_ms IS NULL",
+         WHERE kind=?1 AND task_id IS ?2 AND user_id IS NULL AND resolved_ms IS NULL",
         params![kind, task_id, message, run_id, now],
     )?;
     if updated == 0 {
@@ -788,8 +788,15 @@ mod tests {
     #[test]
     fn inbox_upsert_counts() {
         let (c, _a, t) = setup();
+        // A person's own item of the same kind stays theirs; the shared one is kept apart.
+        notify_user(&c, "u1", "run_failing", Some(&t.id), "yours").unwrap();
         upsert_inbox(&c, "run_failing", Some(&t.id), None, "m1").unwrap();
         upsert_inbox(&c, "run_failing", Some(&t.id), None, "m2").unwrap();
+        let mine: String = c
+            .query_row("SELECT message FROM inbox WHERE user_id='u1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mine, "yours");
+        c.execute("DELETE FROM inbox WHERE user_id='u1'", []).unwrap();
         let items = open_inbox(&c).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].count, 2);
