@@ -210,6 +210,26 @@ mod tests {
     }
 
     #[test]
+    fn example_config_parses_with_and_without_its_commented_sections() {
+        let text =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ops/guildhq.toml.example")).unwrap();
+        let c: Config = toml::from_str(&text).unwrap();
+        assert_eq!(c.drain_secs, 120);
+        let setting = |l: &str| {
+            l.starts_with('[')
+                || l.split_once(" = ")
+                    .is_some_and(|(k, _)| k.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+        };
+        let uncommented: String = text
+            .lines()
+            .map(|l| l.strip_prefix("# ").filter(|r| setting(r)).unwrap_or(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let c: Config = toml::from_str(&uncommented).unwrap();
+        assert!(c.ldap.is_some() && c.notify.smtp.is_some(), "{uncommented}");
+    }
+
+    #[test]
     fn slug_rules() {
         assert!(validate_slug("home").is_ok());
         assert!(validate_slug("team-2").is_ok());
