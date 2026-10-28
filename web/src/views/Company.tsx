@@ -4,7 +4,7 @@ import { usePoll } from "../poll";
 import { ErrorLine, useAction, when } from "./common";
 
 interface Member { user_id: string; name: string; role: string; reports_to: string | null }
-interface InstanceUser { id: string; email: string; name: string; instance_admin: boolean; disabled: boolean }
+interface InstanceUser { id: string; email: string; name: string; instance_admin: boolean; disabled: boolean; directory: boolean }
 interface Secret { name: string; updated_ms: number; updated_by: string }
 interface Key { id: string; name: string; scopes: string[]; created_ms: number; last_used_ms: number | null; revoked_ms: number | null }
 
@@ -701,6 +701,7 @@ function Members({ slug, members, users, done }: { slug: string; members: Member
               </select>
             </label>
             <button className="link" onClick={() => act.run(() => co(slug)("DELETE", `/members/${encodeURIComponent(m.user_id)}`), done)}>remove</button>
+            {users?.some((u) => u.id === m.user_id && !u.directory) && <ResetPassword user={m.user_id} />}
           </li>
         ))}
       </ul>
@@ -718,6 +719,28 @@ function Members({ slug, members, users, done }: { slug: string; members: Member
       )}
       {users && <NewUser done={done} />}
     </>
+  );
+}
+
+/// Instance admins set a new local password for someone who forgot theirs; their sessions end.
+function ResetPassword({ user }: { user: string }) {
+  const [password, setPassword] = useState<string | null>(null);
+  const [done, setDone] = useState(false);
+  const act = useAction();
+  if (password === null) {
+    return <button className="link small" onClick={() => { setDone(false); setPassword(""); }}>{done ? "password set" : "reset password"}</button>;
+  }
+  return (
+    <form className="row" onSubmit={(e) => {
+      e.preventDefault();
+      act.run(() => api("PATCH", `/api/users/${encodeURIComponent(user)}`, { password }), () => { setPassword(null); setDone(true); });
+    }}>
+      <input type="password" aria-label="New password" autoComplete="new-password" minLength={12} value={password}
+        onChange={(e) => setPassword(e.target.value)} placeholder="new password, 12+ characters" required />
+      <button type="submit" disabled={act.busy}>Set</button>
+      <button type="button" className="link" onClick={() => setPassword(null)}>Cancel</button>
+      <ErrorLine error={act.error} />
+    </form>
   );
 }
 

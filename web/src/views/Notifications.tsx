@@ -45,7 +45,33 @@ export function Notifications() {
           <ChannelForm key={k} kind={k} current={data.channels.find((c) => c.kind === k)} done={reload} />
         ),
       )}
+      <PasswordForm />
     </section>
+  );
+}
+
+/// Changes the local password; people who sign in through LDAP change it there.
+function PasswordForm() {
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [saved, setSaved] = useState(false);
+  const act = useAction();
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaved(false);
+    act.run(() => api("POST", "/auth/password", { current, new: next }), () => { setCurrent(""); setNext(""); setSaved(true); });
+  };
+  return (
+    <form className="card form" onSubmit={submit}>
+      <h3>Password</h3>
+      <label>Current password<input type="password" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} required /></label>
+      <label>New password (at least 12 characters)
+        <input type="password" autoComplete="new-password" minLength={12} value={next} onChange={(e) => setNext(e.target.value)} required />
+      </label>
+      <ErrorLine error={act.error} />
+      {saved && <p className="muted">Changed. Your other sessions were logged out.</p>}
+      <button type="submit" disabled={act.busy}>Change password</button>
+    </form>
   );
 }
 
