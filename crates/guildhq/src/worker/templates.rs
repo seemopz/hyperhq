@@ -50,6 +50,10 @@ pub async fn fetch(layout: &Layout, id: &str, url: &str, commit: &str) -> anyhow
     if !allowed_repo_url(url) && !cfg!(test) {
         bail!("repository URL must be https://, ssh:// or user@host:path");
     }
+    // One fetch at a time: two first fetches would clone into the same folder, and git's ref
+    // locks make concurrent fetches fail.
+    static FETCHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _fetching = FETCHING.lock().await;
     let dir = repo(layout, id);
     if dir.exists() {
         git(
@@ -58,12 +62,16 @@ pub async fn fetch(layout: &Layout, id: &str, url: &str, commit: &str) -> anyhow
         )
         .await?;
     } else {
+        // Cloned aside and moved in whole: a half-done clone must never count as this worker's copy.
+        let tmp = dir.with_extension("git.partial");
         tokio::fs::create_dir_all(dir.parent().expect("has parent")).await?;
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
         git(
-            &["clone", "--bare", "--", url, dir.to_str().context("path is not UTF-8")?],
+            &["clone", "--bare", "--", url, tmp.to_str().context("path is not UTF-8")?],
             None,
         )
         .await?;
+        tokio::fs::rename(&tmp, &dir).await?;
     }
     git(&["cat-file", "-e", &format!("{commit}^{{commit}}")], Some(&dir))
         .await
@@ -262,7 +270,11 @@ pub(crate) mod tests {
             fetch(&layout, "s1", url, "main").await.is_err(),
             "branches are not pins"
         );
-        fetch(&layout, "s1", url, &first).await.unwrap();
+        // Two first fetches at once (two people opening the template list): both succeed.
+        let (one, two) = tokio::join!(fetch(&layout, "s1", url, &first), fetch(&layout, "s1", url, &first));
+        one.unwrap();
+        two.unwrap();
+        assert!(!layout.company_dir.join("templates/s1.git.partial").exists());
         assert_eq!(files(&layout, "s1", &first).await.unwrap(), ["reviewer/AGENT.md"]);
         assert!(
             read(&layout, "s1", &first, "reviewer/AGENT.md")
