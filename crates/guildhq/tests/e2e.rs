@@ -418,7 +418,7 @@ async fn routine_webhook_through_front() {
             "lab",
             "POST",
             "/routines",
-            json!({"name": "check", "task_title": "Check the media server", "assignee_agent_id": a}),
+            json!({"name": "check", "task_title": "Check the media server", "assignee_agent_id": a, "enabled": true}),
         )
         .await;
     let id = r["id"].as_str().unwrap().to_owned();
