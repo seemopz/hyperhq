@@ -109,18 +109,28 @@ pub async fn drain_loop(db: Db, front: Client, slug: String) {
                 &serde_json::json!({ "items": batch }),
             )
             .await;
-        let ok = matches!(&res, Ok(r) if r.status.is_success());
+        // The front names the items that reached none of their person's channels; everything
+        // else is done. Without an answer, the whole batch is tried again later.
+        let retry: Option<Vec<String>> = match &res {
+            Ok(r) if r.status.is_success() => Some(
+                r.json::<serde_json::Value>()
+                    .ok()
+                    .and_then(|v| serde_json::from_value(v["retry"].clone()).ok())
+                    .unwrap_or_default(),
+            ),
+            _ => None,
+        };
+        let ok = retry.is_some();
         if !ok && !warned {
             tracing::warn!(company = %slug, "front did not take notifications; retrying with backoff");
         }
         warned = !ok;
         let _ = db
             .call(move |c| {
-                if ok {
-                    mark_sent(c, &ids, now_ms())
-                } else {
-                    mark_failed(c, &ids, now_ms())
-                }
+                let retry = retry.unwrap_or_else(|| ids.clone());
+                let (again, done): (Vec<String>, Vec<String>) = ids.into_iter().partition(|i| retry.contains(i));
+                mark_sent(c, &done, now_ms())?;
+                mark_failed(c, &again, now_ms())
             })
             .await;
     }

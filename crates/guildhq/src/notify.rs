@@ -344,6 +344,9 @@ impl Notifier {
                 }
                 let r = rb.send().await.map_err(|e| e.without_url())?;
                 // 404/410: the browser dropped the subscription; the person sets it up again.
+                if matches!(r.status().as_u16(), 404 | 410) {
+                    return Err(anyhow::Error::new(Gone));
+                }
                 anyhow::ensure!(r.status().is_success(), "push service answered {}", r.status());
             }
             Channel::Email { address } => {
@@ -538,6 +541,8 @@ async fn test_channel(State(st): S, headers: HeaderMap, Path(kind): Path<String>
 
 #[derive(Deserialize)]
 struct Outgoing {
+    #[serde(default)]
+    id: String,
     user_id: String,
     kind: String,
     task_id: Option<String>,
@@ -585,9 +590,9 @@ async fn notify(
     let b = Batch {
         items: b.items.into_iter().filter(|o| members.contains(&o.user_id)).collect(),
     };
-    // Answered after sending, so the worker keeps (and retries) a batch a channel did not take;
-    // a retry may repeat a message on a channel that did work, which beats losing it.
-    let mut failed = false;
+    // Answered after sending, per item: the worker retries only items that reached none of the
+    // person's channels, so one broken channel never repeats messages on the others.
+    let mut retry = Vec::new();
     for o in b.items {
         let uid = o.user_id.clone();
         let channels = st.db.call(move |c| channels_of(c, &uid)).await.unwrap_or_default();
@@ -598,19 +603,47 @@ async fn notify(
             text: o.message,
             task_id: o.task_id,
         };
-        for (_, ch, _) in channels.iter().filter(|(_, _, on)| *on) {
-            if let Err(e) = st.notifier.send(ch, &m).await {
-                tracing::warn!(user = %o.user_id, channel = ch.kind(), "notification failed: {e:#}");
-                failed = true;
+        let (mut tried, mut delivered) = (false, false);
+        for (slot, ch, _) in channels.iter().filter(|(_, _, on)| *on) {
+            tried = true;
+            match st.notifier.send(ch, &m).await {
+                Ok(()) => delivered = true,
+                Err(e) if e.is::<Gone>() => {
+                    // A dropped push subscription never comes back; switch it off for good.
+                    let (uid, slot) = (o.user_id.clone(), slot.clone());
+                    let _ = st
+                        .db
+                        .call(move |c| {
+                            c.execute(
+                                "UPDATE user_channels SET enabled=0 WHERE user_id=?1 AND kind=?2",
+                                rusqlite::params![uid, slot],
+                            )?;
+                            Ok(())
+                        })
+                        .await;
+                    tracing::info!(user = %o.user_id, "push subscription gone; channel switched off");
+                }
+                Err(e) => tracing::warn!(user = %o.user_id, channel = ch.kind(), "notification failed: {e:#}"),
             }
         }
+        if tried && !delivered {
+            retry.push(o.id);
+        }
     }
-    if failed {
-        StatusCode::SERVICE_UNAVAILABLE.into_response()
-    } else {
-        StatusCode::ACCEPTED.into_response()
+    Json(json!({ "retry": retry })).into_response()
+}
+
+/// A push service said the subscription no longer exists (404/410).
+#[derive(Debug)]
+struct Gone;
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the push subscription is gone")
     }
 }
+
+impl std::error::Error for Gone {}
 
 #[cfg(test)]
 pub(crate) fn notifier_for_tests(telegram_api: String) -> Notifier {
@@ -717,9 +750,12 @@ mod tests {
         use base64ct::Encoding;
         use web_push_native::jwt_simple::algorithms::{ECDSAP256PublicKeyLike, ES256KeyPair};
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HeaderMap>();
-        let app = Router::new().fallback(move |headers: HeaderMap| {
+        let app = Router::new().fallback(move |uri: axum::http::Uri, headers: HeaderMap| {
             let tx = tx.clone();
             async move {
+                if uri.path() == "/gone" {
+                    return StatusCode::GONE;
+                }
                 let _ = tx.send(headers);
                 StatusCode::CREATED
             }
@@ -751,6 +787,15 @@ mod tests {
         n.send(&ch, &m).await.unwrap();
         let h = rx.recv().await.unwrap();
         assert_eq!(h["content-encoding"], "aes128gcm");
+        let dropped = Channel::Push {
+            endpoint: format!("http://127.0.0.1:{}/gone", addr.port()),
+            p256dh: enc(&browser.public_key().public_key().to_bytes_uncompressed()),
+            auth: enc(&[7u8; 16]),
+        };
+        assert!(
+            n.send(&dropped, &m).await.unwrap_err().is::<Gone>(),
+            "404/410 means gone"
+        );
         assert!(h["authorization"].to_str().unwrap().starts_with("vapid t="));
         let bad = Channel::Push {
             endpoint: "http://example.org/x".into(),

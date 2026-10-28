@@ -1179,10 +1179,8 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            send(internal(st), "POST", "/internal/companies/one/notify", &body)
-                .await
-                .0,
-            StatusCode::ACCEPTED
+            send(internal(st.clone()), "POST", "/internal/companies/one/notify", &body).await,
+            (StatusCode::OK, json!({"retry": []}))
         );
         let got = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
             .await
@@ -1194,6 +1192,22 @@ mod tests {
             (Some("one"), Some("Which disk?"))
         );
         assert!(rx.try_recv().is_err(), "nothing went to a non-member");
+        // A channel that fails: only that person's item comes back for a retry.
+        let dead = json!({"kind": "webhook", "url": "http://127.0.0.1:1/h", "secret": "0123456789abcdef"}).to_string();
+        let u2 = uid.clone();
+        st.db
+            .call(move |c| {
+                Ok(c.execute(
+                    "UPDATE user_channels SET config=?2 WHERE user_id=?1",
+                    rusqlite::params![u2, dead],
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            send(internal(st), "POST", "/internal/companies/one/notify", &body).await,
+            (StatusCode::OK, json!({"retry": ["n1"]}))
+        );
     }
 
     async fn send(router: Router, method: &str, uri: &str, body: &str) -> (StatusCode, serde_json::Value) {
