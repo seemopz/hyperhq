@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, ApiError, co, type Company, type User } from "./api";
+import { api, ApiError, co, SESSION_ENDED, type Company, type User } from "./api";
 import { href, useRoute } from "./router";
 import { Inbox } from "./views/Inbox";
 import { Board } from "./views/Board";
@@ -13,17 +13,37 @@ import { Notifications } from "./views/Notifications";
 
 export function App() {
   const [user, setUser] = useState<User | null | undefined>(undefined);
+  const [ended, setEnded] = useState(false);
   useEffect(() => {
     api<{ user: User }>("GET", "/auth/me")
       .then((r) => setUser(r.user))
       .catch(() => setUser(null));
+    const end = () => setEnded(true);
+    window.addEventListener(SESSION_ENDED, end);
+    return () => window.removeEventListener(SESSION_ENDED, end);
   }, []);
   if (user === undefined) return <p className="center muted">Loading…</p>;
-  if (user === null) return <Login onLogin={setUser} />;
-  return <Shell user={user} onLogout={() => setUser(null)} />;
+  if (user === null) {
+    return <Login onLogin={(u) => { setEnded(false); setUser(u); }} />;
+  }
+  // The login goes over the page, which stays mounted: whatever was being typed survives.
+  const again = (u: User) => {
+    setEnded(false);
+    if (u.id !== user.id) setUser(u);
+  };
+  return (
+    <>
+      <Shell key={user.id} user={user} onLogout={() => setUser(null)} />
+      {ended && (
+        <div className="overlay" role="dialog" aria-modal="true" aria-label="Log in again">
+          <Login onLogin={again} note="Your session ended. Log in again to continue; nothing on the page is lost." />
+        </div>
+      )}
+    </>
+  );
 }
 
-function Login({ onLogin }: { onLogin: (u: User) => void }) {
+function Login({ onLogin, note }: { onLogin: (u: User) => void; note?: string }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -44,6 +64,7 @@ function Login({ onLogin }: { onLogin: (u: User) => void }) {
     <main className="login">
       <form onSubmit={submit} className="card">
         <h1>GuildHQ</h1>
+        {note && <p className="small">{note}</p>}
         <label>
           E-mail or user name
           <input type="text" autoComplete="username" autoCapitalize="none" spellCheck={false} value={email} onChange={(e) => setEmail(e.target.value)} required />

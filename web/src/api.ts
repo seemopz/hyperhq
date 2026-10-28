@@ -25,6 +25,8 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
     data = text;
   }
   if (!res.ok) {
+    // The session ended (expired, or logged out elsewhere): the app asks for a login over the page.
+    if (res.status === 401 && !path.startsWith("/auth/")) window.dispatchEvent(new Event(SESSION_ENDED));
     const fromBody = data && typeof data === "object" && "error" in data ? String((data as { error: unknown }).error) : "";
     const msg = fromBody || (res.status === 403 ? "not allowed" : `request failed (${res.status})`);
     throw new ApiError(res.status, msg);
@@ -32,10 +34,13 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
   return data as T;
 }
 
+export const SESSION_ENDED = "guildhq:session-ended";
+
 /// A text file, never parsed as JSON. A failed load throws, so an error page never ends up in an
 /// editor where saving would write it back over the file.
 export async function apiText(path: string): Promise<string> {
   const res = await fetch(path, { credentials: "same-origin" });
+  if (res.status === 401) window.dispatchEvent(new Event(SESSION_ENDED));
   if (!res.ok) throw new ApiError(res.status, res.status === 403 ? "not allowed" : `request failed (${res.status})`);
   return res.text();
 }
