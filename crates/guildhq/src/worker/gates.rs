@@ -484,6 +484,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn housekeeping_drops_unsent_requests_and_expired_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(&dir.path().join("k")).unwrap();
+        let c = crate::db::open_memory(crate::db::COMPANY_MIGRATIONS).unwrap();
+        c.pragma_update(None, "foreign_keys", "off").unwrap();
+        let unsent = insert(&c, "torwart", "t1", "a1", "ssh:x", "d").unwrap();
+        let sent = insert(&c, "torwart", "t1", "a1", "ssh:y", "d").unwrap();
+        c.execute("UPDATE gate_requests SET gate_id='g1' WHERE id=?1", [&sent])
+            .unwrap();
+        let req = get_request(&c, &sent).unwrap().unwrap();
+        let approved = State {
+            state: "approved".into(),
+            reason: None,
+            decidable_elsewhere: false,
+            credential: Some(Credential {
+                kind: "token".into(),
+                value: "short-lived".into(),
+                expires_ms: 1_000,
+            }),
+        };
+        assert!(apply(&c, Some(&vault), &req, &approved).unwrap().is_some());
+        let secret = credential_secret(&sent);
+        assert!(vault.read(&c, &secret, Who::SYSTEM).unwrap().is_some());
+
+        housekeeping(&c, Some(&vault), now_ms() + 6 * 60_000).unwrap();
+        assert!(get_request(&c, &unsent).unwrap().is_none(), "never reached its gate");
+        let req = get_request(&c, &sent).unwrap().unwrap();
+        assert_eq!(req.state, "approved", "the decision stays");
+        assert_eq!(req.credential_kind, None);
+        assert_eq!(
+            vault.read(&c, &secret, Who::SYSTEM).unwrap(),
+            None,
+            "expired credential removed"
+        );
+    }
+
+    #[test]
     fn gates_are_validated() {
         let g = Gate {
             name: "torwart".into(),
