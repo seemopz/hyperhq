@@ -153,7 +153,8 @@ pub fn warn_if_close(c: &Connection, agent: &str, task: Option<&str>, now: i64) 
     let (from, to) = month_range(y, m);
     for l in limits_for(c, agent, task)? {
         let used = spent(c, &l, from, to)?;
-        if used * 100 >= l.monthly_tokens * 80 {
+        // A budget of 0 saved before validation refused it must not divide by zero here.
+        if l.monthly_tokens > 0 && used * 100 >= l.monthly_tokens * 80 {
             let msg = format!(
                 "{} has used {} % of its monthly token budget ({used} of {}).",
                 describe(c, &l)?,

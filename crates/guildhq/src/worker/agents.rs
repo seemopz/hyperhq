@@ -166,6 +166,13 @@ pub fn validate(doc: &AgentDoc) -> Result<(), String> {
     if let Some(k) = f.permissions.keys().find(|k| !PERMISSIONS.contains(&k.as_str())) {
         return Err(format!("unknown permission {k:?}; known: {}", PERMISSIONS.join(", ")));
     }
+    // 0 would mean "no tokens at all" and divide by zero in the budget warning; pause the agent
+    // instead. The cap keeps the value an SQLite integer.
+    if let Some(t) = f.budget.as_ref().and_then(|b| b.monthly_tokens)
+        && !(1..=i64::MAX as u64).contains(&t)
+    {
+        return Err("budget.monthly_tokens must be at least 1 (pause the agent to stop it)".into());
+    }
     Ok(())
 }
 
@@ -515,6 +522,10 @@ You are Heimdall, the server operator… (job description = prompt)
         );
         assert!(parse("---\nname: A B\nmodel: m\n---\n").is_err());
         assert!(parse("---\nname: a\nmodel: m\neffort: huge\n---\n").is_err());
+        assert!(
+            parse("---\nname: a\nmodel: m\nbudget: {monthly_tokens: 0}\n---\n").is_err(),
+            "a zero budget would break the budget warning"
+        );
         assert!(parse("---\nname: a\nmodel: m\npermissions: {may_fly: true}\n---\n").is_err());
         assert!(parse("---\nname: a\nmodel: m\n").is_err(), "unclosed frontmatter");
     }
