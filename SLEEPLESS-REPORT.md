@@ -58,6 +58,11 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | M6: routines (cron once per slot, manual, webhook via the front; overlap skip/queue/parallel) | `4c13bf2` |
 | M6: live chat (pooled process, auto-close, fresh restart with history, chat → task), UI checked in the browser | `e73aa39`, `5c6767b` |
 | M6: optional resume mode with fallback, in one removable module | `ef3b002` |
+| M7 plan | `7451d0e` |
+| M7 7.1: people as assignable workers, personal inbox, due-date reminders, user management in the front | `6dd346f` |
+| M7 7.1 UI: assign to people, "My tasks", members and logins | `fcc4fde` |
+| M7 7.2: company settings with project overrides, review before delivery and after completion, agent language | `82f6123` |
+| M5/M6 review (subagent): findings fixed | `3e0134e` |
 
 ## Decisions and questions
 
@@ -79,7 +84,6 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 ## Blocked
 
 - **Linux verification (needs the owner):** `ops/spikes/sandbox-check.sh` on `vm-agents` (or another Debian 13 host). Until then bwrap behaviour, the systemd unit properties and SIGINT through bwrap are reasoned from documentation only.
-- **Member management in the UI:** adding people to a company needs their user id; the front has no user list/invite API yet (planned with people as workers, M7).
 
 ## Findings
 
@@ -93,6 +97,8 @@ M4 review (subagent), all fixed in `9271d92`. Serious ones: **pinned CLIs and pr
 
 **Real-CLI finding (M3):** `claude` refuses to start when the `--permission-prompt-tool` names a tool the MCP server does not list. The smoke test caught it; `approve` now exists (denies until the inbox flow lands in Task 3.4).
 
+
+M5/M6 review (subagent), fixed in `3e0134e`. Serious ones: **chats ran without the agent's permission rules, memory directory, credential and sandbox**, and ignored a paused agent and used-up budgets; **stopped or timed-out runs were charged 0 tokens** (now the tokens streamed so far); **a failed resume could be resumed again** in a loop. Also: an old chat process could remove a newer session of the same chat, chats had no max run time, refused messages were stored anyway, chats took an agent's task slot, routine crons accepted seconds, re-enabling a routine fired every missed slot, webhooks fired disabled routines without a rate limit, and the UI could show a slow, stale poll answer over a newer one.
 
 M1 review by a fresh subagent (read-only). Fixed in `a22b98e`:
 1. Run setup errors (CLI missing, folder not writable) stalled tasks silently → now a crash with retry and inbox item.
