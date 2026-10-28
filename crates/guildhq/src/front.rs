@@ -78,6 +78,7 @@ pub fn public_router(st: Arc<FrontState>) -> Router {
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
         .route("/auth/me", get(me))
+        .route("/auth/password", post(change_password))
         .route("/api/companies", get(list_companies))
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/users/{id}", axum::routing::patch(update_user))
@@ -295,6 +296,62 @@ async fn login(State(st): S, headers: HeaderMap, Json(b): Json<LoginBody>) -> Re
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordChange {
+    current: String,
+    new: String,
+}
+
+/// A person changes their own local password. The current one is checked like a login (same
+/// throttle); every other session of theirs ends.
+async fn change_password(State(st): S, headers: HeaderMap, Json(b): Json<PasswordChange>) -> Response {
+    if !csrf_ok(&Method::POST, &headers) {
+        return error(StatusCode::FORBIDDEN, "cross-site or non-JSON write refused");
+    }
+    let (Some(user), Some(token)) = (current_user(&st, &headers).await, session_token(&headers)) else {
+        return error(StatusCode::UNAUTHORIZED, "log in first");
+    };
+    if let Err(e) = auth::check_new_password(&b.new) {
+        return error(StatusCode::BAD_REQUEST, &format!("{e:#}"));
+    }
+    let email = user.email.to_lowercase();
+    let res: anyhow::Result<Response> = async {
+        let e1 = email.clone();
+        let cand = match st.db.call(move |c| auth::login_lookup(c, &e1)).await? {
+            auth::Lookup::Throttled => {
+                return Ok(error(StatusCode::TOO_MANY_REQUESTS, "too many failed attempts; try again later"));
+            }
+            auth::Lookup::Candidate(cand) => cand,
+        };
+        let hash = tokio::task::spawn_blocking(move || {
+            auth::login_check(cand, &b.current).map(|_| auth::hash_password(&b.new)).transpose()
+        })
+        .await??;
+        let Some(hash) = hash else {
+            st.db.call(move |c| auth::login_record(c, &email, None)).await?;
+            return Ok(error(StatusCode::FORBIDDEN, "the current password is wrong"));
+        };
+        st.db
+            .call(move |c| {
+                auth::set_password_hash(c, &user.id, &hash, Some(&token))?;
+                c.execute(
+                    "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.password', ?3, '{}')",
+                    params![now_ms(), format!("human:{}", user.id), user.id],
+                )?;
+                Ok(())
+            })
+            .await
+            .map(|()| StatusCode::NO_CONTENT.into_response())
+            .or_else(|e| Ok(error(StatusCode::BAD_REQUEST, &format!("{e:#}"))))
+    }
+    .await;
+    res.unwrap_or_else(|e| {
+        tracing::error!("password change: {e:#}");
+        error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+    })
+}
+
 /// The local user for a person LDAP vouched for, with company roles from their groups. Roles are
 /// pushed to the workers in the background; a worker that is down catches up at the next login.
 async fn directory_login(
@@ -418,6 +475,8 @@ async fn create_user(State(st): S, headers: HeaderMap, Json(b): Json<NewUser>) -
 #[serde(deny_unknown_fields)]
 struct UserPatch {
     disabled: Option<bool>,
+    /// A new local password set by an instance admin; the person's sessions end.
+    password: Option<String>,
     /// Lets LDAP vouch for this (local) user from now on, keeping its id (spec §14).
     directory: Option<bool>,
 }
@@ -433,9 +492,28 @@ async fn update_user(State(st): S, headers: HeaderMap, Path(id): Path<String>, J
     if admin.id == id && p.disabled == Some(true) {
         return error(StatusCode::BAD_REQUEST, "you cannot disable yourself");
     }
+    let hash = match p.password.clone() {
+        None => None,
+        Some(pw) => {
+            if let Err(e) = auth::check_new_password(&pw) {
+                return error(StatusCode::BAD_REQUEST, &format!("{e:#}"));
+            }
+            match tokio::task::spawn_blocking(move || auth::hash_password(&pw)).await {
+                Ok(Ok(h)) => Some(h),
+                _ => return error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+            }
+        }
+    };
     let res = st
         .db
         .call(move |c| {
+            if let Some(h) = &hash {
+                auth::set_password_hash(c, &id, h, None)?;
+                c.execute(
+                    "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.password', ?3, '{}')",
+                    params![now_ms(), format!("human:{}", admin.id), id],
+                )?;
+            }
             if let Some(d) = p.directory {
                 c.execute("UPDATE users SET directory=?2 WHERE id=?1", params![id, d])?;
                 c.execute(
@@ -1267,6 +1345,20 @@ mod tests {
         let new = json!({"email": "bea@example.org", "name": "Bea", "password": "a long first password"}).to_string();
         let ((s, u), _) = send_with(public_router(st.clone()), "POST", "/api/users", &new, &hdrs).await;
         assert_eq!(s, StatusCode::CREATED, "{u}");
+        let bea = format!("/api/users/{}", u["user"]["id"].as_str().unwrap());
+        let reset = r#"{"password":"set by the admin"}"#;
+        let ((s, _), _) = send_with(public_router(st.clone()), "PATCH", &bea, reset, &hdrs).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let login = json!({"email": "bea@example.org", "password": "set by the admin"}).to_string();
+        let ((s, _), _) = send_with(
+            public_router(st.clone()),
+            "POST",
+            "/auth/login",
+            &login,
+            &[("content-type", "application/json")],
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "an admin reset the password");
         let ada_id = users
             .as_array()
             .unwrap()
@@ -1287,6 +1379,61 @@ mod tests {
         assert_eq!(s, StatusCode::NO_CONTENT);
         let ((s, _), _) = send_with(public_router(st), "GET", "/auth/me", "", &[("cookie", &ada)]).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "disabling logs out");
+    }
+
+    #[tokio::test]
+    async fn people_change_their_own_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let (here, elsewhere) = (session(&st).await, session(&st).await);
+        let change = |current: &str, new: &str| json!({"current": current, "new": new}).to_string();
+        let post = |body: String| {
+            let (st, here) = (st.clone(), here.clone());
+            async move {
+                let hdrs = [("cookie", here.as_str()), ("content-type", "application/json")];
+                send_with(public_router(st), "POST", "/auth/password", &body, &hdrs)
+                    .await
+                    .0
+                    .0
+            }
+        };
+        assert_eq!(
+            post(change("wrong password!", "a brand new password")).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(post(change(PW, "short")).await, StatusCode::BAD_REQUEST);
+        assert_eq!(post(change(PW, "a brand new password")).await, StatusCode::NO_CONTENT);
+        let me = |cookie: String| {
+            let st = st.clone();
+            async move {
+                send_with(public_router(st), "GET", "/auth/me", "", &[("cookie", &cookie)])
+                    .await
+                    .0
+                    .0
+            }
+        };
+        assert_eq!(me(here.clone()).await, StatusCode::OK, "this session stays");
+        assert_eq!(me(elsewhere).await, StatusCode::UNAUTHORIZED, "other sessions end");
+        let login = |pw: &str| {
+            let (st, body) = (
+                st.clone(),
+                json!({"email": "ada@example.org", "password": pw}).to_string(),
+            );
+            async move {
+                send_with(
+                    public_router(st),
+                    "POST",
+                    "/auth/login",
+                    &body,
+                    &[("content-type", "application/json")],
+                )
+                .await
+                .0
+                .0
+            }
+        };
+        assert_eq!(login(PW).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(login("a brand new password").await, StatusCode::OK);
     }
 
     #[tokio::test]

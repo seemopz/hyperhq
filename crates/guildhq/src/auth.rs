@@ -61,9 +61,7 @@ pub fn add_user(c: &Connection, email: &str, name: &str, password: &str, instanc
     if !email.contains('@') || name.trim().is_empty() {
         anyhow::bail!("a valid e-mail and a name are required");
     }
-    if password.chars().count() < 12 {
-        anyhow::bail!("the password must have at least 12 characters");
-    }
+    check_new_password(password)?;
     let u = User {
         id: new_id(),
         email: email.into(),
@@ -82,6 +80,34 @@ pub fn add_user(c: &Connection, email: &str, name: &str, password: &str, instanc
         ],
     )?;
     Ok(u)
+}
+
+pub fn check_new_password(password: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        password.chars().count() >= 12,
+        "the password must have at least 12 characters"
+    );
+    Ok(())
+}
+
+/// Stores a new local password (`hash` from `hash_password`) and ends every session of the user
+/// except the one whose token is `keep`. People who sign in through the directory have no local
+/// password to change.
+pub fn set_password_hash(c: &Connection, user_id: &str, hash: &str, keep: Option<&str>) -> anyhow::Result<()> {
+    let directory: bool = c
+        .query_row("SELECT directory FROM users WHERE id=?1", [user_id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("no such user"))?;
+    anyhow::ensure!(
+        !directory,
+        "this person signs in through the directory; change the password there"
+    );
+    c.execute("UPDATE users SET password_hash=?2 WHERE id=?1", params![user_id, hash])?;
+    c.execute(
+        "DELETE FROM sessions WHERE user_id=?1 AND token_hash IS NOT ?2",
+        params![user_id, keep.map(sha256_hex)],
+    )?;
+    Ok(())
 }
 
 pub enum Login {
