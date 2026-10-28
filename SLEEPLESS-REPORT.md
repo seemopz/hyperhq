@@ -4,7 +4,9 @@ Branch `sleepless/2026-10-27` from `docs/workbench-design` · started 2026-10-27
 
 ## Summary
 
-_Written at the end of the shift: what changed, real duration including restarts and pauses._
+_Interim, 2026-10-28 03:00 (shift started 2026-10-27 23:01; no restarts or pauses so far)._
+
+GuildHQ went from an approved design to a feature-complete implementation of every milestone in the plan (M0–M9): a Rust binary (front + one worker per company) with SQLite, a React web UI, a fake `claude` CLI for tests, systemd units, an install script, update/rollback and a cutover runbook. 108 commits on `sleepless/2026-10-27`, about 29,500 lines in `crates/`, `web/` and `ops/`, 256 Rust tests plus web tests, all green; clippy clean. Each milestone was reviewed by a fresh subagent and its findings fixed (see Findings). Nothing was pushed: there is no remote yet. What still needs the owner: the Linux sandbox check on the Debian host, the repository and license, and real accounts for Telegram/SMTP/LDAP/Nextcloud/Torwart (all tested against protocol fakes).
 
 ## Plan
 
