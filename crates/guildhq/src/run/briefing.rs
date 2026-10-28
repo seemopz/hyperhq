@@ -127,6 +127,12 @@ mod tests {
     }
 
     #[test]
+    fn comment_times_read_as_utc() {
+        let out = build(&t("t", "d"), &[c("hello", 0)], BRIEFING_CAP);
+        assert!(out.contains("(1970-01-01 00:00 UTC)"), "{out}");
+    }
+
+    #[test]
     fn keeps_newest_comments_last() {
         let comments: Vec<_> = (0..12).map(|i| c(&format!("body{i}"), i)).collect();
         let b = build(&t("T", "D"), &comments, BRIEFING_CAP);

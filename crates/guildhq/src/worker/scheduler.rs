@@ -21,6 +21,15 @@ use crate::run::outcome::{Outcome, RunReport, StopReason, decide};
 use crate::run::retry::{self, Next};
 use crate::run::supervisor::{Timeouts, supervise};
 
+/// How the briefing names a comment's author: `you` for the agent's own, else by name.
+fn comment_author(kind: &str, id: Option<&str>, me: &str, names: &HashMap<String, String>) -> String {
+    match id {
+        Some(id) if kind == "agent" && id == me => "you".to_owned(),
+        Some(id) => names.get(id).cloned().unwrap_or_else(|| format!("{kind} {id}")),
+        None => kind.to_owned(),
+    }
+}
+
 /// Called when this worker pauses its billing account, so other companies on it pause too.
 pub type PauseSink = Arc<dyn Fn(String, i64) + Send + Sync>;
 
@@ -776,11 +785,7 @@ impl Scheduler {
         let views: Vec<CommentView> = comments
             .iter()
             .map(|c| CommentView {
-                author: match (c.author_kind.as_str(), c.author_id.as_deref()) {
-                    ("agent", Some(id)) if id == agent.id => "you".to_owned(),
-                    (kind, Some(id)) => names.get(id).cloned().unwrap_or_else(|| format!("{kind} {id}")),
-                    (kind, None) => kind.to_owned(),
-                },
+                author: comment_author(&c.author_kind, c.author_id.as_deref(), &agent.id, &names),
                 body: c.body.clone(),
                 created_ms: c.created_ms,
             })
@@ -1259,6 +1264,19 @@ fn kill_orphan(pid: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn briefing_names_comment_authors() {
+        let names = HashMap::from([
+            ("a2".to_owned(), "@helper".to_owned()),
+            ("u1".to_owned(), "Ada".to_owned()),
+        ]);
+        assert_eq!(comment_author("agent", Some("a1"), "a1", &names), "you");
+        assert_eq!(comment_author("agent", Some("a2"), "a1", &names), "@helper");
+        assert_eq!(comment_author("human", Some("u1"), "a1", &names), "Ada");
+        assert_eq!(comment_author("human", Some("gone"), "a1", &names), "human gone");
+        assert_eq!(comment_author("system", None, "a1", &names), "system");
+    }
     use crate::adapter::claude::ClaudeCli;
     use crate::db::{COMPANY_MIGRATIONS, open_memory};
     use crate::run::retry::RetryPolicy;
