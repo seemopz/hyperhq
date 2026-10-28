@@ -86,6 +86,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | Spec gaps: board/documents switches in the UI; Web Push channel | `78297a0`, `28f2d7b` |
 | M9 review (subagent): 11 of 12 findings fixed | `c1edb47` |
 | Quality: snapshot age in `/health`; leaving members (personal agents paused, admins told); Deck mirror compares by content; real-CLI smoke checks every tool is listed; notifications only to the company's members; webhooks and push only to public addresses; README | `34795a9`, `41122cc`, `95c96ab`, `f14bd13`, `bd2fbd6`, `6df4833`, `bd8a25f` |
+| Quality: project-level setting overrides in the UI; `install.sh --web` installs the UI (was missing from deployment) | `a33bf3e`, `66102ea` |
 
 ## Decisions and questions
 
