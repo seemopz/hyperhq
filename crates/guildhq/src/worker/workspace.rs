@@ -65,8 +65,20 @@ impl Layout {
         if p.repo_url.as_deref().is_some_and(|u| !u.is_empty()) {
             out.push(self.bare_repo(&p.id));
         }
-        if let Some(f) = p.folder.as_deref().filter(|f| !f.is_empty()) {
-            out.push(PathBuf::from(f));
+        // Checked when set, and again here for folders stored before that check existed.
+        let data = self
+            .company_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|d| d.canonicalize().ok());
+        if let Some(f) = p.folder.as_deref().filter(|f| !f.is_empty())
+            && let Ok(real) = Path::new(f).canonicalize()
+            && real.parent().is_some()
+            && data
+                .as_ref()
+                .is_none_or(|d| !real.starts_with(d) && !d.starts_with(&real))
+        {
+            out.push(real);
         }
         out
     }

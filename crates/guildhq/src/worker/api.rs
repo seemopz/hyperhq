@@ -555,13 +555,38 @@ async fn get_project(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiR
     .await
 }
 
+/// A project folder is mounted writable into its runs: it must be a real directory outside
+/// GuildHQ's data (and not one of its parents), never `/`.
+fn check_folder(company_dir: &std::path::Path, folder: Option<&str>) -> ApiResult<()> {
+    let Some(f) = folder.filter(|f| !f.is_empty()) else {
+        return Ok(());
+    };
+    let real = std::path::Path::new(f)
+        .canonicalize()
+        .map_err(|_| bad(format!("folder {f:?} does not exist on the server")))?;
+    let data = company_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|d| d.canonicalize().ok());
+    let unsafe_path = real.parent().is_none()
+        || data
+            .as_ref()
+            .is_some_and(|d| real.starts_with(d) || d.starts_with(&real));
+    if !std::path::Path::new(f).is_absolute() || !real.is_dir() || unsafe_path {
+        return Err(bad("the folder must be a directory outside GuildHQ's data"));
+    }
+    Ok(())
+}
+
 async fn create_project(
     State(st): S,
     actor: Actor,
     Json(f): Json<ProjectFields>,
 ) -> ApiResult<(StatusCode, Json<domain::Project>)> {
+    let company_dir = st.sched.layout().company_dir;
     db(&st, move |c| {
         check(c, &actor, Permission::ManageCompany, None)?;
+        check_folder(&company_dir, f.folder.as_deref())?;
         let tx = c.transaction()?;
         let p = domain::insert_project(&tx, &f).map_err(|e| bad(format!("{e:#}")))?;
         audit::record(&tx, actor.who(), "project.create", &p.id, &json!({"name": p.name}))?;
@@ -577,8 +602,14 @@ async fn update_project(
     Path(id): Path<String>,
     Json(f): Json<ProjectFields>,
 ) -> ApiResult<Json<domain::Project>> {
+    let company_dir = st.sched.layout().company_dir;
     db(&st, move |c| {
         check(c, &actor, Permission::ManageProject, Some(&id))?;
+        // Where runs read and write (repository, folder) is the company's call, not a project's.
+        if f.repo_url.is_some() || f.folder.is_some() {
+            check(c, &actor, Permission::ManageCompany, None)?;
+        }
+        check_folder(&company_dir, f.folder.as_deref())?;
         let tx = c.transaction()?;
         let p = domain::update_project(&tx, &id, &f)
             .map_err(|e| bad(format!("{e:#}")))?
@@ -4685,6 +4716,58 @@ mod tests {
         assert_eq!(st, StatusCode::NO_CONTENT);
         let (_, s) = call(&app, "GET", "/settings", json!(null)).await;
         assert_eq!(s["projects"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn only_company_admins_point_a_project_at_a_folder_and_never_into_guildhq() {
+        let (app, st, d) = app();
+        member(&app, "m", "member").await;
+        let (_, p) = call(&app, "POST", "/projects", json!({"name": "infra"})).await;
+        let pid = p["id"].as_str().unwrap().to_owned();
+        call(
+            &app,
+            "PUT",
+            &format!("/projects/{pid}/rights/m"),
+            json!({"right": "manage"}),
+        )
+        .await;
+        // Temporary directories share a parent with the test's data, so use the repository.
+        let outside = std::env::current_dir().unwrap();
+        let folder = json!({"folder": outside.to_str().unwrap()});
+        let m = Some(("m", false));
+        assert_eq!(
+            call_as(&app, m, "PATCH", &format!("/projects/{pid}"), folder.clone())
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call_as(
+                &app,
+                m,
+                "PATCH",
+                &format!("/projects/{pid}"),
+                json!({"description": "ok"})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, "PATCH", &format!("/projects/{pid}"), folder).await.0,
+            StatusCode::OK
+        );
+        let company = st.sched.layout().company_dir;
+        std::fs::create_dir_all(&company).unwrap();
+        for bad in [
+            company.to_str().unwrap(),
+            "/",
+            d.path().to_str().unwrap(),
+            "/no/such/dir",
+        ] {
+            let (s, _) = call(&app, "PATCH", &format!("/projects/{pid}"), json!({"folder": bad})).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+        }
     }
 
     #[tokio::test]
