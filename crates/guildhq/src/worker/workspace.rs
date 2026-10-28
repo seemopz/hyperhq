@@ -30,6 +30,9 @@ pub(super) async fn git(args: &[&str], cwd: Option<&Path>) -> anyhow::Result<Str
         // Task clones borrow the project repository's objects: nothing there may be pruned.
         "-c",
         "gc.auto=0",
+        // Paths come out as they are (`prüfer/AGENT.md`), not quoted and escaped.
+        "-c",
+        "core.quotePath=false",
     ])
     .args(args)
     .kill_on_drop(true)

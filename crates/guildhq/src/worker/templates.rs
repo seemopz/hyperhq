@@ -249,6 +249,27 @@ pub(crate) mod tests {
         (src, head)
     }
 
+    #[tokio::test]
+    async fn templates_with_non_ascii_paths_are_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            company_dir: dir.path().join("company"),
+        };
+        let (src, _) = sample_repo(dir.path(), "---\nname: reviewer\nmodel: m\n---\nv1");
+        std::fs::create_dir_all(src.join("prüfer")).unwrap();
+        std::fs::write(src.join("prüfer/AGENT.md"), "---\nname: pruefer\nmodel: m\n---\np").unwrap();
+        let (_, head) = sample_repo(dir.path(), "---\nname: reviewer\nmodel: m\n---\nv2");
+        fetch(&layout, "s1", src.to_str().unwrap(), &head).await.unwrap();
+        let found = files(&layout, "s1", &head).await.unwrap();
+        assert!(found.iter().any(|p| p == "prüfer/AGENT.md"), "{found:?}");
+        assert!(
+            read(&layout, "s1", &head, "prüfer/AGENT.md")
+                .await
+                .unwrap()
+                .contains("pruefer")
+        );
+    }
+
     #[test]
     fn commits_are_full_hashes() {
         assert!(is_commit(&"a".repeat(40)));
