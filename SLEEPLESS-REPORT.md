@@ -91,6 +91,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | Quality: project-level setting overrides in the UI; `install.sh --web` installs the UI (was missing from deployment) | `a33bf3e`, `66102ea` |
 | Quality: Web Push on several devices per person; acceptance checklist extended | `1c1a655`, `bd38701` |
 | Spec gap §8: chats get GuildHQ's tools (reading only; changes go through a task) | `680766a` |
+| UI: edit a task's title, description, priority and due date; dependencies by title | `13942dd`, `00ac556`, `173d437` |
 
 ## Decisions and questions
 
