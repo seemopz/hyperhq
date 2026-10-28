@@ -29,6 +29,8 @@ pub struct NotifyConfig {
     /// File holding the Telegram bot token.
     pub telegram_bot_token_file: Option<PathBuf>,
     pub smtp: Option<SmtpConfig>,
+    /// Contact sent to Web Push services with every message (VAPID), e.g. `mailto:ops@example.org`.
+    pub vapid_contact: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -50,9 +52,22 @@ fn default_smtp_port() -> u16 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Channel {
-    Webhook { url: String, secret: String },
-    Telegram { chat_id: String },
-    Email { address: String },
+    Webhook {
+        url: String,
+        secret: String,
+    },
+    Telegram {
+        chat_id: String,
+    },
+    Email {
+        address: String,
+    },
+    /// A browser's push subscription (`PushSubscription` endpoint and keys, base64url).
+    Push {
+        endpoint: String,
+        p256dh: String,
+        auth: String,
+    },
 }
 
 impl Channel {
@@ -61,6 +76,7 @@ impl Channel {
             Channel::Webhook { .. } => "webhook",
             Channel::Telegram { .. } => "telegram",
             Channel::Email { .. } => "email",
+            Channel::Push { .. } => "push",
         }
     }
 
@@ -76,6 +92,16 @@ impl Channel {
             ),
             Channel::Email { address } => {
                 address.parse::<lettre::Address>().context("not an e-mail address")?;
+            }
+            Channel::Push { endpoint, p256dh, auth } => {
+                anyhow::ensure!(
+                    endpoint.starts_with("https://") || (cfg!(test) && endpoint.starts_with("http://127.0.0.1:")),
+                    "a push endpoint uses https"
+                );
+                anyhow::ensure!(
+                    b64(p256dh)?.len() == 65 && b64(auth)?.len() == 16,
+                    "not a push subscription"
+                );
             }
         }
         Ok(())
@@ -110,6 +136,32 @@ pub struct Message {
     pub link: Option<String>,
 }
 
+fn b64(s: &str) -> anyhow::Result<Vec<u8>> {
+    use base64ct::Encoding;
+    base64ct::Base64UrlUnpadded::decode_vec(s.trim_end_matches('=')).map_err(|_| anyhow::anyhow!("not base64url"))
+}
+
+/// The instance's VAPID key (`data_dir/vapid.key`, raw P-256 secret, owner-only), made once.
+fn vapid_key(data_dir: &std::path::Path) -> anyhow::Result<web_push_native::jwt_simple::algorithms::ES256KeyPair> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use web_push_native::jwt_simple::algorithms::ES256KeyPair;
+    let path = data_dir.join("vapid.key");
+    if let Ok(raw) = std::fs::read(&path) {
+        return ES256KeyPair::from_bytes(&raw).map_err(|e| anyhow::anyhow!("{} is damaged: {e}", path.display()));
+    }
+    std::fs::create_dir_all(data_dir)?;
+    let kp = ES256KeyPair::generate();
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    f.write_all(&kp.to_bytes())?;
+    Ok(kp)
+}
+
 pub struct Notifier {
     http: reqwest::Client,
     telegram_token: Option<String>,
@@ -119,6 +171,8 @@ pub struct Notifier {
         lettre::message::Mailbox,
     )>,
     public_url: Option<String>,
+    vapid: web_push_native::jwt_simple::algorithms::ES256KeyPair,
+    vapid_contact: String,
 }
 
 fn read_secret(path: &std::path::Path) -> anyhow::Result<String> {
@@ -129,7 +183,7 @@ fn read_secret(path: &std::path::Path) -> anyhow::Result<String> {
 }
 
 impl Notifier {
-    pub fn new(cfg: &NotifyConfig) -> anyhow::Result<Self> {
+    pub fn new(cfg: &NotifyConfig, data_dir: &std::path::Path) -> anyhow::Result<Self> {
         let smtp = match &cfg.smtp {
             Some(s) => {
                 let mut b = lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::starttls_relay(&s.host)?
@@ -154,12 +208,25 @@ impl Notifier {
             telegram_api: "https://api.telegram.org".into(),
             smtp,
             public_url: cfg.public_url.clone().map(|u| u.trim_end_matches('/').to_owned()),
+            vapid: vapid_key(data_dir)?,
+            vapid_contact: cfg
+                .vapid_contact
+                .clone()
+                .or_else(|| cfg.public_url.clone())
+                .unwrap_or_else(|| "mailto:admin@localhost".into()),
         })
+    }
+
+    /// The public VAPID key a browser subscribes with (`applicationServerKey`, base64url).
+    pub fn push_key(&self) -> String {
+        use base64ct::Encoding;
+        use web_push_native::jwt_simple::algorithms::ECDSAP256PublicKeyLike;
+        base64ct::Base64UrlUnpadded::encode_string(&self.vapid.public_key().public_key().to_bytes_uncompressed())
     }
 
     /// Channels this instance can serve.
     pub fn available(&self) -> Vec<&'static str> {
-        let mut v = vec!["webhook"];
+        let mut v = vec!["push", "webhook"];
         if self.telegram_token.is_some() {
             v.push("telegram");
         }
@@ -216,6 +283,23 @@ impl Notifier {
                     .map_err(|e| e.without_url())?;
                 anyhow::ensure!(r.status().is_success(), "Telegram answered {}", r.status());
             }
+            Channel::Push { endpoint, p256dh, auth } => {
+                use web_push_native::{Auth, WebPushBuilder, p256::PublicKey};
+                let ua = PublicKey::from_sec1_bytes(&b64(p256dh)?).context("bad push key")?;
+                let payload = json!({"title": format!("GuildHQ · {}", m.company), "body": m.text, "url": m.link});
+                let req = WebPushBuilder::new(endpoint.parse()?, ua, Auth::clone_from_slice(&b64(auth)?))
+                    .with_vapid(&self.vapid, &self.vapid_contact)
+                    .build(serde_json::to_vec(&payload)?)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let (parts, body) = req.into_parts();
+                let mut rb = self.http.post(endpoint).body(body);
+                for (k, v) in &parts.headers {
+                    rb = rb.header(k.as_str(), v.as_bytes());
+                }
+                let r = rb.send().await.map_err(|e| e.without_url())?;
+                // 404/410: the browser dropped the subscription; the person sets it up again.
+                anyhow::ensure!(r.status().is_success(), "push service answered {}", r.status());
+            }
             Channel::Email { address } => {
                 use lettre::AsyncTransport;
                 let (smtp, from) = self.smtp.as_ref().context("e-mail is not set up on this instance")?;
@@ -245,6 +329,7 @@ pub fn routes() -> Router<Arc<FrontState>> {
         .route("/api/me/channels", get(list_channels))
         .route("/api/me/channels/{kind}", put(put_channel).delete(delete_channel))
         .route("/api/me/channels/{kind}/test", post(test_channel))
+        .route("/api/push/key", get(push_key))
 }
 
 pub fn internal_routes() -> Router<Arc<FrontState>> {
@@ -260,6 +345,13 @@ fn channels_of(c: &rusqlite::Connection, user: &str) -> anyhow::Result<Vec<(Chan
         .into_iter()
         .filter_map(|(cfg, on)| serde_json::from_str(&cfg).ok().map(|ch| (ch, on)))
         .collect())
+}
+
+async fn push_key(State(st): S, headers: HeaderMap) -> Response {
+    if current_user(&st, &headers).await.is_none() {
+        return error(StatusCode::UNAUTHORIZED, "log in first");
+    }
+    Json(json!({"key": st.notifier.push_key()})).into_response()
 }
 
 async fn list_channels(State(st): S, headers: HeaderMap) -> Response {
@@ -446,6 +538,8 @@ pub(crate) fn notifier_for_tests(telegram_api: String) -> Notifier {
         telegram_api,
         smtp: None,
         public_url: Some("https://hq.example.org".into()),
+        vapid: web_push_native::jwt_simple::algorithms::ES256KeyPair::generate(),
+        vapid_contact: "mailto:test@example.org".into(),
     }
 }
 
@@ -534,5 +628,53 @@ mod tests {
             v["text"],
             "[lab] heimdall asks: which disk?\nhttps://hq.example.org/#/c/lab/tasks/t1"
         );
+    }
+
+    #[tokio::test]
+    async fn push_messages_are_encrypted_and_signed() {
+        use base64ct::Encoding;
+        use web_push_native::jwt_simple::algorithms::{ECDSAP256PublicKeyLike, ES256KeyPair};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HeaderMap>();
+        let app = Router::new().fallback(move |headers: HeaderMap| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(headers);
+                StatusCode::CREATED
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let browser = ES256KeyPair::generate();
+        let enc = |b: &[u8]| base64ct::Base64UrlUnpadded::encode_string(b);
+        let ch = Channel::Push {
+            endpoint: format!("http://127.0.0.1:{}/push/abc", addr.port()),
+            p256dh: enc(&browser.public_key().public_key().to_bytes_uncompressed()),
+            auth: enc(&[7u8; 16]),
+        };
+        ch.validate().unwrap();
+        let n = notifier_for_tests("http://unused".into());
+        assert_eq!(
+            b64(&n.push_key()).unwrap().len(),
+            65,
+            "an uncompressed P-256 key for the browser"
+        );
+        let m = Message {
+            company: "lab".into(),
+            kind: "question".into(),
+            text: "Which disk?".into(),
+            task_id: None,
+            link: None,
+        };
+        n.send(&ch, &m).await.unwrap();
+        let h = rx.recv().await.unwrap();
+        assert_eq!(h["content-encoding"], "aes128gcm");
+        assert!(h["authorization"].to_str().unwrap().starts_with("vapid t="));
+        let bad = Channel::Push {
+            endpoint: "http://example.org/x".into(),
+            p256dh: "x".into(),
+            auth: "y".into(),
+        };
+        assert!(bad.validate().is_err());
     }
 }

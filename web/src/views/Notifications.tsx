@@ -3,7 +3,7 @@ import { api } from "../api";
 import { usePoll } from "../poll";
 import { ErrorLine, useAction } from "./common";
 
-type Kind = "webhook" | "telegram" | "email";
+type Kind = "webhook" | "telegram" | "email" | "push";
 
 interface Channel {
   kind: Kind;
@@ -14,6 +14,7 @@ interface Channel {
 }
 
 const FIELDS: Record<Kind, { key: string; label: string; placeholder: string; secret?: boolean }[]> = {
+  push: [],
   telegram: [{ key: "chat_id", label: "Chat id", placeholder: "e.g. 123456789 (ask the bot)" }],
   email: [{ key: "address", label: "Address", placeholder: "you@example.org" }],
   webhook: [
@@ -22,7 +23,7 @@ const FIELDS: Record<Kind, { key: string; label: string; placeholder: string; se
   ],
 };
 
-const TITLES: Record<Kind, string> = { telegram: "Telegram", email: "E-mail", webhook: "Webhook" };
+const TITLES: Record<Kind, string> = { push: "Push on this device", telegram: "Telegram", email: "E-mail", webhook: "Webhook" };
 
 /// Where GuildHQ tells you that something waits for you (spec §12).
 export function Notifications() {
@@ -36,10 +37,50 @@ export function Notifications() {
       <h2>Notifications</h2>
       <p className="muted">Questions, approvals and tasks for you also reach you here. The same item is sent at most once an hour.</p>
       <ErrorLine error={error} />
-      {data?.available.map((k) => (
-        <ChannelForm key={k} kind={k} current={data.channels.find((c) => c.kind === k)} done={reload} />
-      ))}
+      {data?.available.map((k) =>
+        k === "push" ? (
+          <PushForm key={k} current={data.channels.find((c) => c.kind === k)} done={reload} />
+        ) : (
+          <ChannelForm key={k} kind={k} current={data.channels.find((c) => c.kind === k)} done={reload} />
+        ),
+      )}
     </section>
+  );
+}
+
+function urlKey(b64: string): ArrayBuffer {
+  const raw = atob(b64.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (b64.length % 4)) % 4));
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0)).buffer;
+}
+
+/// Web Push for this browser (one device per person: subscribing here replaces the last one).
+function PushForm({ current, done }: { current?: Channel; done: () => void }) {
+  const act = useAction();
+  const [tested, setTested] = useState(false);
+  const supported = "serviceWorker" in navigator && "PushManager" in window;
+  const enable = () =>
+    act.run(async () => {
+      if ((await Notification.requestPermission()) !== "granted") throw new Error("notifications are blocked in this browser");
+      const reg = await navigator.serviceWorker.register("/sw.js");
+      const { key } = await api<{ key: string }>("GET", "/api/push/key");
+      const sub = (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlKey(key) })).toJSON();
+      await api("PUT", "/api/me/channels/push", {
+        channel: { kind: "push", endpoint: sub.endpoint, p256dh: sub.keys?.p256dh, auth: sub.keys?.auth },
+      });
+    }, done);
+  return (
+    <div className="card form">
+      <strong>{TITLES.push}</strong>
+      {!supported && <p className="muted small">This browser cannot receive push messages.</p>}
+      {current && <p className="small">Push is set up{current.enabled ? "" : " (off)"}.</p>}
+      <ErrorLine error={act.error} />
+      {tested && !act.error && <p className="small">Test sent.</p>}
+      <div className="row wrap">
+        <button disabled={act.busy || !supported} onClick={enable}>{current ? "Use this device instead" : "Enable on this device"}</button>
+        {current && <button disabled={act.busy} onClick={() => act.run(() => api("POST", "/api/me/channels/push/test"), () => setTested(true))}>Send a test</button>}
+        {current && <button className="link" disabled={act.busy} onClick={() => act.run(() => api("DELETE", "/api/me/channels/push"), done)}>Remove</button>}
+      </div>
+    </div>
   );
 }
 
