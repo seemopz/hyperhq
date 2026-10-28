@@ -46,7 +46,7 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
   return (
     <section>
       <p><a href={href({ view: "board", slug })}>← Board</a></p>
-      <h2>{task.title}</h2>
+      <EditableText task={task} save={(patch) => update(patch)} busy={act.busy} />
       <div className="row wrap">
         <label>Status
           <select value={task.status} onChange={(e) => update({ status: e.target.value })}>
@@ -73,7 +73,6 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
         {task.labels.map((l) => <span key={l} className="badge label">{l}</span>)}
       </div>
       <ErrorLine error={error ?? act.error} />
-      {task.description && <p className="pre">{task.description}</p>}
       {(data.depends_on.length > 0 || data.children.length > 0 || task.parent_task_id) && (
         <div className="small">
           {task.parent_task_id && <p>Part of <a href={href({ view: "task", slug, id: task.parent_task_id })}>parent task</a></p>}
@@ -99,6 +98,33 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
         {[...runs].reverse().map((r) => <RunItem key={r.id} slug={slug} run={r} agent={names.get(r.agent_id)} done={reload} />)}
       </ol>
     </section>
+  );
+}
+
+/// Title and description, shown as text until someone edits them.
+function EditableText({ task, save, busy }: { task: Task; save: (patch: Record<string, unknown>) => void; busy: boolean }) {
+  const [edit, setEdit] = useState<{ title: string; description: string } | null>(null);
+  if (!edit) {
+    return (
+      <>
+        <div className="row">
+          <h2>{task.title}</h2>
+          <span className="spacer" />
+          <button className="link" onClick={() => setEdit({ title: task.title, description: task.description })}>Edit</button>
+        </div>
+        {task.description && <p className="pre">{task.description}</p>}
+      </>
+    );
+  }
+  return (
+    <form className="form" onSubmit={(e) => { e.preventDefault(); save(edit); setEdit(null); }}>
+      <label>Title <input value={edit.title} onChange={(e) => setEdit({ ...edit, title: e.target.value })} required /></label>
+      <label>Description <textarea rows={6} value={edit.description} onChange={(e) => setEdit({ ...edit, description: e.target.value })} /></label>
+      <div className="row">
+        <button type="submit" disabled={busy}>Save</button>
+        <button type="button" className="link" onClick={() => setEdit(null)}>Cancel</button>
+      </div>
+    </form>
   );
 }
 
