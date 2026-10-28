@@ -761,7 +761,14 @@ async fn proxy(State(st): S, Path((slug, rest)): Path<(String, String)>, req: Re
         return error(StatusCode::NOT_FOUND, "not found");
     }
     let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
-    let uri = format!("/{rest}{query}");
+    // Forward the path as the browser encoded it: `rest` is decoded, and a space, a non-ASCII
+    // letter or `%3F` in a file name would otherwise break the request or turn into a query.
+    let raw = req
+        .uri()
+        .path()
+        .strip_prefix(&format!("/api/companies/{slug}"))
+        .unwrap_or("/");
+    let uri = format!("/{}{query}", raw.trim_start_matches('/'));
     let method: Method = req.method().clone();
     let ct = req
         .headers()
@@ -1665,6 +1672,18 @@ mod tests {
         fake_worker(st.cfg.worker_socket("one"), true);
         let (s, v) = authed(&st, "GET", "/api/companies/one/tasks/t1", "").await;
         assert_eq!((s, v), (StatusCode::OK, json!({"id": "t1"})));
+        let (s, v) = authed(&st, "GET", "/api/companies/one/tasks/Bericht%20Q3%3F%C3%BC.md", "").await;
+        assert_eq!(
+            (s, v),
+            (StatusCode::OK, json!({"id": "Bericht Q3?ü.md"})),
+            "encoded names reach the worker intact"
+        );
+        for path in [
+            "/api/companies/one/tasks/%2e%2e/internal/account-pause",
+            "/api/companies/one/%69nternal/account-pause",
+        ] {
+            assert_eq!(authed(&st, "POST", path, "{}").await.0, StatusCode::NOT_FOUND, "{path}");
+        }
         assert_eq!(
             authed(&st, "GET", "/api/companies/nope/tasks/t1", "").await.0,
             StatusCode::NOT_FOUND
