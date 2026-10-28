@@ -237,6 +237,8 @@ pub fn login_record(c: &Connection, email: &str, user: Option<User>) -> anyhow::
         return Ok(Login::Invalid);
     };
     c.execute("DELETE FROM login_failures WHERE email=?1", [email])?;
+    // Expired sessions of anyone go too; nothing else ever removes them.
+    c.execute("DELETE FROM sessions WHERE expires_ms < ?1", [now])?;
     let (token, hash) = new_token();
     c.execute(
         "INSERT INTO sessions(token_hash,user_id,expires_ms,last_seen_ms) VALUES(?1,?2,?3,?4)",
