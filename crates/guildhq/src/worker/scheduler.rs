@@ -111,6 +111,8 @@ pub struct Scheduler {
     tick_lock: Mutex<()>,
     shutting_down: AtomicBool,
     last_tick_ms: AtomicI64,
+    /// Until when the fallback API key itself is rate-limited (0: not).
+    fallback_paused_until: AtomicI64,
 }
 
 impl Scheduler {
@@ -127,6 +129,7 @@ impl Scheduler {
             tick_lock: Mutex::new(()),
             shutting_down: AtomicBool::new(false),
             last_tick_ms: AtomicI64::new(0),
+            fallback_paused_until: AtomicI64::new(0),
         })
     }
 
@@ -502,6 +505,7 @@ impl Scheduler {
             .unwrap_or(now + DEFAULT_PAUSE_MS)
             .clamp(now + MIN_PAUSE_MS, now + MAX_PAUSE_MS);
         if on_fallback {
+            self.fallback_paused_until.fetch_max(until, Ordering::SeqCst);
             return Some(until);
         }
         if self.account.pause_until(until)
@@ -512,9 +516,13 @@ impl Scheduler {
         None
     }
 
-    /// Whether the subscription is paused and no fallback key lets work go on.
+    /// Whether the subscription is paused and no fallback key lets work go on (there is none, or
+    /// it hit its own limit too).
     pub(super) async fn account_blocked(&self) -> anyhow::Result<bool> {
-        Ok(self.account.is_paused(now_ms()) && !self.db.call(|c| super::secrets::has_fallback(c)).await?)
+        let now = now_ms();
+        Ok(self.account.is_paused(now)
+            && (self.fallback_paused_until.load(Ordering::SeqCst) > now
+                || !self.db.call(|c| super::secrets::has_fallback(c)).await?))
     }
 
     pub fn last_tick_ms(&self) -> i64 {
@@ -1636,6 +1644,10 @@ mod tests {
         assert!(
             rs[1].not_before_ms > now_ms() + 14 * 60_000,
             "waits for the key's reset, no loop"
+        );
+        assert!(
+            f.s.account_blocked().await.unwrap(),
+            "with the key limited too, nothing else starts (and no chat)"
         );
     }
 
