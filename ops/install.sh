@@ -66,8 +66,10 @@ systemd-tmpfiles --create /etc/tmpfiles.d/guildhq.conf
 
 for slug in $companies; do
     case "$slug" in
-        *[!a-z0-9-]*|-*|"") echo "invalid company slug: $slug" >&2; exit 2 ;;
+        # As guildhq checks them: a-z first, then a-z, 0-9 and -, at most 32 characters.
+        [!a-z]*|*[!a-z0-9-]*|"") echo "invalid company slug: $slug" >&2; exit 2 ;;
     esac
+    [ "${#slug}" -le 32 ] || { echo "invalid company slug: $slug (at most 32 characters)" >&2; exit 2; }
     user="wb-$slug"
     ensure_user "$user" "/var/lib/guildhq/companies/$slug"
     usermod --append --groups guildhq-sock "$user"
