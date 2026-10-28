@@ -492,6 +492,33 @@ impl Scheduler {
         })
     }
 
+    /// A run hit the rate limit: pauses the subscription (here and, through the front, in every
+    /// company on it) until the reset. When the fallback API key hit its own limit, only that run
+    /// waits for its reset, returned here; the shared subscription is not paused for it.
+    pub(super) fn note_rate_limit(&self, report: &RunReport, on_fallback: bool) -> Option<i64> {
+        let now = now_ms();
+        // A reset time in the past (clock skew, stale event) must not cause an instant requeue loop.
+        let until = report
+            .rate_limit
+            .flatten()
+            .unwrap_or(now + DEFAULT_PAUSE_MS)
+            .clamp(now + MIN_PAUSE_MS, now + MAX_PAUSE_MS);
+        if on_fallback {
+            return Some(until);
+        }
+        if self.account.pause_until(until)
+            && let Some(acc) = self.account.account_id()
+        {
+            (self.pause_sink)(acc, until);
+        }
+        None
+    }
+
+    /// Whether the subscription is paused and no fallback key lets work go on.
+    pub(super) async fn account_blocked(&self) -> anyhow::Result<bool> {
+        Ok(self.account.is_paused(now_ms()) && !self.db.call(|c| super::secrets::has_fallback(c)).await?)
+    }
+
     pub fn last_tick_ms(&self) -> i64 {
         self.last_tick_ms.load(Ordering::SeqCst)
     }
@@ -567,7 +594,7 @@ impl Scheduler {
         }
         let now = now_ms();
         // A rate-limited subscription stops the company, unless it switches to its API key.
-        if self.account.is_paused(now) && !self.db.call(|c| super::secrets::has_fallback(c)).await? {
+        if self.account_blocked().await? {
             self.last_tick_ms.store(now, Ordering::SeqCst);
             return Ok(0);
         }
@@ -906,25 +933,11 @@ impl Scheduler {
         report: RunReport,
         on_fallback: bool,
     ) -> anyhow::Result<()> {
-        // When the fallback API key hit its own limit, only this run waits for it to reset; the
-        // subscription (shared with other companies) is not paused for it.
-        let mut fallback_retry = None;
-        if outcome == Outcome::RateLimited {
-            let now = now_ms();
-            // A reset time in the past (clock skew, stale event) must not cause an instant requeue loop.
-            let until = report
-                .rate_limit
-                .flatten()
-                .unwrap_or(now + DEFAULT_PAUSE_MS)
-                .clamp(now + MIN_PAUSE_MS, now + MAX_PAUSE_MS);
-            if on_fallback {
-                fallback_retry = Some(until);
-            } else if self.account.pause_until(until)
-                && let Some(acc) = self.account.account_id()
-            {
-                (self.pause_sink)(acc, until);
-            }
-        }
+        let fallback_retry = if outcome == Outcome::RateLimited {
+            self.note_rate_limit(&report, on_fallback)
+        } else {
+            None
+        };
         let paused_until = self.account.paused_until();
         let (run, policy, task_id) = (run.clone(), *policy, task_id.to_owned());
         self.db
@@ -1991,6 +2004,26 @@ mod tests {
             .unwrap();
         assert_eq!(f.s.clean_chat_folders(14).await, 1);
         assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_subscription_takes_no_new_chats() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let chat =
+            f.s.db
+                .call(move |c| crate::worker::chat::create(c, &a, "u1"))
+                .await
+                .unwrap();
+        f.s.account.pause_until(now_ms() + 600_000);
+        let refused = f.s.chat_send(&chat.id, "u1", "hello").await;
+        assert!(
+            matches!(&refused, Err(crate::worker::chat::ChatError::Refused(m)) if m.contains("rate-limited")),
+            "{refused:?}"
+        );
+        assert!(!f.s.chat_is_live(&chat.id).await);
+        f.s.account.clear();
+        f.s.chat_send(&chat.id, "u1", "hello").await.unwrap();
     }
 
     #[tokio::test]

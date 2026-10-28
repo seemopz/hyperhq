@@ -15,7 +15,7 @@ use super::scheduler::Scheduler;
 use super::store::{self, Finish};
 use crate::adapter::RunSpec;
 use crate::db::{new_id, now_ms};
-use crate::run::outcome::{RunReport, StopReason, decide};
+use crate::run::outcome::{Outcome, RunReport, StopReason, decide};
 use crate::run::supervisor::{Timeouts, supervise_with_input};
 use crate::stream::StreamEvent;
 
@@ -204,6 +204,13 @@ impl Scheduler {
                 "GuildHQ is restarting; try again in a minute".into(),
             ));
         }
+        // A rate-limited subscription takes no new chats either, unless the fallback key covers it.
+        if !self.chat_is_live(chat_id).await && self.account_blocked().await? {
+            let minutes = (self.account.paused_until() - now_ms()) / 60_000 + 1;
+            return Err(ChatError::Refused(format!(
+                "the subscription is rate-limited for about {minutes} more minutes; try again then"
+            )));
+        }
         // Held from the count to the start: two chats starting at once must not both see a free slot.
         let mut sessions = self.chats.lock().await;
         let cid = chat_id.to_owned();
@@ -349,6 +356,7 @@ impl Scheduler {
         let agent_id = agent.id.clone();
         let this = self.clone();
         let (cid, rid, last2) = (chat.id.clone(), run_id.clone(), last.clone());
+        let on_fallback = setup.on_fallback;
         tokio::spawn(async move {
             let db = this.db().clone();
             let (cid2, rid2) = (cid.clone(), rid.clone());
@@ -402,6 +410,9 @@ impl Scheduler {
                 ..Default::default()
             });
             let outcome = decide(&report);
+            if outcome == Outcome::RateLimited {
+                this.note_rate_limit(&report, on_fallback);
+            }
             let aid = agent_id.clone();
             let _ = this
                 .db()
