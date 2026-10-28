@@ -18,6 +18,8 @@ Who can reach what: the front reaches each worker through the worker's own group
 
 ## Install
 
+Build on Linux for the target's architecture (the binary of a Mac does not run there), e.g. on `vm-devbox`: rustup (the toolchain in `rust-toolchain.toml`), `build-essential` (a C compiler builds the TLS library), Node with pnpm for the UI. TLS uses rustls; OpenSSL is not needed.
+
 Host packages: `bubblewrap`, `git` (2.42 or newer; Debian 13 has 2.47), `nodejs` and `npm` (the default `cli_installer` runs `npm install`), `sqlite3` for inspection.
 
 ```bash
