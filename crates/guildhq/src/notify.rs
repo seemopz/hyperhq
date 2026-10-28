@@ -1,4 +1,5 @@
-//! Notification channels (spec §12): each person picks outgoing webhook, Telegram and/or e-mail.
+//! Notification channels (spec §12): each person picks outgoing webhook, Telegram, e-mail and/or
+//! Web Push on their devices.
 //! Workers hand over inbox messages through the front's internal socket; the front knows each
 //! person's channels and sends. Channel secrets of the instance (bot token, SMTP password) live in
 //! files readable by the front's user only, never in the shared config.
@@ -554,8 +555,8 @@ struct Batch {
     items: Vec<Outgoing>,
 }
 
-/// A worker's batch. Accepted at once; sending runs in the background, and a channel that fails
-/// is logged (the inbox item stays, so nothing is lost).
+/// A worker's batch. Sent before the answer, which names the items that reached none of their
+/// person's channels, so the worker retries only those (the inbox item stays either way).
 async fn notify(
     State(st): S,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<Peer>,

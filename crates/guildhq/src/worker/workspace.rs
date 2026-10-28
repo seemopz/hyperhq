@@ -12,10 +12,10 @@ use super::domain::Project;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Runs git without prompts and returns its standard output.
 type RepoLocks = std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<tokio::sync::Mutex<()>>>>;
 static REPO_LOCKS: std::sync::LazyLock<RepoLocks> = std::sync::LazyLock::new(Default::default);
 
+/// Runs git without prompts and returns its standard output.
 pub(super) async fn git(args: &[&str], cwd: Option<&Path>) -> anyhow::Result<String> {
     let mut cmd = Command::new("git");
     // Agents can write into project repositories: never run their hooks or fsmonitor, never
@@ -113,8 +113,8 @@ impl Layout {
         self.company_dir.join("projects").join(project_id).join("results")
     }
 
-    /// Prepares the task folder and returns the directory the agent works in: the worktree for a
-    /// repository project, else the task folder itself.
+    /// Prepares the task folder and returns the directory the agent works in: the task's own clone
+    /// for a repository project, else the task folder itself.
     pub async fn prepare(&self, task_id: &str, project: Option<&Project>) -> anyhow::Result<PathBuf> {
         let dir = self.task_dir(task_id);
         tokio::fs::create_dir_all(dir.join("results")).await?;
@@ -327,7 +327,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worktree_created_for_repo_project_and_cleaned() {
+    async fn clone_created_for_repo_project_and_cleaned() {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout {
             company_dir: dir.path().join("co"),

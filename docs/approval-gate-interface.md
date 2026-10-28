@@ -38,7 +38,7 @@ Answer `201` with `{"gate_id": "…", "state": "pending"}`. Any other status is 
 }
 ```
 
-GuildHQ polls pending requests every few seconds. `approved`, `denied` and `expired` are final.
+GuildHQ polls pending requests every 10 seconds. `approved`, `denied` and `expired` are final.
 
 ## Decide from GuildHQ
 

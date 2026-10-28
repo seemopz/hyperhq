@@ -1,6 +1,7 @@
 //! GuildHQ's own tools for agents (spec §8), served on the worker socket under `/mcp/*` and
 //! reached by the CLI through `guildhq mcp-stdio`. Every call carries the run's token; the tools
-//! act as that agent, limited to its run's task, its sub-tasks and tasks it created.
+//! act as that agent. Changes are limited to its run's task, its sub-tasks and tasks it created;
+//! reading tasks, comments and documents covers the whole company, like a member's view.
 
 use std::sync::Arc;
 

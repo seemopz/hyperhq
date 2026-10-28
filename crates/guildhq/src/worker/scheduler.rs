@@ -1082,7 +1082,6 @@ impl Scheduler {
         self.running.lock().await.len()
     }
 
-    /// Stops starting runs, interrupts the running ones (SIGINT first) and waits for them.
     /// Stops starting runs and gives running ones up to `drain` to finish (spec §18: a restart
     /// must not kill work); what is still running then is interrupted and requeued, which never
     /// counts as a failure.
