@@ -89,6 +89,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | M9 review (subagent): 11 of 12 findings fixed | `c1edb47` |
 | Quality: snapshot age in `/health`; leaving members (personal agents paused, admins told); Deck mirror compares by content; real-CLI smoke checks every tool is listed; notifications only to the company's members; webhooks and push only to public addresses; README | `34795a9`, `41122cc`, `95c96ab`, `f14bd13`, `bd2fbd6`, `6df4833`, `bd8a25f` |
 | Quality: project-level setting overrides in the UI; `install.sh --web` installs the UI (was missing from deployment) | `a33bf3e`, `66102ea` |
+| Quality: Web Push on several devices per person; acceptance checklist extended | `1c1a655`, `bd38701` |
 
 ## Decisions and questions
 
@@ -157,5 +158,5 @@ M1 review by a fresh subagent (read-only). Fixed in `a22b98e`:
 ## Next
 
 - Owner: run `ops/spikes/sandbox-check.sh` on the Debian host, choose a license, create the repository, then follow `ops/CUTOVER.md` (test company first).
-- Known small gaps: chats have no GuildHQ tools (turn a chat into a task for that); Web Push serves one device per person.
+- Known small gap: chats have no GuildHQ tools (turn a chat into a task for that).
 - The real CLI lists every GuildHQ tool (smoke test, Haiku); whether agents use the newer ones (`read_knowledge`, `propose_plan`, `send_mail`, `request_approval`) well is for the test company to show.
