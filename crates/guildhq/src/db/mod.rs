@@ -64,6 +64,55 @@ pub fn open(path: &Path, migrations: &[&str]) -> anyhow::Result<Connection> {
     Ok(conn)
 }
 
+/// How often databases are copied, and how long copies are kept (spec §16).
+pub const SNAPSHOT_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+pub const SNAPSHOT_KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
+/// Writes a consistent copy of the open database (`VACUUM INTO`, safe while it is in use) to
+/// `dir/<name>-<UTC time>.db`, readable by the owner only, and removes this name's copies older
+/// than `keep`.
+pub fn snapshot(
+    conn: &Connection,
+    dir: &Path,
+    name: &str,
+    keep: std::time::Duration,
+) -> anyhow::Result<std::path::PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
+    let path = dir.join(format!("{name}-{stamp}.db"));
+    conn.execute("VACUUM INTO ?1", [path.to_str().context("snapshot path is not UTF-8")?])
+        .with_context(|| format!("writing {}", path.display()))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    // `Duration::MAX` (keep for ever) has no cutoff.
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(keep) else {
+        return Ok(path);
+    };
+    for e in std::fs::read_dir(dir)?.flatten() {
+        let fname = e.file_name().to_string_lossy().into_owned();
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < cutoff);
+        if old && fname.starts_with(&format!("{name}-")) && fname.ends_with(".db") && e.path() != path {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    Ok(path)
+}
+
+/// Takes a snapshot now and every `SNAPSHOT_EVERY`; a failure is logged and retried next time.
+pub async fn snapshot_loop(db: Db, dir: std::path::PathBuf, name: &'static str) {
+    loop {
+        let d = dir.clone();
+        if let Err(e) = db.call(move |c| snapshot(c, &d, name, SNAPSHOT_KEEP)).await {
+            tracing::warn!("snapshot of {name} failed: {e:#}");
+        }
+        tokio::time::sleep(SNAPSHOT_EVERY).await;
+    }
+}
+
 pub fn open_memory(migrations: &[&str]) -> anyhow::Result<Connection> {
     let mut conn = Connection::open_in_memory()?;
     conn.pragma_update(None, "foreign_keys", "on")?;
@@ -168,5 +217,34 @@ mod tests {
         c.pragma_update(None, "user_version", 99).unwrap();
         drop(c);
         assert!(open(&p, INSTANCE_MIGRATIONS).is_err());
+    }
+
+    #[test]
+    fn snapshots_are_private_readable_copies_and_old_ones_go() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir.path().join("c.db"), COMPANY_MIGRATIONS).unwrap();
+        c.execute(
+            "INSERT INTO mission(id, text, updated_ms) VALUES(1, 'keep this', 0)",
+            [],
+        )
+        .unwrap();
+        let snaps = dir.path().join("snapshots");
+        let stale = snaps.join("company-20200101T000000.000Z.db");
+        std::fs::create_dir_all(&snaps).unwrap();
+        std::fs::write(&stale, "old").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let p = snapshot(&c, &snaps, "company", SNAPSHOT_KEEP).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!stale.exists(), "copies older than a week are removed");
+        let copy = Connection::open(&p).unwrap();
+        let text: String = copy.query_row("SELECT text FROM mission", [], |r| r.get(0)).unwrap();
+        assert_eq!(text, "keep this");
     }
 }

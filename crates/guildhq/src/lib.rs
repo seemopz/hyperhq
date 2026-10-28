@@ -7,6 +7,7 @@ pub mod front;
 pub mod ldap;
 pub mod mcp_stdio;
 pub mod notify;
+pub mod ops;
 pub mod run;
 pub mod stream;
 pub mod uds;

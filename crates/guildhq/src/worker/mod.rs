@@ -118,6 +118,11 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
     }
     let state = Arc::new(api::WorkerState::new(slug.clone(), sched.clone()));
     tokio::spawn(gates::poll_loop(state.sched.clone()));
+    tokio::spawn(crate::db::snapshot_loop(
+        state.sched.db().clone(),
+        cfg.company_dir(&slug).join("snapshots"),
+        "company",
+    ));
     tokio::spawn(nextcloud::sync_loop(state.clone()));
     tokio::spawn(notify::drain_loop(
         state.sched.db().clone(),

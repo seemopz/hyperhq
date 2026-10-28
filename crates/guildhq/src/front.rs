@@ -535,6 +535,11 @@ pub async fn serve(st: Arc<FrontState>, shutdown: impl Future<Output = ()> + Sen
         std::os::unix::fs::chown(st.cfg.front_socket(), None, Some(group.gid.as_raw()))
             .with_context(|| format!("giving the front socket to group {name}"))?;
     }
+    tokio::spawn(crate::db::snapshot_loop(
+        st.db.clone(),
+        st.cfg.data_dir.join("snapshots"),
+        "instance",
+    ));
     let (tx, rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         shutdown.await;

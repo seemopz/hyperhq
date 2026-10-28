@@ -66,6 +66,11 @@ enum AdminCmd {
         #[arg(long)]
         account: String,
     },
+    /// Copy every database into data_dir/snapshots/<label>/ (kept until removed by hand).
+    Snapshot {
+        #[arg(long, default_value = "manual")]
+        label: String,
+    },
 }
 
 async fn shutdown_signal() {
@@ -134,5 +139,12 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Admin {
             cmd: AdminCmd::CompanyAdd { slug, account },
         } => guildhq::front::add_company(&cfg, &slug, &account),
+        Cmd::Admin {
+            cmd: AdminCmd::Snapshot { label },
+        } => {
+            let dir = guildhq::ops::snapshot_all(&cfg, &label)?;
+            println!("snapshots in {}", dir.display());
+            Ok(())
+        }
     }
 }
