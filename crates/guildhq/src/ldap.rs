@@ -176,6 +176,183 @@ mod tests {
         assert_eq!(admin, Some(true));
     }
 
+    /// A directory that speaks just enough LDAP (BER) for a sign-in: simple binds, a search that
+    /// answers with every person whose uid or mail appears in the filter, and unbind.
+    mod fake {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        pub struct Person {
+            pub dn: &'static str,
+            pub uid: &'static str,
+            pub mail: &'static str,
+            pub name: &'static str,
+            pub password: &'static str,
+            pub groups: &'static [&'static str],
+        }
+
+        fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+            let mut v = vec![tag];
+            match content.len() {
+                n if n < 0x80 => v.push(n as u8),
+                n if n < 0x100 => v.extend([0x81, n as u8]),
+                n => v.extend([0x82, (n >> 8) as u8, n as u8]),
+            }
+            v.extend_from_slice(content);
+            v
+        }
+
+        /// (tag, content, rest) of the first element of `b`.
+        fn take(b: &[u8]) -> (u8, &[u8], &[u8]) {
+            let (len, head) = match b[1] {
+                n if n < 0x80 => (n as usize, 2),
+                n => {
+                    let k = (n & 0x7f) as usize;
+                    (b[2..2 + k].iter().fold(0usize, |a, x| (a << 8) | *x as usize), 2 + k)
+                }
+            };
+            (b[0], &b[head..head + len], &b[head + len..])
+        }
+
+        fn result(id: &[u8], op: u8, code: u8) -> Vec<u8> {
+            let body = [tlv(0x0a, &[code]), tlv(0x04, b""), tlv(0x04, b"")].concat();
+            tlv(0x30, &[tlv(0x02, id), tlv(op, &body)].concat())
+        }
+
+        async fn read_message(s: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+            let mut head = [0u8; 2];
+            s.read_exact(&mut head).await.ok()?;
+            let mut len_bytes = Vec::new();
+            let len = if head[1] < 0x80 {
+                head[1] as usize
+            } else {
+                len_bytes = vec![0u8; (head[1] & 0x7f) as usize];
+                s.read_exact(&mut len_bytes).await.ok()?;
+                len_bytes.iter().fold(0usize, |a, x| (a << 8) | *x as usize)
+            };
+            let mut body = vec![0u8; len];
+            s.read_exact(&mut body).await.ok()?;
+            Some([&head[..], &len_bytes, &body].concat())
+        }
+
+        /// Serves until the test ends; returns the `ldap://` URL.
+        pub async fn serve(service: (&'static str, &'static str), people: Vec<Person>) -> String {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ldap://127.0.0.1:{}", l.local_addr().unwrap().port());
+            let people = std::sync::Arc::new(people);
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = l.accept().await {
+                    let people = people.clone();
+                    tokio::spawn(async move {
+                        while let Some(msg) = read_message(&mut s).await {
+                            let (_, inner, _) = take(&msg);
+                            let (_, id, rest) = take(inner);
+                            let (op, body, _) = take(rest);
+                            let out = match op {
+                                0x60 => {
+                                    let (_, _version, r) = take(body);
+                                    let (_, name, r) = take(r);
+                                    let (_, pw, _) = take(r);
+                                    let ok = (name == service.0.as_bytes() && pw == service.1.as_bytes())
+                                        || people
+                                            .iter()
+                                            .any(|p| name == p.dn.as_bytes() && pw == p.password.as_bytes());
+                                    result(id, 0x61, if ok { 0 } else { 49 })
+                                }
+                                0x63 => {
+                                    let has = |v: &str| body.windows(v.len()).any(|w| w == v.as_bytes());
+                                    let mut out = Vec::new();
+                                    for p in people.iter().filter(|p| has(p.uid) || has(p.mail)) {
+                                        let attr = |k: &str, vs: &[&str]| {
+                                            let set: Vec<u8> =
+                                                vs.iter().flat_map(|v| tlv(0x04, v.as_bytes())).collect();
+                                            tlv(0x30, &[tlv(0x04, k.as_bytes()), tlv(0x31, &set)].concat())
+                                        };
+                                        let attrs = [
+                                            attr("mail", &[p.mail]),
+                                            attr("displayName", &[p.name]),
+                                            attr("memberOf", p.groups),
+                                        ]
+                                        .concat();
+                                        let entry =
+                                            tlv(0x64, &[tlv(0x04, p.dn.as_bytes()), tlv(0x30, &attrs)].concat());
+                                        out.extend(tlv(0x30, &[tlv(0x02, id), entry].concat()));
+                                    }
+                                    out.extend(result(id, 0x65, 0));
+                                    out
+                                }
+                                _ => break, // unbind or anything else ends the session
+                            };
+                            if s.write_all(&out).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            url
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_in_against_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let pw_file = dir.path().join("svc");
+        std::fs::write(&pw_file, "svc-secret\n").unwrap();
+        let ada = fake::Person {
+            dn: "uid=ada,ou=people",
+            uid: "ada",
+            mail: "ada@example.org",
+            name: "Ada Lovelace",
+            password: "right one",
+            groups: &["cn=home_admins,ou=groups"],
+        };
+        let twin = |uid, mail| fake::Person {
+            dn: "uid=twin,ou=people",
+            uid,
+            mail,
+            name: "Twin",
+            password: "pw",
+            groups: &[],
+        };
+        let url = fake::serve(
+            ("uid=guildhq", "svc-secret"),
+            // One person's uid is the other's mail: `bob` finds two entries.
+            vec![ada, twin("bob", "x@example.org"), twin("robert", "bob")],
+        )
+        .await;
+        let c = LdapConfig {
+            url: url.clone(),
+            bind_password_file: pw_file.clone(),
+            ..cfg()
+        };
+        let by_uid = authenticate(&c, "ada", "right one").await.unwrap().unwrap();
+        assert_eq!(
+            by_uid,
+            DirUser {
+                email: "ada@example.org".into(),
+                name: "Ada Lovelace".into(),
+                groups: vec!["cn=home_admins,ou=groups".into()]
+            }
+        );
+        assert_eq!(roles(&c, &by_uid.groups).1["home"].as_deref(), Some("admin"));
+        assert_eq!(
+            authenticate(&c, "ada@example.org", "right one").await.unwrap(),
+            Some(by_uid)
+        );
+        assert_eq!(authenticate(&c, "ada", "wrong").await.unwrap(), None, "wrong password");
+        assert_eq!(authenticate(&c, "nobody", "pw").await.unwrap(), None, "unknown person");
+        assert_eq!(
+            authenticate(&c, "bob", "pw").await.unwrap(),
+            None,
+            "ambiguous: matches two people"
+        );
+        std::fs::write(&pw_file, "not the service password").unwrap();
+        assert!(
+            authenticate(&c, "ada", "right one").await.is_err(),
+            "a broken service account is an error, not a refusal"
+        );
+    }
+
     #[tokio::test]
     async fn empty_passwords_never_reach_the_directory() {
         // The URL is unreachable: an empty password must answer before connecting.
