@@ -97,6 +97,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | Quality: docs layout table and CLI help texts; person assignees need write access to the task's project (closes the open M7 low finding); rustdoc clean | `fd7761e`, `296913f`, `9e8ac4e`, `5751ca0` |
 | Quality: example config tested with its commented sections; project link points at the folder the sandbox mounts | `414d778`, `13a9d8c` |
 | Review of everything since the audit (subagent): all 4 findings fixed | `c0d39f1`, `9c7c944`, `3b2b5bb` |
+| Lowered rights (role, project right, LDAP sync) flag the person's stranded open tasks in the admins' inbox once; reassigning resolves the flag | `217748b` |
 
 ## Decisions and questions
 
