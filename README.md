@@ -1,46 +1,47 @@
 # GuildHQ
 
-A self-hosted workplace for mixed teams of people and Claude agents, organised like a company: org chart, mission → goals → tasks, routines and budgets. Agents run through the `claude` CLI.
+A self-hosted workplace for mixed teams of people and Claude agents, organised like a company: org chart, mission → goals → tasks, a board, documents, routines and budgets. Agents run through the `claude` CLI, each run in its own sandbox.
 
-Status: early development. The design is in [docs/superpowers/specs/2026-10-27-guildhq-design.md](docs/superpowers/specs/2026-10-27-guildhq-design.md), the build plan in [docs/superpowers/plans/2026-10-27-guildhq.md](docs/superpowers/plans/2026-10-27-guildhq.md).
+Status: feature-complete against the design, not yet run on its target host. The design is in [docs/superpowers/specs/2026-10-27-guildhq-design.md](docs/superpowers/specs/2026-10-27-guildhq-design.md), the build plan in [docs/superpowers/plans/2026-10-27-guildhq.md](docs/superpowers/plans/2026-10-27-guildhq.md) (one detailed plan per milestone next to it).
+
+## What it does
+
+- **Work:** tasks with sub-tasks, dependencies, due dates and a board; agents and people as assignees; @mentions; review gates; manager agents propose plans that a person approves.
+- **Agents:** defined as `AGENT.md` (model, rights, budget, secrets, connectors, skills) with revisions; templates from git repositories pinned to a commit; personal agents for people.
+- **Runs:** the CLI gets a capped briefing on stdin and GuildHQ's tools over MCP (task, comments, delegation, questions to people, documents, mail drafts, approval gates). Hangs, rate limits, auth failures and restarts are handled without losing queued work.
+- **People:** inbox ("waiting for me"), questions and approvals, notifications by Web Push, Telegram, e-mail or webhook, local logins or LDAP.
+- **Knowledge:** documents with revisions and passage comments, agent memory, result files with previews, a company skill library, an optional Nextcloud mirror (Deck board and files).
+- **Control:** roles plus per-project rights, an append-only audit log, scoped service keys, encrypted secrets handed to each run only as needed, hard locks (no merge token without `may_merge`, mail only after a person sends it), monthly token budgets per agent, project and company.
 
 ## How it runs
 
 One binary, two roles:
 
-- `guildhq front` — public API and `/health` on a loopback TCP port, account coordination for workers on a Unix socket. Owns the small instance database (accounts, companies).
-- `guildhq worker --company <slug>` — one per company, under that company's OS user. Owns the company's SQLite file, queues and runs its agents, serves the company API on `run_dir/<slug>.sock`. The front proxies `/api/companies/<slug>/…` to it.
+- `guildhq front` — the web UI, logins and the API on a loopback TCP port (published with `tailscale serve`), `/health` for a monitor, and a Unix socket for its workers. Owns the small instance database (users, companies, billing accounts).
+- `guildhq worker --company <slug>` — one per company, under that company's OS user. Owns the company's SQLite file, queues and supervises its agent runs (bubblewrap on Linux), serves the company API on `run_dir/<slug>.sock`. The front proxies `/api/companies/<slug>/…` to it.
+
+Operations — install, first start, updates with automatic rollback, snapshots, the acceptance checklist — are in [ops/README.md](ops/README.md); moving from Paperclip in [ops/CUTOVER.md](ops/CUTOVER.md). External approval gates speak [docs/approval-gate-interface.md](docs/approval-gate-interface.md).
 
 ## Development
 
-Requirements: Rust (the version in `rust-toolchain.toml`, installed automatically by rustup).
+Requirements: Rust (the version in `rust-toolchain.toml`, installed by rustup), Node with pnpm for the web UI.
 
 ```bash
 cargo test --workspace
+(cd web && pnpm install && pnpm test)
 ```
 
-`--workspace` matters: it builds `fake-claude`, the scripted stand-in for the `claude` CLI that most tests run against (`crates/fake-claude/scenarios/`). One smoke test uses the real CLI and your login:
+`--workspace` matters: it builds `fake-claude`, the scripted stand-in for the `claude` CLI that most tests run against (`crates/fake-claude/scenarios/`). `crates/guildhq/tests/paperclip_regressions.rs` holds one test per failure mode the design guards against. One smoke test uses the real CLI and your login (a few cents of Haiku):
 
 ```bash
 cargo test -p guildhq --test e2e -- --ignored smoke
 ```
 
-### Run it locally with the fake CLI
+### Run it locally
 
 ```bash
-cargo build --workspace
-mkdir -p /tmp/ghq && cat > /tmp/ghq/guildhq.toml <<'EOF'
-data_dir = "/tmp/ghq/data"
-run_dir = "/tmp/ghq/run"
-claude_bin = "target/debug/fake-claude"
-EOF
-target/debug/guildhq --config /tmp/ghq/guildhq.toml admin account-add main --kind subscription
-target/debug/guildhq --config /tmp/ghq/guildhq.toml admin company-add lab --account main
-target/debug/guildhq --config /tmp/ghq/guildhq.toml front &
-target/debug/guildhq --config /tmp/ghq/guildhq.toml worker --company lab &
-curl -s localhost:8470/health
-curl -s -X POST localhost:8470/api/companies/lab/agents -H 'content-type: application/json' \
-  -d '{"name":"demo","model":"fake:success","prompt":"You are a demo agent."}'
+cargo build --workspace && (cd web && pnpm build)
+sh scripts/dev-stack.sh
 ```
 
-Create a task with `POST /api/companies/lab/tasks` (`{"title": "…", "assignee_agent_id": "<id>"}`) and follow it with `GET /api/companies/lab/tasks/<id>/runs` and `GET /api/companies/lab/runs/<run>/events`. Use `claude_bin = "claude"` and a real model name to run real agents.
+Then open http://localhost:8470 and log in as `dev@example.org` with the password `development password` (a local test account; data lives in `/tmp/guildhq-dev`). Agents with the model `fake:success` (or another scenario name) run against the fake CLI; set `claude_bin = "claude"` and a real model to run real agents.
