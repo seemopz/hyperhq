@@ -6,6 +6,7 @@ import { href } from "../router";
 import { usePoll } from "../poll";
 import { STATUSES } from "./Board";
 import { Badge, ErrorLine, useAction, when } from "./common";
+import { Release } from "./Inbox";
 
 interface TaskDetail {
   task: Task;
@@ -66,7 +67,7 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
             <optgroup label="People">{data.members.map((m) => <option key={m.user_id} value={`u:${m.user_id}`}>{m.name}</option>)}</optgroup>
           </select>
         </label>
-        {task.held && <span className="badge">awaiting approval</span>}
+        {task.held && <><span className="badge">awaiting approval</span><Release slug={slug} task={task.id} done={reload} /></>}
         {task.due_ms && <span className="muted small">due {when(task.due_ms)}</span>}
         <span className="badge">{task.priority}</span>
         {task.labels.map((l) => <span key={l} className="badge label">{l}</span>)}

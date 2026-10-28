@@ -29,6 +29,8 @@ pub struct RunCaller {
     pub task_id: String,
     /// A run started by an @mention works on someone else's task: it may read and comment only.
     pub mentioned: bool,
+    /// A run woken to review the task (review gate or after completion): it may move the task on.
+    pub reviewing: bool,
 }
 
 impl RunCaller {
@@ -69,6 +71,7 @@ impl FromRequestParts<Arc<WorkerState>> for RunCaller {
                             r.get::<_, String>(4)?.as_str(),
                             "mention" | "agent_mention" | "mention_retry"
                         ),
+                        reviewing: r.get::<_, String>(4)? == "review",
                     })
                 },
             )
@@ -104,6 +107,13 @@ pub fn tools() -> Vec<Value> {
                "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"}, "input": {"type": "object"}}, "additionalProperties": true}}),
         json!({"name": "report", "description": "Set the short report posted to the task thread when this run ends (instead of your last message).",
                "inputSchema": schema(json!({"text": {"type": "string"}}), &["text"])}),
+        json!({"name": "propose_plan", "description": "Managers in projects with plan approval: propose all sub-tasks of this task at once. A person approves or rejects the plan; this run ends and you are woken with the decision. On approval the sub-tasks are created and assigned.",
+               "inputSchema": schema(json!({"summary": {"type": "string", "description": "What the plan achieves and why this split"},
+                   "steps": {"type": "array", "minItems": 1, "maxItems": 30, "items": {"type": "object", "properties": {
+                       "title": {"type": "string"}, "description": {"type": "string"}, "assignee": {"type": "string", "description": "Agent name"},
+                       "person": {"type": "string", "description": "A person (member name) instead of an agent"},
+                       "after": {"type": "array", "items": {"type": "integer"}, "description": "Indexes of earlier steps this one waits for"}},
+                       "required": ["title"]}}}), &["summary", "steps"])}),
         json!({"name": "read_knowledge", "description": "Read the company's documents (wiki). With `id` or `title`: the page, its revision and open passage comments. With `query`: matching pages. With neither: all page titles.",
                "inputSchema": schema(json!({"id": {"type": "string"}, "title": {"type": "string"}, "query": {"type": "string"}}), &[])}),
         json!({"name": "write_knowledge", "description": "Create or update a document. A new page belongs to this task's project (or the company if the task has none) and is attached to this task. To update, pass `base_revision` from read_knowledge; if someone changed the page meanwhile, read it again and merge.",
@@ -172,6 +182,9 @@ fn may_write(c: &Connection, caller: &RunCaller, task: &store::Task) -> ApiResul
         .flatten();
     if caller.mentioned {
         return Err(ApiError::Forbidden);
+    }
+    if caller.reviewing && task.id == caller.task_id {
+        return Ok(());
     }
     let ok = task.id == caller.task_id
         || task.parent_task_id.as_deref() == Some(caller.task_id.as_str())
@@ -320,9 +333,11 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
         }
         "set_status" => {
             let status = required(&args, "status")?;
-            if !matches!(status.as_str(), "in_progress" | "in_review" | "done" | "blocked") {
+            // A reviewer sends work back with `open`, which wakes the assignee.
+            let back = caller.reviewing && status == "open";
+            if !back && !matches!(status.as_str(), "in_progress" | "in_review" | "done" | "blocked") {
                 return Err(ApiError::BadRequest(
-                    "agents may set in_progress, in_review, done or blocked".into(),
+                    "agents may set in_progress, in_review, done or blocked (reviewers also open)".into(),
                 ));
             }
             let task = writable_task(st, caller, task_id).await?;
@@ -336,6 +351,12 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
         "create_subtask" => {
             if caller.mentioned {
                 return Err(ApiError::Forbidden);
+            }
+            if plan_required(st, caller).await? {
+                return Err(ApiError::BadRequest(
+                    "Sub-tasks in this project need a person's approval: put them all into one propose_plan call."
+                        .into(),
+                ));
             }
             let title = required(&args, "title")?;
             let parent_id = caller.task_id.clone();
@@ -398,9 +419,108 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             ask_human(st, caller, question).await
         }
         "approve" => approve(st, caller, args).await,
+        "propose_plan" => propose_plan(st, caller, args).await,
         "propose_agent_change" => propose_agent_change(st, caller, args).await,
         other => Err(ApiError::BadRequest(format!("unknown tool {other:?}"))),
     }
+}
+
+/// Managers propose plans instead of creating sub-tasks where the project wants plan approval.
+async fn plan_required(st: &WorkerState, caller: &RunCaller) -> ApiResult<bool> {
+    let caller = caller.clone();
+    db(st, move |c| {
+        let agent = store::get_agent(c, &caller.agent_id)?;
+        let project = task_or_404(c, &caller.task_id)?.project_id;
+        Ok(agent.and_then(|a| a.role).as_deref() == Some("manager")
+            && domain::is_on(c, "plan_approval", project.as_deref())?)
+    })
+    .await
+}
+
+const MAX_PLAN_STEPS: usize = 30;
+
+/// Spec §4: the plan goes to a person, the task waits blocked, and this run ends.
+async fn propose_plan(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult<Value> {
+    if caller.mentioned {
+        return Err(ApiError::Forbidden);
+    }
+    let summary = required(&args, "summary")?;
+    let raw = args.get("steps").and_then(Value::as_array).cloned().unwrap_or_default();
+    if raw.is_empty() || raw.len() > MAX_PLAN_STEPS {
+        return Err(ApiError::BadRequest(format!("a plan has 1 to {MAX_PLAN_STEPS} steps")));
+    }
+    let c2 = caller.clone();
+    db(st, move |c| {
+        let mut steps = Vec::new();
+        for (i, step) in raw.iter().enumerate() {
+            let title = arg_str(step, "title").ok_or_else(|| ApiError::BadRequest(format!("step {i} needs a title")))?;
+            let agent = match arg_str(step, "assignee") {
+                Some(n) => Some(
+                    c.query_row("SELECT id FROM agents WHERE name=?1", [&n], |r| r.get::<_, String>(0))
+                        .optional()?
+                        .ok_or_else(|| ApiError::BadRequest(format!("step {i}: no agent named {n:?}")))?,
+                ),
+                None => None,
+            };
+            let person = match arg_str(step, "person") {
+                Some(n) => Some(
+                    c.query_row("SELECT user_id FROM members WHERE name=?1 OR user_id=?1", [&n], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .optional()?
+                    .ok_or_else(|| ApiError::BadRequest(format!("step {i}: no member named {n:?}")))?,
+                ),
+                None => None,
+            };
+            if agent.is_some() && person.is_some() {
+                return Err(ApiError::BadRequest(format!("step {i}: an agent or a person, not both")));
+            }
+            let after: Vec<usize> = step
+                .get("after")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_u64).map(|n| n as usize).collect())
+                .unwrap_or_default();
+            if after.iter().any(|&a| a >= i) {
+                return Err(ApiError::BadRequest(format!("step {i} may only wait for earlier steps")));
+            }
+            steps.push(json!({"title": title, "description": arg_str(step, "description").unwrap_or_default(),
+                              "assignee_agent_id": agent, "assignee_user_id": person, "after": after}));
+        }
+        let tx = c.transaction()?;
+        let id = crate::db::new_id();
+        tx.execute(
+            "INSERT INTO plans(id, task_id, agent_id, run_id, summary, steps, created_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, c2.task_id, c2.agent_id, c2.run_id, summary, Value::Array(steps.clone()).to_string(), crate::db::now_ms()],
+        )?;
+        let list: Vec<String> = steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("{}. {}", i + 1, s["title"].as_str().unwrap_or_default()))
+            .collect();
+        store::insert_comment(
+            &tx,
+            &c2.task_id,
+            "agent",
+            Some(&c2.agent_id),
+            &format!("Plan for approval: {summary}\n\n{}", list.join("\n")),
+        )?;
+        store::set_task_status(&tx, c2.actor().who(), &c2.task_id, "blocked")?;
+        store::upsert_inbox(
+            &tx,
+            "plan",
+            Some(&c2.task_id),
+            Some(&c2.run_id),
+            &format!("{} proposes a plan of {} steps: {summary}", c2.agent_name, steps.len()),
+        )?;
+        audit::record(&tx, c2.actor().who(), "plan.propose", &id, &json!({"task": c2.task_id, "steps": steps.len()}))?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await?;
+    st.sched.stop_run_soon(caller.run_id.clone(), StopReason::WaitingHuman);
+    Ok(json!(
+        "Your plan is with a person. Stop working now: this run ends, and you will be woken with the decision."
+    ))
 }
 
 /// The agent's `ask_human` setting: block (wait for the answer) or assume (record and go on).
@@ -1310,5 +1430,127 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(triggers, ["review"]);
+    }
+
+    /// A running run of `agent` (by name) on the fixture's task, and its token.
+    async fn run_for(fx: &Fx, agent: &str, trigger: &str) -> String {
+        let (token, hash) = crate::auth::new_token();
+        let (task, agent, trigger) = (fx.task.clone(), agent.to_owned(), trigger.to_owned());
+        fx.st
+            .sched
+            .db()
+            .call(move |c| {
+                let a: String = c.query_row("SELECT id FROM agents WHERE name=?1", [&agent], |r| r.get(0))?;
+                // The wake may already have queued it (runs are coalesced per agent and task).
+                let queued: Option<String> = c
+                    .query_row(
+                        "SELECT id FROM runs WHERE agent_id=?1 AND task_id=?2 AND status='queued'",
+                        params![a, task],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let run = match queued {
+                    Some(r) => r,
+                    None => store::enqueue_run(c, &a, &task, &trigger, 1, 0)?.unwrap(),
+                };
+                store::mark_running(c, &run)?;
+                c.execute("UPDATE runs SET token_hash=?2 WHERE id=?1", params![run, hash])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        token
+    }
+
+    #[tokio::test]
+    async fn review_gate_holds_an_agents_done_for_the_reviewer() {
+        let fx = fx().await;
+        human(&fx, "PUT", "/settings/review_gate", json!({"value": "agent:helper"})).await;
+        let (_, v) = call(&fx, &fx.token, "set_status", json!({"status": "done"})).await;
+        assert_eq!(text(&v), r#"{"status":"in_review"}"#);
+        assert_eq!(queued_triggers(&fx).await, ["review"]);
+        // The reviewer sends it back: open wakes the assignee again.
+        let reviewer = run_for(&fx, "helper", "review").await;
+        let (_, v) = call(&fx, &reviewer, "set_status", json!({"status": "open"})).await;
+        assert_eq!(v["isError"], false, "{v}");
+        assert_eq!(task_status(&fx).await, "open");
+        // Next round the reviewer approves; its own done passes the gate.
+        call(&fx, &fx.token, "set_status", json!({"status": "done"})).await;
+        let (_, v) = call(&fx, &reviewer, "set_status", json!({"status": "done"})).await;
+        assert_eq!(text(&v), r#"{"status":"done"}"#);
+        // A run that only reviews may not reopen other tasks.
+        let (_, v) = call(
+            &fx,
+            &reviewer,
+            "set_status",
+            json!({"status": "open", "task_id": fx.other_task}),
+        )
+        .await;
+        assert_eq!(v["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn review_gate_by_a_person() {
+        let fx = fx().await;
+        human(&fx, "PUT", "/settings/review_gate", json!({"value": "human"})).await;
+        call(&fx, &fx.token, "set_status", json!({"status": "done"})).await;
+        assert_eq!(task_status(&fx).await, "in_review");
+        let (_, inbox) = human(&fx, "GET", "/inbox", json!(null)).await;
+        assert_eq!(inbox[0]["kind"], "review");
+        human(&fx, "PATCH", &format!("/tasks/{}", fx.task), json!({"status": "done"})).await;
+        assert_eq!(task_status(&fx).await, "done");
+        let (_, inbox) = human(&fx, "GET", "/inbox", json!(null)).await;
+        assert_eq!(inbox, json!([]), "the review item is resolved");
+    }
+
+    #[tokio::test]
+    async fn managers_propose_plans_that_a_person_approves() {
+        let fx = fx().await;
+        fx.st
+            .sched
+            .db()
+            .call(|c| Ok(c.execute("UPDATE agents SET role='manager' WHERE name='lead'", [])?))
+            .await
+            .unwrap();
+        let (_, v) = call(&fx, &fx.token, "create_subtask", json!({"title": "x"})).await;
+        assert!(text(&v).contains("propose_plan"), "{v}");
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "propose_plan",
+            json!({"summary": "s", "steps": [{"title": "a", "after": [0]}]}),
+        )
+        .await;
+        assert_eq!(v["isError"], true, "a step cannot wait for itself");
+        let plan = json!({"summary": "Split the migration", "steps": [
+            {"title": "Export", "assignee": "helper"},
+            {"title": "Import", "assignee": "helper", "after": [0]}]});
+        let (_, v) = call(&fx, &fx.token, "propose_plan", plan).await;
+        assert_eq!(v["isError"], false, "{v}");
+        assert_eq!(task_status(&fx).await, "blocked");
+        let (_, plans) = human(&fx, "GET", "/plans", json!(null)).await;
+        let id = plans[0]["id"].as_str().unwrap().to_owned();
+        assert_eq!(plans[0]["status"], "pending");
+        let (s, _) = human(&fx, "POST", &format!("/plans/{id}/decide"), json!({"approve": true})).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let (s, _) = human(&fx, "POST", &format!("/plans/{id}/decide"), json!({"approve": true})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "decided once");
+        let t = fx.task.clone();
+        let subs: Vec<(String, i64)> = fx
+            .st
+            .sched
+            .db()
+            .call(move |c| {
+                let mut q = c.prepare(
+                    "SELECT t.title, (SELECT COUNT(*) FROM task_deps d WHERE d.task_id=t.id) FROM tasks t
+                     WHERE t.parent_task_id=?1 AND t.created_by_kind='agent' ORDER BY t.created_ms, t.title",
+                )?;
+                Ok(q.query_map([t], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(subs, [("Export".to_owned(), 0), ("Import".to_owned(), 1)]);
+        assert!(queued_triggers(&fx).await.contains(&"approval".to_owned()));
     }
 }

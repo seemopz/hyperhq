@@ -562,7 +562,8 @@ impl Scheduler {
             description: task.description.clone(),
             why,
         };
-        let brief = briefing::build(&tv, &views, BRIEFING_CAP);
+        let note = briefing::trigger_note(&run.trigger, &task.status).unwrap_or_default();
+        let brief = briefing::build(&tv, &views, BRIEFING_CAP - note.len()) + note;
         tokio::fs::write(meta.join(format!("briefing-{}.md", run.id)), &brief).await?;
         let setup = self.process_setup(&run.id, &agent.id).await?;
         let private = setup.private.clone();

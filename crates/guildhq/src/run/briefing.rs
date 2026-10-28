@@ -31,6 +31,22 @@ fn cut(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
+/// Why this run was woken, where the task text alone does not say it.
+pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
+    match (trigger, status) {
+        ("review", "in_review") => Some(
+            "# Your part\n\nYou are this task's reviewer. Check the result (thread, attached documents, results). \
+             If it is good, set the status to done. Otherwise comment what is missing and set the status to open, \
+             which sends it back to its assignee.\n",
+        ),
+        ("review", _) => Some(
+            "# Your part\n\nThis task, which you asked for, is done. Check the result against what you needed. \
+             If something is missing, comment what and set the status to open.\n",
+        ),
+        _ => None,
+    }
+}
+
 /// `comments` must be in chronological order; only the last `LAST_COMMENTS` are used.
 pub fn build(task: &TaskView, comments: &[CommentView], cap: usize) -> String {
     let mut out = String::new();

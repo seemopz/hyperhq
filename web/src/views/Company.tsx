@@ -17,16 +17,18 @@ export function CompanyView({ slug }: { slug: string }) {
   const settle = <T,>(p: Promise<T>) => p.then((v) => ({ ok: v as T, err: null as string | null })).catch((e) => ({ ok: null as T | null, err: String(e.message ?? e) }));
   const { data, reload } = usePoll(
     async () => {
-      const [mission, goals, projects, members, secrets, keys] = await Promise.all([
+      const [mission, goals, projects, members, secrets, keys, settings, agents] = await Promise.all([
         settle(call("GET", "/mission") as Promise<{ text: string | null }>),
         settle(call("GET", "/goals") as Promise<Goal[]>),
         settle(call("GET", "/projects") as Promise<Project[]>),
         settle(call("GET", "/members") as Promise<Member[]>),
         settle(call("GET", "/secrets") as Promise<Secret[]>),
         settle(call("GET", "/service-keys") as Promise<Key[]>),
+        settle(call("GET", "/settings") as Promise<{ company: Record<string, string> }>),
+        settle(call("GET", "/agents") as Promise<{ name: string }[]>),
       ]);
       const users = await api<InstanceUser[]>("GET", "/api/users").catch(() => null);
-      return { mission, goals, projects, members, secrets, keys, users };
+      return { mission, goals, projects, members, secrets, keys, settings, agents, users };
     },
     0,
     [slug],
@@ -47,6 +49,7 @@ export function CompanyView({ slug }: { slug: string }) {
       <h3>Members</h3>
       <ErrorLine error={data.members.err} />
       <Members slug={slug} members={data.members.ok ?? []} users={data.users} done={reload} />
+      <Settings slug={slug} values={data.settings.ok?.company ?? null} error={data.settings.err} agents={data.agents.ok ?? []} done={reload} />
       <Secrets slug={slug} list={data.secrets.ok} error={data.secrets.err} done={reload} />
       <Keys slug={slug} list={data.keys.ok} error={data.keys.err} done={reload} />
     </section>
@@ -54,6 +57,54 @@ export function CompanyView({ slug }: { slug: string }) {
 }
 
 const ROLES = ["viewer", "member", "admin"];
+
+const SWITCHES: [string, string][] = [
+  ["review_before_delivery", "Agents' tasks for people wait for the team lead's approval"],
+  ["review_after_completion", "The agent that asked for a task checks it when a person finishes it"],
+  ["plan_approval", "Manager agents propose plans of sub-tasks for approval"],
+  ["documents", "Documents"],
+  ["board", "Board"],
+];
+
+/// Company-wide settings (spec §4, §12); projects can override them through the API.
+function Settings(
+  { slug, values, error, agents, done }: { slug: string; values: Record<string, string> | null; error: string | null; agents: { name: string }[]; done: () => void },
+) {
+  const act = useAction();
+  const [language, setLanguage] = useState<string | null>(null);
+  if (!values) return <><h3>Settings</h3><ErrorLine error={error} /></>;
+  const put = (key: string, value: string) => act.run(() => co(slug)("PUT", `/settings/${key}`, { value }), done);
+  return (
+    <>
+      <h3>Settings</h3>
+      <ErrorLine error={act.error} />
+      <div className="form">
+        {SWITCHES.map(([key, text]) => (
+          <label key={key} className="inline">
+            <input type="checkbox" checked={values[key] === "on"} disabled={act.busy} onChange={(e) => put(key, e.target.checked ? "on" : "off")} />
+            {text}
+          </label>
+        ))}
+        <label>Review before done
+          <select value={values.review_gate} disabled={act.busy} onChange={(e) => put("review_gate", e.target.value)}>
+            <option value="none">no review</option>
+            <option value="human">by a person</option>
+            {agents.map((a) => <option key={a.name} value={`agent:${a.name}`}>by agent {a.name}</option>)}
+            {values.review_gate.startsWith("agent:") && !agents.some((a) => `agent:${a.name}` === values.review_gate) && (
+              <option value={values.review_gate}>{values.review_gate} (missing: people review)</option>
+            )}
+          </select>
+        </label>
+        <form className="row" onSubmit={(e) => { e.preventDefault(); if (language) put("agent_language", language); }}>
+          <label>Language of agents' texts for people
+            <input value={language ?? values.agent_language} onChange={(e) => setLanguage(e.target.value)} placeholder="en" size={6} />
+          </label>
+          <button type="submit" disabled={act.busy || !language || language === values.agent_language}>Save</button>
+        </form>
+      </div>
+    </>
+  );
+}
 
 /// Members with role and team lead; instance admins can add people of the instance and create users.
 function Members({ slug, members, users, done }: { slug: string; members: Member[]; users: InstanceUser[] | null; done: () => void }) {

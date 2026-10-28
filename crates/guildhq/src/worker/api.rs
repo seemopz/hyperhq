@@ -303,6 +303,8 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/approvals", get(list_approvals))
         .route("/approvals/{id}/decide", post(decide_approval))
         .route("/proposals", get(list_proposals))
+        .route("/plans", get(list_plans))
+        .route("/plans/{id}/decide", post(decide_plan))
         .route("/proposals/{id}/decide", post(decide_proposal))
         .route("/audit", get(audit_log))
         .route("/usage", get(usage_report))
@@ -1131,6 +1133,63 @@ async fn update_task(
     update_task_as(&st, actor, id, u).await.map(Json)
 }
 
+/// The review gate (spec §12): an agent's `done` becomes `in_review` until the configured reviewer
+/// (a person, or the named agent woken with trigger `review`) moves it on. The reviewer agent
+/// itself passes. Returns the status to set and the reviewer to wake.
+fn review_gate(
+    c: &Connection,
+    actor: &Actor,
+    before: &store::Task,
+    status: Option<String>,
+) -> ApiResult<(Option<String>, Option<domain::Wake>)> {
+    if status.as_deref() != Some("done") || actor.kind != ActorKind::Agent || before.status == "done" {
+        return Ok((status, None));
+    }
+    let gate = domain::setting(c, "review_gate", before.project_id.as_deref())?;
+    if gate == "none" {
+        return Ok((status, None));
+    }
+    let reviewer: Option<String> = match gate.strip_prefix("agent:") {
+        Some(name) => c
+            .query_row("SELECT id FROM agents WHERE name=?1", [name], |r| r.get(0))
+            .optional()?,
+        None => None,
+    };
+    let in_review = Some("in_review".to_owned());
+    match reviewer {
+        Some(r) if r == actor.id => Ok((status, None)),
+        Some(r) => Ok((
+            in_review,
+            Some(domain::Wake {
+                agent_id: r,
+                task_id: before.id.clone(),
+                trigger: "review",
+            }),
+        )),
+        // A person reviews: whoever created the task, else anyone who may act on it. A named
+        // reviewer agent that does not exist (any more) also falls back to people.
+        None => {
+            let msg = format!(
+                "{} finished {:?}; review it and set it to done or back to open.",
+                actor.name, before.title
+            );
+            let creator: Option<String> = c
+                .query_row(
+                    "SELECT created_by_id FROM tasks WHERE id=?1 AND created_by_kind='human'",
+                    [&before.id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            match creator {
+                Some(u) => store::notify_user(c, &u, "review", Some(&before.id), &msg)?,
+                None => store::upsert_inbox(c, "review", Some(&before.id), None, &msg)?,
+            }
+            Ok((in_review, None))
+        }
+    }
+}
+
 pub(crate) async fn update_task_as(
     st: &WorkerState,
     actor: Actor,
@@ -1202,9 +1261,17 @@ pub(crate) async fn update_task_as(
             tx.execute("UPDATE tasks SET due_ms=?2, updated_ms=?3 WHERE id=?1", params![id, d, now])?;
         }
         let mut wakes = Vec::new();
-        if let Some(s) = u.status.as_deref().filter(|s| *s != before.status) {
+        let (status, gate_wake) = review_gate(&tx, &actor, &before, u.status.clone())?;
+        if let Some(s) = status.as_deref().filter(|s| *s != before.status) {
             store::set_task_status(&tx, actor.who(), &id, s)?;
             wakes = domain::wakes_after_status(&tx, &id, s)?;
+            wakes.extend(gate_wake);
+            if before.status == "in_review" {
+                tx.execute(
+                    "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='review' AND resolved_ms IS NULL",
+                    params![id, now],
+                )?;
+            }
             // Review after completion (spec §4): the agent that asked for this work checks it.
             if s == "done"
                 && actor.kind == ActorKind::Human
@@ -2122,6 +2189,143 @@ async fn decide_approval(
     })
     .await?;
     st.sched.enqueue(&agent, &task, "approval").await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_plans(State(st): S, actor: Actor) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        let mut q = c.prepare(
+            "SELECT p.id, p.task_id, t.title, t.project_id, a.name, p.summary, p.steps, p.status, p.reason, p.created_ms
+             FROM plans p JOIN tasks t ON t.id=p.task_id JOIN agents a ON a.id=p.agent_id
+             ORDER BY p.status='pending' DESC, p.created_ms DESC LIMIT 100",
+        )?;
+        let rows: Vec<(serde_json::Value, Option<String>)> = q
+            .query_map([], |r| {
+                let steps: String = r.get(6)?;
+                Ok((
+                    json!({"id": r.get::<_, String>(0)?, "task_id": r.get::<_, String>(1)?, "task_title": r.get::<_, String>(2)?,
+                           "agent": r.get::<_, String>(4)?, "summary": r.get::<_, String>(5)?,
+                           "steps": serde_json::from_str::<serde_json::Value>(&steps).unwrap_or_default(),
+                           "status": r.get::<_, String>(7)?, "reason": r.get::<_, Option<String>>(8)?, "created_ms": r.get::<_, i64>(9)?}),
+                    r.get(3)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(Json(
+            rows.into_iter()
+                .filter(|(_, p)| check(c, &actor, Permission::Read, p.as_deref()).is_ok())
+                .map(|(v, _)| v)
+                .collect(),
+        ))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanDecision {
+    approve: bool,
+    reason: Option<String>,
+}
+
+/// A person approves a manager's plan (its sub-tasks are created as the agent's) or rejects it;
+/// either way the agent is woken with the decision.
+async fn decide_plan(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(d): Json<PlanDecision>,
+) -> ApiResult<StatusCode> {
+    if actor.kind != ActorKind::Human {
+        return Err(ApiError::Forbidden);
+    }
+    let (task, agent, steps) = db(&st, move |c| {
+        let row: Option<(String, String, String, String)> = c
+            .query_row(
+                "SELECT task_id, agent_id, steps, status FROM plans WHERE id=?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let (task_id, agent_id, steps, status) = row.ok_or_else(|| ApiError::NotFound(format!("plan {id}")))?;
+        let task = task_or_404(c, &task_id)?;
+        check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
+        if status != "pending" {
+            return Err(bad("this plan was already decided"));
+        }
+        let tx = c.transaction()?;
+        let verdict = if d.approve { "approved" } else { "rejected" };
+        tx.execute(
+            "UPDATE plans SET status=?2, reason=?3, decided_by=?4, decided_ms=?5 WHERE id=?1",
+            params![id, verdict, d.reason, actor.id, now_ms()],
+        )?;
+        tx.execute(
+            "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='plan' AND resolved_ms IS NULL",
+            params![task_id, now_ms()],
+        )?;
+        let note = match &d.reason {
+            Some(r) if !r.trim().is_empty() => format!("Plan {verdict} by {}: {r}", actor.name),
+            _ => format!("Plan {verdict} by {}.", actor.name),
+        };
+        store::insert_comment(&tx, &task_id, "human", Some(&actor.id), &note)?;
+        audit::record(
+            &tx,
+            actor.who(),
+            "plan.decide",
+            &id,
+            &json!({"approve": d.approve, "reason": d.reason}),
+        )?;
+        tx.commit()?;
+        let steps: Vec<serde_json::Value> = if d.approve {
+            serde_json::from_str(&steps).map_err(anyhow::Error::from)?
+        } else {
+            Vec::new()
+        };
+        Ok((task, agent_id, steps))
+    })
+    .await?;
+    // The sub-tasks are the agent's own work items, so the agent creates them (and may manage them).
+    // shortcut: created one by one after the decision commits; a failure midway leaves the earlier
+    // ones and is reported to the person; a single transaction needs create_task_as split up.
+    let agent_actor = db(&st, {
+        let agent = agent.clone();
+        move |c| {
+            let a = store::get_agent(c, &agent)?.ok_or_else(|| ApiError::NotFound(format!("agent {agent}")))?;
+            Ok(Actor {
+                kind: ActorKind::Agent,
+                id: a.id,
+                name: a.name,
+                role: None,
+                scopes: Vec::new(),
+            })
+        }
+    })
+    .await?;
+    let mut created: Vec<String> = Vec::new();
+    for step in &steps {
+        let depends_on = step["after"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|i| created.get(i.as_u64()? as usize).cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let n = NewTask {
+            title: step["title"].as_str().unwrap_or_default().to_owned(),
+            description: step["description"].as_str().unwrap_or_default().to_owned(),
+            assignee_agent_id: step["assignee_agent_id"].as_str().map(str::to_owned),
+            assignee_user_id: step["assignee_user_id"].as_str().map(str::to_owned),
+            project_id: task.project_id.clone(),
+            goal_id: task.goal_id.clone(),
+            parent_task_id: Some(task.id.clone()),
+            depends_on,
+            ..Default::default()
+        };
+        created.push(create_task_as(&st, agent_actor.clone(), n).await?.id);
+    }
+    st.sched.enqueue(&agent, &task.id, "approval").await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

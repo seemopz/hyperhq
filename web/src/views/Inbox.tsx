@@ -14,6 +14,25 @@ interface Approval {
   created_ms: number;
 }
 
+interface PlanStep {
+  title: string;
+  description: string;
+  assignee_agent_id: string | null;
+  assignee_user_id: string | null;
+  after: number[];
+}
+
+interface Plan {
+  id: string;
+  task_id: string;
+  task_title: string;
+  agent: string;
+  summary: string;
+  steps: PlanStep[];
+  status: string;
+  created_ms: number;
+}
+
 interface Proposal {
   id: string;
   from: string;
@@ -28,24 +47,26 @@ export function Inbox({ slug }: { slug: string }) {
   const call = co(slug);
   const { data, error, reload } = usePoll(
     async () => {
-      const [items, approvals, proposals, me, tasks] = await Promise.all([
+      const [items, approvals, proposals, plans, me, tasks] = await Promise.all([
         call("GET", "/inbox") as Promise<InboxItem[]>,
         call("GET", "/approvals") as Promise<Approval[]>,
         call("GET", "/proposals") as Promise<Proposal[]>,
+        call("GET", "/plans") as Promise<Plan[]>,
         call("GET", "/me") as Promise<{ user_id: string }>,
         call("GET", "/tasks") as Promise<Task[]>,
       ]);
       return {
         mine: tasks.filter((t) => t.assignee_user_id === me.user_id && !t.held && !["done", "cancelled"].includes(t.status)),
-        items: items.filter((i) => i.kind !== "approval" && i.kind !== "agent_change"),
+        items: items.filter((i) => !["approval", "agent_change", "plan"].includes(i.kind)),
         approvals: approvals.filter((a) => a.status === "pending"),
+        plans: plans.filter((p) => p.status === "pending"),
         proposals: proposals.filter((p) => p.status === "pending"),
       };
     },
     10_000,
     [slug],
   );
-  const empty = data && data.items.length + data.approvals.length + data.proposals.length === 0;
+  const empty = data && data.items.length + data.approvals.length + data.proposals.length + data.plans.length === 0;
   return (
     <section>
       <h2>Waiting for you</h2>
@@ -66,6 +87,7 @@ export function Inbox({ slug }: { slug: string }) {
         </>
       )}
       {data?.approvals.map((a) => <ApprovalCard key={a.id} slug={slug} a={a} done={reload} />)}
+      {data?.plans.map((p) => <PlanCard key={p.id} slug={slug} p={p} done={reload} />)}
       {data?.proposals.map((p) => <ProposalCard key={p.id} slug={slug} p={p} done={reload} />)}
       {data?.items.map((i) => (
         <article key={i.id} className={`card inbox k-${i.kind}`}>
@@ -76,7 +98,10 @@ export function Inbox({ slug }: { slug: string }) {
             <span className="muted small">{when(i.updated_ms)}</span>
           </div>
           <p>{i.message}</p>
-          {i.task_id && <a href={href({ view: "task", slug, id: i.task_id })}>Open task →</a>}
+          <div className="row wrap">
+            {i.kind === "delivery_review" && i.task_id && <Release slug={slug} task={i.task_id} done={reload} />}
+            {i.task_id && <a href={href({ view: "task", slug, id: i.task_id })}>Open task →</a>}
+          </div>
         </article>
       ))}
     </section>
@@ -102,6 +127,52 @@ function ApprovalCard({ slug, a, done }: { slug: string; a: Approval; done: () =
         <button onClick={() => decide(true)} disabled={act.busy}>Allow</button>
         <button className="danger" onClick={() => decide(false)} disabled={act.busy}>Deny</button>
         <a href={href({ view: "task", slug, id: a.task_id })}>Task →</a>
+      </div>
+      <ErrorLine error={act.error} />
+    </article>
+  );
+}
+
+/// Lets an agent's task through to the person it is for, or rejects it.
+export function Release({ slug, task, done }: { slug: string; task: string; done: () => void }) {
+  const act = useAction();
+  const release = (approve: boolean) => act.run(() => co(slug)("POST", `/tasks/${task}/release`, { approve }), done);
+  return (
+    <>
+      <button onClick={() => release(true)} disabled={act.busy}>Let through</button>
+      <button className="danger" onClick={() => release(false)} disabled={act.busy}>Reject</button>
+      <ErrorLine error={act.error} />
+    </>
+  );
+}
+
+function PlanCard({ slug, p, done }: { slug: string; p: Plan; done: () => void }) {
+  const [reason, setReason] = useState("");
+  const act = useAction();
+  const decide = (approve: boolean) =>
+    act.run(() => co(slug)("POST", `/plans/${p.id}/decide`, { approve, reason: reason || undefined }), done);
+  return (
+    <article className="card inbox k-plan">
+      <div className="row">
+        <strong>{p.agent} proposes a plan for {p.task_title}</strong>
+        <span className="spacer" />
+        <span className="muted small">{when(p.created_ms)}</span>
+      </div>
+      <p className="pre">{p.summary}</p>
+      <ol>
+        {p.steps.map((s, i) => (
+          <li key={i}>
+            {s.title}
+            {s.after.length > 0 && <span className="muted small"> · after {s.after.map((a) => a + 1).join(", ")}</span>}
+            {s.description && <div className="muted small pre">{s.description}</div>}
+          </li>
+        ))}
+      </ol>
+      <div className="row wrap">
+        <input aria-label="Reason (optional)" placeholder="Reason (optional)" value={reason} onChange={(e) => setReason(e.target.value)} />
+        <button onClick={() => decide(true)} disabled={act.busy}>Approve</button>
+        <button className="danger" onClick={() => decide(false)} disabled={act.busy}>Reject</button>
+        <a href={href({ view: "task", slug, id: p.task_id })}>Task →</a>
       </div>
       <ErrorLine error={act.error} />
     </article>
