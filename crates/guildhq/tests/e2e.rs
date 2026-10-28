@@ -429,3 +429,53 @@ async fn routine_webhook_through_front() {
     let t = tasks[0]["id"].as_str().unwrap().to_owned();
     assert_eq!(s.wait_run_outcome("lab", &t).await["outcome"], "success");
 }
+
+/// Live chat through the front: the agent answers, keeps its process between messages, and gets
+/// GuildHQ's tools like every run.
+#[tokio::test]
+async fn chat_answers_and_gets_guildhq_tools() {
+    let s = Stack::start(ONE, "").await;
+    let a = s.agent("lab", "talker", "fake:success", Value::Null).await;
+    let chat = s.api("lab", "POST", "/chats", json!({"agent_id": a})).await;
+    let id = chat["id"].as_str().unwrap().to_owned();
+    for text in ["hello", "and again"] {
+        s.api("lab", "POST", &format!("/chats/{id}/messages"), json!({"body": text}))
+            .await;
+        let me = &s;
+        let id2 = id.as_str();
+        wait_for("the agent's answer", || async move {
+            let c = me.api("lab", "GET", &format!("/chats/{id2}"), Value::Null).await;
+            c["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "agent" && m["body"] == format!("You said: {text}"))
+                .then_some(())
+        })
+        .await;
+    }
+    s.api("lab", "POST", &format!("/chats/{id}/close"), Value::Null).await;
+    let dir = s
+        .dir
+        .path()
+        .join("data/companies/lab/chats")
+        .join(&id)
+        .join(".fake-claude");
+    let rec = wait_for("the chat process ended", || {
+        let dir = dir.clone();
+        async move {
+            let f = std::fs::read_dir(&dir).ok()?.flatten().next()?;
+            serde_json::from_str::<Value>(&std::fs::read_to_string(f.path()).ok()?).ok()
+        }
+    })
+    .await;
+    assert_eq!(
+        rec["messages"].as_array().unwrap().len(),
+        2,
+        "one process for both messages"
+    );
+    assert!(
+        rec["argv"].as_array().unwrap().iter().any(|a| a == "--mcp-config"),
+        "{rec}"
+    );
+}
