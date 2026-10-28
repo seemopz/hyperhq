@@ -94,10 +94,7 @@ impl Channel {
                 address.parse::<lettre::Address>().context("not an e-mail address")?;
             }
             Channel::Push { endpoint, p256dh, auth } => {
-                anyhow::ensure!(
-                    endpoint.starts_with("https://") || (cfg!(test) && endpoint.starts_with("http://127.0.0.1:")),
-                    "a push endpoint uses https"
-                );
+                check_webhook_url(endpoint).context("not a push endpoint")?;
                 anyhow::ensure!(
                     b64(p256dh)?.len() == 65 && b64(auth)?.len() == 16,
                     "not a push subscription"
@@ -108,9 +105,8 @@ impl Channel {
     }
 }
 
-/// Webhooks go to the public internet only: https, a host name, not this machine.
-// shortcut: a host name that resolves to a private address still passes; resolve and check the
-// address when people outside the admin circle get accounts.
+/// Webhooks go to the public internet only: https and a host name. Where that name points is
+/// checked when connecting ([`PublicOnly`]).
 fn check_webhook_url(url: &str) -> anyhow::Result<()> {
     if cfg!(test) && url.starts_with("http://127.0.0.1:") {
         return Ok(());
@@ -162,6 +158,55 @@ fn vapid_key(data_dir: &std::path::Path) -> anyhow::Result<web_push_native::jwt_
     Ok(kp)
 }
 
+/// Resolves host names to public addresses only, so a webhook or push endpoint that people
+/// choose can never reach this machine, the LAN or the tailnet — also not through a name that
+/// points there, or that changes to point there after it was checked.
+struct PublicOnly;
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|a| is_public(a.ip()))
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("{host} has no public address").into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn is_public(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            // 100.64.0.0/10 is carrier-grade NAT, which Tailscale uses.
+            let cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+            !(v.is_private()
+                || v.is_loopback()
+                || v.is_link_local()
+                || v.is_unspecified()
+                || v.is_broadcast()
+                || v.is_documentation()
+                || cgnat
+                || o[0] == 0)
+        }
+        IpAddr::V6(v) => {
+            let first = v.segments()[0];
+            let unique_local = (first & 0xfe00) == 0xfc00;
+            let link_local = (first & 0xffc0) == 0xfe80;
+            match v.to_ipv4_mapped() {
+                Some(m) => is_public(IpAddr::V4(m)),
+                None => !(v.is_loopback() || v.is_unspecified() || unique_local || link_local),
+            }
+        }
+    }
+}
+
 pub struct Notifier {
     http: reqwest::Client,
     telegram_token: Option<String>,
@@ -203,6 +248,7 @@ impl Notifier {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
                 .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(std::sync::Arc::new(PublicOnly))
                 .build()?,
             telegram_token: cfg.telegram_bot_token_file.as_deref().map(read_secret).transpose()?,
             telegram_api: "https://api.telegram.org".into(),
@@ -701,5 +747,32 @@ mod tests {
             auth: "y".into(),
         };
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn only_public_addresses_are_reached() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.1.5",
+            "172.16.0.1",
+            "100.101.102.103",
+            "169.254.1.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["1.1.1.1", "2606:4700:4700::1111"] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn names_pointing_inside_are_refused() {
+        let r = reqwest::dns::Resolve::resolve(&PublicOnly, "localhost".parse().unwrap()).await;
+        assert!(r.is_err());
     }
 }
