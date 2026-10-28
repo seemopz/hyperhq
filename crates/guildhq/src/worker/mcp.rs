@@ -31,7 +31,13 @@ pub struct RunCaller {
     pub mentioned: bool,
     /// A run woken to review the task (review gate or after completion): it may move the task on.
     pub reviewing: bool,
+    /// A live chat: no task of its own (`task_id` is empty), so only [`CHAT_TOOLS`].
+    pub chat: bool,
 }
+
+/// What an agent may do from a chat: read, and answer its own permission prompts. Everything that
+/// changes work goes through a task ("turn into task").
+const CHAT_TOOLS: &[&str] = &["get_task", "get_comments", "read_knowledge", "approve"];
 
 impl RunCaller {
     fn actor(&self) -> Actor {
@@ -58,20 +64,21 @@ impl FromRequestParts<Arc<WorkerState>> for RunCaller {
         let hash = crate::auth::sha256_hex(token);
         let caller = db(st, move |c| {
             Ok(c.query_row(
-                "SELECT r.id, r.agent_id, a.name, r.task_id, r.trigger FROM runs r JOIN agents a ON a.id=r.agent_id
-                 WHERE r.token_hash=?1 AND r.status='running' AND r.task_id IS NOT NULL",
+                "SELECT r.id, r.agent_id, a.name, r.task_id, r.trigger, r.kind FROM runs r JOIN agents a ON a.id=r.agent_id
+                 WHERE r.token_hash=?1 AND r.status='running' AND (r.task_id IS NOT NULL OR r.kind='chat')",
                 [hash],
                 |r| {
                     Ok(RunCaller {
                         run_id: r.get(0)?,
                         agent_id: r.get(1)?,
                         agent_name: r.get(2)?,
-                        task_id: r.get(3)?,
+                        task_id: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
                         mentioned: matches!(
                             r.get::<_, String>(4)?.as_str(),
                             "mention" | "agent_mention" | "mention_retry"
                         ),
                         reviewing: r.get::<_, String>(4)? == "review",
+                        chat: r.get::<_, String>(5)? == "chat",
                     })
                 },
             )
@@ -127,8 +134,16 @@ pub fn tools() -> Vec<Value> {
     ]
 }
 
-pub async fn list_tools(_caller: RunCaller) -> Json<Value> {
-    Json(json!(tools()))
+pub async fn list_tools(caller: RunCaller) -> Json<Value> {
+    let all = tools();
+    if !caller.chat {
+        return Json(json!(all));
+    }
+    Json(json!(
+        all.into_iter()
+            .filter(|t| t["name"].as_str().is_some_and(|n| CHAT_TOOLS.contains(&n)))
+            .collect::<Vec<_>>()
+    ))
 }
 
 #[derive(Deserialize)]
@@ -209,6 +224,16 @@ async fn writable_task(st: &WorkerState, caller: &RunCaller, task_id: String) ->
 }
 
 async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value) -> ApiResult<Value> {
+    if caller.chat && !CHAT_TOOLS.contains(&name) {
+        return Err(ApiError::BadRequest(
+            "Not available in a chat. If this needs doing, suggest that the person turns the chat into a task.".into(),
+        ));
+    }
+    if caller.chat && name == "approve" {
+        let m =
+            "This is a live chat: ask the person here whether to do it; actions that need approval belong in a task.";
+        return Ok(json!(json!({"behavior": "deny", "message": m}).to_string()));
+    }
     let task_id = arg_str(&args, "task_id").unwrap_or_else(|| caller.task_id.clone());
     match name {
         "get_task" => {
@@ -224,7 +249,8 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
         "read_knowledge" => {
             let caller = caller.clone();
             db(st, move |c| {
-                let project = task_or_404(c, &caller.task_id)?.project_id;
+                // A chat has no task: its agent reads company-wide pages by title, any page by id.
+                let project = if caller.chat { None } else { task_or_404(c, &caller.task_id)?.project_id };
                 api::documents_on(c, project.as_deref())?;
                 let doc = match (arg_str(&args, "id"), arg_str(&args, "title")) {
                     (Some(id), _) => Some(api::document_or_404(c, &id)?),
@@ -1870,5 +1896,53 @@ mod tests {
             queued_triggers(&fx).await.contains(&"approval".to_owned()),
             "the agent is woken"
         );
+    }
+
+    #[tokio::test]
+    async fn a_chat_reads_but_does_not_change_work() {
+        let fx = fx().await;
+        let (token, hash) = crate::auth::new_token();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| {
+                let a: String = c.query_row("SELECT id FROM agents WHERE name='lead'", [], |r| r.get(0))?;
+                c.execute(
+                    "INSERT INTO runs(id, agent_id, task_id, kind, trigger, status, attempt, not_before_ms, created_ms, token_hash)
+                     VALUES('chat-run', ?1, NULL, 'chat', 'chat', 'running', 1, 0, 0, ?2)",
+                    params![a, hash],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let req = Request::builder()
+            .uri("/mcp/tools")
+            .header("authorization", format!("Run {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        let tools: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let names: Vec<&str> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["get_task", "get_comments", "approve", "read_knowledge"]);
+        let (_, v) = call(&fx, &token, "comment", json!({"body": "x", "task_id": fx.task})).await;
+        assert!(text(&v).contains("Not available in a chat"), "{v}");
+        let (_, v) = call(&fx, &token, "get_task", json!({"task_id": fx.task})).await;
+        assert_eq!(v["isError"], false, "{v}");
+        let (_, v) = call(&fx, &token, "read_knowledge", json!({})).await;
+        assert_eq!(v["isError"], false, "{v}");
+        let (_, v) = call(
+            &fx,
+            &token,
+            "approve",
+            json!({"tool_name": "Bash", "input": {"command": "rm -rf /"}}),
+        )
+        .await;
+        assert!(text(&v).contains("deny"), "{v}");
     }
 }

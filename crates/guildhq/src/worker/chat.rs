@@ -288,7 +288,9 @@ impl Scheduler {
         };
         let prompt_file = setup.private.join("prompt.md");
         tokio::fs::write(&prompt_file, format!("{}{}", agent.prompt, setup.prompt_note)).await?;
-        let spec = RunSpec {
+        // GuildHQ's tools as in every run (spec §8), limited to reading in a chat (see `mcp`).
+        let (mcp_config, programs) = self.write_mcp_config(&setup, &run_id, &agent.id, None).await?;
+        let mut spec = RunSpec {
             run_id: run_id.clone(),
             workdir: dir.clone(),
             briefing: user_line(&first),
@@ -296,15 +298,14 @@ impl Scheduler {
             effort: agent.effort.clone(),
             prompt_file,
             env: setup.env.clone(),
-            // shortcut: chats have no GuildHQ tools (no task to scope a run token to); turn the
-            // chat into a task for that.
-            mcp_config: None,
+            mcp_config,
             settings_file: Some(setup.settings_file.clone()),
             chat: true,
             resume: None,
             sandbox: self.sandbox_plan(&setup, &dir, &dir, Vec::new()),
             skills_dir: setup.skills_dir.clone(),
         };
+        self.mount_programs(&mut spec, &programs);
         let max_run = (agent.config.limits.max_run_min > 0).then(|| self.cfg.minute * agent.config.limits.max_run_min);
         let (tx, rx) = mpsc::channel::<Vec<u8>>(16);
         let last = Arc::new(std::sync::Mutex::new(Instant::now()));

@@ -323,6 +323,91 @@ impl Scheduler {
         })
     }
 
+    /// The run's MCP config in its private directory: GuildHQ's server with a token valid only
+    /// while this run runs, plus the agent's connectors (spec §9) with their secrets resolved for
+    /// this run. Returns the file and the connector programs the sandbox must be able to read.
+    pub(super) async fn write_mcp_config(
+        &self,
+        setup: &ProcessSetup,
+        run_id: &str,
+        agent_id: &str,
+        task_id: Option<&str>,
+    ) -> anyhow::Result<(Option<PathBuf>, Vec<PathBuf>)> {
+        let Some(mcp) = &self.cfg.mcp else {
+            return Ok((None, Vec::new()));
+        };
+        let (token, hash) = crate::auth::new_token();
+        let token_file = setup.private.join("token");
+        write_private(&token_file, token.as_bytes()).await?;
+        let config_file = setup.private.join("mcp.json");
+        let (names, aid, tid, rid) = (
+            setup.connectors.clone(),
+            agent_id.to_owned(),
+            task_id.map(str::to_owned),
+            run_id.to_owned(),
+        );
+        let (vault, may_merge) = (self.vault().cloned(), setup.may_merge);
+        let rendered = self
+            .db
+            .call(move |c| {
+                let who = Who {
+                    kind: "agent",
+                    id: &aid,
+                };
+                let r = super::connectors::render(c, vault.as_deref(), &names, who, may_merge)?;
+                if !r.problems.is_empty() {
+                    let msg = format!(
+                        "Some connectors of this agent are not available: {}",
+                        r.problems.join("; ")
+                    );
+                    store::upsert_inbox(c, "connector_missing", tid.as_deref(), Some(&rid), &msg)?;
+                }
+                Ok(r)
+            })
+            .await?;
+        let mut servers = rendered.servers;
+        servers.insert(
+            "guildhq".into(),
+            serde_json::json!({
+                "type": "stdio",
+                "command": mcp.exe,
+                "args": ["mcp-stdio", "--socket", mcp.socket, "--token-file", token_file],
+            }),
+        );
+        let config = serde_json::json!({ "mcpServers": servers });
+        write_private(&config_file, config.to_string().as_bytes()).await?;
+        let rid = run_id.to_owned();
+        self.db
+            .call(move |c| {
+                Ok(c.execute(
+                    "UPDATE runs SET token_hash=?2 WHERE id=?1",
+                    rusqlite::params![rid, hash],
+                )?)
+            })
+            .await?;
+        Ok((Some(config_file), rendered.programs))
+    }
+
+    /// Mounts connector programs read-only in a run's sandbox: the files themselves, never their
+    /// directories, and nothing from GuildHQ's own data (keys, databases, other runs' secrets).
+    pub(super) fn mount_programs(&self, spec: &mut RunSpec, programs: &[PathBuf]) {
+        let Some(plan) = spec.sandbox.as_mut() else { return };
+        let data_dir = self
+            .layout()
+            .company_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|d| d.canonicalize().ok());
+        for p in programs {
+            match p.canonicalize() {
+                Ok(real) if data_dir.as_ref().is_none_or(|d| !real.starts_with(d)) => plan.ro_paths.push(real),
+                _ => {
+                    tracing::warn!(program = %p.display(), "connector program not mounted (missing or inside GuildHQ's data)")
+                }
+            }
+        }
+    }
+
     /// The bubblewrap plan for one process, if the company runs sandboxed.
     pub(super) fn sandbox_plan(
         &self,
@@ -634,61 +719,9 @@ impl Scheduler {
 
         // The run's own token for GuildHQ's tools; it is only valid while the run is running. It
         // lives in the run's private directory, never in the task folder other runs share.
-        let setup_conn = setup.connectors.clone();
-        let may_merge = setup.may_merge;
-        let mut connector_programs: Vec<PathBuf> = Vec::new();
-        let mcp_config = match &self.cfg.mcp {
-            Some(setup) => {
-                let (token, hash) = crate::auth::new_token();
-                let token_file = private.join("token");
-                write_private(&token_file, token.as_bytes()).await?;
-                let config_file = private.join("mcp.json");
-                // The agent's connectors (spec §9), secrets resolved for this run only.
-                let (names, aid, tid, rid) = (setup_conn.clone(), agent.id.clone(), task.id.clone(), run.id.clone());
-                let vault = self.vault().cloned();
-                let rendered = self
-                    .db
-                    .call(move |c| {
-                        let who = Who {
-                            kind: "agent",
-                            id: &aid,
-                        };
-                        let r = super::connectors::render(c, vault.as_deref(), &names, who, may_merge)?;
-                        if !r.problems.is_empty() {
-                            let msg = format!(
-                                "Some connectors of this agent are not available: {}",
-                                r.problems.join("; ")
-                            );
-                            store::upsert_inbox(c, "connector_missing", Some(&tid), Some(&rid), &msg)?;
-                        }
-                        Ok(r)
-                    })
-                    .await?;
-                connector_programs = rendered.programs;
-                let mut servers = rendered.servers;
-                servers.insert(
-                    "guildhq".into(),
-                    serde_json::json!({
-                        "type": "stdio",
-                        "command": setup.exe,
-                        "args": ["mcp-stdio", "--socket", setup.socket, "--token-file", token_file],
-                    }),
-                );
-                let config = serde_json::json!({ "mcpServers": servers });
-                write_private(&config_file, config.to_string().as_bytes()).await?;
-                let rid = run.id.clone();
-                self.db
-                    .call(move |c| {
-                        Ok(c.execute(
-                            "UPDATE runs SET token_hash=?2 WHERE id=?1",
-                            rusqlite::params![rid, hash],
-                        )?)
-                    })
-                    .await?;
-                Some(config_file)
-            }
-            None => None,
-        };
+        let (mcp_config, connector_programs) = self
+            .write_mcp_config(&setup, &run.id, &agent.id, Some(&task.id))
+            .await?;
         let mut spec = RunSpec {
             run_id: run.id.clone(),
             workdir: workdir.clone(),
@@ -712,25 +745,7 @@ impl Scheduler {
                     .unwrap_or_default(),
             ),
         };
-        // A local connector's program must be readable in the sandbox: the file itself, never its
-        // directory, and nothing from GuildHQ's own data (keys, databases, other runs' secrets).
-        if let Some(plan) = spec.sandbox.as_mut() {
-            let data_dir = self
-                .layout()
-                .company_dir
-                .parent()
-                .and_then(|p| p.parent())
-                .map(|p| p.to_owned());
-            let data_dir = data_dir.and_then(|d| d.canonicalize().ok());
-            for p in &connector_programs {
-                match p.canonicalize() {
-                    Ok(real) if data_dir.as_ref().is_none_or(|d| !real.starts_with(d)) => plan.ro_paths.push(real),
-                    _ => {
-                        tracing::warn!(program = %p.display(), "connector program not mounted (missing or inside GuildHQ's data)")
-                    }
-                }
-            }
-        }
+        self.mount_programs(&mut spec, &connector_programs);
         let minutes = |m: u32| (m > 0).then(|| self.cfg.minute * m);
         let timeouts = Timeouts {
             silence: minutes(agent.config.limits.silence_timeout_min),
