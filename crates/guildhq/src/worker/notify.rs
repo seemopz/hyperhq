@@ -16,8 +16,9 @@ const BATCH: i64 = 50;
 /// After this many failed hand-overs a message is dropped (the inbox item stays).
 const MAX_ATTEMPTS: i64 = 20;
 
-/// Queues a message for `user`, or, when the item is shared, for every company admin and the
-/// person who created its task (an agent's question on their task is news for them).
+/// Queues a message for `user`, or, when the item is shared, for every company admin and, if it
+/// asks for a decision (a question, approval, plan, mail, agent change), for the person who
+/// created its task. Run failures and sync conflicts are the admins' to handle.
 pub fn queue(c: &Connection, user: Option<&str>, kind: &str, task: Option<&str>, message: &str) -> anyhow::Result<()> {
     let recipients: Vec<String> = match user {
         Some(u) => vec![u.to_owned()],
@@ -26,9 +27,10 @@ pub fn queue(c: &Connection, user: Option<&str>, kind: &str, task: Option<&str>,
                 "SELECT user_id FROM members WHERE role='admin'
                  UNION
                  SELECT m.user_id FROM tasks t JOIN members m ON m.user_id=t.created_by_id
-                 WHERE t.id=?1 AND t.created_by_kind='human'",
+                 WHERE t.id=?1 AND t.created_by_kind='human'
+                   AND ?2 IN ('question', 'approval', 'plan', 'mail', 'agent_change')",
             )?
-            .query_map([task], |r| r.get(0))?
+            .query_map(params![task, kind], |r| r.get(0))?
             .collect::<Result<_, _>>()?,
     };
     let now = now_ms();
@@ -187,6 +189,14 @@ mod tests {
             .collect();
         asked.sort();
         assert_eq!(asked, ["a1", "m1"]);
+        queue(&c, None, "run_failing", Some("t9"), "again and again").unwrap();
+        let failing: Vec<String> = pending(&c, now_ms())
+            .unwrap()
+            .into_iter()
+            .filter(|o| o.kind == "run_failing" && o.task_id.as_deref() == Some("t9"))
+            .map(|o| o.user_id)
+            .collect();
+        assert_eq!(failing, ["a1"], "failures are for the admins");
     }
     #[test]
     fn only_the_items_the_front_names_are_tried_again() {
