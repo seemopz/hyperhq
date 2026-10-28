@@ -481,6 +481,15 @@ pub fn enqueue_run(
                 params![agent_id, task_id, trigger],
             )?;
         }
+        // A person stepping in while a retry waits out its backoff: the agent runs now, and as a
+        // run that person caused (which starts a new failure streak).
+        if matches!(trigger, "assignment" | "comment" | "mention" | "reopened") {
+            c.execute(
+                "UPDATE runs SET trigger=?3, not_before_ms=MIN(not_before_ms, ?4)
+                 WHERE agent_id=?1 AND task_id=?2 AND status='queued' AND trigger='retry'",
+                params![agent_id, task_id, trigger, not_before_ms],
+            )?;
+        }
         return Ok(None);
     }
     let id = new_id();
@@ -719,6 +728,17 @@ mod tests {
         let (c, a, t) = setup();
         assert!(enqueue_run(&c, &a.id, &t.id, "assignment", 1, 0).unwrap().is_some());
         assert!(enqueue_run(&c, &a.id, &t.id, "comment", 1, 0).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_person_cuts_a_retry_backoff_short() {
+        let (c, a, t) = setup();
+        let later = now_ms() + 3_600_000;
+        let id = enqueue_run(&c, &a.id, &t.id, "retry", 2, later).unwrap().unwrap();
+        let now = now_ms();
+        assert!(enqueue_run(&c, &a.id, &t.id, "comment", 1, now).unwrap().is_none());
+        let r = get_run(&c, &id).unwrap().unwrap();
+        assert_eq!((r.trigger.as_str(), r.not_before_ms), ("comment", now));
     }
 
     #[test]
