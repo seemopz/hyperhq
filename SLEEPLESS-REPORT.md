@@ -82,6 +82,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | M9 9.3: `admin update` with health check and automatic rollback, `admin rollback [--restore]` | `cbcbd28` |
 | M9 9.4: `tests/paperclip_regressions.rs`, one test per spec §18 row | `c9b6d72`, `79e2ce8` |
 | M9 9.5: cutover runbook `ops/CUTOVER.md` | `66a0318` |
+| Spec gap §9: company skill library, per-run skills via `--add-dir`, `admin skills-import` | `67f07b9` |
 
 ## Decisions and questions
 
