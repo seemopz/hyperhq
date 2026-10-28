@@ -354,6 +354,7 @@ impl Scheduler {
                     kind: "agent",
                     id: &aid,
                 };
+                let names = super::connectors::for_run(c, &names, tid.as_deref())?;
                 let r = super::connectors::render(c, vault.as_deref(), &names, who, may_merge)?;
                 if !r.problems.is_empty() {
                     let msg = format!(

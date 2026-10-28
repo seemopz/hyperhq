@@ -92,6 +92,30 @@ pub fn save(c: &Connection, k: &Connector) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The connectors a run gets: the agent's own, then its task's project defaults, each once.
+pub fn for_run(c: &Connection, agent: &[String], task_id: Option<&str>) -> anyhow::Result<Vec<String>> {
+    let project: Option<String> = match task_id {
+        Some(t) => c
+            .query_row(
+                "SELECT p.connectors FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?1",
+                [t],
+                |r| r.get(0),
+            )
+            .optional()?,
+        None => None,
+    };
+    let mut names = agent.to_vec();
+    for n in project
+        .and_then(|p| serde_json::from_str::<Vec<String>>(&p).ok())
+        .unwrap_or_default()
+    {
+        if !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    Ok(names)
+}
+
 pub fn get(c: &Connection, name: &str) -> anyhow::Result<Option<Connector>> {
     let cfg: Option<String> = c
         .query_row("SELECT config FROM connectors WHERE name=?1", [name], |r| r.get(0))
@@ -213,6 +237,38 @@ mod tests {
         assert_eq!(r.programs, [std::path::PathBuf::from("/usr/local/bin/github-mcp")]);
         assert!(!r.servers.contains_key("docs"));
         assert_eq!(r.problems.len(), 2, "{:?}", r.problems);
+        let t = crate::worker::store::insert_simple_task(&c, "t", "", None).unwrap().id;
+        assert_eq!(for_run(&c, &["docs".into()], Some(&t)).unwrap(), ["docs"]);
+        let p = crate::worker::domain::insert_project(
+            &c,
+            &crate::worker::domain::ProjectFields {
+                name: Some("infra".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let f = crate::worker::domain::ProjectFields {
+            connectors: Some(vec!["github".into(), "docs".into()]),
+            ..Default::default()
+        };
+        crate::worker::domain::update_project(&c, &p.id, &f).unwrap();
+        c.execute("UPDATE tasks SET project_id=?2 WHERE id=?1", params![t, p.id])
+            .unwrap();
+        assert_eq!(
+            for_run(&c, &["docs".into()], Some(&t)).unwrap(),
+            ["docs", "github"],
+            "project defaults join the agent's own, once"
+        );
+        assert_eq!(
+            for_run(&c, &["docs".into()], None).unwrap(),
+            ["docs"],
+            "chats have no project"
+        );
+        let bad = crate::worker::domain::ProjectFields {
+            connectors: Some(vec!["nope".into()]),
+            ..Default::default()
+        };
+        assert!(crate::worker::domain::update_project(&c, &p.id, &bad).is_err());
         let mut bad = gh.clone();
         bad.command = Some("github-mcp".into());
         assert!(save(&c, &bad).is_err(), "relative command");

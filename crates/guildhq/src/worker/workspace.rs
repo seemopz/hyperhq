@@ -225,6 +225,7 @@ mod tests {
             description: String::new(),
             repo_url: repo,
             folder,
+            connectors: Vec::new(),
             created_ms: 0,
         }
     }

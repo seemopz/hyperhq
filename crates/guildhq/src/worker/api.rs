@@ -627,8 +627,9 @@ async fn update_project(
     let company_dir = st.sched.layout().company_dir;
     db(&st, move |c| {
         check(c, &actor, Permission::ManageProject, Some(&id))?;
-        // Where runs read and write (repository, folder) is the company's call, not a project's.
-        if f.repo_url.is_some() || f.folder.is_some() {
+        // Where runs read and write (repository, folder) and which connectors (with their
+        // secrets) they get is the company's call, not a project's.
+        if f.repo_url.is_some() || f.folder.is_some() || f.connectors.is_some() {
             check(c, &actor, Permission::ManageCompany, None)?;
         }
         check_folder(&company_dir, f.folder.as_deref())?;
@@ -641,7 +642,7 @@ async fn update_project(
             actor.who(),
             "project.update",
             &id,
-            &json!({"name": f.name, "description": f.description, "repo_url": f.repo_url, "folder": f.folder}),
+            &json!({"name": f.name, "description": f.description, "repo_url": f.repo_url, "folder": f.folder, "connectors": f.connectors}),
         )?;
         tx.commit()?;
         Ok(Json(p))
@@ -5018,6 +5019,13 @@ mod tests {
                 .await
                 .0,
             StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call_as(&app, m, "PATCH", &format!("/projects/{pid}"), json!({"connectors": []}))
+                .await
+                .0,
+            StatusCode::FORBIDDEN,
+            "connectors carry secrets: company admins only"
         );
         assert_eq!(
             call_as(

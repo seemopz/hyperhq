@@ -12,6 +12,8 @@ pub struct Project {
     pub description: String,
     pub repo_url: Option<String>,
     pub folder: Option<String>,
+    /// Connectors every run on the project's tasks gets besides the agent's own (spec §4).
+    pub connectors: Vec<String>,
     pub created_ms: i64,
 }
 
@@ -22,6 +24,7 @@ pub struct ProjectFields {
     pub description: Option<String>,
     pub repo_url: Option<String>,
     pub folder: Option<String>,
+    pub connectors: Option<Vec<String>>,
 }
 
 fn project_row(r: &rusqlite::Row) -> rusqlite::Result<Project> {
@@ -32,6 +35,7 @@ fn project_row(r: &rusqlite::Row) -> rusqlite::Result<Project> {
         repo_url: r.get(3)?,
         folder: r.get(4)?,
         created_ms: r.get(5)?,
+        connectors: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
     })
 }
 
@@ -61,6 +65,13 @@ pub fn insert_project(c: &Connection, f: &ProjectFields) -> anyhow::Result<Proje
             now_ms()
         ],
     )?;
+    if f.connectors.is_some() {
+        let only = ProjectFields {
+            connectors: f.connectors.clone(),
+            ..Default::default()
+        };
+        update_project(c, &id, &only)?;
+    }
     Ok(get_project(c, &id)?.expect("just inserted"))
 }
 
@@ -82,12 +93,21 @@ pub fn update_project(c: &Connection, id: &str, f: &ProjectFields) -> anyhow::Re
     if let Some(r) = &f.folder {
         c.execute("UPDATE projects SET folder=NULLIF(?2,'') WHERE id=?1", params![id, r])?;
     }
+    if let Some(list) = &f.connectors {
+        for n in list {
+            anyhow::ensure!(super::connectors::get(c, n)?.is_some(), "no connector named {n:?}");
+        }
+        c.execute(
+            "UPDATE projects SET connectors=?2 WHERE id=?1",
+            params![id, serde_json::to_string(list)?],
+        )?;
+    }
     get_project(c, id)
 }
 
 pub fn get_project(c: &Connection, id: &str) -> anyhow::Result<Option<Project>> {
     Ok(c.query_row(
-        "SELECT id,name,description,repo_url,folder,created_ms FROM projects WHERE id=?1",
+        "SELECT id,name,description,repo_url,folder,created_ms,connectors FROM projects WHERE id=?1",
         [id],
         project_row,
     )
@@ -95,7 +115,8 @@ pub fn get_project(c: &Connection, id: &str) -> anyhow::Result<Option<Project>> 
 }
 
 pub fn list_projects(c: &Connection) -> anyhow::Result<Vec<Project>> {
-    let mut st = c.prepare("SELECT id,name,description,repo_url,folder,created_ms FROM projects ORDER BY name")?;
+    let mut st =
+        c.prepare("SELECT id,name,description,repo_url,folder,created_ms,connectors FROM projects ORDER BY name")?;
     Ok(st.query_map([], project_row)?.collect::<Result<_, _>>()?)
 }
 

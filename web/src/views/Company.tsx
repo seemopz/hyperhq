@@ -106,6 +106,7 @@ function ProjectEdit({ slug, project, members, done }: { slug: string; project: 
   const [open, setOpen] = useState(false);
   const [f, setF] = useState(project);
   const [rights, setRights] = useState<{ user_id: string; right: string }[] | null>(null);
+  const [library, setLibrary] = useState<string[]>([]);
   const act = useAction();
   const call = co(slug);
   const loadRights = () => (call("GET", `/projects/${project.id}/rights`) as Promise<{ user_id: string; right: string }[]>).then(setRights);
@@ -113,14 +114,16 @@ function ProjectEdit({ slug, project, members, done }: { slug: string; project: 
     if (!open) {
       setF(project);
       act.run(loadRights, () => {});
+      (call("GET", "/connectors") as Promise<{ name: string }[]>).then((l) => setLibrary(l.map((x) => x.name))).catch(() => setLibrary([]));
     }
     setOpen(!open);
   };
   const changed = (k: keyof Project) => (f[k] ?? "") !== (project[k] ?? "");
   const save = (e: React.FormEvent) => {
     e.preventDefault();
-    const patch: Record<string, string> = {};
+    const patch: Record<string, unknown> = {};
     for (const k of ["name", "description", "repo_url", "folder"] as const) if (changed(k)) patch[k] = f[k] ?? "";
+    if (f.connectors.join() !== project.connectors.join()) patch.connectors = f.connectors;
     act.run(() => call("PATCH", `/projects/${project.id}`, patch), () => { setOpen(false); done(); });
   };
   const setRight = (user: string, right: string) =>
@@ -140,6 +143,17 @@ function ProjectEdit({ slug, project, members, done }: { slug: string; project: 
             <label>Description<textarea rows={2} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} /></label>
             <label>Repository (git URL; a worktree per task)<input value={f.repo_url ?? ""} onChange={(e) => setF({ ...f, repo_url: e.target.value })} /></label>
             <label>Folder on the server (linked into each task)<input value={f.folder ?? ""} onChange={(e) => setF({ ...f, folder: e.target.value })} /></label>
+            {library.length > 0 && (
+              <fieldset>
+                <legend>Connectors for every run in this project (besides the agent's own)</legend>
+                {library.map((n) => (
+                  <label key={n} className="inline">
+                    <input type="checkbox" checked={f.connectors.includes(n)}
+                      onChange={(e) => setF({ ...f, connectors: e.target.checked ? [...f.connectors, n] : f.connectors.filter((x) => x !== n) })} /> {n}
+                  </label>
+                ))}
+              </fieldset>
+            )}
             <div className="row">
               <button type="submit" disabled={act.busy}>Save</button>
               <button type="button" className="link" onClick={() => setOpen(false)}>Cancel</button>

@@ -73,6 +73,7 @@ export interface Project {
   description: string;
   repo_url: string | null;
   folder: string | null;
+  connectors: string[];
 }
 
 export interface Goal {
