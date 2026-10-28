@@ -7,7 +7,7 @@ Spec §19. Nothing is imported from Paperclip; agents are rebuilt by hand. Paper
 - [ ] `sudo sh ops/spikes/sandbox-check.sh wb-test` prints `RESULT: sandbox feasible` (otherwise decide: `sandbox = "off"` with the known risk, or an AppArmor profile for bwrap).
 - [ ] A `claude setup-token` token for GuildHQ (its own login, not Paperclip's).
 - [ ] Proxmox Backup Server has a fresh backup of `vm-agents`.
-- [ ] Release build of the commit to deploy: `cargo build --release -p guildhq`, `cd web && pnpm build`.
+- [ ] Release build of the commit to deploy, on Linux (see `ops/README.md` "Install"): `cargo build --release -p guildhq`, `cd web && pnpm build`.
 
 ## 1. Install next to Paperclip
 
