@@ -69,6 +69,8 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | M7 7.6: agent templates from git pinned to commits (diff before update), personal agents with limits; checked in the browser | `dbf5962` |
 | M7 review (subagent): 11 of 12 findings fixed | `f88e866` |
 | M8 plan; M8 8.1 notifications (outbox, webhook, Telegram, e-mail, Notifications page) | `296d8bf`, `f679f09` |
+| M8 8.2: connector library (stdio/http MCP servers, secret references, rendered per run) | `1753b02` |
+| M8 8.4: hard locks: merge-less GitHub token without `may_merge`; mail only as drafts a person sends | `4f3ea44`, `bd40268` |
 
 ## Decisions and questions
 
