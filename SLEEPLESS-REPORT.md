@@ -65,6 +65,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | M5/M6 review (subagent): findings fixed | `3e0134e` |
 | M7 7.3: documents with revisions, passage comments, attachments, `read_knowledge`/`write_knowledge`, Docs UI; checked in the browser (conflict merge, passage comment, 375 px) | `bc50c33` |
 | M7 7.4: review gate (person or agent), plan approval with `propose_plan`, settings UI, release buttons; checked in the browser | `c649b2c` |
+| M7 7.5: artifacts (results list, previews, downloads; links never followed, sandbox CSP); checked in the browser | `8ef050e` |
 
 ## Decisions and questions
 
