@@ -123,7 +123,7 @@ The person is logged out everywhere.
 - **My tasks** lists open tasks assigned to you. Tasks still waiting for a release are not shown.
 - Below come the cards and notices.
 
-You see your own items and items shared with the whole company. Shared items are also sent as notifications to all company admins and, for an item on a task, to the person who created that task.
+You see your own items and items shared with the whole company. Shared items are also sent as notifications to all company admins. Items that ask for a decision on a task (a question, an approval, a plan, a mail draft, an agent change) also reach the person who created that task.
 
 ### Cards you decide
 

@@ -784,7 +784,8 @@ worker: mark sent / back off 10 s·2^n up to 1 h; give up after 20 attempts (inb
 ```
 
 - Recipients: personal items go to that person; shared items go to every company admin and, for
-  an item on a task, to the person who created that task (`src/worker/notify.rs:20`).
+  an item asking for a decision on a task (question, approval, plan, mail, agent change), to the
+  person who created that task (`src/worker/notify.rs:20`).
 - Channels (`src/notify.rs:54`), one per (person, kind) in `user_channels`: `webhook` (https,
   public host name, HMAC with the person's secret), `telegram` (instance bot token file),
   `email` (instance SMTP), `push` (Web Push with the instance VAPID key `vapid.key`; a 404/410
