@@ -92,6 +92,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | Quality: Web Push on several devices per person; acceptance checklist extended | `1c1a655`, `bd38701` |
 | Spec gap §8: chats get GuildHQ's tools (reading only; changes go through a task) | `680766a` |
 | UI: edit a task's title, description, priority and due date; dependencies by title | `13942dd`, `00ac556`, `173d437` |
+| Cross-milestone security audit (subagent): all 11 findings fixed | `9e2b507`, `c34e54f`, `b88e7ff`, `a609ab2` |
 
 ## Decisions and questions
 
@@ -134,6 +135,8 @@ M4 review (subagent), all fixed in `9271d92`. Serious ones: **pinned CLIs and pr
 
 **Real-CLI finding (M3):** `claude` refuses to start when the `--permission-prompt-tool` names a tool the MCP server does not list. The smoke test caught it; `approve` now exists (denies until the inbox flow lands in Task 3.4).
 
+
+Cross-milestone security audit (subagent), all fixed. Three would each have defeated the per-run sandbox: **the worker ran git in a project's bare repository that agents can write**, so a planted hook or config ran outside the sandbox (now: worker git without hooks/fsmonitor/ext, the repo's config and hooks mounted read-only into runs); **a project manager could point a project's folder at the company's own data** and have any agent copy keys and databases (now: only company admins set folders and repositories, never inside GuildHQ's data); **a `.claude/settings.json` planted in a task folder or committed to a repository was loaded by the next run there** (hooks, env), so one agent could steal another's secrets through a mention (now: `.claude/` is hidden behind an empty read-only tmpfs in every sandboxed run). Also: agents could reshape themselves (role, model, questions) without a person, anyone could decide a personal agent's approvals and mail, a personal agent could claim a free reviewer name, the login throttle could be sidestepped by spelling, memory reads and the briefing copy could follow planted links, the worker's pause endpoint trusted any process on its socket, and the session cookie lacked `Secure` behind tailscale serve. These sandbox measures, like the rest of bwrap, still need the Linux host check.
 
 M9 review (subagent), fixed in `c1edb47`. Serious one: **`admin rollback --restore` failed exactly when it was needed** — after a failed update had migrated the instance database, the old binary refused that database while listing the units, before restoring anything. Also: running `admin update` with the build output as both source and target reported success without updating; a failed `systemctl restart` skipped the rollback; a company named "instance" would have overwritten the instance database on restore; snapshots held the database lock (stalling the scheduler and `/health`); chats could start during a drain and were cut off; the example config put `drain_secs` inside `[limits]` (startup failure if uncommented). The open low finding (snapshot time in `/health`) is fixed in `34795a9`.
 
