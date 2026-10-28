@@ -42,7 +42,9 @@ chat_pool = 2
 # from = "GuildHQ <guildhq@example.org>"
 
 # Sign-in through LLDAP besides local passwords (spec §14). A local user with the same e-mail keeps
-# its id. LDAP decides membership in every company named under [[ldap.groups]].
+# its id once an instance admin links it (PATCH /api/users/<id> with {"directory": true}); until
+# then the directory sign-in is refused. LDAP decides membership in every company named under
+# [[ldap.groups]].
 # [ldap]
 # url = "ldaps://lldap.example.ts.net:6360"
 # bind_dn = "uid=guildhq,ou=people,dc=example,dc=org"

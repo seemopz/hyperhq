@@ -42,7 +42,7 @@ sudo -u guildhq guildhq --config /etc/guildhq/guildhq.toml admin company-add hom
 sudo -u guildhq guildhq --config /etc/guildhq/guildhq.toml admin user-add you@example.org --name "You" --instance-admin   # password on stdin
 sudo systemctl enable --now guildhq-front guildhq-worker@home
 curl -s localhost:8470/health
-sudo tailscale serve --bg https / http://127.0.0.1:8470
+sudo tailscale serve --bg --https=443 http://127.0.0.1:8470
 ```
 
 Further people get their login in the UI (Company → Members → "Create a login"). Everyone changes their own password on their profile page; an instance admin resets a forgotten one next to the member ("reset password"), which logs that person out everywhere.
@@ -54,13 +54,13 @@ There is no claim URL: the first admin exists before the first start.
 Runs authenticate with a long-lived token, not with a shared login file (see `docs/spikes/claude-cli.md`):
 
 1. On any machine with a browser: `claude setup-token` (one year, model requests only).
-2. Store it as the company secret `CLAUDE_CODE_OAUTH_TOKEN`: `PUT /api/companies/home/secrets/CLAUDE_CODE_OAUTH_TOKEN` with `{"value": "…"}` (instance admin). Every run of the company receives it in its environment; nothing else does.
+2. Store it as the company secret `CLAUDE_CODE_OAUTH_TOKEN`: in the UI under Company → Secrets (or `PUT /api/companies/home/secrets/CLAUDE_CODE_OAUTH_TOKEN` with `{"value": "…"}` in a logged-in session). Every run of the company receives it in its environment; nothing else does.
 3. For an API-key company, store `ANTHROPIC_API_KEY` instead.
 4. Optional: with the secret `ANTHROPIC_API_KEY_FALLBACK`, the company keeps working while its subscription is rate-limited — its runs use that key (billed per token) until the limit resets; without it they wait. Runs receive it only during such a pause, as `ANTHROPIC_API_KEY`.
 
 ### Skills
 
-Import existing Claude Code skills once: `sudo -u guildhq guildhq --config /etc/guildhq/guildhq.toml admin skills-import --company home ~/.claude/skills` (text files only; links and binaries are skipped and listed). Agents use the skills listed under `skills:` in their AGENT.md; each run gets its own copy.
+Import existing Claude Code skills once, with front and worker running. The import runs as `guildhq`, which cannot read your home folder, so copy them first: `sudo cp -r ~/.claude/skills /var/lib/guildhq/skills-import && sudo chown -R guildhq: /var/lib/guildhq/skills-import`, then `sudo -u guildhq guildhq --config /etc/guildhq/guildhq.toml admin skills-import --company home /var/lib/guildhq/skills-import` (text files only; links and binaries are skipped and listed) and remove the copy. Agents use the skills listed under `skills:` in their AGENT.md; each run gets its own copy.
 
 ### GitHub tokens (hard lock)
 
@@ -78,10 +78,10 @@ Sharing one subscription across a team is not allowed; team members bring their 
 
 ## Acceptance checklist
 
-- [ ] `curl -s localhost:8470/health` → 200, every worker `reachable`, `front_linked: true`, `sandbox: "bwrap"`.
+- [ ] `curl -s localhost:8470/health` → 200 with `status: "ok"` (only when every worker is reachable, ticking and linked to the front), each worker `reachable: true`, `sandbox: "bwrap"`.
 - [ ] Wrong password five times → the sixth login answers 429.
 - [ ] A test agent with `model: claude-haiku-5-5` finishes a task "Reply with: ok"; its report is in the thread.
-- [ ] As `wb-home`, `ls /var/lib/guildhq` lists nothing readable beyond `companies/`; as `guildhq`, `ls /var/lib/guildhq/companies/home` is denied.
+- [ ] As `wb-home`, `ls /var/lib/guildhq` and `cat /var/lib/guildhq/instance.db` are denied; as `guildhq`, `ls /var/lib/guildhq/companies/home` is denied.
 - [ ] Inside a run (ask the agent to run `ls /var/lib/guildhq/companies/home`): only its task folder is visible.
 - [ ] `systemctl restart guildhq-worker@home` during a run → the run ends `interrupted` and is requeued; nothing counts as failed.
 - [ ] `systemctl stop guildhq-front` → `/health` monitor alarms; workers keep running their queues.
@@ -98,6 +98,8 @@ Sharing one subscription across a team is not allowed; team members bring their 
 cargo build --release -p guildhq
 sudo guildhq --config /etc/guildhq/guildhq.toml admin update target/release/guildhq
 ```
+
+A company added later: `sudo sh ops/install.sh --company <slug>`, `sudo systemctl restart guildhq-front` (it joins the new worker's group only on restart), `admin company-add <slug> --account <name>`, `sudo systemctl enable --now guildhq-worker@<slug>`.
 
 Before the first update to a version with new unit files, run `sudo sh ops/install.sh --company <each slug>` again: it refreshes the units (for example the stop timeout that the drain needs). A new web UI goes in with `sudo sh ops/install.sh --web web/dist` (after `pnpm build`); the front serves it at once.
 
