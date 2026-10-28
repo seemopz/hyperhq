@@ -72,6 +72,8 @@ pub(super) struct ProcessSetup {
     pub may_merge: bool,
     /// The agent's skills, for `--add-dir` (spec §9).
     pub skills_dir: Option<PathBuf>,
+    /// The run uses the company's fallback API key because the subscription is rate-limited.
+    pub on_fallback: bool,
 }
 
 /// The `guildhq` binary and the worker socket the `mcp-stdio` bridge connects to.
@@ -234,6 +236,7 @@ impl Scheduler {
         let may_merge = perms.get("may_merge").copied().unwrap_or(false);
         let mut env = self.cfg.env.clone();
         let mut prompt_note = String::new();
+        let mut on_fallback = false;
         if let Some(setup) = &self.cfg.secrets {
             let dir = private.join("secrets");
             // The company's CLI credential (subscription token or API key) goes to every run.
@@ -276,6 +279,7 @@ impl Scheduler {
                 if let Some(key) = key {
                     env.retain(|(k, _)| !super::secrets::ENV_SECRETS.contains(&k.as_str()));
                     env.push(("ANTHROPIC_API_KEY".into(), key));
+                    on_fallback = true;
                 }
             }
             let files: Vec<&String> = secret_names
@@ -337,6 +341,7 @@ impl Scheduler {
             connectors,
             may_merge,
             skills_dir,
+            on_fallback,
         })
     }
 
@@ -371,7 +376,7 @@ impl Scheduler {
                     kind: "agent",
                     id: &aid,
                 };
-                let names = super::connectors::for_run(c, &names, tid.as_deref())?;
+                let names = super::connectors::for_run(c, &aid, &names, tid.as_deref())?;
                 let r = super::connectors::render(c, vault.as_deref(), &names, who, may_merge)?;
                 if !r.problems.is_empty() {
                     let msg = format!(
@@ -649,7 +654,8 @@ impl Scheduler {
             stderr_tail: msg,
             ..Default::default()
         };
-        self.finish(run, &policy, &task_id, Outcome::Crashed, report).await
+        self.finish(run, &policy, &task_id, Outcome::Crashed, report, false)
+            .await
     }
 
     async fn execute(self: &Arc<Self>, run: Run, stop_rx: watch::Receiver<Option<StopReason>>) -> anyhow::Result<()> {
@@ -725,6 +731,7 @@ impl Scheduler {
         let note = briefing::trigger_note(&run.trigger, &task.status).unwrap_or_default();
         let brief = briefing::build(&tv, &views, BRIEFING_CAP - note.len()) + note;
         let setup = self.process_setup(&run.id, &agent.id).await?;
+        let on_fallback = setup.on_fallback;
         let private = setup.private.clone();
         // A copy for whoever debugs the run; never in the task folder, where agents plant links.
         write_private(&private.join("briefing.md"), brief.as_bytes()).await?;
@@ -845,7 +852,8 @@ impl Scheduler {
         let report = report?;
 
         let outcome = decide(&report);
-        self.finish(&run, &agent.config.retry, &task_id, outcome, report).await
+        self.finish(&run, &agent.config.retry, &task_id, outcome, report, on_fallback)
+            .await
     }
 
     /// Records the outcome and everything that follows from it in one transaction, so a crash or a
@@ -857,7 +865,11 @@ impl Scheduler {
         task_id: &str,
         outcome: Outcome,
         report: RunReport,
+        on_fallback: bool,
     ) -> anyhow::Result<()> {
+        // When the fallback API key hit its own limit, only this run waits for it to reset; the
+        // subscription (shared with other companies) is not paused for it.
+        let mut fallback_retry = None;
         if outcome == Outcome::RateLimited {
             let now = now_ms();
             // A reset time in the past (clock skew, stale event) must not cause an instant requeue loop.
@@ -866,7 +878,9 @@ impl Scheduler {
                 .flatten()
                 .unwrap_or(now + DEFAULT_PAUSE_MS)
                 .clamp(now + MIN_PAUSE_MS, now + MAX_PAUSE_MS);
-            if self.account.pause_until(until)
+            if on_fallback {
+                fallback_retry = Some(until);
+            } else if self.account.pause_until(until)
                 && let Some(acc) = self.account.account_id()
             {
                 (self.pause_sink)(acc, until);
@@ -940,9 +954,13 @@ impl Scheduler {
                         )?;
                     }
                     Outcome::RateLimited => {
-                        // With an API key to switch to, the work goes on after a minute (that also
-                        // keeps a rate-limited key from looping).
-                        let at = if super::secrets::has_fallback(&tx)? { now_ms() + MIN_PAUSE_MS } else { paused_until };
+                        // A rate-limited fallback key: wait for its reset. A newly limited
+                        // subscription with a key to switch to: go on after a minute, on the key.
+                        let at = match fallback_retry {
+                            Some(t) => t,
+                            None if super::secrets::has_fallback(&tx)? => now_ms() + MIN_PAUSE_MS,
+                            None => paused_until,
+                        };
                         store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(&run.trigger, "rate_limit_resume"), run.attempt, at)?;
                     }
                     Outcome::Interrupted => {
@@ -1501,6 +1519,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(f.s.tick().await.unwrap(), 0, "still paused: pauses never shorten");
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_fallback_key_waits_without_pausing_the_subscription() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:rate_limit_no_reset", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        let vault = f.s.vault().unwrap().clone();
+        f.s.db
+            .call(move |c| vault.put(c, super::super::secrets::FALLBACK_API_KEY, "sk-api", Who::SYSTEM))
+            .await
+            .unwrap();
+        let paused = now_ms() + 600_000;
+        f.s.account.pause_until(paused);
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1, "runs on the fallback key");
+        wait_idle(&f.s).await;
+        assert_eq!(
+            f.s.account.paused_until(),
+            paused,
+            "the subscription's pause is untouched"
+        );
+        assert!(
+            f.pauses.lock().unwrap().is_empty(),
+            "no other company is paused for the key"
+        );
+        let rs = runs(&f.s, &t).await;
+        assert_eq!(rs[0].outcome.as_deref(), Some("rate_limited"));
+        assert!(
+            rs[1].not_before_ms > now_ms() + 14 * 60_000,
+            "waits for the key's reset, no loop"
+        );
     }
 
     #[tokio::test]
