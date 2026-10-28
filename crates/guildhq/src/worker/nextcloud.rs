@@ -127,6 +127,11 @@ struct Card {
     archived: bool,
     #[serde(rename = "deletedAt", default)]
     deleted_at: i64,
+    /// Kept as people set them in Deck: GuildHQ owns title, description and stack only.
+    #[serde(default)]
+    order: i64,
+    #[serde(default)]
+    duedate: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -189,14 +194,23 @@ impl Deck {
         .await
     }
 
-    async fn update(&self, board: i64, stack: i64, card: i64, title: &str, description: &str) -> anyhow::Result<Card> {
+    /// Replaces the card's text; its due date and position stay as they are (the API replaces every
+    /// field, so they are sent back unchanged).
+    async fn update(
+        &self,
+        board: i64,
+        stack: i64,
+        card: &Card,
+        title: &str,
+        description: &str,
+    ) -> anyhow::Result<Card> {
         // `owner` is not documented for updates but older Deck versions require it.
-        let body = json!({"title": deck_title(title), "type": "plain", "order": 999, "description": description,
-                          "duedate": null, "owner": self.user});
+        let body = json!({"title": deck_title(title), "type": "plain", "order": card.order, "description": description,
+                          "duedate": card.duedate, "owner": self.user});
         self.send(
             self.req(
                 reqwest::Method::PUT,
-                &format!("/boards/{board}/stacks/{stack}/cards/{card}"),
+                &format!("/boards/{board}/stacks/{stack}/cards/{}", card.id),
             )
             .json(&body),
         )
@@ -310,15 +324,15 @@ async fn push(
     deck: &Deck,
     map: &BoardMap,
     task: &store::Task,
-    card_id: i64,
+    card: &Card,
     from: i64,
 ) -> anyhow::Result<()> {
     let to = stack_for(map, &task.status);
     if to != from {
-        deck.move_to(map.board_id, from, card_id, to).await?;
+        deck.move_to(map.board_id, from, card.id, to).await?;
     }
     let card = deck
-        .update(map.board_id, to, card_id, &task.title, &task.description)
+        .update(map.board_id, to, card, &task.title, &task.description)
         .await?;
     let fp = fingerprint(&task.title, &task.description, &task.status);
     save_link(st, &task.id, fp, map.board_id, &card, to).await
@@ -411,11 +425,11 @@ async fn sync_board(st: &WorkerState, deck: &Deck, project: &str, map: &BoardMap
                         store::upsert_inbox(c, "sync_conflict", Some(&t), None, "A task and its Deck card both changed; GuildHQ's version was kept, Deck's is in the thread.")
                     })
                     .await?;
-                push(st, deck, map, task, card.id, stack).await?;
+                push(st, deck, map, task, &card, stack).await?;
                 changed += 1;
             }
             (false, true) => {
-                push(st, deck, map, task, card.id, stack).await?;
+                push(st, deck, map, task, &card, stack).await?;
                 changed += 1;
             }
             (false, false) => {}
@@ -917,8 +931,10 @@ pub(crate) mod tests {
                 put(|State(d): State<Shared>, Path((_b, _s, c)): Path<(i64, i64, i64)>, axum::Json(b): axum::Json<serde_json::Value>| async move {
                     let mut d = d.lock().unwrap();
                     let card = d.cards.iter_mut().find(|(_, x)| x["id"] == c).map(|(_, x)| x).unwrap();
-                    card["title"] = b["title"].clone();
-                    card["description"] = b["description"].clone();
+                    // Like Deck: an update replaces every field it names.
+                    for k in ["title", "description", "duedate", "order"] {
+                        card[k] = b[k].clone();
+                    }
                     card["lastModified"] = json!(card["lastModified"].as_i64().unwrap() + 1);
                     axum::Json(card.clone())
                 }),

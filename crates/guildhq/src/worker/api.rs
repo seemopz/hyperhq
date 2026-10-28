@@ -5092,6 +5092,21 @@ mod tests {
             (t["task"]["title"].as_str(), t["task"]["status"].as_str()),
             (Some("Renew TLS certs"), Some("done"))
         );
+        // A due date set in Deck survives GuildHQ's next push of the text.
+        deck.lock().unwrap().cards[0].1["duedate"] = json!("2026-12-01T00:00:00+00:00");
+        call(
+            &app,
+            "PATCH",
+            &format!("/tasks/{tid}"),
+            json!({"title": "Renew all TLS certs"}),
+        )
+        .await;
+        sync().await;
+        {
+            let d = deck.lock().unwrap();
+            assert_eq!(d.cards[0].1["title"], "Renew all TLS certs");
+            assert_eq!(d.cards[0].1["duedate"], "2026-12-01T00:00:00+00:00", "kept");
+        }
         // Both sides change: GuildHQ wins, Deck's text lands in the thread.
         call(&app, "PATCH", &format!("/tasks/{tid}"), json!({"description": "ours"})).await;
         {
