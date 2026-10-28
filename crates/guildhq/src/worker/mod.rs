@@ -9,6 +9,7 @@ pub mod chat;
 pub mod connectors;
 pub mod documents;
 pub mod domain;
+pub mod gates;
 pub mod mail;
 pub mod mcp;
 pub mod notify;
@@ -115,6 +116,7 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
         tracing::warn!(recovered, "requeued runs interrupted by the last stop");
     }
     let state = Arc::new(api::WorkerState::new(slug.clone(), sched.clone()));
+    tokio::spawn(gates::poll_loop(state.sched.clone()));
     tokio::spawn(notify::drain_loop(
         state.sched.db().clone(),
         front.clone(),

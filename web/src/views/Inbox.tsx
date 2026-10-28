@@ -33,6 +33,17 @@ interface Plan {
   created_ms: number;
 }
 
+interface GateRequest {
+  id: string;
+  gate: string;
+  task_id: string;
+  action: string;
+  detail: string;
+  state: string;
+  decidable: boolean;
+  created_ms: number;
+}
+
 interface Mail {
   id: string;
   task_id: string;
@@ -58,18 +69,20 @@ export function Inbox({ slug }: { slug: string }) {
   const call = co(slug);
   const { data, error, reload } = usePoll(
     async () => {
-      const [items, approvals, proposals, plans, mails, me, tasks] = await Promise.all([
+      const [items, approvals, proposals, plans, mails, gateRequests, me, tasks] = await Promise.all([
         call("GET", "/inbox") as Promise<InboxItem[]>,
         call("GET", "/approvals") as Promise<Approval[]>,
         call("GET", "/proposals") as Promise<Proposal[]>,
         call("GET", "/plans") as Promise<Plan[]>,
         call("GET", "/mails") as Promise<Mail[]>,
+        call("GET", "/gate-requests") as Promise<GateRequest[]>,
         call("GET", "/me") as Promise<{ user_id: string }>,
         call("GET", "/tasks") as Promise<Task[]>,
       ]);
       return {
         mine: tasks.filter((t) => t.assignee_user_id === me.user_id && !t.held && !["done", "cancelled"].includes(t.status)),
-        items: items.filter((i) => !["approval", "agent_change", "plan", "mail"].includes(i.kind)),
+        items: items.filter((i) => !["approval", "agent_change", "plan", "mail", "gate"].includes(i.kind)),
+        gates: gateRequests.filter((g) => g.state === "pending"),
         mails: mails.filter((m) => m.status === "draft"),
         approvals: approvals.filter((a) => a.status === "pending"),
         plans: plans.filter((p) => p.status === "pending"),
@@ -79,7 +92,7 @@ export function Inbox({ slug }: { slug: string }) {
     10_000,
     [slug],
   );
-  const empty = data && data.items.length + data.approvals.length + data.proposals.length + data.plans.length + data.mails.length === 0;
+  const empty = data && data.items.length + data.approvals.length + data.proposals.length + data.plans.length + data.mails.length + data.gates.length === 0;
   return (
     <section>
       <h2>Waiting for you</h2>
@@ -102,6 +115,7 @@ export function Inbox({ slug }: { slug: string }) {
       {data?.approvals.map((a) => <ApprovalCard key={a.id} slug={slug} a={a} done={reload} />)}
       {data?.plans.map((p) => <PlanCard key={p.id} slug={slug} p={p} done={reload} />)}
       {data?.mails.map((m) => <MailCard key={m.id} slug={slug} m={m} done={reload} />)}
+      {data?.gates.map((g) => <GateCard key={g.id} slug={slug} g={g} done={reload} />)}
       {data?.proposals.map((p) => <ProposalCard key={p.id} slug={slug} p={p} done={reload} />)}
       {data?.items.map((i) => (
         <article key={i.id} className={`card inbox k-${i.kind}`}>
@@ -168,6 +182,33 @@ export function Release({ slug, task, done }: { slug: string; task: string; done
       <button className="danger" onClick={() => release(false)} disabled={act.busy}>Reject</button>
       <ErrorLine error={act.error} />
     </>
+  );
+}
+
+function GateCard({ slug, g, done }: { slug: string; g: GateRequest; done: () => void }) {
+  const act = useAction();
+  const decide = (approve: boolean) => act.run(() => co(slug)("POST", `/gate-requests/${g.id}/decide`, { approve }), done);
+  return (
+    <article className="card inbox k-gate">
+      <div className="row">
+        <strong>Gate {g.gate}: {g.action}</strong>
+        <span className="spacer" />
+        <span className="muted small">{when(g.created_ms)}</span>
+      </div>
+      {g.detail && <p className="pre">{g.detail}</p>}
+      <div className="row wrap">
+        {g.decidable ? (
+          <>
+            <button onClick={() => decide(true)} disabled={act.busy}>Approve</button>
+            <button className="danger" onClick={() => decide(false)} disabled={act.busy}>Deny</button>
+          </>
+        ) : (
+          <span className="muted small">Decided at the gate itself.</span>
+        )}
+        <a href={href({ view: "task", slug, id: g.task_id })}>Task →</a>
+      </div>
+      <ErrorLine error={act.error} />
+    </article>
   );
 }
 

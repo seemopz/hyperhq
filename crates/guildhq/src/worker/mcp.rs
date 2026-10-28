@@ -116,6 +116,10 @@ pub fn tools() -> Vec<Value> {
                        "required": ["title"]}}}), &["summary", "steps"])}),
         json!({"name": "send_mail", "description": "Write an e-mail. It is saved as a draft and goes out only when a person sends it; you are not told the outcome, so do not wait for it.",
                "inputSchema": schema(json!({"to": {"type": "array", "items": {"type": "string"}, "minItems": 1}, "subject": {"type": "string"}, "body": {"type": "string"}}), &["to", "subject", "body"])}),
+        json!({"name": "request_approval", "description": "Ask the company's approval gate for something risky (e.g. elevated server access). This run ends; you are woken when the gate decides, then read the outcome and any short-lived credential with get_approval.",
+               "inputSchema": schema(json!({"action": {"type": "string", "description": "What you need, e.g. ssh:backup-host"}, "detail": {"type": "string", "description": "What you will do with it and why"}, "gate": {"type": "string", "description": "Only if the company has several gates"}}), &["action", "detail"])}),
+        json!({"name": "get_approval", "description": "The state of your approval request, with its credential once approved (until it expires).",
+               "inputSchema": schema(json!({"request_id": {"type": "string"}}), &[])}),
         json!({"name": "read_knowledge", "description": "Read the company's documents (wiki). With `id` or `title`: the page, its revision and open passage comments. With `query`: matching pages. With neither: all page titles.",
                "inputSchema": schema(json!({"id": {"type": "string"}, "title": {"type": "string"}, "query": {"type": "string"}}), &[])}),
         json!({"name": "write_knowledge", "description": "Create or update a document. A new page belongs to this task's project (or the company if the task has none) and is attached to this task. To update, pass `base_revision` from read_knowledge; if someone changed the page meanwhile, read it again and merge.",
@@ -422,6 +426,40 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
         }
         "approve" => approve(st, caller, args).await,
         "propose_plan" => propose_plan(st, caller, args).await,
+        "request_approval" => request_approval(st, caller, args).await,
+        "get_approval" => {
+            let c2 = caller.clone();
+            let vault = st.sched.vault().cloned();
+            let wanted = arg_str(&args, "request_id");
+            db(st, move |c| {
+                // Without an id: this agent's latest request on this task.
+                let req = match wanted {
+                    Some(id) => super::gates::get_request(c, &id)?,
+                    None => c
+                        .query_row(
+                            "SELECT id FROM gate_requests WHERE agent_id=?1 AND task_id=?2 ORDER BY created_ms DESC LIMIT 1",
+                            params![c2.agent_id, c2.task_id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                        .map(|id| super::gates::get_request(c, &id))
+                        .transpose()?
+                        .flatten(),
+                }
+                .filter(|r| r.agent_id == c2.agent_id && r.task_id == c2.task_id)
+                .ok_or_else(|| ApiError::NotFound("no such approval request of yours on this task".into()))?;
+                let mut out = json!({"request_id": req.id, "action": req.action, "state": req.state, "reason": req.reason});
+                let live = req.expires_ms.is_some_and(|e| e > crate::db::now_ms());
+                if req.state == "approved" && live
+                    && let Some(v) = vault.as_deref()
+                    && let Some(cred) = v.read(c, &super::gates::credential_secret(&req.id), c2.actor().who())?
+                {
+                    out["credential"] = json!({"kind": req.credential_kind, "value": cred, "expires_ms": req.expires_ms});
+                }
+                Ok(out)
+            })
+            .await
+        }
         "send_mail" => {
             if caller.mentioned {
                 return Err(ApiError::Forbidden);
@@ -560,6 +598,90 @@ async fn propose_plan(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiR
     Ok(json!(
         "Your plan is with a person. Stop working now: this run ends, and you will be woken with the decision."
     ))
+}
+
+/// Spec §7: the request goes to the gate, the task waits blocked, and this run ends.
+async fn request_approval(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult<Value> {
+    if caller.mentioned {
+        return Err(ApiError::Forbidden);
+    }
+    let action = required(&args, "action")?;
+    let detail = arg_str(&args, "detail").unwrap_or_default();
+    let wanted = arg_str(&args, "gate");
+    let (c2, vault) = (caller.clone(), st.sched.vault().cloned());
+    let (a2, d2) = (action.clone(), detail.clone());
+    let (gate, token, id, title) = db(st, move |c| {
+        let gates = super::gates::list(c)?;
+        let gate = match wanted {
+            Some(n) => gates.into_iter().find(|g| g.name == n),
+            None if gates.len() == 1 => gates.into_iter().next(),
+            None => None,
+        }
+        .ok_or_else(|| ApiError::BadRequest("no such approval gate (name it if the company has several)".into()))?;
+        let token =
+            super::gates::token(c, vault.as_deref(), &gate).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+        let title = task_or_404(c, &c2.task_id)?.title;
+        let id = super::gates::insert(c, &gate.name, &c2.task_id, &c2.agent_id, &a2, &d2)
+            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+        Ok((gate, token, id, title))
+    })
+    .await?;
+    let sub = super::gates::Submission {
+        request_id: &id,
+        company: &st.company,
+        agent: &caller.agent_name,
+        task_id: &caller.task_id,
+        task_title: &title,
+        action: &action,
+        detail: &detail,
+    };
+    let submitted = super::gates::submit(&gate, &token, &sub)
+        .await
+        .map_err(|e| format!("{e:#}"));
+    let (c2, id2, result) = (caller.clone(), id.clone(), submitted.clone());
+    db(st, move |c| {
+        let tx = c.transaction()?;
+        match &result {
+            Ok(gate_id) => {
+                tx.execute("UPDATE gate_requests SET gate_id=?2 WHERE id=?1", params![id2, gate_id])?;
+                store::insert_comment(
+                    &tx,
+                    &c2.task_id,
+                    "agent",
+                    Some(&c2.agent_id),
+                    &format!("Asked gate {} for: {action}", gate.name),
+                )?;
+                store::set_task_status(&tx, c2.actor().who(), &c2.task_id, "blocked")?;
+                store::upsert_inbox(
+                    &tx,
+                    "gate",
+                    Some(&c2.task_id),
+                    Some(&c2.run_id),
+                    &format!("{} asks gate {} for: {action}", c2.agent_name, gate.name),
+                )?;
+                audit::record(
+                    &tx,
+                    c2.actor().who(),
+                    "gate.request",
+                    &id2,
+                    &json!({"gate": gate.name, "action": action}),
+                )?;
+            }
+            Err(_) => {
+                tx.execute("DELETE FROM gate_requests WHERE id=?1", [&id2])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })
+    .await?;
+    if let Err(e) = submitted {
+        return Err(ApiError::BadRequest(format!("the gate did not take the request: {e}")));
+    }
+    st.sched.stop_run_soon(caller.run_id.clone(), StopReason::WaitingHuman);
+    Ok(
+        json!({"request_id": id, "message": "The gate has your request. Stop working now: this run ends, and you are woken with the decision."}),
+    )
 }
 
 /// The agent's `ask_human` setting: block (wait for the answer) or assume (record and go on).
@@ -817,7 +939,10 @@ mod tests {
             chat_idle: Duration::from_secs(600),
             mcp: None,
             sandbox: None,
-            secrets: None,
+            secrets: Some(crate::worker::scheduler::SecretSetup {
+                vault: Arc::new(crate::worker::secrets::Vault::open(&dir.path().join("secret.key")).unwrap()),
+                root: dir.path().join("run-secrets"),
+            }),
         };
         let sched = Scheduler::new(
             Db::new(open_memory(COMPANY_MIGRATIONS).unwrap()),
@@ -1611,5 +1736,63 @@ mod tests {
             .unwrap();
         assert_eq!(subs, [("Export".to_owned(), 0), ("Import".to_owned(), 1)]);
         assert!(queued_triggers(&fx).await.contains(&"approval".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn gate_requests_end_the_run_and_hand_over_the_credential() {
+        let fx = fx().await;
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "request_approval",
+            json!({"action": "ssh:backup", "detail": "rotate key"}),
+        )
+        .await;
+        assert!(text(&v).contains("no such approval gate"), "{v}");
+        let (url, seen) = crate::worker::gates::tests::fake_gate().await;
+        human(&fx, "PUT", "/secrets/TORWART_TOKEN", json!({"value": "t0ken"})).await;
+        let (s, _) = human(
+            &fx,
+            "PUT",
+            "/gates/torwart",
+            json!({"name": "torwart", "url": url, "token_secret": "TORWART_TOKEN"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "request_approval",
+            json!({"action": "ssh:backup", "detail": "rotate key"}),
+        )
+        .await;
+        assert_eq!(v["isError"], false, "{v}");
+        assert_eq!(seen.lock().unwrap()[0]["action"], "ssh:backup");
+        assert_eq!(task_status(&fx).await, "blocked");
+        // The poll learns the gate allows deciding in GuildHQ; a person approves in the inbox.
+        let req = fx
+            .st
+            .sched
+            .db()
+            .call(|c| crate::worker::gates::requests(c, true))
+            .await
+            .unwrap()
+            .remove(0);
+        crate::worker::gates::refresh(&fx.st.sched, req.clone()).await.unwrap();
+        let (s, e) = human(
+            &fx,
+            "POST",
+            &format!("/gate-requests/{}/decide", req.id),
+            json!({"approve": true}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{e}");
+        assert!(queued_triggers(&fx).await.contains(&"approval".to_owned()));
+        let (_, v) = call(&fx, &fx.token, "get_approval", json!({})).await;
+        let out: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(
+            (out["state"].as_str(), out["credential"]["value"].as_str()),
+            (Some("approved"), Some("short-lived"))
+        );
     }
 }

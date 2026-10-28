@@ -52,6 +52,7 @@ export function CompanyView({ slug }: { slug: string }) {
       <Settings slug={slug} values={data.settings.ok?.company ?? null} error={data.settings.err} agents={data.agents.ok ?? []} done={reload} />
       <Templates slug={slug} done={reload} />
       <Connectors slug={slug} />
+      <Gates slug={slug} />
       <Secrets slug={slug} list={data.secrets.ok} error={data.secrets.err} done={reload} />
       <Keys slug={slug} list={data.keys.ok} error={data.keys.err} done={reload} />
     </section>
@@ -124,6 +125,36 @@ function Connectors({ slug }: { slug: string }) {
           </div>
         </div>
       )}
+    </>
+  );
+}
+
+/// External approval gates (spec §7; docs/approval-gate-interface.md).
+function Gates({ slug }: { slug: string }) {
+  const call = co(slug);
+  const { data, error, reload } = usePoll(() => call("GET", "/gates") as Promise<{ name: string; url: string; token_secret: string }[]>, 0, [slug]);
+  const [form, setForm] = useState({ name: "", url: "", token_secret: "" });
+  const act = useAction();
+  if (error === "not allowed") return null;
+  return (
+    <>
+      <h3>Approval gates</h3>
+      <ErrorLine error={error ?? act.error} />
+      <ul className="list">
+        {data?.map((g) => (
+          <li key={g.name} className="row wrap">
+            <strong>{g.name}</strong> <span className="muted small break">{g.url} · token from {g.token_secret}</span>
+            <span className="spacer" />
+            <button className="link" disabled={act.busy} onClick={() => act.run(() => call("DELETE", `/gates/${g.name}`), reload)}>Remove</button>
+          </li>
+        ))}
+      </ul>
+      <form className="row wrap" onSubmit={(e) => { e.preventDefault(); act.run(() => call("PUT", `/gates/${form.name}`, form), () => { setForm({ name: "", url: "", token_secret: "" }); reload(); }); }}>
+        <input aria-label="Gate name" placeholder="name, e.g. torwart" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} required />
+        <input aria-label="Gate URL" placeholder="https://…" value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} required />
+        <input aria-label="Token secret" placeholder="secret with the token" value={form.token_secret} onChange={(e) => setForm({ ...form, token_secret: e.target.value })} required />
+        <button type="submit" disabled={act.busy}>Add gate</button>
+      </form>
     </>
   );
 }

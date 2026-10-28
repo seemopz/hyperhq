@@ -335,6 +335,10 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/routines/{id}/webhook", post(enable_webhook).delete(disable_webhook))
         .route("/internal/routines/{id}/webhook", post(webhook_fire))
         .route("/budgets/{scope}/{id}", put(set_budget).delete(delete_budget))
+        .route("/gates", get(list_gates))
+        .route("/gates/{name}", put(put_gate).delete(delete_gate))
+        .route("/gate-requests", get(list_gate_requests))
+        .route("/gate-requests/{id}/decide", post(decide_gate_request))
         .route("/mails", get(list_mails))
         .route("/mails/{id}/decide", post(decide_mail))
         .route("/connectors", get(list_connectors))
@@ -2194,6 +2198,108 @@ pub(crate) fn may_use_agent(c: &Connection, actor: &Actor, agent_id: &str) -> Ap
         _ => false,
     };
     if ok { Ok(()) } else { Err(ApiError::Forbidden) }
+}
+
+// ---- approval gates (spec §7) -----------------------------------------------------------------
+
+use super::gates;
+
+async fn list_gates(State(st): S, actor: Actor) -> ApiResult<Json<Vec<gates::Gate>>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        Ok(Json(gates::list(c)?))
+    })
+    .await
+}
+
+async fn put_gate(
+    State(st): S,
+    actor: Actor,
+    Path(name): Path<String>,
+    Json(g): Json<gates::Gate>,
+) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        if g.name != name {
+            return Err(bad("the name in the body must match the path"));
+        }
+        gates::save(c, &g).map_err(|e| bad(format!("{e:#}")))?;
+        audit::record(c, actor.who(), "gate.set", &name, &json!({"url": g.url}))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn delete_gate(State(st): S, actor: Actor, Path(name): Path<String>) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        if !gates::delete(c, &name)? {
+            return Err(ApiError::NotFound(format!("gate {name}")));
+        }
+        audit::record(c, actor.who(), "gate.delete", &name, &json!({}))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn list_gate_requests(State(st): S, actor: Actor) -> ApiResult<Json<Vec<gates::Request>>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        let mut out = Vec::new();
+        for r in gates::requests(c, false)? {
+            let project = store::get_task(c, &r.task_id)?.and_then(|t| t.project_id);
+            if check(c, &actor, Permission::Read, project.as_deref()).is_ok() {
+                out.push(r);
+            }
+        }
+        Ok(Json(out))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GateDecision {
+    approve: bool,
+    reason: Option<String>,
+}
+
+/// A person decides a gate request in the inbox, where the gate allows it; the gate stays the
+/// authority, so its answer (read right after) is what counts.
+async fn decide_gate_request(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(d): Json<GateDecision>,
+) -> ApiResult<StatusCode> {
+    if actor.kind != ActorKind::Human {
+        return Err(ApiError::Forbidden);
+    }
+    let vault = st.sched.vault().cloned();
+    let a = actor.clone();
+    let (req, gate, token) = db(&st, move |c| {
+        let req = gates::get_request(c, &id)?.ok_or_else(|| ApiError::NotFound(format!("gate request {id}")))?;
+        let task = task_or_404(c, &req.task_id)?;
+        check(c, &a, Permission::WriteTasks, task.project_id.as_deref())?;
+        if req.state != "pending" || !req.decidable {
+            return Err(bad("this request is decided at the gate itself"));
+        }
+        let gate = gates::get(c, &req.gate)?.ok_or_else(|| bad("the gate was removed"))?;
+        let token = gates::token(c, vault.as_deref(), &gate).map_err(|e| bad(format!("{e:#}")))?;
+        Ok((req, gate, token))
+    })
+    .await?;
+    gates::decide(&gate, &token, &req.gate_id, d.approve, &actor.name, d.reason.as_deref())
+        .await
+        .map_err(|e| bad(format!("the gate refused: {e:#}")))?;
+    let rid = req.id.clone();
+    db(&st, move |c| {
+        audit::record(c, actor.who(), "gate.decide", &rid, &json!({"approve": d.approve}))?;
+        Ok(())
+    })
+    .await?;
+    gates::refresh(&st.sched, req).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---- mail drafts (spec §7 hard lock) ----------------------------------------------------------
