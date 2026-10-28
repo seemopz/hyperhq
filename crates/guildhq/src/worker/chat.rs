@@ -399,7 +399,10 @@ impl Scheduler {
             self.clone(),
             chat.id.clone(),
             run_id.clone(),
-            self.cfg.chat_idle,
+            match agent.config.limits.chat_idle_min {
+                0 => self.cfg.chat_idle,
+                n => self.cfg.minute * n,
+            },
             last.clone(),
         );
         tokio::spawn(async move {

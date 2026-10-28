@@ -1203,6 +1203,7 @@ mod tests {
             limits: AgentLimits {
                 silence_timeout_min: 1,
                 max_run_min: 0,
+                chat_idle_min: 0,
             },
             retry,
             ..Default::default()
@@ -1797,6 +1798,30 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_agent_can_keep_its_chats_open_longer() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let aa = a.clone();
+        let chat =
+            f.s.db
+                .call(move |c| {
+                    c.execute(
+                        "UPDATE agents SET config=json_set(config, '$.limits.chat_idle_min', 20) WHERE id=?1",
+                        [&aa],
+                    )?;
+                    crate::worker::chat::create(c, &aa, "u1")
+                })
+                .await
+                .unwrap();
+        f.s.chat_send(&chat.id, "u1", "hello").await.unwrap();
+        wait_for_reply(&f.s, &chat.id, 1).await;
+        // 20 of the fixture's 500 ms minutes, not the 800 ms default.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(f.s.chat_is_live(&chat.id).await);
+        assert!(f.s.chat_close(&chat.id).await);
     }
 
     #[tokio::test]

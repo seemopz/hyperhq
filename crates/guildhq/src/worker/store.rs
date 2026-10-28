@@ -23,6 +23,8 @@ pub struct AgentLimits {
     pub silence_timeout_min: u32,
     /// `0` = off.
     pub max_run_min: u32,
+    /// A live chat closes after this many quiet minutes (spec §6.8); `0` = the default, 10.
+    pub chat_idle_min: u32,
 }
 
 impl Default for AgentLimits {
@@ -30,6 +32,7 @@ impl Default for AgentLimits {
         AgentLimits {
             silence_timeout_min: 10,
             max_run_min: 60,
+            chat_idle_min: 0,
         }
     }
 }
