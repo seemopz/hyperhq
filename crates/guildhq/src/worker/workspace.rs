@@ -121,8 +121,15 @@ impl Layout {
         let Some(p) = project else { return Ok(dir) };
         if let Some(url) = p.repo_url.as_deref().filter(|u| !u.is_empty()) {
             let work = dir.join("repo");
-            if work.join(".git").exists() {
+            // Never through a link: an agent can replace `repo` (or its `.git`) in its folder.
+            let real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+            if real_dir(&work) && real_dir(&work.join(".git")) {
                 return Ok(work);
+            }
+            match tokio::fs::symlink_metadata(&work).await {
+                Ok(m) if m.is_dir() => tokio::fs::remove_dir_all(&work).await?,
+                Ok(_) => tokio::fs::remove_file(&work).await?,
+                Err(_) => {}
             }
             if !allowed_repo_url(url) && !cfg!(test) {
                 bail!("repository URL must be https://, ssh:// or user@host:path, got {url:?}");
@@ -144,8 +151,15 @@ impl Layout {
                 )
                 .await?;
             }
-            // Remote branches go to refs/remotes/origin/*, never onto the local task branches the
-            // worktrees have checked out (and may hold unpushed work on).
+            // Task clones borrow these objects: nothing may ever prune them, whoever runs git here.
+            for (key, value) in [
+                ("gc.auto", "0"),
+                ("gc.pruneExpire", "never"),
+                ("maintenance.auto", "false"),
+            ] {
+                git(&["config", key, value], Some(&bare)).await?;
+            }
+            // Remote branches go to refs/remotes/origin/*; task branches live in the tasks' clones.
             git(
                 &["fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"],
                 Some(&bare),
@@ -169,14 +183,17 @@ impl Layout {
             let start = format!("refs/remotes/origin/{}", default.trim());
             let has_start = git(&["rev-parse", "--verify", "-q", &start], Some(&bare)).await.is_ok();
             // The task's own repository: its branch, index and config are its alone; the objects
-            // come from the project's bare clone, which runs may only read. Built aside and moved
-            // in whole, so a half-made clone never counts as ready.
+            // come from the project's bare clone, which runs may only read. Built where no run can
+            // reach (git would run filters an agent planted meanwhile) and moved in whole, so a
+            // half-made clone never counts as ready.
             let branch = format!("task/{task_id}");
-            let tmp = dir.join("repo.partial");
+            let tmp = self.company_dir.join("staging").join(task_id);
             let _ = tokio::fs::remove_dir_all(&tmp).await;
+            tokio::fs::create_dir_all(tmp.parent().expect("has parent")).await?;
             let tmp_path = tmp.to_str().context("path is not UTF-8")?;
             git(&["init", "-q", "-b", &branch, tmp_path], None).await?;
-            let objects = tokio::fs::canonicalize(bare.join("objects")).await?;
+            // The path the sandbox mounts, not a resolved one: a linked data folder must still match.
+            let objects = std::path::absolute(bare.join("objects"))?;
             tokio::fs::write(
                 tmp.join(".git/objects/info/alternates"),
                 format!("{}\n", objects.display()),
@@ -388,6 +405,33 @@ mod tests {
         layout.clean("t1", Some(&p)).await.unwrap();
         assert!(!layout.task_dir("t1").exists());
         assert_eq!(std::fs::read_to_string(theirs.join("wip.txt")).unwrap(), "unsaved work");
+    }
+
+    #[tokio::test]
+    async fn prepare_never_works_through_a_planted_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            company_dir: dir.path().join("co"),
+        };
+        let p = project("p1", Some(origin(dir.path()).await), None);
+        let theirs = layout.prepare("t2", Some(&p)).await.unwrap();
+        // t1's agent points its `repo` at t2's clone; the next run must not work in there.
+        let mine = layout.task_dir("t1").join("repo");
+        std::fs::create_dir_all(layout.task_dir("t1")).unwrap();
+        std::os::unix::fs::symlink(&theirs, &mine).unwrap();
+        let w = layout.prepare("t1", Some(&p)).await.unwrap();
+        assert!(!std::fs::symlink_metadata(&w).unwrap().file_type().is_symlink());
+        let head = git(&["symbolic-ref", "--short", "HEAD"], Some(&w)).await.unwrap();
+        assert_eq!(head.trim(), "task/t1");
+        assert!(theirs.join(".git").is_dir(), "the other clone is untouched");
+        // A `repo` folder without its own `.git` is rebuilt too.
+        std::fs::remove_dir_all(w.join(".git")).unwrap();
+        let w = layout.prepare("t1", Some(&p)).await.unwrap();
+        assert!(w.join(".git").is_dir() && w.join("README.md").exists());
+        assert!(
+            !layout.company_dir.join("staging/t1").exists(),
+            "nothing left in staging"
+        );
     }
 
     #[tokio::test]
