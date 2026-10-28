@@ -1191,7 +1191,6 @@ dependencies = [
  "serde_yaml_ng",
  "sha2 0.11.1",
  "tempfile",
- "thiserror",
  "tokio",
  "toml",
  "tower",
