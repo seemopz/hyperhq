@@ -448,6 +448,7 @@ async fn set_member(
             &user_id,
             &json!({"name": b.name, "role": role}),
         )?;
+        flag_stranded_tasks(&tx, &user_id)?;
         tx.commit()?;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -480,6 +481,7 @@ async fn sync_member(
                      ON CONFLICT(user_id) DO UPDATE SET name=?2, role=?3",
                     params![user_id, b.name, role.as_str(), now_ms()],
                 )?;
+                flag_stranded_tasks(&tx, &user_id)?;
             }
             None => {
                 tx.execute("DELETE FROM members WHERE user_id=?1", [&user_id])?;
@@ -513,6 +515,25 @@ fn member_left(c: &Connection, user: &str) -> ApiResult<()> {
             "A member left: {tasks} open task(s) are still assigned to them, and {agents} personal agent(s) were paused. Search the board for their tasks to reassign them."
         );
         store::upsert_inbox(c, "member_left", None, None, &msg)?;
+    }
+    Ok(())
+}
+
+/// After a person's rights changed: each open task of theirs in a place they may no longer work
+/// goes to the admins' inbox once, to be reassigned. The task stays assigned until then.
+fn flag_stranded_tasks(c: &Connection, user: &str) -> ApiResult<()> {
+    let tasks: Vec<(String, String, Option<String>)> = c
+        .prepare(
+            "SELECT id, title, project_id FROM tasks WHERE assignee_user_id=?1 AND status NOT IN ('done', 'cancelled')
+             AND NOT EXISTS(SELECT 1 FROM inbox i WHERE i.task_id=tasks.id AND i.kind='assignee_without_rights' AND i.resolved_ms IS NULL)",
+        )?
+        .query_map([user], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    for (id, title, project) in tasks {
+        if !may_take_tasks(c, user, project.as_deref())? {
+            let msg = format!("{title}: its assignee may no longer work on tasks here; reassign it.");
+            store::upsert_inbox(c, "assignee_without_rights", Some(&id), None, &msg)?;
+        }
     }
     Ok(())
 }
@@ -658,6 +679,7 @@ async fn set_project_right(
             &id,
             &json!({"user_id": user_id, "right": right}),
         )?;
+        flag_stranded_tasks(&tx, &user_id)?;
         tx.commit()?;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -683,6 +705,7 @@ async fn remove_project_right(
             &id,
             &json!({"user_id": user_id}),
         )?;
+        flag_stranded_tasks(&tx, &user_id)?;
         tx.commit()?;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -1458,7 +1481,7 @@ pub(crate) async fn update_task_as(
             // The previous person's notices go; a person choosing the assignee also decides a held task.
             tx.execute(
                 "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND resolved_ms IS NULL
-                   AND kind IN ('task_assigned', 'reminder')",
+                   AND kind IN ('task_assigned', 'reminder', 'assignee_without_rights')",
                 params![id, now],
             )?;
             if actor.kind == ActorKind::Human && before.held {
@@ -4193,6 +4216,44 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::CREATED, "a project right lifts a viewer");
+        let open_flags = |inbox: &serde_json::Value| {
+            inbox
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["kind"] == "assignee_without_rights")
+                .count()
+        };
+        call(
+            &app,
+            "PUT",
+            &format!("/projects/{pid}/rights/v"),
+            json!({"right": "read"}),
+        )
+        .await;
+        call(
+            &app,
+            "PUT",
+            &format!("/projects/{pid}/rights/v"),
+            json!({"right": "read"}),
+        )
+        .await;
+        let (_, inbox) = call(&app, "GET", "/inbox", json!(null)).await;
+        assert_eq!(open_flags(&inbox), 1, "the stranded task is flagged once: {inbox}");
+        call(&app, "PUT", "/members/m", json!({"name": "m", "role": "viewer"})).await;
+        let (_, inbox) = call(&app, "GET", "/inbox", json!(null)).await;
+        assert_eq!(open_flags(&inbox), 2, "a lowered role strands m's task too: {inbox}");
+        member(&app, "a", "admin").await;
+        let (s, _) = call(
+            &app,
+            "PATCH",
+            &format!("/tasks/{tid}"),
+            json!({"assignee_user_id": "a"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, inbox) = call(&app, "GET", "/inbox", json!(null)).await;
+        assert_eq!(open_flags(&inbox), 1, "reassigning resolves the flag: {inbox}");
     }
 
     #[tokio::test]
