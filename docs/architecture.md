@@ -1,7 +1,7 @@
 # GuildHQ architecture
 
 A map of how GuildHQ is built, for whoever maintains it next. It was written from the code at
-commit `208afe6`; where it and the design spec
+commit `7549e36`; where it and the design spec
 (`docs/superpowers/specs/2026-10-27-guildhq-design.md`) or the spikes disagree, the code is right.
 Paths are relative to the repository root; `src/` means `crates/guildhq/src/`.
 
@@ -520,7 +520,7 @@ subscription pause is not extended. `admin account-unpause` clears the pause eve
      link, or has no real `.git` directory, is removed and rebuilt; the worker never runs git
      inside a task's clone after creating it. The bare repo is shared by all tasks of the project
      and is read-only in runs. (Older docs say "worktree"; the code uses this clone-with-alternates
-     since `b84f9a9`.)
+     since `113a6a5`.)
    - **Folder project**: a `project` symlink to the canonical folder.
    - Only remote URLs are allowed (`https://`, `ssh://`, scp-style; `allowed_repo_url`, line 255).
    - Every git call goes through `workspace::git` (line 19): hooks off, fsmonitor off, `ext::`
