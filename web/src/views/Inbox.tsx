@@ -92,7 +92,7 @@ export function Inbox({ slug }: { slug: string }) {
     10_000,
     [slug],
   );
-  const empty = data && data.items.length + data.approvals.length + data.proposals.length + data.plans.length + data.mails.length + data.gates.length === 0;
+  const empty = data && data.mine.length + data.items.length + data.approvals.length + data.proposals.length + data.plans.length + data.mails.length + data.gates.length === 0;
   return (
     <section>
       <h2>Waiting for you</h2>
@@ -120,7 +120,7 @@ export function Inbox({ slug }: { slug: string }) {
       {data?.items.map((i) => (
         <article key={i.id} className={`card inbox k-${i.kind}`}>
           <div className="row">
-            <strong>{i.kind.replace(/_/g, " ")}</strong>
+            <strong>{i.kind.split(":")[0].replace(/_/g, " ")}</strong>
             {i.count > 1 && <span className="badge">×{i.count}</span>}
             <span className="spacer" />
             <span className="muted small">{when(i.updated_ms)}</span>

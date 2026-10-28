@@ -148,7 +148,7 @@ function ProjectEdit({ slug, project, members, done }: { slug: string; project: 
           <form className="form" onSubmit={save}>
             <label>Name<input value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} required /></label>
             <label>Description<textarea rows={2} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} /></label>
-            <label>Repository (git URL; a worktree per task)<input value={f.repo_url ?? ""} onChange={(e) => setF({ ...f, repo_url: e.target.value })} /></label>
+            <label>Repository (git URL; each task gets its own clone)<input value={f.repo_url ?? ""} onChange={(e) => setF({ ...f, repo_url: e.target.value })} /></label>
             <label>Folder on the server (linked into each task)<input value={f.folder ?? ""} onChange={(e) => setF({ ...f, folder: e.target.value })} /></label>
             {library.length > 0 && (
               <fieldset>
@@ -378,7 +378,8 @@ const SWITCHES: [string, string][] = [
   ["personal_agents", "People may create personal agents from approved templates"],
 ];
 
-const OVERRIDABLE = ["review_before_delivery", "review_after_completion", "plan_approval", "review_gate", "documents", "board"];
+// Not `board`: it only hides the company's board view, which has no per-project form.
+const OVERRIDABLE = ["review_before_delivery", "review_after_completion", "plan_approval", "review_gate", "documents"];
 
 /// A project may differ from the company in these settings; "company" removes the override.
 function ProjectSettings(
