@@ -492,6 +492,13 @@ async fn update_user(State(st): S, headers: HeaderMap, Path(id): Path<String>, J
     if admin.id == id && p.disabled == Some(true) {
         return error(StatusCode::BAD_REQUEST, "you cannot disable yourself");
     }
+    // A stolen session must not be enough to take over the account.
+    if admin.id == id && p.password.is_some() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "change your own password on your profile page; it needs the current one",
+        );
+    }
     let hash = match p.password.clone() {
         None => None,
         Some(pw) => {
@@ -507,8 +514,9 @@ async fn update_user(State(st): S, headers: HeaderMap, Path(id): Path<String>, J
     let res = st
         .db
         .call(move |c| {
+            let c = c.transaction()?;
             if let Some(h) = &hash {
-                auth::set_password_hash(c, &id, h, None)?;
+                auth::set_password_hash(&c, &id, h, None)?;
                 c.execute(
                     "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.password', ?3, '{}')",
                     params![now_ms(), format!("human:{}", admin.id), id],
@@ -532,6 +540,7 @@ async fn update_user(State(st): S, headers: HeaderMap, Path(id): Path<String>, J
                     params![now_ms(), format!("human:{}", admin.id), id, json!({"disabled": d}).to_string()],
                 )?;
             }
+            c.commit()?;
             Ok(())
         })
         .await;
@@ -1359,6 +1368,14 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::OK, "an admin reset the password");
+        let ((_, me), _) = send_with(public_router(st.clone()), "GET", "/auth/me", "", &hdrs).await;
+        let own = format!("/api/users/{}", me["user"]["id"].as_str().unwrap());
+        let ((s, _), _) = send_with(public_router(st.clone()), "PATCH", &own, reset, &hdrs).await;
+        assert_eq!(
+            s,
+            StatusCode::BAD_REQUEST,
+            "an admin's own password needs the current one"
+        );
         let ada_id = users
             .as_array()
             .unwrap()
