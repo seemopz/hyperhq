@@ -973,7 +973,7 @@ pub(crate) fn may_take_tasks(c: &Connection, user_id: &str, project: Option<&str
 }
 
 fn validate_refs(c: &Connection, n: &NewTask) -> ApiResult<()> {
-    if let Some(a) = &n.assignee_agent_id
+    if let Some(a) = n.assignee_agent_id.as_deref().filter(|a| !a.is_empty())
         && store::get_agent(c, a)?.is_none()
     {
         return Err(bad("unknown assignee"));
@@ -1036,6 +1036,9 @@ pub(crate) async fn create_task_as(st: &WorkerState, actor: Actor, mut n: NewTas
     if n.title.trim().is_empty() {
         return Err(bad("title is required"));
     }
+    // An empty assignee is no assignee.
+    n.assignee_agent_id = n.assignee_agent_id.filter(|a| !a.is_empty());
+    n.assignee_user_id = n.assignee_user_id.filter(|u| !u.is_empty());
     let (task, waiting) = db(st, move |c| {
         // A sub-task belongs to its parent's project, and creating one needs write access there.
         if let Some(pid) = n.parent_task_id.clone() {
@@ -1455,7 +1458,7 @@ pub(crate) async fn update_task_as(
             ..Default::default()
         };
         validate_refs(c, &refs)?;
-        if let Some(a) = &refs.assignee_agent_id {
+        if let Some(a) = refs.assignee_agent_id.as_deref().filter(|a| !a.is_empty()) {
             may_use_agent(c, &actor, a)?;
         }
         let tx = c.transaction()?;
@@ -1469,10 +1472,11 @@ pub(crate) async fn update_task_as(
         if let Some(d) = &u.description {
             tx.execute("UPDATE tasks SET description=?2, updated_ms=?3 WHERE id=?1", params![id, d, now])?;
         }
-        // One assignee: setting an agent clears the person and the other way round.
+        // One assignee: setting an agent clears the person and the other way round; an empty
+        // agent leaves the task unassigned.
         if let Some(a) = &u.assignee_agent_id {
             tx.execute(
-                "UPDATE tasks SET assignee_agent_id=?2, assignee_user_id=NULL, updated_ms=?3 WHERE id=?1",
+                "UPDATE tasks SET assignee_agent_id=NULLIF(?2, ''), assignee_user_id=NULL, updated_ms=?3 WHERE id=?1",
                 params![id, a, now],
             )?;
         }
@@ -1515,7 +1519,8 @@ pub(crate) async fn update_task_as(
             tx.execute("UPDATE tasks SET priority=?2, updated_ms=?3 WHERE id=?1", params![id, p, now])?;
         }
         if let Some(d) = u.due_ms {
-            tx.execute("UPDATE tasks SET due_ms=?2, updated_ms=?3 WHERE id=?1", params![id, d, now])?;
+            // 0 removes the due date; a new date gets its reminders again.
+            tx.execute("UPDATE tasks SET due_ms=NULLIF(?2, 0), reminded_before=0, reminded_due=0, updated_ms=?3 WHERE id=?1", params![id, d, now])?;
         }
         let mut wakes = Vec::new();
         let (status, gate_wake) = review_gate(&tx, &actor, &before, u.status.clone())?;
@@ -1565,7 +1570,9 @@ pub(crate) async fn update_task_as(
         Ok((before, after, wakes, waiting))
     })
     .await?;
-    let reassigned = after.assignee_agent_id.is_some() && after.assignee_agent_id != before.assignee_agent_id;
+    // Any change of assignee (to an agent, a person or nobody) stops whoever worked on it before.
+    let reassigned =
+        after.assignee_agent_id != before.assignee_agent_id || after.assignee_user_id != before.assignee_user_id;
     if reassigned {
         st.sched
             .stop_task_runs(&after.id, after.assignee_agent_id.as_deref())
@@ -4157,6 +4164,37 @@ mod tests {
                 .await
                 .0,
             StatusCode::CREATED
+        );
+    }
+
+    #[tokio::test]
+    async fn tasks_can_be_unassigned_and_lose_their_due_date() {
+        let (app, _st, _d) = app();
+        member(&app, "m", "member").await;
+        let (s, t) = call(
+            &app,
+            "POST",
+            "/tasks",
+            json!({"title": "t", "assignee_agent_id": "", "assignee_user_id": "m", "due_ms": 5}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "an empty agent is no agent: {t}");
+        let tid = t["id"].as_str().unwrap().to_owned();
+        let (s, t) = call(
+            &app,
+            "PATCH",
+            &format!("/tasks/{tid}"),
+            json!({"assignee_agent_id": "", "due_ms": 0}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{t}");
+        assert_eq!(
+            (
+                t["assignee_agent_id"].clone(),
+                t["assignee_user_id"].clone(),
+                t["due_ms"].clone()
+            ),
+            (json!(null), json!(null), json!(null))
         );
     }
 
