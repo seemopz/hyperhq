@@ -100,6 +100,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | Lowered rights (role, project right, LDAP sync) flag the person's stranded open tasks in the admins' inbox once; reassigning resolves the flag | `217748b` |
 | Spec-vs-code gap check (subagent): 14 gaps, mostly UI for existing API. Closed so far: LDAP uid login field; task project/goal/labels, board project filter, unassign, clear due date (and any reassignment now stops the old agent); project edit with repo/folder and per-project rights; goal status/parent; budgets; audit log view; routines UI with webhook; password change and admin reset; per-agent chat idle (`limits.chat_idle_min`); Markdown preview of result files | `79ed401`, `8e14e1e`, `e9437bf`, `a9150b7`, `0a95b94`, `edcf3bf`, `3914ca7`, `ed197aa`, `9244cb8`, `67e0c68`, `78f3172` |
 | Spec gaps, continued: review gate by an agent then a person (`agent:<name>+human`; also closed a check that let a personal agent be named reviewer that way); project default connectors (company admins only, they carry secrets); fallback API key while the subscription is rate-limited (`ANTHROPIC_API_KEY_FALLBACK`) | `99aecd9`, `bc8d794`, `afdc462` |
+| Review of the spec-gap work (subagent): all 6 findings fixed | `04bd00d`, `918b2c0`, `0f51fa6`, `8d3c9be`, `f2ce482`, `72fe9a8` |
 
 ## Decisions and questions
 
@@ -136,6 +137,8 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 - **License:** no license chosen yet (owner's decision).
 
 ## Findings
+
+Spec-gap review (subagent), all fixed. Medium: **an agent's result file could freeze a reviewer's browser tab** (backtracking regexes in the new Markdown preview; now bounded, with a size cap and a timing test); **an instance admin could reset their own password without the current one** (a stolen session was enough to lock the owner out). Also: a rate-limited fallback key paused the subscription for every company and requeued every minute for ever; a longer chat idle time was not treated as a widening; personal agents received project connectors (and their secrets) through project rights a project manager grants; a result preview could show another file's text; resending the same due date reset reminders; stranded-task flags stayed when rights came back.
 
 Post-audit review (subagent), all fixed. Medium: **the new assignee check could be skipped** by sending an empty person along with a project move (`c0d39f1`). Low: plans named people who could not work in the project and failed only at approval; failures while removing old protocols were silent; the sandbox check did not cover the read-only repo hooks (the more dangerous overlay).
 
