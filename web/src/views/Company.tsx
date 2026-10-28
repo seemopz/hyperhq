@@ -64,6 +64,7 @@ export function CompanyView({ slug }: { slug: string }) {
       <ErrorLine error={data.members.err} />
       <Members slug={slug} members={data.members.ok ?? []} users={data.users} done={reload} />
       <Settings slug={slug} values={data.settings.ok?.company ?? null} error={data.settings.err} agents={data.agents.ok ?? []} done={reload} />
+      <Routines slug={slug} projects={data.projects.ok ?? []} />
       <Templates slug={slug} done={reload} />
       <Connectors slug={slug} />
       <Gates slug={slug} />
@@ -162,6 +163,143 @@ function ProjectEdit({ slug, project, members, done }: { slug: string; project: 
         </div>
       )}
     </>
+  );
+}
+
+interface Routine {
+  id: string;
+  name: string;
+  cron: string | null;
+  task_title: string;
+  task_description: string;
+  assignee_agent_id: string | null;
+  project_id: string | null;
+  overlap: string;
+  webhook: boolean;
+  enabled: boolean;
+  next_fire_ms: number | null;
+  last_fired_ms: number | null;
+}
+
+/// Recurring work (spec §6.6): each firing creates a task; cron, by hand or by webhook. Company admins.
+function Routines({ slug, projects }: { slug: string; projects: Project[] }) {
+  const call = co(slug);
+  const { data, error, reload } = usePoll(
+    async () => {
+      const [routines, agents] = await Promise.all([
+        call("GET", "/routines") as Promise<Routine[]>,
+        call("GET", "/agents") as Promise<{ id: string; name: string }[]>,
+      ]);
+      return { routines, agents };
+    },
+    0,
+    [slug],
+  );
+  const [editing, setEditing] = useState<string | null>(null);
+  const [hook, setHook] = useState<{ id: string; url: string; token: string; header: string } | null>(null);
+  const act = useAction();
+  const names = new Map(data?.agents.map((a) => [a.id, a.name]));
+  const webhook = (r: Routine, on: boolean) =>
+    act.run(async () => {
+      const v = (await call(on ? "POST" : "DELETE", `/routines/${r.id}/webhook`)) as { url_path: string; token: string; header: string } | null;
+      setHook(on && v ? { id: r.id, url: location.origin + v.url_path, token: v.token, header: v.header } : null);
+    }, reload);
+  return (
+    <>
+      <h3>Routines</h3>
+      <ErrorLine error={error ?? act.error} />
+      <ul className="members">
+        {data?.routines.map((r) => (
+          <li key={r.id}>
+            <div className="row wrap">
+              <strong>{r.name}</strong>
+              <span className="muted small">
+                {r.cron ?? "by hand"} → {r.task_title}{r.assignee_agent_id ? ` @${names.get(r.assignee_agent_id) ?? "agent"}` : ""} · {r.overlap}
+                {r.enabled && r.next_fire_ms ? ` · next ${when(r.next_fire_ms)}` : ""}
+                {r.last_fired_ms ? ` · last ${when(r.last_fired_ms)}` : ""}
+              </span>
+              <label className="inline small">
+                <input type="checkbox" checked={r.enabled} disabled={act.busy}
+                  onChange={(e) => act.run(() => call("PATCH", `/routines/${r.id}`, { enabled: e.target.checked }), reload)} /> enabled
+              </label>
+              <button className="link" disabled={act.busy} onClick={() => act.run(() => call("POST", `/routines/${r.id}/fire`), reload)}>run now</button>
+              <button className="link" onClick={() => setEditing(editing === r.id ? null : r.id)}>edit</button>
+              <button className="link" disabled={act.busy} onClick={() => webhook(r, !r.webhook)}>{r.webhook ? "remove webhook" : "add webhook"}</button>
+              <button className="link" disabled={act.busy} onClick={() => act.run(() => call("DELETE", `/routines/${r.id}`), reload)}>delete</button>
+            </div>
+            {hook?.id === r.id && (
+              <p className="card small">
+                POST to <code>{hook.url}</code> with the header <code>{hook.header}: {hook.token}</code>. The token is shown only now.
+              </p>
+            )}
+            {editing === r.id && (
+              <RoutineForm slug={slug} routine={r} agents={data.agents} projects={projects} done={() => { setEditing(null); reload(); }} />
+            )}
+          </li>
+        ))}
+      </ul>
+      {editing === "new" ? (
+        <RoutineForm slug={slug} agents={data?.agents ?? []} projects={projects} done={() => { setEditing(null); reload(); }} />
+      ) : (
+        <button className="link" onClick={() => setEditing("new")}>New routine</button>
+      )}
+    </>
+  );
+}
+
+function RoutineForm(
+  { slug, routine, agents, projects, done }:
+  { slug: string; routine?: Routine; agents: { id: string; name: string }[]; projects: Project[]; done: () => void },
+) {
+  const [f, setF] = useState({
+    name: routine?.name ?? "",
+    cron: routine?.cron ?? "",
+    task_title: routine?.task_title ?? "",
+    task_description: routine?.task_description ?? "",
+    assignee_agent_id: routine?.assignee_agent_id ?? "",
+    project_id: routine?.project_id ?? "",
+    overlap: routine?.overlap ?? "skip",
+  });
+  const act = useAction();
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    act.run(() => (routine ? co(slug)("PATCH", `/routines/${routine.id}`, f) : co(slug)("POST", "/routines", { ...f, enabled: false })), done);
+  };
+  return (
+    <form className="card form" onSubmit={submit}>
+      <label>Name<input value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} required /></label>
+      <label>Cron (minute hour day month weekday, server time; empty = only by hand or webhook)
+        <input value={f.cron} onChange={(e) => setF({ ...f, cron: e.target.value })} placeholder="0 7 * * 1-5" />
+      </label>
+      <label>Task title<input value={f.task_title} onChange={(e) => setF({ ...f, task_title: e.target.value })} required /></label>
+      <label>Task description<textarea rows={3} value={f.task_description} onChange={(e) => setF({ ...f, task_description: e.target.value })} /></label>
+      <div className="row wrap">
+        <label>Agent
+          <select value={f.assignee_agent_id} onChange={(e) => setF({ ...f, assignee_agent_id: e.target.value })}>
+            <option value="">nobody</option>
+            {agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+          </select>
+        </label>
+        <label>Project
+          <select value={f.project_id} onChange={(e) => setF({ ...f, project_id: e.target.value })}>
+            <option value="">none</option>
+            {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+        </label>
+        <label>While the last task is open
+          <select value={f.overlap} onChange={(e) => setF({ ...f, overlap: e.target.value })}>
+            <option value="skip">skip</option>
+            <option value="queue">queue one more</option>
+            <option value="parallel">start another</option>
+          </select>
+        </label>
+      </div>
+      <ErrorLine error={act.error} />
+      <div className="row">
+        <button type="submit" disabled={act.busy}>{routine ? "Save" : "Create (disabled until you enable it)"}</button>
+        <button type="button" className="link" onClick={done}>Cancel</button>
+      </div>
+    </form>
   );
 }
 
