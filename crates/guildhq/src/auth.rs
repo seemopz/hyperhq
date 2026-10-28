@@ -11,6 +11,9 @@ use crate::db::{new_id, now_ms};
 
 pub const SESSION_COOKIE: &str = "guildhq_session";
 pub const SESSION_TTL_MS: i64 = 30 * 24 * 3_600_000;
+/// Sessions of directory (LDAP) users end after this and are not extended, so a person removed
+/// in LDAP loses access within a working day.
+pub const DIRECTORY_SESSION_MS: i64 = 12 * 3_600_000;
 pub const MAX_FAILURES: i64 = 5;
 pub const FAILURE_WINDOW_MS: i64 = 15 * 60_000;
 
@@ -87,27 +90,36 @@ pub enum Login {
     Throttled,
 }
 
-/// The user for a person the directory (LDAP) vouched for: the existing one with this e-mail,
-/// keeping its id, or a new one without a usable password. `None` if the user is disabled.
+/// The user for a person the directory (LDAP) vouched for: the existing directory user with this
+/// e-mail (keeping its id), or a new one without a usable password. `None` if that user is
+/// disabled, or if a local user has the e-mail and no instance admin linked it to the directory.
 pub fn directory_user(
     c: &Connection,
     email: &str,
     name: &str,
     instance_admin: Option<bool>,
 ) -> anyhow::Result<Option<User>> {
-    let existing: Option<(String, bool)> = c
-        .query_row("SELECT id, disabled FROM users WHERE email=?1", [email], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+    let name = if name.trim().is_empty() { email } else { name };
+    let existing: Option<(String, bool, bool)> = c
+        .query_row(
+            "SELECT id, disabled, directory FROM users WHERE email=?1",
+            [email],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
         .optional()?;
     let id = match existing {
-        Some((_, true)) => return Ok(None),
-        Some((id, false)) => {
+        Some((id, false, true)) => {
             c.execute("UPDATE users SET name=?2 WHERE id=?1", params![id, name])?;
             id
         }
+        // Disabled, or a local account no instance admin linked to the directory.
+        Some(_) => return Ok(None),
         // Nobody can log in locally with this password: it is random and never shown.
-        None => add_user(c, email, name, &new_token().0, false)?.id,
+        None => {
+            let id = add_user(c, email, name, &new_token().0, false)?.id;
+            c.execute("UPDATE users SET directory=1 WHERE id=?1", [&id])?;
+            id
+        }
     };
     if let Some(admin) = instance_admin {
         c.execute("UPDATE users SET instance_admin=?2 WHERE id=?1", params![id, admin])?;
@@ -178,6 +190,15 @@ pub fn login_check(candidate: Candidate, password: &str) -> Option<User> {
     }
 }
 
+fn session_ttl(c: &Connection, user: &str) -> anyhow::Result<i64> {
+    let directory: bool = c.query_row("SELECT directory FROM users WHERE id=?1", [user], |r| r.get(0))?;
+    Ok(if directory {
+        DIRECTORY_SESSION_MS
+    } else {
+        SESSION_TTL_MS
+    })
+}
+
 /// Step 3 (fast, needs the database): open a session, or count the failure.
 pub fn login_record(c: &Connection, email: &str, user: Option<User>) -> anyhow::Result<Login> {
     let now = now_ms();
@@ -193,7 +214,7 @@ pub fn login_record(c: &Connection, email: &str, user: Option<User>) -> anyhow::
     let (token, hash) = new_token();
     c.execute(
         "INSERT INTO sessions(token_hash,user_id,expires_ms,last_seen_ms) VALUES(?1,?2,?3,?4)",
-        params![hash, user.id, now + SESSION_TTL_MS, now],
+        params![hash, user.id, now + session_ttl(c, &user.id)?, now],
     )?;
     Ok(Login::Ok { user, token })
 }
@@ -214,7 +235,7 @@ pub fn session_user(c: &Connection, token: &str) -> anyhow::Result<Option<User>>
     let hash = sha256_hex(token);
     let row = c
         .query_row(
-            "SELECT u.id,u.email,u.name,u.instance_admin,s.last_seen_ms FROM sessions s JOIN users u ON u.id=s.user_id
+            "SELECT u.id,u.email,u.name,u.instance_admin,s.last_seen_ms,u.directory FROM sessions s JOIN users u ON u.id=s.user_id
              WHERE s.token_hash=?1 AND s.expires_ms>?2 AND u.disabled=0",
             params![hash, now],
             |r| {
@@ -226,12 +247,15 @@ pub fn session_user(c: &Connection, token: &str) -> anyhow::Result<Option<User>>
                         instance_admin: r.get(3)?,
                     },
                     r.get::<_, i64>(4)?,
+                    r.get::<_, bool>(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((user, last_seen)) = row else { return Ok(None) };
-    if now - last_seen > 3_600_000 {
+    let Some((user, last_seen, directory)) = row else {
+        return Ok(None);
+    };
+    if now - last_seen > 3_600_000 && !directory {
         c.execute(
             "UPDATE sessions SET last_seen_ms=?2, expires_ms=?3 WHERE token_hash=?1",
             params![hash, now, now + SESSION_TTL_MS],
@@ -335,6 +359,14 @@ mod tests {
     fn directory_people_keep_their_local_id_and_disabled_stays_out() {
         let c = db();
         let local = add_user(&c, "ada@example.org", "Ada", "a long password", false).unwrap();
+        // Not linked yet: the directory cannot take over the local account.
+        assert!(
+            directory_user(&c, "ada@example.org", "Mallory", Some(true))
+                .unwrap()
+                .is_none()
+        );
+        c.execute("UPDATE users SET directory=1 WHERE id=?1", [&local.id])
+            .unwrap();
         let u = directory_user(&c, "ada@example.org", "Ada Lovelace", Some(true))
             .unwrap()
             .unwrap();
@@ -342,8 +374,12 @@ mod tests {
             (u.id.as_str(), u.name.as_str(), u.instance_admin),
             (local.id.as_str(), "Ada Lovelace", true)
         );
-        let fresh = directory_user(&c, "bob@example.org", "Bob", None).unwrap().unwrap();
-        assert!(!fresh.instance_admin);
+        let fresh = directory_user(&c, "bob@example.org", " ", None).unwrap().unwrap();
+        assert_eq!(
+            (fresh.name.as_str(), fresh.instance_admin),
+            ("bob@example.org", false),
+            "an empty name falls back"
+        );
         c.execute("UPDATE users SET disabled=1 WHERE id=?1", [&fresh.id])
             .unwrap();
         assert!(directory_user(&c, "bob@example.org", "Bob", None).unwrap().is_none());

@@ -52,7 +52,10 @@ pub fn validate(k: &Connector) -> anyhow::Result<()> {
     match k.kind {
         Kind::Stdio => {
             let cmd = k.command.as_deref().context("a stdio connector needs a command")?;
-            ensure!(cmd.starts_with('/'), "the command must be an absolute path");
+            ensure!(
+                cmd.starts_with('/') && !cmd.split('/').any(|s| s == ".." || s == "."),
+                "the command must be an absolute path without . or .."
+            );
             ensure!(
                 k.url.is_none() && k.headers.is_empty(),
                 "stdio connectors have no URL or headers"
@@ -113,7 +116,7 @@ fn resolve(c: &Connection, vault: Option<&Vault>, value: &str, who: Who, may_mer
     match value.strip_prefix("secret:") {
         Some(name) => {
             anyhow::ensure!(
-                !super::secrets::WORKER_ONLY_SECRETS.contains(&name),
+                !super::secrets::worker_only(c, name)?,
                 "secret {name} is for GuildHQ only"
             );
             let name = super::secrets::locked_name(name, may_merge);

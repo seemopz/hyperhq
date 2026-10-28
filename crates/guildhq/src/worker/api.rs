@@ -2435,7 +2435,8 @@ async fn decide_gate_request(
     let (req, gate, token) = db(&st, move |c| {
         let req = gates::get_request(c, &id)?.ok_or_else(|| ApiError::NotFound(format!("gate request {id}")))?;
         let task = task_or_404(c, &req.task_id)?;
-        check(c, &a, Permission::WriteTasks, task.project_id.as_deref())?;
+        // Elevated access is the company's call, not any project member's.
+        check(c, &a, Permission::ManageCompany, task.project_id.as_deref())?;
         if req.state != "pending" || !req.decidable {
             return Err(bad("this request is decided at the gate itself"));
         }
@@ -2444,9 +2445,16 @@ async fn decide_gate_request(
         Ok((req, gate, token))
     })
     .await?;
-    gates::decide(&gate, &token, &req.gate_id, d.approve, &actor.name, d.reason.as_deref())
-        .await
-        .map_err(|e| bad(format!("the gate refused: {e:#}")))?;
+    gates::decide(
+        &gate,
+        &token,
+        &req.gate_id,
+        d.approve,
+        &format!("{} ({})", actor.name, actor.id),
+        d.reason.as_deref(),
+    )
+    .await
+    .map_err(|e| bad(format!("the gate refused: {e:#}")))?;
     let rid = req.id.clone();
     db(&st, move |c| {
         audit::record(c, actor.who(), "gate.decide", &rid, &json!({"approve": d.approve}))?;

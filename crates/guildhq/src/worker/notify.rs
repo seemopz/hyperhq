@@ -72,6 +72,11 @@ pub fn mark_sent(c: &Connection, ids: &[String], now: i64) -> anyhow::Result<()>
     for id in ids {
         c.execute("UPDATE notifications SET sent_ms=?2 WHERE id=?1", params![id, now])?;
     }
+    // Rows are needed only for the repeat window; keep a day for looking back.
+    c.execute(
+        "DELETE FROM notifications WHERE sent_ms IS NOT NULL AND created_ms<?1",
+        [now - 24 * REPEAT_WINDOW_MS],
+    )?;
     Ok(())
 }
 

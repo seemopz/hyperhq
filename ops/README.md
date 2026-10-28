@@ -56,6 +56,10 @@ Store two fine-grained tokens as company secrets: `GITHUB_TOKEN` (may merge) and
 
 Agents only write drafts (`send_mail`); a person sends or discards each one in the inbox. Sending uses the company secrets `MAIL_SMTP_URL` (with TLS, e.g. `smtps://user:password@mail.example.org:465`) and `MAIL_FROM`; runs never receive these two, even if an AGENT.md lists them.
 
+### LDAP
+
+With `[ldap]` in the config, people sign in with their LLDAP uid or e-mail; their groups set their company roles. New people get an account on first sign-in. An existing local account keeps its id (inbox, tasks, history) only after an instance admin links it: `PATCH /api/users/<id>` with `{"directory": true}`. Directory sessions last 12 hours and are not extended, so removing someone in LLDAP takes effect within a working day.
+
 Sharing one subscription across a team is not allowed; team members bring their own seat or the company uses an API key.
 
 ## Acceptance checklist

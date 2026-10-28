@@ -102,6 +102,16 @@ pub fn decide(c: &Connection, id: &str, status: &str, by: &str, error: Option<&s
     )? > 0)
 }
 
+/// After a crash between claiming and sending, nobody knows whether the mail went out: it goes
+/// back to a draft with a warning, for a person to check before sending again.
+pub fn recover(c: &Connection) -> anyhow::Result<usize> {
+    Ok(c.execute(
+        "UPDATE mails SET status='draft', error='Sending was interrupted; check whether it went out before sending again.'
+         WHERE status='sending'",
+        [],
+    )?)
+}
+
 /// Sends over SMTP. The URL needs TLS (`smtps://…` or `?tls=required`) outside tests.
 pub async fn send(smtp_url: &str, from: &str, m: &Mail) -> anyhow::Result<()> {
     use lettre::AsyncTransport;

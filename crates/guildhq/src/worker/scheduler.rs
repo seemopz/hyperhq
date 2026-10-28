@@ -351,6 +351,7 @@ impl Scheduler {
         }
         self.db
             .call(|c| {
+                super::mail::recover(c)?;
                 let stale = store::running_runs(c)?;
                 for r in &stale {
                     if let Some(pid) = r.pid {
@@ -687,13 +688,24 @@ impl Scheduler {
                     .unwrap_or_default(),
             ),
         };
-        // A local connector's program (and what sits next to it) must be readable in the sandbox.
+        // A local connector's program must be readable in the sandbox: the file itself, never its
+        // directory, and nothing from GuildHQ's own data (keys, databases, other runs' secrets).
         if let Some(plan) = spec.sandbox.as_mut() {
-            plan.ro_paths.extend(
-                connector_programs
-                    .iter()
-                    .filter_map(|p| p.parent().map(|d| d.to_owned())),
-            );
+            let data_dir = self
+                .layout()
+                .company_dir
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|p| p.to_owned());
+            let data_dir = data_dir.and_then(|d| d.canonicalize().ok());
+            for p in &connector_programs {
+                match p.canonicalize() {
+                    Ok(real) if data_dir.as_ref().is_none_or(|d| !real.starts_with(d)) => plan.ro_paths.push(real),
+                    _ => {
+                        tracing::warn!(program = %p.display(), "connector program not mounted (missing or inside GuildHQ's data)")
+                    }
+                }
+            }
         }
         let minutes = |m: u32| (m > 0).then(|| self.cfg.minute * m);
         let timeouts = Timeouts {

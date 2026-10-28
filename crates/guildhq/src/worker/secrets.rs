@@ -141,6 +141,19 @@ pub const MERGE_SECRETS: &[(&str, &str)] = &[("GITHUB_TOKEN", "GITHUB_TOKEN_NO_M
 /// Secrets only GuildHQ itself uses (sending approved mail); no run ever receives them.
 pub const WORKER_ONLY_SECRETS: &[&str] = &["MAIL_SMTP_URL", "MAIL_FROM", "NEXTCLOUD_MIRROR_PASSWORD"];
 
+/// Whether no run may receive `name`: the fixed worker-only secrets and every gate's token (an
+/// agent holding it could approve its own requests at the gate).
+pub fn worker_only(c: &Connection, name: &str) -> anyhow::Result<bool> {
+    if WORKER_ONLY_SECRETS.contains(&name) {
+        return Ok(true);
+    }
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM gates WHERE token_secret=?1)",
+        [name],
+        |r| r.get(0),
+    )?)
+}
+
 /// The secret actually read when an agent asks for `name`.
 pub fn locked_name(name: &str, may_merge: bool) -> &str {
     if may_merge {
@@ -170,7 +183,7 @@ pub fn materialize(
     let mut env = Vec::new();
     let mut missing = Vec::new();
     for name in names {
-        if !valid_name(name) || WORKER_ONLY_SECRETS.contains(&name.as_str()) {
+        if !valid_name(name) || worker_only(c, name)? {
             missing.push(name.clone());
             continue;
         }

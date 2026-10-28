@@ -253,7 +253,14 @@ async fn login(State(st): S, headers: HeaderMap, Json(b): Json<LoginBody>) -> Re
                     && let Some(cfg) = st.cfg.ldap.clone()
                 {
                     match crate::ldap::authenticate(&cfg, &email, &b.password).await {
-                        Ok(Some(du)) => user = directory_login(&st, &cfg, du).await?,
+                        Ok(Some(du)) => {
+                            user = directory_login(&st, &cfg, du).await?;
+                            if user.is_none() {
+                                tracing::warn!(
+                                    "LDAP vouched for {email}, but that account is disabled or not linked to the directory"
+                                );
+                            }
+                        }
                         Ok(None) => {}
                         Err(e) => tracing::warn!("LDAP sign-in failed: {e:#}"),
                     }
@@ -370,10 +377,12 @@ async fn list_users(State(st): S, headers: HeaderMap) -> Response {
     let res = st
         .db
         .call(|c| {
-            let mut q = c.prepare("SELECT id, email, name, instance_admin, disabled FROM users ORDER BY name")?;
+            let mut q =
+                c.prepare("SELECT id, email, name, instance_admin, disabled, directory FROM users ORDER BY name")?;
             Ok(q.query_map([], |r| {
                 Ok(json!({"id": r.get::<_, String>(0)?, "email": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?,
-                          "instance_admin": r.get::<_, bool>(3)?, "disabled": r.get::<_, bool>(4)?}))
+                          "instance_admin": r.get::<_, bool>(3)?, "disabled": r.get::<_, bool>(4)?,
+                          "directory": r.get::<_, bool>(5)?}))
             })?
             .collect::<Result<Vec<_>, _>>()?)
         })
@@ -425,6 +434,8 @@ async fn create_user(State(st): S, headers: HeaderMap, Json(b): Json<NewUser>) -
 #[serde(deny_unknown_fields)]
 struct UserPatch {
     disabled: Option<bool>,
+    /// Lets LDAP vouch for this (local) user from now on, keeping its id (spec §14).
+    directory: Option<bool>,
 }
 
 async fn update_user(State(st): S, headers: HeaderMap, Path(id): Path<String>, Json(p): Json<UserPatch>) -> Response {
@@ -441,6 +452,13 @@ async fn update_user(State(st): S, headers: HeaderMap, Path(id): Path<String>, J
     let res = st
         .db
         .call(move |c| {
+            if let Some(d) = p.directory {
+                c.execute("UPDATE users SET directory=?2 WHERE id=?1", params![id, d])?;
+                c.execute(
+                    "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.update', ?3, ?4)",
+                    params![now_ms(), format!("human:{}", admin.id), id, json!({"directory": d}).to_string()],
+                )?;
+            }
             if let Some(d) = p.disabled {
                 c.execute("UPDATE users SET disabled=?2 WHERE id=?1", params![id, d])?;
                 if d {

@@ -430,6 +430,7 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
         "get_approval" => {
             let c2 = caller.clone();
             let vault = st.sched.vault().cloned();
+            let private = st.sched.run_private_dir(&caller.run_id);
             let wanted = arg_str(&args, "request_id");
             db(st, move |c| {
                 // Without an id: this agent's latest request on this task.
@@ -454,7 +455,26 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                     && let Some(v) = vault.as_deref()
                     && let Some(cred) = v.read(c, &super::gates::credential_secret(&req.id), c2.actor().who())?
                 {
-                    out["credential"] = json!({"kind": req.credential_kind, "value": cred, "expires_ms": req.expires_ms});
+                    // Into a file only this run can read: tool results are kept in the run's
+                    // protocol, which people with read access see.
+                    use std::io::Write;
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let file = private.join(format!("gate-{}", req.id));
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&private).map_err(anyhow::Error::from)?;
+                    }
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .custom_flags(nix::libc::O_NOFOLLOW)
+                        .open(&file)
+                        .and_then(|mut f| f.write_all(cred.as_bytes()))
+                        .map_err(anyhow::Error::from)?;
+                    out["credential"] = json!({"kind": req.credential_kind, "file": file, "expires_ms": req.expires_ms,
+                                               "note": "Read it from the file when you need it; never print it."});
                 }
                 Ok(out)
             })
@@ -1790,9 +1810,65 @@ mod tests {
         assert!(queued_triggers(&fx).await.contains(&"approval".to_owned()));
         let (_, v) = call(&fx, &fx.token, "get_approval", json!({})).await;
         let out: Value = serde_json::from_str(&text(&v)).unwrap();
-        assert_eq!(
-            (out["state"].as_str(), out["credential"]["value"].as_str()),
-            (Some("approved"), Some("short-lived"))
+        assert_eq!(out["state"], "approved");
+        assert!(
+            !text(&v).contains("short-lived"),
+            "the credential never appears in the tool result"
+        );
+        let file = out["credential"]["file"].as_str().unwrap();
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "short-lived");
+    }
+
+    #[tokio::test]
+    async fn a_removed_gate_ends_its_requests_and_its_token_never_reaches_runs() {
+        let fx = fx().await;
+        let (url, _seen) = crate::worker::gates::tests::fake_gate().await;
+        human(&fx, "PUT", "/secrets/TORWART_TOKEN", json!({"value": "t0ken"})).await;
+        human(
+            &fx,
+            "PUT",
+            "/gates/torwart",
+            json!({"name": "torwart", "url": url, "token_secret": "TORWART_TOKEN"}),
+        )
+        .await;
+        let (s, _) = human(
+            &fx,
+            "PUT",
+            "/gates/x",
+            json!({"name": "x", "url": url, "token_secret": "MAIL_SMTP_URL"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "worker-only secrets cannot be a gate token");
+        let worker_only = fx
+            .st
+            .sched
+            .db()
+            .call(|c| crate::worker::secrets::worker_only(c, "TORWART_TOKEN"))
+            .await
+            .unwrap();
+        assert!(worker_only, "an agent holding the gate token could approve itself");
+        call(
+            &fx,
+            &fx.token,
+            "request_approval",
+            json!({"action": "ssh:x", "detail": "d"}),
+        )
+        .await;
+        human(&fx, "DELETE", "/gates/torwart", json!(null)).await;
+        let req = fx
+            .st
+            .sched
+            .db()
+            .call(|c| crate::worker::gates::requests(c, true))
+            .await
+            .unwrap()
+            .remove(0);
+        crate::worker::gates::refresh(&fx.st.sched, req).await.unwrap();
+        let (_, v) = call(&fx, &fx.token, "get_approval", json!({})).await;
+        assert!(text(&v).contains("expired"), "{v}");
+        assert!(
+            queued_triggers(&fx).await.contains(&"approval".to_owned()),
+            "the agent is woken"
         );
     }
 }

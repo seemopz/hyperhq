@@ -77,6 +77,10 @@ pub fn validate(g: &Gate) -> anyhow::Result<()> {
         super::secrets::valid_name(&g.token_secret),
         "token_secret names a company secret"
     );
+    ensure!(
+        !super::secrets::WORKER_ONLY_SECRETS.contains(&g.token_secret.as_str()),
+        "that secret is reserved for another purpose"
+    );
     Ok(())
 }
 
@@ -144,10 +148,13 @@ pub fn get_request(c: &Connection, id: &str) -> anyhow::Result<Option<Request>> 
 }
 
 pub fn requests(c: &Connection, pending_only: bool) -> anyhow::Result<Vec<Request>> {
-    let filter = if pending_only { "WHERE state='pending'" } else { "" };
-    let mut q = c.prepare(&format!(
-        "SELECT {COLUMNS} FROM gate_requests {filter} ORDER BY state='pending' DESC, created_ms DESC LIMIT 200"
-    ))?;
+    // Pending ones are all polled; the list for people shows the latest 200.
+    let sql = if pending_only {
+        format!("SELECT {COLUMNS} FROM gate_requests WHERE state='pending' ORDER BY created_ms")
+    } else {
+        format!("SELECT {COLUMNS} FROM gate_requests ORDER BY state='pending' DESC, created_ms DESC LIMIT 200")
+    };
+    let mut q = c.prepare(&sql)?;
     Ok(q.query_map([], row)?.collect::<Result<_, _>>()?)
 }
 
@@ -206,14 +213,18 @@ pub async fn submit(g: &Gate, token: &str, s: &Submission<'_>) -> anyhow::Result
         .context("the gate sent no gate_id")
 }
 
-pub async fn state(g: &Gate, token: &str, gate_id: &str) -> anyhow::Result<State> {
+/// The request's state; `None` if the gate does not know it (404).
+pub async fn state(g: &Gate, token: &str, gate_id: &str) -> anyhow::Result<Option<State>> {
     let r = http()
         .get(format!("{}/v1/requests/{gate_id}", g.url))
         .bearer_auth(token)
         .send()
         .await?;
+    if r.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     ensure!(r.status().is_success(), "{}", error_of(r).await);
-    Ok(r.json().await?)
+    Ok(Some(r.json().await?))
 }
 
 pub async fn decide(
@@ -312,18 +323,53 @@ pub fn apply(
 }
 
 /// Asks the gate for the state of one request and applies it.
-pub async fn refresh(sched: &Arc<Scheduler>, req: Request) -> anyhow::Result<()> {
-    let vault = sched.vault().cloned();
-    let (v2, gname) = (vault.clone(), req.gate.clone());
-    let (gate, token) = sched
+/// No decision after this long ends a request as expired, so a task never waits forever.
+const MAX_PENDING_MS: i64 = 7 * 24 * 3_600_000;
+
+/// Ends a request without the gate (removed gate, forgotten request, too old) and wakes the agent.
+async fn expire(sched: &Arc<Scheduler>, req: Request, why: &str) -> anyhow::Result<()> {
+    let s = State {
+        state: "expired".into(),
+        reason: Some(why.into()),
+        decidable_elsewhere: false,
+        credential: None,
+    };
+    let wake = sched
         .db()
         .call(move |c| {
-            let g = get(c, &gname)?.with_context(|| format!("gate {gname} was removed"))?;
-            let t = token(c, v2.as_deref(), &g)?;
-            Ok((g, t))
+            let tx = c.transaction()?;
+            let w = apply(&tx, None, &req, &s)?;
+            tx.commit()?;
+            Ok(w)
         })
         .await?;
-    let s = state(&gate, &token, &req.gate_id).await?;
+    if let Some((agent, task)) = wake {
+        sched.enqueue(&agent, &task, "approval").await?;
+    }
+    Ok(())
+}
+
+/// Asks the gate for the state of one request and applies it.
+pub async fn refresh(sched: &Arc<Scheduler>, req: Request) -> anyhow::Result<()> {
+    if now_ms() - req.created_ms > MAX_PENDING_MS {
+        return expire(sched, req, "no decision within 7 days").await;
+    }
+    let vault = sched.vault().cloned();
+    let (v2, gname) = (vault.clone(), req.gate.clone());
+    let found = sched
+        .db()
+        .call(move |c| {
+            let Some(g) = get(c, &gname)? else { return Ok(None) };
+            let t = token(c, v2.as_deref(), &g)?;
+            Ok(Some((g, t)))
+        })
+        .await?;
+    let Some((gate, token)) = found else {
+        return expire(sched, req, "the gate was removed").await;
+    };
+    let Some(s) = state(&gate, &token, &req.gate_id).await? else {
+        return expire(sched, req, "the gate no longer knows this request").await;
+    };
     let wake = sched
         .db()
         .call(move |c| {
@@ -339,11 +385,36 @@ pub async fn refresh(sched: &Arc<Scheduler>, req: Request) -> anyhow::Result<()>
     Ok(())
 }
 
+/// Requests that never reached their gate (the worker stopped in between), and credentials past
+/// their expiry, are removed.
+fn housekeeping(c: &Connection, vault: Option<&Vault>, now: i64) -> anyhow::Result<()> {
+    c.execute(
+        "DELETE FROM gate_requests WHERE gate_id='' AND state='pending' AND created_ms<?1",
+        [now - 5 * 60_000],
+    )?;
+    let expired: Vec<String> = c
+        .prepare("SELECT id FROM gate_requests WHERE credential_kind IS NOT NULL AND expires_ms<?1")?
+        .query_map([now], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for id in expired {
+        if vault.is_some() {
+            super::secrets::delete(c, &credential_secret(&id), Who::SYSTEM)?;
+        }
+        c.execute("UPDATE gate_requests SET credential_kind=NULL WHERE id=?1", [&id])?;
+    }
+    Ok(())
+}
+
 /// Polls pending requests every 10 s; a gate that does not answer is logged at most every 10 min.
 pub async fn poll_loop(sched: Arc<Scheduler>) {
     let mut last_log: Option<tokio::time::Instant> = None;
     loop {
         tokio::time::sleep(Duration::from_secs(10)).await;
+        let vault = sched.vault().cloned();
+        let _ = sched
+            .db()
+            .call(move |c| housekeeping(c, vault.as_deref(), now_ms()))
+            .await;
         let pending = sched.db().call(|c| requests(c, true)).await.unwrap_or_default();
         for req in pending.into_iter().filter(|r| !r.gate_id.is_empty()) {
             if let Err(e) = refresh(&sched, req).await

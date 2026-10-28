@@ -196,7 +196,9 @@ impl Notifier {
                     .header("x-guildhq-signature", sig)
                     .body(body)
                     .send()
-                    .await?;
+                    .await
+                    // The URL carries the bot token (and webhook URLs may carry secrets).
+                    .map_err(|e| e.without_url())?;
                 anyhow::ensure!(r.status().is_success(), "webhook answered {}", r.status());
             }
             Channel::Telegram { chat_id } => {
@@ -209,7 +211,9 @@ impl Notifier {
                     .post(format!("{}/bot{token}/sendMessage", self.telegram_api))
                     .json(&json!({"chat_id": chat_id, "text": text, "disable_web_page_preview": true}))
                     .send()
-                    .await?;
+                    .await
+                    // The URL carries the bot token (and webhook URLs may carry secrets).
+                    .map_err(|e| e.without_url())?;
                 anyhow::ensure!(r.status().is_success(), "Telegram answered {}", r.status());
             }
             Channel::Email { address } => {
@@ -407,25 +411,31 @@ async fn notify(
     if !speaks_for(peer, &slug) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    tokio::spawn(async move {
-        for o in b.items {
-            let uid = o.user_id.clone();
-            let channels = st.db.call(move |c| channels_of(c, &uid)).await.unwrap_or_default();
-            let m = Message {
-                link: st.notifier.link(&slug, o.task_id.as_deref()),
-                company: slug.clone(),
-                kind: o.kind,
-                text: o.message,
-                task_id: o.task_id,
-            };
-            for (ch, _) in channels.iter().filter(|(_, on)| *on) {
-                if let Err(e) = st.notifier.send(ch, &m).await {
-                    tracing::warn!(user = %o.user_id, channel = ch.kind(), "notification failed: {e:#}");
-                }
+    // Answered after sending, so the worker keeps (and retries) a batch a channel did not take;
+    // a retry may repeat a message on a channel that did work, which beats losing it.
+    let mut failed = false;
+    for o in b.items {
+        let uid = o.user_id.clone();
+        let channels = st.db.call(move |c| channels_of(c, &uid)).await.unwrap_or_default();
+        let m = Message {
+            link: st.notifier.link(&slug, o.task_id.as_deref()),
+            company: slug.clone(),
+            kind: o.kind,
+            text: o.message,
+            task_id: o.task_id,
+        };
+        for (ch, _) in channels.iter().filter(|(_, on)| *on) {
+            if let Err(e) = st.notifier.send(ch, &m).await {
+                tracing::warn!(user = %o.user_id, channel = ch.kind(), "notification failed: {e:#}");
+                failed = true;
             }
         }
-    });
-    StatusCode::ACCEPTED.into_response()
+    }
+    if failed {
+        StatusCode::SERVICE_UNAVAILABLE.into_response()
+    } else {
+        StatusCode::ACCEPTED.into_response()
+    }
 }
 
 #[cfg(test)]
