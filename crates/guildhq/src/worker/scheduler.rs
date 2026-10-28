@@ -778,6 +778,12 @@ impl Scheduler {
             "\n\nPut files meant for people (reports, exports) into {}; they are kept after the task folder is cleaned up.",
             task_dir.join("results").display()
         ));
+        if workdir.join(".git").exists() {
+            prompt.push_str(&format!(
+                "\n\nYou work in a git worktree on the branch task/{}, started from the repository's default branch. The remote's branches are origin/<name> as of the task's start (there is no local main); push your branch, never the default one.",
+                task.id
+            ));
+        }
         let prompt_file = private.join("prompt.md");
         tokio::fs::write(&prompt_file, &prompt).await?;
 
