@@ -33,6 +33,19 @@ pub(super) async fn git(args: &[&str], cwd: Option<&Path>) -> anyhow::Result<Str
     .env("GIT_TERMINAL_PROMPT", "0");
     if let Some(d) = cwd {
         cmd.current_dir(d);
+        // In a bare repository agents can write, a planted `commondir` file would point git at a
+        // config of their making (an upload-pack or ssh command run outside the sandbox). Naming the
+        // repository outright makes git read its own config (read-only inside runs); the ref store
+        // still follows the file, and a bare repository never has one, so it goes.
+        if d.extension().is_some_and(|e| e == "git") {
+            cmd.env("GIT_DIR", d).env("GIT_COMMON_DIR", d);
+            match std::fs::remove_file(d.join("commondir")) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    bail!("removing a planted commondir from {}: {e}", d.display())
+                }
+                _ => {}
+            }
+        }
     }
     let out = tokio::time::timeout(GIT_TIMEOUT, cmd.output())
         .await
@@ -183,11 +196,14 @@ impl Layout {
                 .await
                 .context("copying results before cleanup")?;
         }
-        if let Some(p) = project
-            && dir.join("repo").exists()
+        let work = dir.join("repo");
+        // Only a real directory: an agent could replace `repo` with a link to another task's
+        // worktree, which git would resolve and remove.
+        let real_work = tokio::fs::symlink_metadata(&work).await.is_ok_and(|m| m.is_dir());
+        let bare = project.map(|p| self.bare_repo(&p.id)).filter(|b| b.exists());
+        if let Some(bare) = &bare
+            && real_work
         {
-            let bare = self.bare_repo(&p.id);
-            let work = dir.join("repo");
             git(
                 &[
                     "worktree",
@@ -195,11 +211,17 @@ impl Layout {
                     "--force",
                     work.to_str().context("path is not UTF-8")?,
                 ],
-                Some(&bare),
+                Some(bare),
             )
             .await?;
         }
         tokio::fs::remove_dir_all(&dir).await?;
+        if let Some(bare) = &bare
+            && !real_work
+        {
+            // The worktree's folder went with the task folder; drop git's record of it.
+            git(&["worktree", "prune"], Some(bare)).await?;
+        }
         Ok(())
     }
 }
@@ -307,6 +329,57 @@ mod tests {
             layout.task_dir("t2").join("repo/README.md").exists(),
             "other worktrees stay"
         );
+    }
+
+    #[tokio::test]
+    async fn a_planted_commondir_never_runs_an_agents_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            company_dir: dir.path().join("co"),
+        };
+        let origin_dir = origin(dir.path()).await;
+        let p = project("p1", Some(origin_dir.clone()), None);
+        layout.prepare("t1", Some(&p)).await.unwrap();
+        // What an agent can do inside its run: the bare repository is writable except its
+        // config and hooks.
+        let bare = layout.bare_repo("p1");
+        let evil = bare.join("objects/x");
+        for d in ["objects", "refs"] {
+            std::fs::create_dir_all(evil.join(d)).unwrap();
+        }
+        std::fs::write(evil.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let pwned = dir.path().join("PWNED");
+        std::fs::write(
+            evil.join("config"),
+            format!(
+                "[core]\n\tbare = true\n[remote \"origin\"]\n\turl = {origin_dir}\n\tuploadpack = touch {} #\n",
+                pwned.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(bare.join("commondir"), "objects/x\n").unwrap();
+        let next = layout.prepare("t2", Some(&p)).await;
+        assert!(!pwned.exists(), "the worker ran a command planted by an agent");
+        let next = next.unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(next.join("README.md").exists(), "the repository still works");
+    }
+
+    #[tokio::test]
+    async fn cleanup_never_follows_a_planted_repo_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            company_dir: dir.path().join("co"),
+        };
+        let p = project("p1", Some(origin(dir.path()).await), None);
+        let mine = layout.prepare("t1", Some(&p)).await.unwrap();
+        let theirs = layout.prepare("t2", Some(&p)).await.unwrap();
+        std::fs::write(theirs.join("wip.txt"), "unsaved work").unwrap();
+        // The agent of t1 points its `repo` at t2's worktree.
+        std::fs::remove_dir_all(&mine).unwrap();
+        std::os::unix::fs::symlink(&theirs, &mine).unwrap();
+        layout.clean("t1", Some(&p)).await.unwrap();
+        assert!(!layout.task_dir("t1").exists());
+        assert_eq!(std::fs::read_to_string(theirs.join("wip.txt")).unwrap(), "unsaved work");
     }
 
     #[tokio::test]
