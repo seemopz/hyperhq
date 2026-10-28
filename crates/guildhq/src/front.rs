@@ -1343,6 +1343,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn people_manage_their_own_notification_channels() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let cookie = session(&st).await;
+        let json_h = [("cookie", cookie.as_str()), ("content-type", "application/json")];
+        let hook = json!({"channel": {"kind": "webhook", "url": "https://hooks.example.org/gh", "secret": "0123456789abcdef"}})
+            .to_string();
+        let put = |path: &'static str, body: String, h: Vec<(&'static str, String)>| {
+            let st = st.clone();
+            async move {
+                let h: Vec<(&str, &str)> = h.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                send_with(public_router(st), "PUT", path, &body, &h).await.0.0
+            }
+        };
+        let with = |extra: bool| {
+            let mut h = vec![("cookie", cookie.clone())];
+            if extra {
+                h.push(("content-type", "application/json".to_owned()));
+            }
+            h
+        };
+        assert_eq!(
+            put("/api/me/channels/webhook", hook.clone(), vec![]).await,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "JSON only (refused before the handler)"
+        );
+        assert_eq!(
+            put(
+                "/api/me/channels/webhook",
+                hook.clone(),
+                vec![("content-type", "application/json".to_owned())]
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            put("/api/me/channels/telegram", hook.clone(), with(true)).await,
+            StatusCode::BAD_REQUEST,
+            "kind and path differ"
+        );
+        let private =
+            json!({"channel": {"kind": "webhook", "url": "https://127.0.0.1/h", "secret": "0123456789abcdef"}})
+                .to_string();
+        assert_eq!(
+            put("/api/me/channels/webhook", private, with(true)).await,
+            StatusCode::BAD_REQUEST,
+            "no private addresses"
+        );
+        assert_eq!(
+            put("/api/me/channels/webhook", hook, with(true)).await,
+            StatusCode::NO_CONTENT
+        );
+        let ((s, list), _) = send_with(public_router(st.clone()), "GET", "/api/me/channels", "", &json_h).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(list["channels"][0]["url"], "https://hooks.example.org/gh");
+        assert!(
+            list["channels"][0].get("secret").is_none(),
+            "the secret is write-only: {list}"
+        );
+        let ((s, _), _) = send_with(
+            public_router(st.clone()),
+            "DELETE",
+            "/api/me/channels/webhook",
+            "",
+            &json_h,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let ((_, list), _) = send_with(public_router(st), "GET", "/api/me/channels", "", &json_h).await;
+        assert_eq!(list["channels"], json!([]));
+    }
+
+    #[tokio::test]
     async fn login_sets_session_cookie_and_me_works() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path()).await;
