@@ -714,8 +714,9 @@ function Members(
   const act = useAction();
   const [pick, setPick] = useState("");
   const names = new Map(members.map((m) => [m.user_id, m.name]));
-  const set = (m: Member, patch: Partial<Member>) =>
-    act.run(() => co(slug)("PUT", `/members/${encodeURIComponent(m.user_id)}`, { name: m.name, role: m.role, reports_to: m.reports_to, ...patch }), done);
+  // Only the changed field: another admin's change to the other one stays.
+  const set = (m: Member, patch: { role?: string; reports_to?: string }) =>
+    act.run(() => co(slug)("PATCH", `/members/${encodeURIComponent(m.user_id)}`, patch), done);
   const candidates = (users ?? []).filter((u) => !u.disabled && !names.has(u.id));
   return (
     <>
@@ -728,7 +729,7 @@ function Members(
               {ROLES.map((r) => <option key={r}>{r}</option>)}
             </select>
             <label className="inline small">team lead
-              <select value={m.reports_to ?? ""} disabled={act.busy} onChange={(e) => set(m, { reports_to: e.target.value || null })}>
+              <select value={m.reports_to ?? ""} disabled={act.busy} onChange={(e) => set(m, { reports_to: e.target.value })}>
                 <option value="">none</option>
                 {members.filter((o) => o.user_id !== m.user_id).map((o) => <option key={o.user_id} value={o.user_id}>{o.name}</option>)}
               </select>

@@ -258,7 +258,10 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/health", get(health))
         .route("/me", get(me))
         .route("/members", get(list_members))
-        .route("/members/{user_id}", put(set_member).delete(remove_member))
+        .route(
+            "/members/{user_id}",
+            put(set_member).patch(patch_member).delete(remove_member),
+        )
         .route("/members/{user_id}/sync", put(sync_member))
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/{id}", get(get_project).patch(update_project))
@@ -448,6 +451,59 @@ async fn set_member(
             "member.set",
             &user_id,
             &json!({"name": b.name, "role": role}),
+        )?;
+        flag_stranded_tasks(&tx, &user_id)?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemberPatch {
+    role: Option<Role>,
+    /// A user id; "" removes the team lead.
+    reports_to: Option<String>,
+}
+
+/// Changes only the fields sent, so two admins changing different fields do not undo each other.
+async fn patch_member(
+    State(st): S,
+    actor: Actor,
+    Path(user_id): Path<String>,
+    Json(b): Json<MemberPatch>,
+) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let role = b
+            .role
+            .map(|r| serde_json::to_value(r).map_err(anyhow::Error::from))
+            .transpose()?;
+        if let Some(lead) = b.reports_to.as_deref().filter(|l| !l.is_empty()) {
+            let member: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM members WHERE user_id=?1)", [lead], |r| {
+                r.get(0)
+            })?;
+            if !member || lead == user_id {
+                return Err(bad("the team lead must be another member of this company"));
+            }
+        }
+        let tx = c.transaction()?;
+        let n = tx.execute(
+            "UPDATE members SET role=COALESCE(?2, role),
+                reports_to=CASE WHEN ?3 IS NULL THEN reports_to ELSE NULLIF(?3, '') END
+             WHERE user_id=?1",
+            params![user_id, role.as_ref().and_then(|r| r.as_str()), b.reports_to],
+        )?;
+        if n == 0 {
+            return Err(ApiError::NotFound(format!("member {user_id}")));
+        }
+        audit::record(
+            &tx,
+            actor.who(),
+            "member.set",
+            &user_id,
+            &json!({"role": role, "reports_to": b.reports_to}),
         )?;
         flag_stranded_tasks(&tx, &user_id)?;
         tx.commit()?;
@@ -4828,6 +4884,44 @@ mod tests {
         assert!(server.await.unwrap().contains("Hello Kim"));
         let (s, _) = call(&app, "POST", &decide, json!({"send": true})).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "sent once");
+    }
+
+    #[tokio::test]
+    async fn member_patch_changes_only_what_it_names() {
+        let (app, _st, _d) = app();
+        member(&app, "lead", "admin").await;
+        call(&app, "PUT", "/members/ada", json!({"name": "Ada", "role": "viewer"})).await;
+        let patch = |b| call(&app, "PATCH", "/members/ada", b);
+        assert_eq!(patch(json!({"reports_to": "lead"})).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(patch(json!({"role": "member"})).await.0, StatusCode::NO_CONTENT);
+        let ada = |list: serde_json::Value| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["user_id"] == "ada")
+                .cloned()
+                .unwrap()
+        };
+        let a = ada(call(&app, "GET", "/members", json!(null)).await.1);
+        assert_eq!(
+            (a["role"].as_str(), a["reports_to"].as_str(), a["name"].as_str()),
+            (Some("member"), Some("lead"), Some("Ada"))
+        );
+        assert_eq!(patch(json!({"reports_to": "ada"})).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(patch(json!({"reports_to": ""})).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(
+            ada(call(&app, "GET", "/members", json!(null)).await.1)["reports_to"],
+            serde_json::Value::Null
+        );
+        let nobody = call(&app, "PATCH", "/members/nobody", json!({"role": "admin"})).await.0;
+        assert_eq!(nobody, StatusCode::NOT_FOUND, "a patch never adds a member");
+        let m = Some(("ada", false));
+        assert_eq!(
+            call_as(&app, m, "PATCH", "/members/ada", json!({"role": "admin"}))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[tokio::test]
