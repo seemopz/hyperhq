@@ -83,6 +83,8 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | M9 9.4: `tests/paperclip_regressions.rs`, one test per spec §18 row | `c9b6d72`, `79e2ce8` |
 | M9 9.5: cutover runbook `ops/CUTOVER.md` | `66a0318` |
 | Spec gap §9: company skill library, per-run skills via `--add-dir`, `admin skills-import` | `67f07b9` |
+| Spec gaps: board/documents switches in the UI; Web Push channel | `78297a0`, `28f2d7b` |
+| M9 review (subagent): 11 of 12 findings fixed | `c1edb47` |
 
 ## Decisions and questions
 
@@ -122,6 +124,8 @@ M4 review (subagent), all fixed in `9271d92`. Serious ones: **pinned CLIs and pr
 
 **Real-CLI finding (M3):** `claude` refuses to start when the `--permission-prompt-tool` names a tool the MCP server does not list. The smoke test caught it; `approve` now exists (denies until the inbox flow lands in Task 3.4).
 
+
+M9 review (subagent), fixed in `c1edb47`. Serious one: **`admin rollback --restore` failed exactly when it was needed** — after a failed update had migrated the instance database, the old binary refused that database while listing the units, before restoring anything. Also: running `admin update` with the build output as both source and target reported success without updating; a failed `systemctl restart` skipped the rollback; a company named "instance" would have overwritten the instance database on restore; snapshots held the database lock (stalling the scheduler and `/health`); chats could start during a drain and were cut off; the example config put `drain_secs` inside `[limits]` (startup failure if uncommented). Open (low): `/health` does not report the last snapshot time.
 
 M8 review (subagent), fixed in `56875d8`. Serious ones: **a stdio connector's whole parent directory was mounted into the sandbox**, so `command: "/x"` or a program inside the company folder exposed the secret key, the database and other runs' tokens; **gate credentials went back as tool results** and were kept in the run protocol readable by any viewer; **a gate's bearer token was an ordinary secret**, so an agent given it could approve its own requests. Also: LDAP could take over a local account (even an instance admin) by e-mail, LDAP removals did not end sliding 30-day sessions, gate requests could wait forever (gate removed, forgotten, over 200 pending), credentials never expired from the store, a crash mid-send left a mail stuck, notifications were acknowledged before sending, and Telegram errors carried the bot token. Open (low): the front's notify endpoint does not check that recipients belong to the sending company (a compromised worker could message other companies' people).
 
