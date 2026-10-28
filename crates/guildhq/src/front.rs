@@ -536,7 +536,7 @@ pub async fn serve(st: Arc<FrontState>, shutdown: impl Future<Output = ()> + Sen
             .with_context(|| format!("giving the front socket to group {name}"))?;
     }
     tokio::spawn(crate::db::snapshot_loop(
-        st.db.clone(),
+        st.cfg.instance_db(),
         st.cfg.data_dir.join("snapshots"),
         "instance",
     ));

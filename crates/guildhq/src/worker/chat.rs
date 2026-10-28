@@ -172,6 +172,11 @@ impl Scheduler {
 
     /// Posts a person's message: to the live process, or by starting one with the history.
     pub async fn chat_send(self: &Arc<Self>, chat_id: &str, user: &str, text: &str) -> Result<(), ChatError> {
+        if self.stopping() {
+            return Err(ChatError::Refused(
+                "GuildHQ is restarting; try again in a minute".into(),
+            ));
+        }
         let cid = chat_id.to_owned();
         let (chat, refused, running) = self
             .db()

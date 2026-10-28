@@ -15,7 +15,8 @@ EnvironmentFile=-/etc/guildhq/worker-%i.env
 Restart=on-failure
 RestartSec=5
 UMask=0077
-# SIGTERM goes to the worker only; it interrupts its runs with SIGINT first and requeues them.
+# SIGTERM goes to the worker only: it starts no new runs, lets running ones finish for drain_secs
+# (120), then interrupts the rest with SIGINT and requeues them.
 # Whatever is left after TimeoutStopSec is killed with the whole cgroup.
 KillMode=mixed
 TimeoutStopSec=180

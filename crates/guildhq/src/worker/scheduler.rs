@@ -196,6 +196,11 @@ impl Scheduler {
         company.join("agents").join(agent_id).join("memory")
     }
 
+    /// True once a stop began (no new runs or chats).
+    pub fn stopping(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
     pub fn sandboxed(&self) -> bool {
         self.cfg.sandbox.is_some()
     }
@@ -970,8 +975,23 @@ impl Scheduler {
         drop(guard);
         // Live chats end by closing their stdin; the CLI finishes its answer and exits.
         self.chats.lock().await.clear();
+        // Chat processes (their stdin is closed now) finish their answer meanwhile too.
         let deadline = tokio::time::Instant::now() + drain;
-        while tokio::time::Instant::now() < deadline && !self.running.lock().await.is_empty() {
+        while tokio::time::Instant::now() < deadline {
+            let chats: i64 = self
+                .db
+                .call(|c| {
+                    Ok(c.query_row(
+                        "SELECT COUNT(*) FROM runs WHERE kind='chat' AND status='running'",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .await
+                .unwrap_or(0);
+            if self.running.lock().await.is_empty() && chats == 0 {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         let handles: Vec<JoinHandle<()>> = {

@@ -89,6 +89,8 @@ pub fn snapshot(
     conn.execute("VACUUM INTO ?1", [path.to_str().context("snapshot path is not UTF-8")?])
         .with_context(|| format!("writing {}", path.display()))?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    // VACUUM INTO does not sync its output.
+    std::fs::File::open(&path)?.sync_all()?;
     // `Duration::MAX` (keep for ever) has no cutoff.
     let Some(cutoff) = std::time::SystemTime::now().checked_sub(keep) else {
         return Ok(path);
@@ -103,12 +105,34 @@ pub fn snapshot(
     Ok(path)
 }
 
-/// Takes a snapshot now and every `SNAPSHOT_EVERY`; a failure is logged and retried next time.
-pub async fn snapshot_loop(db: Db, dir: std::path::PathBuf, name: &'static str) {
+/// Takes a snapshot every `SNAPSHOT_EVERY` (at start too, unless a recent copy exists, so a
+/// crash loop does not fill the disk). It reads through a connection of its own, so the copy
+/// never holds the database lock the scheduler and the API use. Failures are logged.
+pub async fn snapshot_loop(db_path: std::path::PathBuf, dir: std::path::PathBuf, name: &'static str) {
+    let newest = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&format!("{name}-")))
+        .filter_map(|e| e.metadata().and_then(|m| m.modified()).ok())
+        .max();
+    if let Some(age) = newest.and_then(|t| t.elapsed().ok())
+        && age < SNAPSHOT_EVERY
+    {
+        tokio::time::sleep(SNAPSHOT_EVERY - age).await;
+    }
     loop {
-        let d = dir.clone();
-        if let Err(e) = db.call(move |c| snapshot(c, &d, name, SNAPSHOT_KEEP)).await {
-            tracing::warn!("snapshot of {name} failed: {e:#}");
+        let (p, d) = (db_path.clone(), dir.clone());
+        let res = tokio::task::spawn_blocking(move || {
+            let c = Connection::open_with_flags(&p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            c.busy_timeout(std::time::Duration::from_secs(30))?;
+            snapshot(&c, &d, name, SNAPSHOT_KEEP)
+        })
+        .await;
+        match res {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::warn!("snapshot of {name} failed: {e:#}"),
+            Err(e) => tracing::warn!("snapshot of {name} failed: {e}"),
         }
         tokio::time::sleep(SNAPSHOT_EVERY).await;
     }

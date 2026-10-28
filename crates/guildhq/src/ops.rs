@@ -7,27 +7,37 @@ use std::time::Duration;
 use anyhow::Context;
 
 use crate::config::Config;
-use crate::db::{self, INSTANCE_MIGRATIONS};
+use crate::db;
 
-/// Copies the instance database and every company database into `data_dir/snapshots/<label>/`.
-/// Copies made here are never pruned automatically.
+/// Where admin snapshots go (`<label>/` below). Not `snapshots/`, which belongs to the front's
+/// own six-hourly copies: a root-made directory there would lock the front out.
+pub fn admin_snapshot_dir(cfg: &Config) -> PathBuf {
+    cfg.data_dir.join("admin-snapshots")
+}
+
+/// Copies the instance database (`instance-<time>.db`) and every company database
+/// (`company-<slug>-<time>.db`) into `admin-snapshots/<label>/`; never pruned automatically.
+/// Nothing is migrated: this also runs with an older binary after a failed update.
 pub fn snapshot_all(cfg: &Config, label: &str) -> anyhow::Result<PathBuf> {
-    let dir = cfg.data_dir.join("snapshots").join(label);
-    let instance = db::open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
+    let dir = admin_snapshot_dir(cfg).join(label);
+    let instance = open_existing(&cfg.instance_db()).context("the instance database")?;
     db::snapshot(&instance, &dir, "instance", std::time::Duration::MAX)?;
-    let slugs: Vec<String> = instance
-        .prepare("SELECT slug FROM companies ORDER BY slug")?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    for slug in slugs {
+    for slug in company_slugs(&instance)? {
         let path = cfg.company_db(&slug);
         if !path.exists() {
             continue;
         }
         let c = open_existing(&path).with_context(|| format!("company {slug}"))?;
-        db::snapshot(&c, &dir, &slug, std::time::Duration::MAX)?;
+        db::snapshot(&c, &dir, &format!("company-{slug}"), std::time::Duration::MAX)?;
     }
     Ok(dir)
+}
+
+fn company_slugs(instance: &rusqlite::Connection) -> anyhow::Result<Vec<String>> {
+    Ok(instance
+        .prepare("SELECT slug FROM companies ORDER BY slug")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?)
 }
 
 /// Opens a database without migrating it: a snapshot taken before an update must show the
@@ -51,10 +61,8 @@ pub struct UpdatePlan {
 
 impl UpdatePlan {
     pub fn new(cfg: &Config, new: &Path, target: Option<&Path>) -> anyhow::Result<Self> {
-        let target = match target {
-            Some(t) => t.to_owned(),
-            None => std::env::current_exe()?.canonicalize()?,
-        };
+        // The units run this path (ops/systemd); a build output is never the target by accident.
+        let target = target.map_or_else(|| PathBuf::from("/usr/local/bin/guildhq"), Path::to_owned);
         Ok(UpdatePlan {
             target,
             new: new.to_owned(),
@@ -77,11 +85,8 @@ fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
 
 /// The units to restart: the front and every company's worker.
 fn units(cfg: &Config) -> anyhow::Result<Vec<String>> {
-    let instance = db::open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
-    let slugs: Vec<String> = instance
-        .prepare("SELECT slug FROM companies ORDER BY slug")?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
+    let instance = open_existing(&cfg.instance_db()).context("the instance database")?;
+    let slugs = company_slugs(&instance)?;
     let mut units = vec!["guildhq-front.service".to_owned()];
     units.extend(slugs.iter().map(|s| format!("guildhq-worker@{s}.service")));
     Ok(units)
@@ -136,20 +141,35 @@ pub async fn update(cfg: &Config, plan: &UpdatePlan) -> anyhow::Result<PathBuf> 
         "{} is not a working guildhq binary",
         plan.new.display()
     );
+    let same = match (plan.new.canonicalize(), plan.target.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    anyhow::ensure!(
+        !same,
+        "the new binary is the installed one ({}); pass the build output",
+        plan.target.display()
+    );
+    anyhow::ensure!(
+        plan.target.exists(),
+        "{} is not installed (use --target)",
+        plan.target.display()
+    );
     let units = units(cfg)?;
     let label = format!("before-update-{}", chrono::Utc::now().format("%Y%m%dT%H%M%SZ"));
     let snaps = snapshot_all(cfg, &label)?;
     install_copy(&plan.target, &plan.previous())?;
     install_copy(&plan.new, &plan.target)?;
-    restart(plan, &units)?;
-    if healthy(plan).await {
+    // A failed restart is as bad as an unhealthy one: go back either way.
+    let started = restart(plan, &units);
+    if started.is_ok() && healthy(plan).await {
         return Ok(snaps);
     }
-    install_copy(&plan.previous(), &plan.target)?;
-    restart(plan, &units)?;
-    let back = healthy(plan).await;
+    install_copy(&plan.previous(), &plan.target).context("putting the previous binary back")?;
+    let back = restart(plan, &units).is_ok() && healthy(plan).await;
     anyhow::bail!(
-        "the new binary did not turn healthy within {} s; the previous one is back{}. Snapshots: {}",
+        "the new binary did not {} within {} s; the previous one is back{}. Snapshots: {}",
+        if started.is_ok() { "turn healthy" } else { "start" },
         plan.health_timeout.as_secs(),
         if back {
             ""
@@ -185,7 +205,9 @@ pub async fn rollback(cfg: &Config, plan: &UpdatePlan, restore: Option<&Path>) -
     Ok(())
 }
 
-/// Copies `<name>-<time>.db` files back over the live databases (the newest per name).
+/// Copies `instance-<time>.db` and `company-<slug>-<time>.db` back over the live databases (the
+/// newest per name). Every copy is written and synced first, then all are renamed into place,
+/// so a failure halfway leaves the live databases as they were.
 fn restore_snapshots(cfg: &Config, dir: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let mut newest: std::collections::BTreeMap<String, PathBuf> = Default::default();
@@ -194,6 +216,9 @@ fn restore_snapshots(cfg: &Config, dir: &Path) -> anyhow::Result<()> {
         let Some((name, _)) = f.strip_suffix(".db").and_then(|s| s.rsplit_once('-')) else {
             continue;
         };
+        if name != "instance" && !name.starts_with("company-") {
+            continue;
+        }
         // Time stamps sort as text, so the largest file name is the newest copy.
         let keep = newest
             .get(name)
@@ -202,18 +227,16 @@ fn restore_snapshots(cfg: &Config, dir: &Path) -> anyhow::Result<()> {
             newest.insert(name.to_owned(), e.path());
         }
     }
+    let mut staged = Vec::new();
     for (name, snap) in newest {
-        let live = if name == "instance" {
-            cfg.instance_db()
-        } else {
-            cfg.company_db(&name)
+        let live = match name.strip_prefix("company-") {
+            Some(slug) => cfg.company_db(slug),
+            None => cfg.instance_db(),
         };
         let owner = std::fs::metadata(&live).ok().map(|m| (m.uid(), m.gid()));
-        for side in ["-wal", "-shm"] {
-            let _ = std::fs::remove_file(with_suffix(&live, side));
-        }
         let tmp = with_suffix(&live, ".restore");
-        std::fs::copy(&snap, &tmp)?;
+        std::fs::copy(&snap, &tmp).with_context(|| format!("copying {}", snap.display()))?;
+        std::fs::File::open(&tmp)?.sync_all()?;
         if let Some((uid, gid)) = owner {
             nix::unistd::chown(
                 &tmp,
@@ -221,6 +244,12 @@ fn restore_snapshots(cfg: &Config, dir: &Path) -> anyhow::Result<()> {
                 Some(nix::unistd::Gid::from_raw(gid)),
             )
             .with_context(|| format!("giving {} back to its owner", live.display()))?;
+        }
+        staged.push((tmp, live));
+    }
+    for (tmp, live) in staged {
+        for side in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(with_suffix(&live, side));
         }
         std::fs::rename(&tmp, &live)?;
     }
@@ -322,7 +351,7 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert!(names.iter().any(|n| n.starts_with("instance-")));
-        assert!(names.iter().any(|n| n.starts_with("home-")));
+        assert!(names.iter().any(|n| n.starts_with("company-home-")));
     }
 
     /// A config with one company, a fake binary pair, a recording systemctl and a health endpoint
@@ -429,5 +458,85 @@ mod tests {
         let (files, skipped) = read_skill_dir(&skill).unwrap();
         assert_eq!(files.keys().collect::<Vec<_>>(), ["SKILL.md", "scripts/run.sh"]);
         assert_eq!(skipped.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_restart_rolls_back_and_the_same_binary_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, mut plan) = stage(dir.path(), 200).await;
+        let same = UpdatePlan {
+            new: plan.target.clone(),
+            target: plan.target.clone(),
+            systemctl: plan.systemctl.clone(),
+            health_url: plan.health_url.clone(),
+            health_timeout: plan.health_timeout,
+        };
+        assert!(
+            update(&cfg, &same)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("is the installed one")
+        );
+        // systemctl fails the first time (a worker unit cannot start), then works.
+        let flaky = dir.path().join("flaky-systemctl");
+        std::fs::write(
+            &flaky,
+            format!(
+                "#!/bin/sh\nif [ -e {0}/failed-once ]; then exit 0; fi\ntouch {0}/failed-once\nexit 1\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&flaky, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        plan.systemctl = flaky.display().to_string();
+        let err = update(&cfg, &plan).await.unwrap_err().to_string();
+        assert!(err.contains("did not start"), "{err}");
+        assert!(
+            std::fs::read_to_string(&plan.target).unwrap().contains("echo old"),
+            "rolled back"
+        );
+    }
+
+    #[test]
+    fn snapshots_and_units_never_migrate_or_refuse_a_newer_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg: Config = toml::from_str(&format!(
+            "data_dir = \"{0}/data\"\nrun_dir = \"{0}/run\"",
+            dir.path().display()
+        ))
+        .unwrap();
+        crate::front::add_account(&cfg, "a", "subscription").unwrap();
+        crate::front::add_company(&cfg, "instance", "a").unwrap();
+        // As if a newer binary had migrated it.
+        rusqlite::Connection::open(cfg.instance_db())
+            .unwrap()
+            .pragma_update(None, "user_version", 999)
+            .unwrap();
+        assert_eq!(units(&cfg).unwrap().len(), 2);
+        let out = snapshot_all(&cfg, "x").unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|e| {
+                e.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .split('-')
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join("-")
+            })
+            .collect();
+        names.sort();
+        // A company called "instance" cannot overwrite the instance database's copy.
+        assert!(
+            names
+                .iter()
+                .all(|n| n.starts_with("instance-") || n == "company-instance"),
+            "{names:?}"
+        );
     }
 }

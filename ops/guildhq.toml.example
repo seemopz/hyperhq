@@ -9,6 +9,10 @@ bwrap_path = "/usr/bin/bwrap"
 task_cleanup_days = 14
 # Workers run as other OS users and reach the front's internal socket through this group.
 front_socket_group = "guildhq-sock"
+# On stop or restart, running agent runs get this long to finish before they are interrupted and
+# requeued (never counted as failures). drain_secs + 40 must stay below TimeoutStopSec (180) of
+# guildhq-worker@.service.
+drain_secs = 120
 
 [front]
 # Loopback only; publish with `tailscale serve`.
@@ -44,7 +48,3 @@ chat_pool = 2
 # group = "cn=homelab,ou=groups,dc=example,dc=org"
 # company = "home"
 # role = "member"
-
-# On stop or restart, running agent runs get this long to finish before they are interrupted and
-# requeued (never counted as failures). Keep it below TimeoutStopSec of guildhq-worker@.service.
-# drain_secs = 120

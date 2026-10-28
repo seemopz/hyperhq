@@ -198,7 +198,7 @@ async fn a_failing_periodic_job_does_not_flood_the_log() {
     let out = w.wait_with_output().unwrap();
     let log = String::from_utf8_lossy(&out.stderr);
     let lines = log.matches("front not answering").count();
-    assert!(lines <= 1, "{lines} repeated lines in 5 s:\n{log}");
+    assert_eq!(lines, 1, "logged once, not every second:\n{log}");
 }
 
 /// Only the routine's owner could change its triggers: rights come from roles.

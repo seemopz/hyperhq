@@ -23,12 +23,12 @@ Spec §19. Nothing is imported from Paperclip; agents are rebuilt by hand. Paper
 
 - Recreate two or three low-risk homelab agents in `test` (read-only jobs: reports, checks).
 - Watch: `/health` in the uptime monitor, the inbox, costs against the budget, run protocols.
-- Exercise once each: a question to a person, an approval, a stop, a worker restart during a run (`systemctl restart guildhq-worker@test`: the run drains or is requeued, never failed), `admin update` with the same binary, `admin snapshot`.
+- Exercise once each: a question to a person, an approval, a stop, a worker restart during a run (`systemctl restart guildhq-worker@test`: the run drains or is requeued, never failed), `sudo guildhq admin update target/release/guildhq` with a fresh build, `sudo guildhq admin snapshot`.
 - Anything odd goes into the GuildHQ repo as an issue before moving on.
 
 ## 3. Homelab company
 
-1. `admin company-add home --account main`, `install.sh --company home` for `wb-home`, nftables of `pc-home`.
+1. `install.sh --company home` first (creates `wb-home`), then `admin company-add home --account main`, nftables of `pc-home`.
 2. Rebuild each homelab agent from its Paperclip definition by hand (AGENT.md), with budgets and `may_*` rights no wider than in Paperclip. Secrets go in as company secrets; `GITHUB_TOKEN_NO_MERGE` for agents without `may_merge`.
 3. Projects with their repositories or folders; routines (cron) re-entered and **left disabled**.
 4. People: members, roles, team leads; notification channels per person.
@@ -49,5 +49,5 @@ Spec §19. Nothing is imported from Paperclip; agents are rebuilt by hand. Paper
 ## Going back
 
 - Within the parallel run: disable the GuildHQ routines, `systemctl start paperclip-home`.
-- After a bad GuildHQ update: `guildhq admin rollback` (binary), `--restore <snapshot dir>` if a migration ran (work since the snapshot is lost).
+- After a bad GuildHQ update: `guildhq admin rollback` (binary), `--restore /var/lib/guildhq/admin-snapshots/before-update-<time>` if a migration ran (work since the snapshot is lost).
 - Total failure: restore `vm-agents` from Proxmox Backup Server.
