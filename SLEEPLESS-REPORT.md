@@ -76,6 +76,12 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | M8 8.6: Nextcloud Deck mirror (cards ↔ tasks, GuildHQ wins conflicts, Deck version kept in the thread) | `74215ac` |
 | M8 8.6b: documents ↔ Nextcloud folders over WebDAV (both versions kept on conflict) | `c336597` |
 | M8 review (subagent): 12 of 13 findings fixed | `56875d8` |
+| M9 plan | `7cc66ad` |
+| M9 9.1: snapshots every 6 h (7 days) and `admin snapshot` | `a887796` |
+| M9 9.2: workers drain on stop (`drain_secs`, 120 s) | `0db1726`, `67ce0ff` |
+| M9 9.3: `admin update` with health check and automatic rollback, `admin rollback [--restore]` | `cbcbd28` |
+| M9 9.4: `tests/paperclip_regressions.rs`, one test per spec §18 row | `c9b6d72`, `79e2ce8` |
+| M9 9.5: cutover runbook `ops/CUTOVER.md` | `66a0318` |
 
 ## Decisions and questions
 
