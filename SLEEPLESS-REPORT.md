@@ -63,6 +63,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | M7 7.1 UI: assign to people, "My tasks", members and logins | `fcc4fde` |
 | M7 7.2: company settings with project overrides, review before delivery and after completion, agent language | `82f6123` |
 | M5/M6 review (subagent): findings fixed | `3e0134e` |
+| M7 7.3: documents with revisions, passage comments, attachments, `read_knowledge`/`write_knowledge`, Docs UI; checked in the browser (conflict merge, passage comment, 375 px) | `bc50c33` |
 
 ## Decisions and questions
 
@@ -77,6 +78,8 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 - **Real CLI used for fixtures and one smoke test** on the owner's subscription (about ten tiny Haiku runs, cents of API-equivalent usage).
 - **Budget tokens = input + output + cache writes**, over every model of a run (subagents included); cache reads are left out because they would dominate every budget at a tenth of the price. Cost is the CLI's own `total_cost_usd` estimate, so there is no price table to maintain.
 - **Chat runs have no GuildHQ tools** (a run token is scoped to a task); "Turn into task" gives the agent its tools. Chats do not count against the per-agent run limit, only against the chat pool.
+- **Documents show their Markdown source as text**, not rendered HTML: no Markdown/sanitizer dependency yet, and passage comments anchor exactly on the selected source text. Rendering can come with the artifact previews (M7 Task 5).
+- **Agents write documents of their task's project and company-wide ones**; updating needs the revision they read (`base_revision`), new pages attach to their task.
 - **UI polls instead of streaming** (1 s for a running run, 10 s for boards); SSE only if that proves too slow.
 - **Separate MCP socket for sandboxed runs (planned, M4):** today the bridge reaches the worker's main socket. In M4 only an MCP-only socket is mounted into the sandbox, so a run cannot even try the people API.
 - **Spike finding that changed the design:** the CLI can emit a `result` and keep running while background tasks finish; SIGTERM then gives exit 143 after a success result. The outcome is the last `result`; runs end at process exit.
