@@ -1267,7 +1267,7 @@ async fn put_setting(
             }
             None => check(c, &actor, Permission::ManageCompany, None)?,
         }
-        if let Some(name) = b.value.strip_prefix("agent:") {
+        if let Some(name) = b.value.strip_prefix("agent:").map(|n| n.strip_suffix("+human").unwrap_or(n)) {
             let personal: bool = c
                 .query_row("SELECT owner_user_id IS NOT NULL FROM agents WHERE name=?1", [name], |r| r.get(0))
                 .optional()?
@@ -1384,7 +1384,8 @@ async fn update_task(
 
 /// The review gate (spec §12): an agent's `done` becomes `in_review` until the configured reviewer
 /// (a person, or the named agent woken with trigger `review`) moves it on. The reviewer agent
-/// itself passes. Returns the status to set and the reviewer to wake.
+/// itself passes, unless the gate is `agent:<name>+human`: then its approval goes on to a person.
+/// Returns the status to set and the reviewer to wake.
 fn review_gate(
     c: &Connection,
     actor: &Actor,
@@ -1398,7 +1399,11 @@ fn review_gate(
     if gate == "none" {
         return Ok((status, None));
     }
-    let reviewer: Option<String> = match gate.strip_prefix("agent:") {
+    let (agent_gate, then_human) = match gate.strip_suffix("+human") {
+        Some(g) => (g, true),
+        None => (gate.as_str(), false),
+    };
+    let reviewer: Option<String> = match agent_gate.strip_prefix("agent:") {
         Some(name) => c
             // Never a personal agent: a member could otherwise claim a free reviewer name.
             .query_row(
@@ -1411,8 +1416,8 @@ fn review_gate(
     };
     let in_review = Some("in_review".to_owned());
     match reviewer {
-        Some(r) if r == actor.id => Ok((status, None)),
-        Some(r) => Ok((
+        Some(r) if r == actor.id && !then_human => Ok((status, None)),
+        Some(r) if r != actor.id => Ok((
             in_review,
             Some(domain::Wake {
                 agent_id: r,
@@ -1422,9 +1427,14 @@ fn review_gate(
         )),
         // A person reviews: whoever created the task, else anyone who may act on it. A named
         // reviewer agent that does not exist (any more) also falls back to people.
-        None => {
+        _ => {
+            let what = if reviewer.as_deref() == Some(actor.id.as_str()) {
+                "approved"
+            } else {
+                "finished"
+            };
             let msg = format!(
-                "{} finished {:?}; review it and set it to done or back to open.",
+                "{} {what} {:?}; review it and set it to done or back to open.",
                 actor.name, before.title
             );
             let creator: Option<String> = c
@@ -4627,6 +4637,17 @@ mod tests {
             call(&app, "PUT", "/settings/review_gate", json!({"value": "agent:m-rev"}))
                 .await
                 .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                "/settings/review_gate",
+                json!({"value": "agent:m-rev+human"})
+            )
+            .await
+            .0,
             StatusCode::BAD_REQUEST
         );
         // Its mail drafts are its person's to send.

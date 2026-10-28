@@ -327,8 +327,13 @@ pub fn check_setting(key: &str, value: &str) -> anyhow::Result<()> {
     );
     if key == "review_gate" {
         anyhow::ensure!(
-            value == "none" || value == "human" || value.strip_prefix("agent:").is_some_and(|n| !n.is_empty()),
-            "review_gate is none, human or agent:<name>"
+            value == "none"
+                || value == "human"
+                || value
+                    .strip_prefix("agent:")
+                    .map(|n| n.strip_suffix("+human").unwrap_or(n))
+                    .is_some_and(|n| !n.is_empty() && !n.contains('+')),
+            "review_gate is none, human, agent:<name> or agent:<name>+human"
         );
     }
     if key.starts_with("personal_agent") && key != "personal_agents" {
@@ -724,6 +729,8 @@ mod tests {
         assert!(!is_on(&c, "review_before_delivery", Some("p2")).unwrap());
         assert!(check_setting("review_gate", "agent:mimir").is_ok());
         assert!(check_setting("review_gate", "agent:").is_err());
+        assert!(check_setting("review_gate", "agent:mimir+human").is_ok());
+        assert!(check_setting("review_gate", "agent:+human").is_err());
         assert!(check_setting("nope", "x").is_err());
         assert!(check_setting("plan_approval", "maybe").is_err());
     }

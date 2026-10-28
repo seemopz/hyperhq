@@ -658,7 +658,8 @@ function Settings(
             <option value="none">no review</option>
             <option value="human">by a person</option>
             {agents.map((a) => <option key={a.name} value={`agent:${a.name}`}>by agent {a.name}</option>)}
-            {values.review_gate.startsWith("agent:") && !agents.some((a) => `agent:${a.name}` === values.review_gate) && (
+            {agents.map((a) => <option key={`${a.name}+`} value={`agent:${a.name}+human`}>by agent {a.name}, then a person</option>)}
+            {values.review_gate.startsWith("agent:") && !agents.some((a) => [`agent:${a.name}`, `agent:${a.name}+human`].includes(values.review_gate)) && (
               <option value={values.review_gate}>{values.review_gate} (missing: people review)</option>
             )}
           </select>

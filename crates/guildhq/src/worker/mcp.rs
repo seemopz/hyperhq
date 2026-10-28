@@ -1733,6 +1733,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_gate_by_an_agent_then_a_person() {
+        let fx = fx().await;
+        human(
+            &fx,
+            "PUT",
+            "/settings/review_gate",
+            json!({"value": "agent:helper+human"}),
+        )
+        .await;
+        call(&fx, &fx.token, "set_status", json!({"status": "done"})).await;
+        assert_eq!(queued_triggers(&fx).await, ["review"]);
+        let reviewer = run_for(&fx, "helper", "review").await;
+        let (_, v) = call(&fx, &reviewer, "set_status", json!({"status": "done"})).await;
+        assert_eq!(
+            text(&v),
+            r#"{"status":"in_review"}"#,
+            "the agent's approval goes on to a person"
+        );
+        let (_, inbox) = human(&fx, "GET", "/inbox", json!(null)).await;
+        assert_eq!(inbox[0]["kind"], "review");
+        assert!(inbox[0]["message"].as_str().unwrap().contains("approved"), "{inbox}");
+        human(&fx, "PATCH", &format!("/tasks/{}", fx.task), json!({"status": "done"})).await;
+        assert_eq!(task_status(&fx).await, "done");
+    }
+
+    #[tokio::test]
     async fn review_gate_by_a_person() {
         let fx = fx().await;
         human(&fx, "PUT", "/settings/review_gate", json!({"value": "human"})).await;
