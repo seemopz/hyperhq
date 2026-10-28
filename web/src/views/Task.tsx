@@ -272,6 +272,7 @@ function Results({ slug, id }: { slug: string; id: string }) {
   const { data, error } = usePoll(() => co(slug)("GET", `/tasks/${id}/artifacts`) as Promise<ResultFile[]>, 15_000, [slug, id]);
   const [open, setOpen] = useState<string | null>(null);
   const [text, setText] = useState<string | null>(null);
+  const shown = useRef<string | null>(null);
   const url = (p: string) =>
     `/api/companies/${encodeURIComponent(slug)}/tasks/${encodeURIComponent(id)}/artifacts/${p.split("/").map(encodeURIComponent).join("/")}`;
   const kind = (p: string) => {
@@ -282,10 +283,14 @@ function Results({ slug, id }: { slug: string; id: string }) {
     return "file";
   };
   const show = async (p: string) => {
+    shown.current = open === p ? null : p;
     if (open === p) return setOpen(null);
     setOpen(p);
     setText(null);
-    if (kind(p) === "text") setText(await fetch(url(p), { credentials: "same-origin" }).then((r) => (r.ok ? r.text() : `Could not load (${r.status}).`)));
+    if (kind(p) !== "text") return;
+    const body = await fetch(url(p), { credentials: "same-origin" }).then((r) => (r.ok ? r.text() : `Could not load (${r.status}).`));
+    // Another file may have been opened meanwhile; its text must not be replaced by this one.
+    if (shown.current === p) setText(body);
   };
   if (!data || data.length === 0) return <ErrorLine error={error} />;
   return (

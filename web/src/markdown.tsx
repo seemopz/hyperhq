@@ -4,8 +4,12 @@ import type { ReactNode } from "react";
 /// HTML, so nothing in the file can run script; links only for http(s) and mailto.
 /// shortcut: no tables, nested lists or images; switch to a full parser if reports need them.
 export function Markdown({ text }: { text: string }) {
+  if (text.length > MAX_PREVIEW) return <pre className="doc">{text}</pre>;
   return <div className="markdown">{blocks(text)}</div>;
 }
+
+/// Larger files are shown as plain text.
+const MAX_PREVIEW = 200_000;
 
 function blocks(text: string): ReactNode[] {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
@@ -21,10 +25,13 @@ function blocks(text: string): ReactNode[] {
       out.push(<pre key={out.length}><code>{body.join("\n")}</code></pre>);
       continue;
     }
-    const h = line.match(/^(#{1,6})\s+(.*?)\s*#*\s*$/);
+    // Linear patterns only: an agent wrote this file, and a backtracking regex could hang the tab.
+    const h = line.match(/^(#{1,6})\s+(.*)$/);
     if (h) {
       const Tag = `h${Math.min(6, h[1].length + 2)}` as "h3";
-      out.push(<Tag key={out.length}>{inline(h[2])}</Tag>);
+      let end = h[2].length;
+      while (end > 0 && (h[2][end - 1] === "#" || h[2][end - 1].trim() === "")) end--;
+      out.push(<Tag key={out.length}>{inline(h[2].slice(0, end))}</Tag>);
       i++;
       continue;
     }
@@ -67,7 +74,8 @@ const SAFE_URL = /^(https?:|mailto:)/i;
 /// `code`, **strong**, *em* / _em_ and [links](https://…); everything else stays text.
 export function inline(text: string): ReactNode[] {
   const out: ReactNode[] = [];
-  const re = /`([^`]+)`|\*\*(.+?)\*\*|(?<![\w*])\*(?!\s)(.+?)\*(?!\w)|(?<!\w)_(?!\s)(.+?)_(?!\w)|\[([^\]]+)\]\(([^)\s]+)\)/g;
+  // Every span is bounded, so text without closing marks costs at most 500 steps per mark.
+  const re = /`([^`]{1,500})`|\*\*([^*]{1,500})\*\*|(?<![\w*])\*(?![\s*])([^*]{1,500})\*(?!\w)|(?<!\w)_(?!\s)([^_]{1,500})_(?!\w)|\[([^\]]{1,500})\]\(([^)\s]{1,2000})\)/g;
   let last = 0;
   for (let m = re.exec(text); m; m = re.exec(text)) {
     if (m.index > last) out.push(text.slice(last, m.index));

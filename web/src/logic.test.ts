@@ -86,6 +86,13 @@ suite("markdown", () => {
         + "<ul><li>one</li><li>two</li></ul><pre><code>raw &lt;b&gt;</code></pre></div>",
     );
   });
+  it("stays fast on hostile input", () => {
+    for (const evil of ["# a" + " ".repeat(20000) + "x", "_a ".repeat(40000), "[a".repeat(60000), "*a ".repeat(40000), "`a".repeat(60000)]) {
+      const t = performance.now();
+      html(evil);
+      expect(performance.now() - t, evil.slice(0, 8)).toBeLessThan(1000);
+    }
+  });
   it("never lets markup or script links through", () => {
     expect(html("<script>alert(1)</script> [x](javascript:alert(1)) [ok](https://example.org)")).toBe(
       '<div class="markdown"><p>&lt;script&gt;alert(1)&lt;/script&gt; [x](javascript:alert(1)) '
