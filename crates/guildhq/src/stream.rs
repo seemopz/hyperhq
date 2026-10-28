@@ -103,7 +103,7 @@ fn content_ids(v: &Value, block_type: &str, id_key: &str) -> Vec<String> {
 /// Parse one stdout line. Never panics; anything unexpected is `Unknown`.
 pub fn parse_line(line: &[u8]) -> StreamEvent {
     if line.len() > MAX_EVENT_BYTES {
-        return StreamEvent::Unknown;
+        return salvage(&line[..MAX_EVENT_BYTES]);
     }
     let Ok(v) = serde_json::from_slice::<Value>(line) else {
         return StreamEvent::Unknown;
@@ -163,6 +163,45 @@ pub fn parse_line(line: &[u8]) -> StreamEvent {
         }),
         _ => StreamEvent::Unknown,
     }
+}
+
+/// What a cut-off line still tells, read from its first megabyte: the tool calls a huge tool
+/// result closes (else the silence timer would stay paused for the rest of the run), and whether a
+/// huge final result succeeded (else it would count as a crash). The CLI writes compact JSON with
+/// these fields before the large ones.
+fn salvage(head: &[u8]) -> StreamEvent {
+    let s = String::from_utf8_lossy(head);
+    let upto = |n: usize| {
+        let mut n = n.min(s.len());
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        &s[..n]
+    };
+    let start = upto(200);
+    let quoted = |key: &str| -> Vec<String> {
+        let pat = format!("\"{key}\":\"");
+        s.match_indices(&pat)
+            .filter_map(|(i, _)| s[i + pat.len()..].split('"').next().map(str::to_owned))
+            .collect()
+    };
+    if start.contains("\"type\":\"user\"") {
+        return StreamEvent::User {
+            tool_results: quoted("tool_use_id"),
+        };
+    }
+    if start.contains("\"type\":\"result\"") {
+        return StreamEvent::Result(ResultEvent {
+            subtype: quoted("subtype").into_iter().next().unwrap_or_default(),
+            is_error: !upto(4096).contains("\"is_error\":false"),
+            text: None,
+            usage: None,
+            total_cost_usd: None,
+            session_id: None,
+            model_usage: None,
+        });
+    }
+    StreamEvent::Unknown
 }
 
 #[cfg(test)]
@@ -268,6 +307,24 @@ mod tests {
         assert_eq!(parse_line(b"not json"), StreamEvent::Unknown);
         assert_eq!(parse_line(&[0xff, 0xfe]), StreamEvent::Unknown);
         assert_eq!(parse_line(&vec![b'a'; 3 << 20]), StreamEvent::Unknown);
+        // Cut-off lines still close their tool calls and report a successful result.
+        let huge = "x".repeat(2 << 20);
+        let user = format!(
+            r#"{{"type":"user","message":{{"role":"user","content":[{{"tool_use_id":"toolu_1","type":"tool_result","content":"{huge}"}}]}}}}"#
+        );
+        assert_eq!(
+            parse_line(user.as_bytes()),
+            StreamEvent::User {
+                tool_results: vec!["toolu_1".into()]
+            }
+        );
+        let result = format!(r#"{{"type":"result","subtype":"success","is_error":false,"result":"{huge}"}}"#);
+        assert!(matches!(parse_line(result.as_bytes()), StreamEvent::Result(r) if r.is_success()));
+        let umlauts = format!(r#"{{"type":"user","x":"{}"}}"#, "ü".repeat(1 << 20));
+        assert!(
+            matches!(parse_line(umlauts.as_bytes()), StreamEvent::User { .. }),
+            "cut inside a character"
+        );
         assert_eq!(parse_line(b"{\"type\":42}"), StreamEvent::Unknown);
         assert_eq!(parse_line(b"[]"), StreamEvent::Unknown);
     }
