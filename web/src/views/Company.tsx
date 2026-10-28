@@ -163,6 +163,7 @@ function Gates({ slug }: { slug: string }) {
 interface Mirror {
   config: { url: string; user: string } | null;
   boards: { project_id: string; board_id: number; stacks: Record<string, number> }[];
+  folders: { project_id: string | null; path: string }[];
   password_secret: string;
 }
 
@@ -173,6 +174,7 @@ function NextcloudMirror({ slug, projects }: { slug: string; projects: Project[]
   const [cfg, setCfg] = useState<{ url: string; user: string } | null>(null);
   const [board, setBoard] = useState({ project: "", board_id: "", stacks: '{"open": 1, "in_progress": 2, "done": 3}' });
   const [result, setResult] = useState<string | null>(null);
+  const [folder, setFolder] = useState({ project: "", path: "" });
   const act = useAction();
   if (error === "not allowed" || !data) return null;
   const current = cfg ?? data.config ?? { url: "", user: "" };
@@ -197,6 +199,24 @@ function NextcloudMirror({ slug, projects }: { slug: string; projects: Project[]
           </li>
         ))}
       </ul>
+      <ul className="list small">
+        {data.folders.map((f) => (
+          <li key={f.project_id ?? ""} className="row wrap">
+            Documents of {f.project_id ? name(f.project_id) : "the company"} ↔ folder {f.path}
+            <button className="link" disabled={act.busy} onClick={() => act.run(() => call("PUT", "/nextcloud/folders", { project_id: f.project_id, path: null }), reload)}>Unlink</button>
+          </li>
+        ))}
+      </ul>
+      {data.config && (
+        <form className="row wrap" onSubmit={(e) => { e.preventDefault(); act.run(() => call("PUT", "/nextcloud/folders", { project_id: folder.project || null, path: folder.path }), reload); }}>
+          <select aria-label="Documents of" value={folder.project} onChange={(e) => setFolder({ ...folder, project: e.target.value })}>
+            <option value="">company-wide documents</option>
+            {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+          <input aria-label="Nextcloud folder" placeholder="GuildHQ/Docs" value={folder.path} onChange={(e) => setFolder({ ...folder, path: e.target.value })} required />
+          <button type="submit" disabled={act.busy}>Link folder</button>
+        </form>
+      )}
       {data.config && (
         <form className="row wrap" onSubmit={(e) => { e.preventDefault(); act.run(() => call("PUT", `/projects/${board.project}/deck`, { board_id: Number(board.board_id), stacks: JSON.parse(board.stacks) }), reload); }}>
           <select aria-label="Project" value={board.project} onChange={(e) => setBoard({ ...board, project: e.target.value })} required>

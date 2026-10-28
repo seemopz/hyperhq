@@ -341,6 +341,7 @@ pub fn router(state: Arc<WorkerState>) -> Router {
             get(get_nextcloud).put(put_nextcloud).delete(delete_nextcloud),
         )
         .route("/nextcloud/sync", post(sync_nextcloud))
+        .route("/nextcloud/folders", put(put_nextcloud_folder))
         .route("/projects/{id}/deck", put(put_deck_board).delete(delete_deck_board))
         .route("/gates", get(list_gates))
         .route("/gates/{name}", put(put_gate).delete(delete_gate))
@@ -2258,8 +2259,13 @@ async fn get_nextcloud(State(st): S, actor: Actor) -> ApiResult<Json<serde_json:
             .into_iter()
             .map(|(p, m)| json!({"project_id": p, "board_id": m.board_id, "stacks": m.stacks}))
             .collect();
+        let folders: Vec<serde_json::Value> = nextcloud::folders(c)?
+            .into_iter()
+            .map(|(p, path)| json!({"project_id": p, "path": path}))
+            .collect();
         Ok(Json(
-            json!({"config": nextcloud::config(c)?, "boards": boards, "password_secret": nextcloud::PASSWORD_SECRET}),
+            json!({"config": nextcloud::config(c)?, "boards": boards, "folders": folders,
+                       "password_secret": nextcloud::PASSWORD_SECRET}),
         ))
     })
     .await
@@ -2286,6 +2292,29 @@ async fn delete_nextcloud(State(st): S, actor: Actor) -> ApiResult<StatusCode> {
         check(c, &actor, Permission::ManageCompany, None)?;
         nextcloud::set_config(c, None)?;
         audit::record(c, actor.who(), "nextcloud.remove", "nextcloud", &json!({}))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FolderMap {
+    project_id: Option<String>,
+    /// `None` stops mirroring this scope.
+    path: Option<String>,
+}
+
+/// Mirrors the documents of a project (or the company-wide ones) to a Nextcloud folder.
+async fn put_nextcloud_folder(State(st): S, actor: Actor, Json(f): Json<FolderMap>) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        if let Some(p) = &f.project_id {
+            domain::get_project(c, p)?.ok_or_else(|| ApiError::NotFound(format!("project {p}")))?;
+        }
+        nextcloud::set_folder(c, f.project_id.as_deref(), f.path.as_deref()).map_err(|e| bad(format!("{e:#}")))?;
+        let scope = f.project_id.as_deref().unwrap_or("company");
+        audit::record(c, actor.who(), "nextcloud.folder", scope, &json!({"path": f.path}))?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -4424,6 +4453,69 @@ mod tests {
             .cloned()
             .unwrap();
         assert_eq!(ups["status"], "in_progress");
+    }
+
+    #[tokio::test]
+    async fn documents_mirror_to_nextcloud_files_and_keep_both_on_conflict() {
+        let (app, _st, _d) = app();
+        let (url, files) = crate::worker::nextcloud::tests::fake_dav().await;
+        call(
+            &app,
+            "PUT",
+            "/secrets/NEXTCLOUD_MIRROR_PASSWORD",
+            json!({"value": "app-pw"}),
+        )
+        .await;
+        call(&app, "PUT", "/nextcloud", json!({"url": url, "user": "hq"})).await;
+        let (s, e) = call(&app, "PUT", "/nextcloud/folders", json!({"path": "GuildHQ/Docs"})).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{e}");
+        let (_, d) = call(&app, "POST", "/documents", json!({"title": "Runbook", "body": "v1"})).await;
+        let id = d["id"].as_str().unwrap().to_owned();
+        let sync = || call(&app, "POST", "/nextcloud/sync", json!(null));
+        assert_eq!(sync().await.1["changed"], 1);
+        assert_eq!(files.lock().unwrap()["GuildHQ/Docs/Runbook.md"].0, "v1");
+        assert_eq!(sync().await.1["changed"], 0);
+        // Edited in Nextcloud only: the document follows.
+        files
+            .lock()
+            .unwrap()
+            .insert("GuildHQ/Docs/Runbook.md".into(), ("v2 from Nextcloud".into(), 7));
+        sync().await;
+        let (_, d) = call(&app, "GET", &format!("/documents/{id}"), json!(null)).await;
+        assert_eq!(
+            (d["document"]["body"].as_str(), d["document"]["revision"].as_i64()),
+            (Some("v2 from Nextcloud"), Some(2))
+        );
+        // Both sides: GuildHQ wins in the file, Nextcloud's text becomes its own page.
+        call(
+            &app,
+            "PUT",
+            &format!("/documents/{id}"),
+            json!({"body": "v3 ours", "base_revision": 2}),
+        )
+        .await;
+        files
+            .lock()
+            .unwrap()
+            .insert("GuildHQ/Docs/Runbook.md".into(), ("v3 theirs".into(), 9));
+        sync().await;
+        assert_eq!(files.lock().unwrap()["GuildHQ/Docs/Runbook.md"].0, "v3 ours");
+        let (_, list) = call(&app, "GET", "/documents?q=theirs", json!(null)).await;
+        assert!(
+            list[0]["title"]
+                .as_str()
+                .unwrap()
+                .starts_with("Runbook (Nextcloud copy"),
+            "{list}"
+        );
+        // A new file becomes a page.
+        files
+            .lock()
+            .unwrap()
+            .insert("GuildHQ/Docs/Ideas.md".into(), ("- one".into(), 1));
+        sync().await;
+        let (_, list) = call(&app, "GET", "/documents?q=one", json!(null)).await;
+        assert!(list.as_array().unwrap().iter().any(|d| d["title"] == "Ideas"));
     }
 
     #[tokio::test]

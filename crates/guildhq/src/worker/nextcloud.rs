@@ -15,6 +15,7 @@ use serde_json::json;
 use super::api::{TaskUpdate, WorkerState, create_task_as, update_task_as};
 use super::authz::{Actor, ActorKind};
 use super::store::{self, NewTask};
+use crate::db::now_ms;
 
 /// The app password lives in this company secret, which runs never receive.
 pub const PASSWORD_SECRET: &str = "NEXTCLOUD_MIRROR_PASSWORD";
@@ -406,7 +407,346 @@ async fn sync_board(st: &WorkerState, deck: &Deck, project: &str, map: &BoardMap
     Ok(changed)
 }
 
-/// One pass over every mapped board; `Ok(None)` when the mirror is not set up.
+// ---- files ↔ documents (WebDAV) -----------------------------------------------------------------
+
+pub fn set_folder(c: &Connection, project: Option<&str>, path: Option<&str>) -> anyhow::Result<()> {
+    let key = project.unwrap_or("");
+    match path {
+        Some(p) => {
+            let p = p.trim().trim_matches('/');
+            ensure!(
+                !p.is_empty() && !p.split('/').any(|s| s == ".." || s == "." || s.is_empty()),
+                "a folder path like GuildHQ/Docs"
+            );
+            c.execute(
+                "INSERT INTO nextcloud_folders(project_id, path) VALUES(?1, ?2) ON CONFLICT(project_id) DO UPDATE SET path=?2",
+                params![key, p],
+            )?;
+        }
+        None => {
+            c.execute("DELETE FROM nextcloud_folders WHERE project_id=?1", [key])?;
+        }
+    }
+    Ok(())
+}
+
+pub fn folders(c: &Connection) -> anyhow::Result<Vec<(Option<String>, String)>> {
+    let mut q = c.prepare("SELECT project_id, path FROM nextcloud_folders ORDER BY project_id")?;
+    Ok(q.query_map([], |r| {
+        let p: String = r.get(0)?;
+        Ok(((!p.is_empty()).then_some(p), r.get(1)?))
+    })?
+    .collect::<Result<_, _>>()?)
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = (b[i] == b'%' && i + 3 <= b.len())
+            .then(|| std::str::from_utf8(&b[i + 1..i + 3]).ok())
+            .flatten()
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex {
+            Some(v) => {
+                out.push(v);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn encode_segment(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// A document title as a file name: no path separators, control characters or leading dots.
+fn file_name(title: &str) -> String {
+    let clean: String = title
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c.is_control() {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    format!("{}.md", clean.trim().trim_start_matches('.'))
+}
+
+/// The text of every `<…:tag>` element in `xml`, in order (enough for Nextcloud's PROPFIND).
+fn elements<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let open = format!(":{tag}>");
+    let mut rest = xml;
+    while let Some(i) = rest.find(&open) {
+        let after = &rest[i + open.len()..];
+        // `</d:tag>` matches too; only opening tags start a value.
+        let closing = rest[..i].rfind('<').is_some_and(|lt| rest[lt + 1..].starts_with('/'));
+        if closing {
+            rest = after;
+            continue;
+        }
+        let Some(end) = after.find("</") else { break };
+        out.push(&after[..end]);
+        rest = &after[end..];
+    }
+    out
+}
+
+impl Deck {
+    fn dav(&self, folder: &str, file: Option<&str>) -> String {
+        let mut p: Vec<String> = folder.split('/').map(encode_segment).collect();
+        if let Some(f) = file {
+            p.push(encode_segment(f));
+        }
+        format!(
+            "{}/remote.php/dav/files/{}/{}",
+            self.base,
+            encode_segment(&self.user),
+            p.join("/")
+        )
+    }
+
+    fn dav_req(&self, method: &str, url: &str) -> reqwest::RequestBuilder {
+        http()
+            .request(
+                reqwest::Method::from_bytes(method.as_bytes()).expect("valid method"),
+                url,
+            )
+            .basic_auth(&self.user, Some(&self.password))
+    }
+
+    /// Markdown files directly in `folder`: name → etag. Creates the folder if it is missing.
+    async fn files(&self, folder: &str) -> anyhow::Result<HashMap<String, String>> {
+        let body = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/><d:resourcetype/></d:prop></d:propfind>"#;
+        let url = self.dav(folder, None);
+        let r = self
+            .dav_req("PROPFIND", &url)
+            .header("Depth", "1")
+            .body(body)
+            .send()
+            .await?;
+        if r.status() == reqwest::StatusCode::NOT_FOUND {
+            let made = self.dav_req("MKCOL", &url).send().await?;
+            ensure!(
+                made.status().is_success(),
+                "creating {folder} in Nextcloud: {}",
+                made.status()
+            );
+            return Ok(HashMap::new());
+        }
+        ensure!(
+            r.status().as_u16() == 207,
+            "Nextcloud answered {} for {folder}",
+            r.status()
+        );
+        let xml = r.text().await?;
+        let mut out = HashMap::new();
+        for resp in xml.split(":response>").filter(|r| r.contains(":href>")) {
+            let href = elements(resp, "href").first().copied().unwrap_or_default();
+            let name = percent_decode(href.trim_end_matches('/').rsplit('/').next().unwrap_or_default());
+            if !resp.contains(":collection") && name.ends_with(".md") {
+                let etag = elements(resp, "getetag")
+                    .first()
+                    .map(|e| e.replace("&quot;", "\""))
+                    .unwrap_or_default();
+                out.insert(name, etag);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn read_file(&self, folder: &str, name: &str) -> anyhow::Result<String> {
+        let r = self.dav_req("GET", &self.dav(folder, Some(name))).send().await?;
+        ensure!(r.status().is_success(), "reading {name}: {}", r.status());
+        let text = r.text().await?;
+        ensure!(
+            text.len() <= super::documents::MAX_BODY,
+            "{name} is larger than a document may be"
+        );
+        Ok(text)
+    }
+
+    /// Writes a file and returns its new etag ("" if Nextcloud sent none).
+    async fn write_file(&self, folder: &str, name: &str, text: &str) -> anyhow::Result<String> {
+        let r = self
+            .dav_req("PUT", &self.dav(folder, Some(name)))
+            .header("content-type", "text/markdown; charset=utf-8")
+            .body(text.to_owned())
+            .send()
+            .await?;
+        ensure!(r.status().is_success(), "writing {name}: {}", r.status());
+        Ok(r.headers()
+            .get("etag")
+            .or_else(|| r.headers().get("oc-etag"))
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned())
+    }
+}
+
+struct FileLink {
+    document_id: String,
+    path: String,
+    etag: String,
+    doc_revision: i64,
+}
+
+fn mirror_who() -> super::audit::Who<'static> {
+    super::audit::Who {
+        kind: "system",
+        id: "nextcloud",
+    }
+}
+
+async fn save_file_link(st: &WorkerState, doc: &str, path: &str, etag: &str) -> anyhow::Result<()> {
+    let (d, p, e) = (doc.to_owned(), path.to_owned(), etag.to_owned());
+    st.sched
+        .db()
+        .call(move |c| {
+            let rev: i64 = c.query_row("SELECT revision FROM documents WHERE id=?1", [&d], |r| r.get(0))?;
+            c.execute(
+                "INSERT INTO doc_files(document_id, path, etag, doc_revision) VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT(document_id) DO UPDATE SET path=?2, etag=?3, doc_revision=?4",
+                params![d, p, e, rev],
+            )?;
+            Ok(())
+        })
+        .await
+}
+
+fn doc_err(e: super::documents::DocError) -> anyhow::Error {
+    anyhow::anyhow!("{e:?}")
+}
+
+/// One pass over one folder. Returns how many documents or files changed.
+async fn sync_folder(st: &WorkerState, deck: &Deck, project: Option<&str>, folder: &str) -> anyhow::Result<usize> {
+    let mut files = deck.files(folder).await?;
+    let (p, prefix) = (project.map(str::to_owned), format!("{folder}/"));
+    let (docs, links) = st
+        .sched
+        .db()
+        .call(move |c| {
+            let docs: Vec<super::documents::Document> = super::documents::list(c)?
+                .into_iter()
+                .filter(|d| d.project_id == p)
+                .filter_map(|d| super::documents::get(c, &d.id).ok().flatten())
+                .collect();
+            let mut q = c.prepare(
+                "SELECT document_id, path, etag, doc_revision FROM doc_files WHERE substr(path, 1, length(?1))=?1",
+            )?;
+            let links: Vec<FileLink> = q
+                .query_map([&prefix], |r| {
+                    Ok(FileLink {
+                        document_id: r.get(0)?,
+                        path: r.get(1)?,
+                        etag: r.get(2)?,
+                        doc_revision: r.get(3)?,
+                    })
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok((docs, links))
+        })
+        .await?;
+    let docs: HashMap<String, super::documents::Document> = docs.into_iter().map(|d| (d.id.clone(), d)).collect();
+    let mut linked = std::collections::HashSet::new();
+    let mut changed = 0;
+    for l in links {
+        let Some(doc) = docs.get(&l.document_id) else { continue };
+        let name = l.path.rsplit('/').next().unwrap_or_default().to_owned();
+        let Some(etag) = files.remove(&name) else {
+            // The file is gone: GuildHQ keeps the document and writes it out again.
+            let d = l.document_id.clone();
+            st.sched
+                .db()
+                .call(move |c| Ok(c.execute("DELETE FROM doc_files WHERE document_id=?1", [d])?))
+                .await?;
+            continue;
+        };
+        linked.insert(doc.id.clone());
+        let file_changed = etag != l.etag;
+        let ours_changed = doc.revision != l.doc_revision;
+        match (file_changed, ours_changed) {
+            (true, false) => {
+                let text = deck.read_file(folder, &name).await?;
+                let (id, rev) = (doc.id.clone(), doc.revision);
+                st.sched
+                    .db()
+                    .call(move |c| super::documents::update(c, &id, None, &text, rev, mirror_who()).map_err(doc_err))
+                    .await?;
+                save_file_link(st, &doc.id, &l.path, &etag).await?;
+                changed += 1;
+            }
+            (true, true) => {
+                // Both changed: GuildHQ's text goes to the file, Nextcloud's becomes its own page.
+                let theirs = deck.read_file(folder, &name).await?;
+                let copy = format!("{} (Nextcloud copy {})", doc.title, now_ms());
+                let (proj, title) = (project.map(str::to_owned), doc.title.clone());
+                st.sched
+                    .db()
+                    .call(move |c| {
+                        super::documents::create(c, proj.as_deref(), &copy, &theirs, mirror_who()).map_err(doc_err)?;
+                        let msg = format!(
+                            "{title:?} changed in GuildHQ and in Nextcloud; Nextcloud's text was saved as {copy:?}."
+                        );
+                        store::upsert_inbox(c, "sync_conflict", None, None, &msg)
+                    })
+                    .await?;
+                let new = deck.write_file(folder, &name, &doc.body).await?;
+                save_file_link(st, &doc.id, &l.path, &new).await?;
+                changed += 1;
+            }
+            (false, true) => {
+                let new = deck.write_file(folder, &name, &doc.body).await?;
+                save_file_link(st, &doc.id, &l.path, &new).await?;
+                changed += 1;
+            }
+            (false, false) => {}
+        }
+    }
+    for doc in docs.values().filter(|d| !linked.contains(&d.id)) {
+        let name = file_name(&doc.title);
+        if files.remove(&name).is_some() {
+            // A file of that name exists but is not linked: link it; both changed next pass, so
+            // GuildHQ's text wins and the file's is kept as a copy.
+            save_file_link(st, &doc.id, &format!("{folder}/{name}"), "").await?;
+            continue;
+        }
+        let etag = deck.write_file(folder, &name, &doc.body).await?;
+        save_file_link(st, &doc.id, &format!("{folder}/{name}"), &etag).await?;
+        changed += 1;
+    }
+    for (name, etag) in files {
+        let text = deck.read_file(folder, &name).await?;
+        let (title, proj) = (name.trim_end_matches(".md").to_owned(), project.map(str::to_owned));
+        let created = st
+            .sched
+            .db()
+            .call(move |c| super::documents::create(c, proj.as_deref(), &title, &text, mirror_who()).map_err(doc_err))
+            .await;
+        // A title taken by another page stays unmirrored rather than overwriting it.
+        if let Ok(d) = created {
+            save_file_link(st, &d.id, &format!("{folder}/{name}"), &etag).await?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+/// One pass over every mapped board and folder; `Ok(None)` when the mirror is not set up.
 pub async fn sync(st: &WorkerState) -> anyhow::Result<Option<usize>> {
     let vault = st.sched.vault().cloned();
     let setup = st
@@ -419,10 +759,10 @@ pub async fn sync(st: &WorkerState) -> anyhow::Result<Option<usize>> {
                 .and_then(|v| v.read(c, PASSWORD_SECRET, super::audit::Who::SYSTEM).transpose())
                 .transpose()?
                 .with_context(|| format!("set the company secret {PASSWORD_SECRET}"))?;
-            Ok(Some((cfg, pw, boards(c)?)))
+            Ok(Some((cfg, pw, boards(c)?, folders(c)?)))
         })
         .await?;
-    let Some((cfg, password, boards)) = setup else {
+    let Some((cfg, password, boards, folders)) = setup else {
         return Ok(None);
     };
     let deck = Deck {
@@ -435,6 +775,11 @@ pub async fn sync(st: &WorkerState) -> anyhow::Result<Option<usize>> {
         total += sync_board(st, &deck, &project, &map)
             .await
             .with_context(|| format!("Deck board {} (project {project})", map.board_id))?;
+    }
+    for (project, folder) in folders {
+        total += sync_folder(st, &deck, project.as_deref(), &folder)
+            .await
+            .with_context(|| format!("Nextcloud folder {folder}"))?;
     }
     Ok(Some(total))
 }
@@ -524,6 +869,61 @@ pub(crate) mod tests {
         let url = format!("http://{}", l.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(l, app).await });
         (url, deck)
+    }
+
+    /// An in-memory WebDAV folder tree for user `hq`: path → (text, etag number).
+    pub async fn fake_dav() -> (String, Arc<Mutex<HashMap<String, (String, u32)>>>) {
+        let files: Arc<Mutex<HashMap<String, (String, u32)>>> = Arc::default();
+        let f = files.clone();
+        let app = Router::new().route(
+            "/remote.php/dav/files/hq/{*rest}",
+            axum::routing::any(move |method: axum::http::Method, Path(rest): Path<String>, body: String| {
+                let f = f.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    let path = percent_decode(&rest);
+                    let mut files = f.lock().unwrap();
+                    match method.as_str() {
+                        "PROPFIND" => {
+                            let mut xml = String::from(r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">"#);
+                            xml.push_str(&format!("<d:response><d:href>/remote.php/dav/files/hq/{rest}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>"));
+                            for (p, (_, e)) in files.iter().filter(|(p, _)| p.starts_with(&format!("{path}/"))) {
+                                let name = p.rsplit('/').next().unwrap();
+                                xml.push_str(&format!("<d:response><d:href>/remote.php/dav/files/hq/{rest}/{}</d:href><d:propstat><d:prop><d:getetag>&quot;e{e}&quot;</d:getetag><d:resourcetype/></d:prop></d:propstat></d:response>", encode_segment(name)));
+                            }
+                            xml.push_str("</d:multistatus>");
+                            (axum::http::StatusCode::MULTI_STATUS, xml).into_response()
+                        }
+                        "GET" => match files.get(&path) {
+                            Some((t, _)) => t.clone().into_response(),
+                            None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                        },
+                        "PUT" => {
+                            let n = files.get(&path).map_or(1, |(_, e)| e + 1);
+                            files.insert(path, (body, n));
+                            ([("etag", format!("\"e{n}\""))], axum::http::StatusCode::CREATED).into_response()
+                        }
+                        _ => axum::http::StatusCode::CREATED.into_response(),
+                    }
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await });
+        (url, files)
+    }
+
+    #[test]
+    fn file_names_and_xml() {
+        assert_eq!(file_name("../a/b"), "-a-b.md");
+        assert_eq!(percent_decode("Run%20book%C3%A4.md"), "Run bookä.md");
+        assert_eq!(percent_decode("bad%zz%4"), "bad%zz%4");
+        assert_eq!(encode_segment("a b/ä"), "a%20b%2F%C3%A4");
+        assert_eq!(
+            elements("<d:x><d:getetag>1</d:getetag><d:getetag>2</d:getetag>", "getetag"),
+            ["1", "2"]
+        );
     }
 
     #[test]
