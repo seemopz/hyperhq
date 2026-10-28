@@ -73,7 +73,9 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | M8 8.4: hard locks: merge-less GitHub token without `may_merge`; mail only as drafts a person sends | `4f3ea44`, `bd40268` |
 | M8 8.3: approval-gate interface v1 (`docs/approval-gate-interface.md`), `request_approval`/`get_approval`, inbox decisions; checked in the browser | `f54a85a` |
 | M8 8.5: LDAP (LLDAP) sign-in, groups → instance admin and company roles, identity kept by e-mail | `c5a6112` |
-| M8 8.6: Nextcloud Deck mirror (cards ↔ tasks, GuildHQ wins conflicts, Deck version kept in the thread). Files ↔ documents not yet mirrored | `74215ac` |
+| M8 8.6: Nextcloud Deck mirror (cards ↔ tasks, GuildHQ wins conflicts, Deck version kept in the thread) | `74215ac` |
+| M8 8.6b: documents ↔ Nextcloud folders over WebDAV (both versions kept on conflict) | `c336597` |
+| M8 review (subagent): 12 of 13 findings fixed | `56875d8` |
 
 ## Decisions and questions
 
@@ -113,6 +115,8 @@ M4 review (subagent), all fixed in `9271d92`. Serious ones: **pinned CLIs and pr
 
 **Real-CLI finding (M3):** `claude` refuses to start when the `--permission-prompt-tool` names a tool the MCP server does not list. The smoke test caught it; `approve` now exists (denies until the inbox flow lands in Task 3.4).
 
+
+M8 review (subagent), fixed in `56875d8`. Serious ones: **a stdio connector's whole parent directory was mounted into the sandbox**, so `command: "/x"` or a program inside the company folder exposed the secret key, the database and other runs' tokens; **gate credentials went back as tool results** and were kept in the run protocol readable by any viewer; **a gate's bearer token was an ordinary secret**, so an agent given it could approve its own requests. Also: LDAP could take over a local account (even an instance admin) by e-mail, LDAP removals did not end sliding 30-day sessions, gate requests could wait forever (gate removed, forgotten, over 200 pending), credentials never expired from the store, a crash mid-send left a mail stuck, notifications were acknowledged before sending, and Telegram errors carried the bot token. Open (low): the front's notify endpoint does not check that recipients belong to the sending company (a compromised worker could message other companies' people).
 
 M7 review (subagent), fixed in `f88e866`. Serious ones: **review runs never started** (the scheduler stopped every run of a non-assignee unless it was a mention), so an agent reviewer left tasks in `in_review` forever and review after completion never ran; the tests had bypassed the scheduler. **Anyone could read and drive another person's chat with their personal agent**, and mentions could wake someone's personal agent. Also: rejecting a held task skipped dependency and parent wakes, a plan approval could fail halfway and leave the task blocked, personal inbox items were never resolved, removed members could still release tasks of former reports, and the document editor could overwrite a newer revision after a page reload. Open (low): assigning a person never checks their project rights, and removing a member leaves their tasks and personal agents in place.
 
