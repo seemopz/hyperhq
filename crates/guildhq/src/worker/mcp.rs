@@ -93,7 +93,7 @@ pub fn tools() -> Vec<Value> {
         json!({"name": "set_status", "description": "Set a task's status: in_progress, in_review, done or blocked.",
                "inputSchema": schema(json!({"status": {"type": "string", "enum": ["in_progress", "in_review", "done", "blocked"]}, "task_id": task_id}), &["status"])}),
         json!({"name": "create_subtask", "description": "Delegate: create a sub-task of this run's task, optionally assigned to another agent by name. You are woken when all sub-tasks are finished.",
-               "inputSchema": schema(json!({"title": {"type": "string"}, "description": {"type": "string"}, "assignee": {"type": "string", "description": "Agent name"}, "depends_on": {"type": "array", "items": {"type": "string"}}}), &["title"])}),
+               "inputSchema": schema(json!({"title": {"type": "string"}, "description": {"type": "string"}, "assignee": {"type": "string", "description": "Agent name"}, "person": {"type": "string", "description": "A person (member name) instead of an agent"}, "depends_on": {"type": "array", "items": {"type": "string"}}}), &["title"])}),
         json!({"name": "ask_human", "description": "Ask a person a question you cannot answer yourself. Depending on your settings either this run ends and you are woken with the answer, or you record an assumption and continue.",
                "inputSchema": schema(json!({"question": {"type": "string"}}), &["question"])}),
         json!({"name": "propose_agent_change", "description": "Propose a new AGENT.md for an agent (yourself or one reporting to you). Applied directly only if you may edit agents and it does not widen your own permissions; otherwise a person decides.",
@@ -250,7 +250,8 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             let title = required(&args, "title")?;
             let parent_id = caller.task_id.clone();
             let assignee_name = arg_str(&args, "assignee");
-            let (parent, assignee) = db(st, move |c| {
+            let person_name = arg_str(&args, "person");
+            let (parent, assignee, person) = db(st, move |c| {
                 let parent = task_or_404(c, &parent_id)?;
                 let assignee = match assignee_name {
                     Some(n) => Some(
@@ -260,7 +261,17 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                     ),
                     None => None,
                 };
-                Ok((parent, assignee))
+                let person = match person_name {
+                    Some(n) => Some(
+                        c.query_row("SELECT user_id FROM members WHERE name=?1 OR user_id=?1", [&n], |r| {
+                            r.get::<_, String>(0)
+                        })
+                        .optional()?
+                        .ok_or_else(|| ApiError::BadRequest(format!("no member named {n:?}")))?,
+                    ),
+                    None => None,
+                };
+                Ok((parent, assignee, person))
             })
             .await?;
             let depends_on = args
@@ -272,6 +283,7 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                 title,
                 description: arg_str(&args, "description").unwrap_or_default(),
                 assignee_agent_id: assignee,
+                assignee_user_id: person,
                 project_id: parent.project_id.clone(),
                 goal_id: parent.goal_id.clone(),
                 parent_task_id: Some(parent.id.clone()),
@@ -1101,5 +1113,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(task.status, "blocked");
+    }
+
+    #[tokio::test]
+    async fn agent_task_for_person_is_held_until_released() {
+        let fx = fx().await;
+        human(
+            &fx,
+            "PUT",
+            "/members/bea",
+            json!({"name": "Bea", "role": "member", "reports_to": "lea"}),
+        )
+        .await;
+        human(&fx, "PUT", "/members/lea", json!({"name": "Lea", "role": "member"})).await;
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "create_subtask",
+            json!({"title": "Sign the form", "person": "Bea"}),
+        )
+        .await;
+        assert_eq!(v["isError"], false, "{v}");
+        let sub: Value = serde_json::from_str(&text(&v)).unwrap();
+        let sub = sub["task_id"].as_str().unwrap().to_owned();
+        let (_, t) = human(&fx, "GET", &format!("/tasks/{sub}"), Value::Null).await;
+        assert_eq!(t["task"]["held"], true);
+        // Lea (the team lead) sees the review, Bea sees nothing yet.
+        let inbox = |user: &'static str| {
+            let app = fx.app.clone();
+            async move {
+                let req = Request::builder()
+                    .uri("/inbox")
+                    .header("x-guildhq-front", "front")
+                    .header("x-guildhq-user-id", user)
+                    .header("x-guildhq-instance-admin", "0")
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap()
+            }
+        };
+        assert_eq!(inbox("lea").await[0]["kind"], "delivery_review");
+        assert_eq!(inbox("bea").await, json!([]));
+        let (s, _) = human(&fx, "POST", &format!("/tasks/{sub}/release"), json!({"approve": true})).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert_eq!(inbox("bea").await[0]["kind"], "task_assigned");
+        assert_eq!(inbox("lea").await, json!([]), "the review item is resolved");
+        // Review after completion (on): when Bea finishes, the lead agent is woken to check it.
+        human(&fx, "PUT", "/settings/review_after_completion", json!({"value": "on"})).await;
+        human(&fx, "PATCH", &format!("/tasks/{sub}"), json!({"status": "done"})).await;
+        let s2 = sub.clone();
+        let triggers: Vec<String> = fx
+            .st
+            .sched
+            .db()
+            .call(move |c| Ok(store::runs_for_task(c, &s2)?.into_iter().map(|r| r.trigger).collect()))
+            .await
+            .unwrap();
+        assert_eq!(triggers, ["review"]);
     }
 }

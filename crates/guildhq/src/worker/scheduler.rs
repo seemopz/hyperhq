@@ -523,6 +523,16 @@ impl Scheduler {
             env.push(("CLAUDE_CONFIG_DIR".into(), cfg_dir.display().to_string()));
             env.push(("HOME".into(), home.display().to_string()));
         }
+        let pid = task.project_id.clone();
+        let language = self
+            .db
+            .call(move |c| domain::setting(c, "agent_language", pid.as_deref()))
+            .await?;
+        if language != "en" {
+            prompt.push_str(&format!(
+                "\n\nWrite comments, reports and documents for people in the language with the code {language}. Code, commit messages and repository documents stay in English."
+            ));
+        }
         prompt.push_str(&format!(
             "\n\nPut files meant for people (reports, exports) into {}; they are kept after the task folder is cleaned up.",
             task_dir.join("results").display()
@@ -867,7 +877,8 @@ const HUMAN_WAKES: &[&str] = &["assignment", "comment", "mention", "reopened", "
 
 /// Why a queued run must not start any more, if it must not.
 fn not_runnable(task: &store::Task, agent_id: &str, trigger: &str, waiting_on_deps: bool) -> Option<&'static str> {
-    if matches!(task.status.as_str(), "done" | "cancelled") {
+    // A review of finished work runs on a done task; nothing else does.
+    if matches!(task.status.as_str(), "done" | "cancelled") && trigger != "review" {
         return Some("task is done or cancelled");
     }
     // A mentioned agent works on a task it is not assigned to; everyone else must be the assignee.

@@ -276,6 +276,9 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/{id}", get(get_task).patch(update_task))
         .route("/tasks/{id}/comments", post(create_comment))
+        .route("/tasks/{id}/release", post(release_task))
+        .route("/settings", get(get_settings))
+        .route("/settings/{key}", put(put_setting))
         .route("/tasks/{id}/dependencies", post(add_dependency))
         .route(
             "/tasks/{id}/dependencies/{dep}",
@@ -873,7 +876,21 @@ pub(crate) async fn create_task_as(st: &WorkerState, actor: Actor, mut n: NewTas
             &json!({"title": t.title, "assignee": t.assignee_agent_id, "project": t.project_id, "depends_on": n.depends_on}),
         )?;
         if let Some(p) = t.assignee_user_id.as_deref().filter(|p| *p != actor.id) {
-            store::notify_user(&tx, p, "task_assigned", Some(&t.id), &format!("New task for you: {}", t.title))?;
+            // Review before delivery (spec §4): an agent's task for a person waits for a person.
+            if actor.kind == ActorKind::Agent && domain::is_on(&tx, "review_before_delivery", t.project_id.as_deref())? {
+                tx.execute("UPDATE tasks SET held=1 WHERE id=?1", [&t.id])?;
+                for approver in domain::delivery_approvers(&tx, p)? {
+                    store::notify_user(
+                        &tx,
+                        &approver,
+                        "delivery_review",
+                        Some(&t.id),
+                        &format!("An agent wants to give a task to a person: {}", t.title),
+                    )?;
+                }
+            } else {
+                store::notify_user(&tx, p, "task_assigned", Some(&t.id), &format!("New task for you: {}", t.title))?;
+            }
         }
         let waiting = domain::has_open_dependencies(&tx, &t.id)?;
         tx.commit()?;
@@ -897,6 +914,113 @@ async fn get_task(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResu
         Ok(Json(
             json!({ "task": task, "comments": comments, "depends_on": deps, "children": children }),
         ))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Release {
+    approve: bool,
+}
+
+/// A team lead or admin lets an agent's task through to a person, or rejects it (spec §4).
+async fn release_task(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(r): Json<Release>,
+) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        let task = task_or_404(c, &id)?;
+        if !task.held {
+            return Err(bad("this task is not waiting for approval"));
+        }
+        let person = task.assignee_user_id.clone().unwrap_or_default();
+        let is_lead = domain::delivery_approvers(c, &person)?.contains(&actor.id);
+        if !is_lead {
+            check(c, &actor, Permission::ManageProject, task.project_id.as_deref())?;
+        }
+        let tx = c.transaction()?;
+        tx.execute(
+            "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='delivery_review' AND resolved_ms IS NULL",
+            params![id, now_ms()],
+        )?;
+        if r.approve {
+            tx.execute(
+                "UPDATE tasks SET held=0, updated_ms=?2 WHERE id=?1",
+                params![id, now_ms()],
+            )?;
+            store::notify_user(
+                &tx,
+                &person,
+                "task_assigned",
+                Some(&id),
+                &format!("New task for you: {}", task.title),
+            )?;
+        } else {
+            store::set_task_status(&tx, actor.who(), &id, "cancelled")?;
+            store::insert_comment(
+                &tx,
+                &id,
+                "system",
+                Some(&actor.id),
+                "Not passed on to the person (review before delivery).",
+            )?;
+        }
+        audit::record(&tx, actor.who(), "task.release", &id, &json!({"approve": r.approve}))?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn get_settings(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::Value>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        let mut company = serde_json::Map::new();
+        for (k, _, _) in domain::SETTINGS {
+            company.insert((*k).to_owned(), json!(domain::setting(c, k, None)?));
+        }
+        let mut q = c.prepare("SELECT key, project_id, value FROM settings WHERE project_id != '' ORDER BY project_id, key")?;
+        let overrides: Vec<serde_json::Value> = q
+            .query_map([], |r| Ok(json!({"key": r.get::<_, String>(0)?, "project_id": r.get::<_, String>(1)?, "value": r.get::<_, String>(2)?})))?
+            .collect::<Result<_, _>>()?;
+        Ok(Json(json!({"company": company, "projects": overrides})))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingBody {
+    value: String,
+    project_id: Option<String>,
+}
+
+async fn put_setting(
+    State(st): S,
+    actor: Actor,
+    Path(key): Path<String>,
+    Json(b): Json<SettingBody>,
+) -> ApiResult<StatusCode> {
+    domain::check_setting(&key, &b.value).map_err(|e| bad(format!("{e:#}")))?;
+    db(&st, move |c| {
+        match &b.project_id {
+            Some(p) => {
+                domain::get_project(c, p)?.ok_or_else(|| ApiError::NotFound(format!("project {p}")))?;
+                check(c, &actor, Permission::ManageProject, Some(p))?
+            }
+            None => check(c, &actor, Permission::ManageCompany, None)?,
+        }
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO settings(key, project_id, value) VALUES(?1, ?2, ?3) ON CONFLICT(key, project_id) DO UPDATE SET value=?3",
+            params![key, b.project_id.as_deref().unwrap_or(""), b.value],
+        )?;
+        audit::record(&tx, actor.who(), "setting.set", &key, &json!({"value": b.value, "project": b.project_id}))?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
     })
     .await
 }
@@ -1069,6 +1193,19 @@ pub(crate) async fn update_task_as(
         if let Some(s) = u.status.as_deref().filter(|s| *s != before.status) {
             store::set_task_status(&tx, actor.who(), &id, s)?;
             wakes = domain::wakes_after_status(&tx, &id, s)?;
+            // Review after completion (spec §4): the agent that asked for this work checks it.
+            if s == "done"
+                && actor.kind == ActorKind::Human
+                && domain::is_on(&tx, "review_after_completion", before.project_id.as_deref())?
+            {
+                let creator: Option<String> = tx
+                    .query_row("SELECT created_by_id FROM tasks WHERE id=?1 AND created_by_kind='agent'", [&id], |r| r.get(0))
+                    .optional()?
+                    .flatten();
+                if let Some(agent) = creator {
+                    wakes.push(domain::Wake { agent_id: agent, task_id: id.clone(), trigger: "review" });
+                }
+            }
             if s == "cancelled" {
                 domain::block_dependents_of_cancelled(&tx, actor.who(), &id)?;
             }

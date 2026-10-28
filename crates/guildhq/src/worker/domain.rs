@@ -300,6 +300,80 @@ pub fn send_reminders(c: &Connection, now: i64) -> anyhow::Result<usize> {
     Ok(sent)
 }
 
+// ---- settings ------------------------------------------------------------------------------------
+
+/// Settings, their defaults and allowed values (spec §4, §12).
+pub const SETTINGS: &[(&str, &str, &[&str])] = &[
+    ("review_before_delivery", "on", &["on", "off"]),
+    ("review_after_completion", "off", &["on", "off"]),
+    ("plan_approval", "on", &["on", "off"]),
+    ("review_gate", "none", &[]),
+    ("documents", "on", &["on", "off"]),
+    ("board", "on", &["on", "off"]),
+    ("agent_language", "en", &[]),
+];
+
+pub fn check_setting(key: &str, value: &str) -> anyhow::Result<()> {
+    let Some((_, _, allowed)) = SETTINGS.iter().find(|(k, _, _)| *k == key) else {
+        anyhow::bail!("unknown setting {key:?}");
+    };
+    anyhow::ensure!(
+        allowed.is_empty() || allowed.contains(&value),
+        "{key} is one of {}",
+        allowed.join(", ")
+    );
+    if key == "review_gate" {
+        anyhow::ensure!(
+            value == "none" || value == "human" || value.strip_prefix("agent:").is_some_and(|n| !n.is_empty()),
+            "review_gate is none, human or agent:<name>"
+        );
+    }
+    if key == "agent_language" {
+        anyhow::ensure!(
+            (2..=16).contains(&value.len()) && value.chars().all(|c| c.is_ascii_alphabetic() || c == '-'),
+            "agent_language is a language code like en or de"
+        );
+    }
+    Ok(())
+}
+
+/// The value for `key`: the project's override, else the company's, else the default.
+pub fn setting(c: &Connection, key: &str, project: Option<&str>) -> anyhow::Result<String> {
+    let v: Option<String> = c
+        .query_row(
+            "SELECT value FROM settings WHERE key=?1 AND project_id IN (?2, '') ORDER BY project_id DESC LIMIT 1",
+            params![key, project.unwrap_or("")],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(v.unwrap_or_else(|| {
+        SETTINGS
+            .iter()
+            .find(|(k, _, _)| *k == key)
+            .map(|(_, d, _)| (*d).to_owned())
+            .unwrap_or_default()
+    }))
+}
+
+pub fn is_on(c: &Connection, key: &str, project: Option<&str>) -> anyhow::Result<bool> {
+    Ok(setting(c, key, project)? == "on")
+}
+
+/// Who approves an agent's task for `person` (spec §4): their team lead, else the company admins.
+pub fn delivery_approvers(c: &Connection, person: &str) -> anyhow::Result<Vec<String>> {
+    let lead: Option<String> = c
+        .query_row("SELECT reports_to FROM members WHERE user_id=?1", [person], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .flatten();
+    if let Some(l) = lead {
+        return Ok(vec![l]);
+    }
+    let mut q = c.prepare("SELECT user_id FROM members WHERE role='admin' ORDER BY user_id")?;
+    Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+}
+
 // ---- sub-tasks and dependencies (spec §4 "Delegation and dependencies") ----------------------
 
 /// A wake to enqueue once the transaction that caused it has committed.
@@ -623,6 +697,29 @@ mod tests {
             crate::worker::store::inbox_for(&c, "u2").unwrap().is_empty(),
             "personal"
         );
+    }
+
+    #[test]
+    fn settings_default_company_and_project_override() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        assert!(is_on(&c, "review_before_delivery", None).unwrap());
+        c.execute(
+            "INSERT INTO settings(key, project_id, value) VALUES('review_before_delivery', '', 'off')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO settings(key, project_id, value) VALUES('review_before_delivery', 'p1', 'on')",
+            [],
+        )
+        .unwrap();
+        assert!(!is_on(&c, "review_before_delivery", None).unwrap());
+        assert!(is_on(&c, "review_before_delivery", Some("p1")).unwrap());
+        assert!(!is_on(&c, "review_before_delivery", Some("p2")).unwrap());
+        assert!(check_setting("review_gate", "agent:mimir").is_ok());
+        assert!(check_setting("review_gate", "agent:").is_err());
+        assert!(check_setting("nope", "x").is_err());
+        assert!(check_setting("plan_approval", "maybe").is_err());
     }
 
     #[test]
