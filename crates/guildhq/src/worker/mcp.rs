@@ -99,8 +99,8 @@ pub fn tools() -> Vec<Value> {
     vec![
         json!({"name": "get_task", "description": "Read a task: title, description, status, labels, dependencies and sub-tasks.",
                "inputSchema": schema(json!({"task_id": task_id}), &[])}),
-        json!({"name": "get_comments", "description": "Read a task's comments, newest first. Page back with `before_ms` (the created_ms of the oldest comment you have).",
-               "inputSchema": schema(json!({"task_id": task_id, "before_ms": {"type": "integer"}, "limit": {"type": "integer", "maximum": 50}}), &[])}),
+        json!({"name": "get_comments", "description": "Read a task's comments, newest first. Page back with `before` (the id of the oldest comment you have).",
+               "inputSchema": schema(json!({"task_id": task_id, "before": {"type": "string"}, "before_ms": {"type": "integer"}, "limit": {"type": "integer", "maximum": 50}}), &[])}),
         json!({"name": "comment", "description": "Post a comment to a task's thread.",
                "inputSchema": schema(json!({"body": {"type": "string"}, "task_id": task_id}), &["body"])}),
         json!({"name": "set_status", "description": "Set a task's status: in_progress, in_review, done or blocked.",
@@ -344,19 +344,37 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             .await
         }
         "get_comments" => {
-            let before = args.get("before_ms").and_then(Value::as_i64).unwrap_or(i64::MAX);
+            let before_ms = args.get("before_ms").and_then(Value::as_i64).unwrap_or(i64::MAX);
+            let before_id = arg_str(&args, "before");
             let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(20).clamp(1, 50);
             db(st, move |c| {
                 task_or_404(c, &task_id)?;
+                // A comment id is an exact cursor: comments in the same millisecond are not skipped.
+                let (before, id) = match before_id {
+                    Some(id) => {
+                        let ms: i64 = c
+                            .query_row(
+                                "SELECT created_ms FROM comments WHERE id=?1 AND task_id=?2",
+                                params![id, task_id],
+                                |r| r.get(0),
+                            )
+                            .optional()?
+                            .ok_or_else(|| ApiError::NotFound(format!("comment {id} on this task")))?;
+                        (ms, id)
+                    }
+                    None => (before_ms, String::new()),
+                };
                 let mut q = c.prepare(
-                    "SELECT author_kind, author_id, body, created_ms FROM comments WHERE task_id=?1 AND created_ms<?2
-                     ORDER BY created_ms DESC, id DESC LIMIT ?3",
+                    "SELECT id, author_kind, author_id, body, created_ms FROM comments
+                     WHERE task_id=?1 AND (created_ms<?2 OR (created_ms=?2 AND id<?3))
+                     ORDER BY created_ms DESC, id DESC LIMIT ?4",
                 )?;
                 let rows: Vec<Value> = q
-                    .query_map(params![task_id, before, limit], |r| {
+                    .query_map(params![task_id, before, id, limit], |r| {
                         Ok(
-                            json!({"author_kind": r.get::<_, String>(0)?, "author_id": r.get::<_, Option<String>>(1)?,
-                                  "body": r.get::<_, String>(2)?, "created_ms": r.get::<_, i64>(3)?}),
+                            json!({"id": r.get::<_, String>(0)?, "author_kind": r.get::<_, String>(1)?,
+                                  "author_id": r.get::<_, Option<String>>(2)?, "body": r.get::<_, String>(3)?,
+                                  "created_ms": r.get::<_, i64>(4)?}),
                         )
                     })?
                     .collect::<Result<_, _>>()?;
@@ -1283,6 +1301,28 @@ mod tests {
         let (_, v) = call(&fx, &fx.token, "get_comments", json!({"limit": 2, "before_ms": before})).await;
         let page: Vec<Value> = serde_json::from_str(&text(&v)).unwrap();
         assert!(page.iter().all(|c| c["created_ms"].as_i64().unwrap() < before));
+        // Comments in one millisecond: paging by id skips none of them.
+        let t = fx.task.clone();
+        let total: i64 = fx
+            .st
+            .sched
+            .db()
+            .call(move |c| {
+                c.execute("UPDATE comments SET created_ms=1000 WHERE task_id=?1", [&t])?;
+                Ok(c.query_row("SELECT COUNT(*) FROM comments WHERE task_id=?1", [&t], |r| r.get(0))?)
+            })
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        let mut cursor = json!({"limit": 2});
+        loop {
+            let (_, v) = call(&fx, &fx.token, "get_comments", cursor.clone()).await;
+            let page: Vec<Value> = serde_json::from_str(&text(&v)).unwrap();
+            let Some(last) = page.last() else { break };
+            cursor = json!({"limit": 2, "before": last["id"]});
+            seen.extend(page.iter().map(|c| c["id"].as_str().unwrap().to_owned()));
+        }
+        assert_eq!(seen.len() as i64, total, "{seen:?}");
         let (_, v) = call(&fx, &fx.token, "report", json!({"text": "All disks fine."})).await;
         assert_eq!(v["isError"], false);
         let run = fx.run.clone();
