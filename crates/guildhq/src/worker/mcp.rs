@@ -1876,14 +1876,26 @@ mod tests {
             .unwrap()
             .remove(0);
         crate::worker::gates::refresh(&fx.st.sched, req.clone()).await.unwrap();
-        let (s, e) = human(
-            &fx,
-            "POST",
-            &format!("/gate-requests/{}/decide", req.id),
-            json!({"approve": true}),
-        )
-        .await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "{e}");
+        // Two people decide at the same moment: the gate hears one decision.
+        let uri = format!("/gate-requests/{}/decide", req.id);
+        let (one, two) = tokio::join!(
+            human(&fx, "POST", &uri, json!({"approve": true})),
+            human(&fx, "POST", &uri, json!({"approve": false}))
+        );
+        let mut got = [one.0, two.0];
+        got.sort();
+        assert_eq!(
+            got,
+            [StatusCode::NO_CONTENT, StatusCode::BAD_REQUEST],
+            "{one:?} {two:?}"
+        );
+        let decisions = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v.get("approve").is_some())
+            .count();
+        assert_eq!(decisions, 1);
         assert!(queued_triggers(&fx).await.contains(&"approval".to_owned()));
         let (_, v) = call(&fx, &fx.token, "get_approval", json!({})).await;
         let out: Value = serde_json::from_str(&text(&v)).unwrap();

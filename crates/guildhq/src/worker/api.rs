@@ -2699,6 +2699,10 @@ async fn decide_gate_request(
     if actor.kind != ActorKind::Human {
         return Err(ApiError::Forbidden);
     }
+    // One decision at a time, held until the gate's answer is applied: two people deciding the
+    // same request at once would otherwise both pass the "pending" check below.
+    static DECIDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _deciding = DECIDING.lock().await;
     let vault = st.sched.vault().cloned();
     let a = actor.clone();
     let (req, gate, token) = db(&st, move |c| {
