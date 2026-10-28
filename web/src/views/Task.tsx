@@ -82,6 +82,7 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
         </div>
       )}
       <Attached slug={slug} id={id} docs={data.documents} done={reload} />
+      <Results slug={slug} id={id} />
       <h3>Thread</h3>
       <ol className="thread">
         {comments.map((c) => (
@@ -142,6 +143,59 @@ function Attached({ slug, id, docs, done }: { slug: string; id: string; docs: Do
         </form>
       )}
       <ErrorLine error={act.error} />
+    </div>
+  );
+}
+
+interface ResultFile {
+  path: string;
+  bytes: number;
+  modified_ms: number;
+}
+
+function size(bytes: number): string {
+  return bytes < 1024 ? `${bytes} B` : bytes < 1 << 20 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / (1 << 20)).toFixed(1)} MB`;
+}
+
+/// Files the agent put into `results/` (spec §12): previews for text, images and PDF, else download.
+function Results({ slug, id }: { slug: string; id: string }) {
+  const { data, error } = usePoll(() => co(slug)("GET", `/tasks/${id}/artifacts`) as Promise<ResultFile[]>, 15_000, [slug, id]);
+  const [open, setOpen] = useState<string | null>(null);
+  const [text, setText] = useState<string | null>(null);
+  const url = (p: string) =>
+    `/api/companies/${encodeURIComponent(slug)}/tasks/${encodeURIComponent(id)}/artifacts/${p.split("/").map(encodeURIComponent).join("/")}`;
+  const kind = (p: string) => {
+    const ext = p.split(".").pop()?.toLowerCase() ?? "";
+    if (["png", "jpg", "jpeg", "gif", "webp"].includes(ext)) return "image";
+    if (ext === "pdf") return "pdf";
+    if (["md", "markdown", "txt", "log", "csv", "json", "yaml", "yml", "toml", "diff", "patch"].includes(ext)) return "text";
+    return "file";
+  };
+  const show = async (p: string) => {
+    if (open === p) return setOpen(null);
+    setOpen(p);
+    setText(null);
+    if (kind(p) === "text") setText(await fetch(url(p), { credentials: "same-origin" }).then((r) => (r.ok ? r.text() : `Could not load (${r.status}).`)));
+  };
+  if (!data || data.length === 0) return <ErrorLine error={error} />;
+  return (
+    <div className="small">
+      <h3>Results</h3>
+      <ul className="list">
+        {data.map((f) => (
+          <li key={f.path}>
+            {kind(f.path) === "file" || kind(f.path) === "pdf" ? (
+              <a href={url(f.path)} target="_blank" rel="noopener">{f.path}</a>
+            ) : (
+              <button className="link" onClick={() => show(f.path)} aria-expanded={open === f.path}>{f.path}</button>
+            )}{" "}
+            <span className="muted">{size(f.bytes)} · {when(f.modified_ms)}</span>{" "}
+            <a href={url(f.path)} download>Download</a>
+            {open === f.path && kind(f.path) === "image" && <div><img src={url(f.path)} alt={f.path} className="preview" /></div>}
+            {open === f.path && kind(f.path) === "text" && <pre className="doc">{text ?? "Loading…"}</pre>}
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

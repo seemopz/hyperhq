@@ -296,6 +296,8 @@ pub fn router(state: Arc<WorkerState>) -> Router {
             axum::routing::delete(remove_dependency),
         )
         .route("/tasks/{id}/runs", get(task_runs))
+        .route("/tasks/{id}/artifacts", get(list_artifacts))
+        .route("/tasks/{id}/artifacts/{*path}", get(get_artifact))
         .route("/runs/{id}", get(get_run))
         .route("/runs/{id}/events", get(run_events))
         .route("/runs/{id}/stop", post(stop_run))
@@ -1757,6 +1759,85 @@ async fn detach_document(State(st): S, actor: Actor, Path((id, doc)): Path<(Stri
     .await
 }
 
+// ---- artifacts (spec §12) ----------------------------------------------------------------------
+
+use super::artifacts;
+
+async fn task_results_dir(st: &WorkerState, actor: Actor, id: String) -> ApiResult<std::path::PathBuf> {
+    let task = db(st, move |c| {
+        let task = task_or_404(c, &id)?;
+        check(c, &actor, Permission::Read, task.project_id.as_deref())?;
+        Ok(task)
+    })
+    .await?;
+    Ok(artifacts::results_dir(&st.sched.layout(), &task))
+}
+
+async fn list_artifacts(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<Vec<artifacts::Entry>>> {
+    let root = task_results_dir(&st, actor, id).await?;
+    Ok(Json(
+        tokio::task::spawn_blocking(move || artifacts::list(&root))
+            .await
+            .map_err(anyhow::Error::from)?,
+    ))
+}
+
+/// One result file. Previews (text, images, PDF) are inline; anything else is a download. Served
+/// under a sandbox policy, so even a file a browser misreads cannot run in the app's origin.
+async fn get_artifact(State(st): S, actor: Actor, Path((id, path)): Path<(String, String)>) -> ApiResult<Response> {
+    let root = task_results_dir(&st, actor, id).await?;
+    let p = path.clone();
+    let read = tokio::task::spawn_blocking(move || -> std::io::Result<Option<Vec<u8>>> {
+        use std::io::Read;
+        let (f, len) = artifacts::open(&root, &p)?;
+        if len > artifacts::MAX_FILE {
+            return Ok(None);
+        }
+        let mut data = Vec::with_capacity(len as usize);
+        f.take(artifacts::MAX_FILE).read_to_end(&mut data)?;
+        Ok(Some(data))
+    })
+    .await
+    .map_err(anyhow::Error::from)?;
+    let data = match read {
+        Ok(Some(d)) => d,
+        Ok(None) => return Err(bad("this file is larger than 64 MiB; fetch it from the server")),
+        Err(_) => return Err(ApiError::NotFound(format!("result file {path}"))),
+    };
+    let name = path.rsplit('/').next().unwrap_or("file");
+    let (ct, inline) = artifacts::content_type(name);
+    let safe_name: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || ".-_".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let disposition = format!(
+        "{}; filename=\"{safe_name}\"",
+        if inline { "inline" } else { "attachment" }
+    );
+    // Chrome's PDF viewer does not run in a sandboxed document; PDFs get no sandbox but cannot script the app.
+    let csp = if ct == "application/pdf" {
+        "default-src 'none'; object-src 'self'"
+    } else {
+        "sandbox; default-src 'none'; img-src 'self'; style-src 'unsafe-inline'"
+    };
+    Ok((
+        [
+            ("content-type", ct.to_owned()),
+            ("content-disposition", disposition),
+            ("content-security-policy", csp.to_owned()),
+            ("x-content-type-options", "nosniff".to_owned()),
+        ],
+        data,
+    )
+        .into_response())
+}
+
 // ---- live chat (spec §6.8) ---------------------------------------------------------------------
 
 use super::chat::{self, ChatError};
@@ -3001,6 +3082,61 @@ mod tests {
         call(&app, "PUT", "/settings/documents", json!({"value": "off"})).await;
         let (s, _) = call(&app, "PUT", &doc, json!({"body": "x", "base_revision": 2})).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn artifacts_are_listed_and_served_safely() {
+        let (app, st, _d) = app();
+        let (_, t) = call(&app, "POST", "/tasks", json!({"title": "t"})).await;
+        let tid = t["id"].as_str().unwrap().to_owned();
+        let results = st.sched.layout().task_dir(&tid).join("results");
+        std::fs::create_dir_all(&results).unwrap();
+        std::fs::write(results.join("report.md"), "# Done").unwrap();
+        std::fs::write(results.join("page.html"), "<script>alert(1)</script>").unwrap();
+        std::os::unix::fs::symlink(_d.path().join("secret.key"), results.join("key.md")).unwrap();
+        let (s, list) = call(&app, "GET", &format!("/tasks/{tid}/artifacts"), json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        let names: Vec<&str> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["page.html", "report.md"]);
+        let get = |path: &str| {
+            Request::builder()
+                .uri(format!("/tasks/{tid}/artifacts/{path}"))
+                .header("x-guildhq-front", FRONT)
+                .header("x-guildhq-user-id", ADMIN)
+                .header("x-guildhq-user-name", ADMIN)
+                .header("x-guildhq-instance-admin", "1")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let r = app.clone().oneshot(get("report.md")).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()["content-type"], "text/plain; charset=utf-8");
+        assert!(
+            r.headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .starts_with("sandbox")
+        );
+        let r = app.clone().oneshot(get("page.html")).await.unwrap();
+        assert!(
+            r.headers()["content-disposition"]
+                .to_str()
+                .unwrap()
+                .starts_with("attachment")
+        );
+        assert_eq!(r.headers()["content-type"], "application/octet-stream");
+        for bad in ["key.md", "..%2Fsecret.key"] {
+            assert_eq!(
+                app.clone().oneshot(get(bad)).await.unwrap().status(),
+                StatusCode::NOT_FOUND,
+                "{bad}"
+            );
+        }
     }
 
     #[tokio::test]

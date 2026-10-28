@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod api;
+pub mod artifacts;
 pub mod audit;
 pub mod authz;
 pub mod chat;

@@ -595,6 +595,14 @@ async fn proxy(State(st): S, Path((slug, rest)): Path<(String, String)>, req: Re
             if let Some(ct) = r.content_type.and_then(|c| HeaderValue::from_str(&c).ok()) {
                 resp.headers_mut().insert("content-type", ct);
             }
+            for (k, v) in r.passed {
+                if let (Ok(k), Ok(v)) = (axum::http::HeaderName::try_from(k), HeaderValue::from_str(&v)) {
+                    resp.headers_mut().insert(k, v);
+                }
+            }
+            // Agent-made files come through here: the browser must never guess a scriptable type.
+            resp.headers_mut()
+                .insert("x-content-type-options", HeaderValue::from_static("nosniff"));
             resp
         }
         Err(e) => {

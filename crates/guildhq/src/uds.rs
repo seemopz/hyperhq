@@ -35,8 +35,13 @@ pub struct Client {
 pub struct Response {
     pub status: StatusCode,
     pub content_type: Option<String>,
+    /// Headers the front passes on to the browser (see [`PASSED_HEADERS`]).
+    pub passed: Vec<(String, String)>,
     pub body: Bytes,
 }
+
+/// Worker response headers the front forwards besides the content type: how a file is shown.
+pub const PASSED_HEADERS: &[&str] = &["content-disposition", "content-security-policy"];
 
 impl Response {
     pub fn json<T: serde::de::DeserializeOwned>(&self) -> anyhow::Result<T> {
@@ -78,10 +83,18 @@ impl Client {
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
+        let passed = PASSED_HEADERS
+            .iter()
+            .filter_map(|h| {
+                let v = resp.headers().get(*h)?.to_str().ok()?;
+                Some(((*h).to_owned(), v.to_owned()))
+            })
+            .collect();
         let body = resp.into_body().collect().await?.to_bytes();
         Ok(Response {
             status,
             content_type,
+            passed,
             body,
         })
     }
