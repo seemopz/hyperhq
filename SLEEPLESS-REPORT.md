@@ -98,6 +98,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | Quality: example config tested with its commented sections; project link points at the folder the sandbox mounts | `414d778`, `13a9d8c` |
 | Review of everything since the audit (subagent): all 4 findings fixed | `c0d39f1`, `9c7c944`, `3b2b5bb` |
 | Lowered rights (role, project right, LDAP sync) flag the person's stranded open tasks in the admins' inbox once; reassigning resolves the flag | `217748b` |
+| Spec-vs-code gap check (subagent): 14 gaps, mostly UI for existing API. Closed so far: LDAP uid login field; task project/goal/labels, board project filter, unassign, clear due date (and any reassignment now stops the old agent); project edit with repo/folder and per-project rights; goal status/parent; budgets; audit log view; routines UI with webhook; password change and admin reset; per-agent chat idle (`limits.chat_idle_min`); Markdown preview of result files | `79ed401`, `8e14e1e`, `e9437bf`, `a9150b7`, `0a95b94`, `edcf3bf`, `3914ca7`, `ed197aa`, `9244cb8`, `67e0c68`, `78f3172` |
 
 ## Decisions and questions
 
