@@ -867,7 +867,7 @@ async fn create_agent(
         front,
         prompt: a.prompt,
     };
-    save_agent(&st, actor, None, doc)
+    save_agent(&st, actor, None, doc, None)
         .await
         .map(|a| (StatusCode::CREATED, Json(a)))
 }
@@ -877,10 +877,23 @@ async fn save_agent(
     actor: Actor,
     id: Option<String>,
     doc: agents::AgentDoc,
+    base_revision: Option<i64>,
 ) -> ApiResult<store::Agent> {
     db(st, move |c| {
         check(c, &actor, Permission::ManageAgents, None)?;
         let tx = c.transaction()?;
+        // Saved over a newer revision than the editor loaded, the edit would silently undo it.
+        if let (Some(base), Some(id)) = (base_revision, id.as_deref()) {
+            let current: Option<i64> =
+                tx.query_row("SELECT MAX(rev) FROM agent_revisions WHERE agent_id=?1", [id], |r| {
+                    r.get(0)
+                })?;
+            if current.is_some_and(|cur| cur != base) {
+                return Err(ApiError::Conflict(
+                    "AGENT.md changed since you opened it; reload to see the new revision".into(),
+                ));
+            }
+        }
         let agent = agents::save(&tx, id.as_deref(), &doc, actor.who()).map_err(save_error)?;
         tx.commit()?;
         Ok(agent)
@@ -892,6 +905,9 @@ async fn save_agent(
 #[serde(deny_unknown_fields)]
 struct AgentMdBody {
     agent_md: String,
+    /// The newest revision the editor loaded; a newer one makes the save fail instead of undoing it.
+    #[serde(default)]
+    base_revision: Option<i64>,
 }
 
 async fn import_agent(
@@ -900,7 +916,7 @@ async fn import_agent(
     Json(b): Json<AgentMdBody>,
 ) -> ApiResult<(StatusCode, Json<store::Agent>)> {
     let doc = agents::parse(&b.agent_md).map_err(bad)?;
-    save_agent(&st, actor, None, doc)
+    save_agent(&st, actor, None, doc, None)
         .await
         .map(|a| (StatusCode::CREATED, Json(a)))
 }
@@ -932,7 +948,7 @@ async fn put_agent_md(
     Json(b): Json<AgentMdBody>,
 ) -> ApiResult<Json<store::Agent>> {
     let doc = agents::parse(&b.agent_md).map_err(bad)?;
-    save_agent(&st, actor, Some(id), doc).await.map(Json)
+    save_agent(&st, actor, Some(id), doc, b.base_revision).await.map(Json)
 }
 
 async fn agent_revisions(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<Vec<agents::Revision>>> {
@@ -955,7 +971,7 @@ async fn restore_revision(
     })
     .await?;
     let doc = agents::parse(&body).map_err(bad)?;
-    save_agent(&st, actor, Some(id), doc).await.map(Json)
+    save_agent(&st, actor, Some(id), doc, None).await.map(Json)
 }
 
 #[derive(Deserialize)]
@@ -3072,6 +3088,9 @@ async fn chat_task(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiRes
     let (i, a) = (id.clone(), actor.clone());
     let fields = db(&st, move |c| {
         let chat = own_chat(c, &a, &i, Permission::WriteTasks)?;
+        if chat.task_id.is_some() {
+            return Err(ApiError::Conflict("this chat is already a task".into()));
+        }
         Ok(chat::to_task_fields(&chat, &chat::messages(c, &i)?))
     })
     .await?;
@@ -4669,6 +4688,16 @@ mod tests {
             StatusCode::NOT_FOUND
         );
         assert_eq!(call_as(&app, o, "GET", "/chats", json!(null)).await.1, json!([]));
+        // A chat becomes one task; a second click does not make another.
+        let turn = format!("/chats/{cid}/task");
+        assert_eq!(
+            call_as(&app, m, "POST", &turn, json!(null)).await.0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            call_as(&app, m, "POST", &turn, json!(null)).await.0,
+            StatusCode::CONFLICT
+        );
         // Naming it in a comment does not wake it for someone else.
         let (_, t) = call_as(&app, o, "POST", "/tasks", json!({"title": "x"})).await;
         let tid = t["id"].as_str().unwrap().to_owned();
@@ -5440,6 +5469,13 @@ mod tests {
         );
         let (_, revs) = call(&app, "GET", &format!("/agents/{id}/revisions"), json!(null)).await;
         assert_eq!(revs.as_array().unwrap().len(), 3, "restore adds a revision");
+        // An editor that loaded revision 2 must not undo revision 3.
+        let stale = json!({"agent_md": edited, "base_revision": 2});
+        let (s, _) = call(&app, "PUT", &format!("/agents/{id}/agent.md"), stale).await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        let fresh = json!({"agent_md": edited, "base_revision": 3});
+        let (s, _) = call(&app, "PUT", &format!("/agents/{id}/agent.md"), fresh).await;
+        assert_eq!(s, StatusCode::OK);
         // Paused agents keep their queue but start nothing.
         let (_, p) = call(&app, "PATCH", &format!("/agents/{id}"), json!({"paused": true})).await;
         assert_eq!(p["paused"], true);
