@@ -163,19 +163,35 @@ impl Scheduler {
             if !layout.task_dir(&id).exists() {
                 continue;
             }
+            // No run starts while a folder goes: ticks wait, and the task is checked again under
+            // the lock, since someone may have reopened it after the list above was read.
+            let _no_starts = self.tick_lock.lock().await;
             let tid = id.clone();
-            let project = self
+            let still = self
                 .db
                 .call(move |c| {
-                    let pid = store::get_task(c, &tid)?.and_then(|t| t.project_id);
-                    Ok(match pid {
+                    let Some(t) = store::get_task(c, &tid)? else {
+                        return Ok(None);
+                    };
+                    let busy: bool = c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM runs WHERE task_id=?1 AND status IN ('queued','running'))",
+                        [&tid],
+                        |r| r.get(0),
+                    )?;
+                    if !matches!(t.status.as_str(), "done" | "cancelled") || t.updated_ms >= cutoff || busy {
+                        return Ok(None);
+                    }
+                    Ok(Some(match t.project_id {
                         Some(p) => domain::get_project(c, &p)?,
                         None => None,
-                    })
+                    }))
                 })
-                .await
-                .ok()
-                .flatten();
+                .await;
+            let project = match still {
+                Ok(Some(p)) => p,
+                // Gone, reopened, running again, or unreadable just now: keep the folder.
+                Ok(None) | Err(_) => continue,
+            };
             match layout.clean(&id, project.as_ref()).await {
                 Ok(()) => cleaned += 1,
                 Err(e) => {
@@ -1870,10 +1886,27 @@ mod tests {
             })
             .await
             .unwrap();
+        // Finished long ago, but woken again (a mention): its run will need the folder.
+        let (woken, w) = (task(&f.s, &a).await, a.clone());
+        f.s.layout().prepare(&woken, None).await.unwrap();
+        let wt = woken.clone();
+        f.s.db
+            .call(move |c| {
+                c.execute("UPDATE tasks SET status='done', updated_ms=1 WHERE id=?1", [&wt])?;
+                c.execute("DELETE FROM runs WHERE task_id=?1", [&wt])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        f.s.enqueue(&w, &woken, "mention").await.unwrap();
         let mut gate = HashMap::new();
         assert_eq!(f.s.clean_task_folders(14, &mut gate).await, 1);
         assert!(!f.s.layout().task_dir(&old).exists());
         assert!(f.s.layout().task_dir(&fresh).exists(), "open tasks keep their folder");
+        assert!(
+            f.s.layout().task_dir(&woken).exists(),
+            "a task with a queued run keeps its folder"
+        );
         assert!(f.s.layout().project_results("_none").join(&old).join("out.md").exists());
     }
 
