@@ -93,8 +93,18 @@ pub fn save(c: &Connection, k: &Connector) -> anyhow::Result<()> {
 }
 
 /// The connectors a run gets: the agent's own, then its task's project defaults, each once.
-pub fn for_run(c: &Connection, agent: &[String], task_id: Option<&str>) -> anyhow::Result<Vec<String>> {
-    let project: Option<String> = match task_id {
+/// Personal agents get only their own: a project manager could otherwise let a member's agent
+/// into the project and so hand it the secrets of the company's connectors.
+pub fn for_run(c: &Connection, agent_id: &str, agent: &[String], task_id: Option<&str>) -> anyhow::Result<Vec<String>> {
+    let personal: bool = c
+        .query_row(
+            "SELECT owner_user_id IS NOT NULL FROM agents WHERE id=?1",
+            [agent_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(true);
+    let project: Option<String> = match task_id.filter(|_| !personal) {
         Some(t) => c
             .query_row(
                 "SELECT p.connectors FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?1",
@@ -237,8 +247,17 @@ mod tests {
         assert_eq!(r.programs, [std::path::PathBuf::from("/usr/local/bin/github-mcp")]);
         assert!(!r.servers.contains_key("docs"));
         assert_eq!(r.problems.len(), 2, "{:?}", r.problems);
+        let cfg = crate::worker::store::AgentConfig::default();
+        let a = crate::worker::store::insert_agent(&c, "a", "m", "medium", "p", &cfg)
+            .unwrap()
+            .id;
+        let mine = crate::worker::store::insert_agent(&c, "mine", "m", "medium", "p", &cfg)
+            .unwrap()
+            .id;
+        c.execute("UPDATE agents SET owner_user_id='u' WHERE id=?1", [&mine])
+            .unwrap();
         let t = crate::worker::store::insert_simple_task(&c, "t", "", None).unwrap().id;
-        assert_eq!(for_run(&c, &["docs".into()], Some(&t)).unwrap(), ["docs"]);
+        assert_eq!(for_run(&c, &a, &["docs".into()], Some(&t)).unwrap(), ["docs"]);
         let p = crate::worker::domain::insert_project(
             &c,
             &crate::worker::domain::ProjectFields {
@@ -255,14 +274,19 @@ mod tests {
         c.execute("UPDATE tasks SET project_id=?2 WHERE id=?1", params![t, p.id])
             .unwrap();
         assert_eq!(
-            for_run(&c, &["docs".into()], Some(&t)).unwrap(),
+            for_run(&c, &a, &["docs".into()], Some(&t)).unwrap(),
             ["docs", "github"],
             "project defaults join the agent's own, once"
         );
         assert_eq!(
-            for_run(&c, &["docs".into()], None).unwrap(),
+            for_run(&c, &a, &["docs".into()], None).unwrap(),
             ["docs"],
             "chats have no project"
+        );
+        assert_eq!(
+            for_run(&c, &mine, &["docs".into()], Some(&t)).unwrap(),
+            ["docs"],
+            "personal agents: their own only"
         );
         let bad = crate::worker::domain::ProjectFields {
             connectors: Some(vec!["nope".into()]),
