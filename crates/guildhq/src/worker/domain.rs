@@ -273,6 +273,33 @@ pub fn mentions(body: &str) -> Vec<String> {
     out
 }
 
+/// Reminders for people's tasks (spec §4): one a day before the due time, one at it.
+pub fn send_reminders(c: &Connection, now: i64) -> anyhow::Result<usize> {
+    let mut q = c.prepare(
+        "SELECT id, title, assignee_user_id, due_ms, reminded_before, reminded_due FROM tasks
+         WHERE assignee_user_id IS NOT NULL AND due_ms IS NOT NULL AND held=0
+           AND status NOT IN ('done','cancelled') AND (reminded_before=0 OR reminded_due=0) AND due_ms - 86400000 <= ?1",
+    )?;
+    let due: Vec<(String, String, String, i64, bool, bool)> = q
+        .query_map([now], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut sent = 0;
+    for (id, title, user, due_ms, before, at) in due {
+        if now >= due_ms && !at {
+            super::store::notify_user(c, &user, "reminder", Some(&id), &format!("Due now: {title}"))?;
+            c.execute("UPDATE tasks SET reminded_due=1, reminded_before=1 WHERE id=?1", [&id])?;
+            sent += 1;
+        } else if now < due_ms && !before {
+            super::store::notify_user(c, &user, "reminder", Some(&id), &format!("Due within a day: {title}"))?;
+            c.execute("UPDATE tasks SET reminded_before=1 WHERE id=?1", [&id])?;
+            sent += 1;
+        }
+    }
+    Ok(sent)
+}
+
 // ---- sub-tasks and dependencies (spec §4 "Delegation and dependencies") ----------------------
 
 /// A wake to enqueue once the transaction that caused it has committed.
@@ -572,6 +599,30 @@ mod tests {
         assert!(mentions("run `@heimdall` literally").is_empty());
         assert!(mentions("```\n@heimdall\n```").is_empty());
         assert_eq!(mentions("ask @deck-sync-bot-"), ["deck-sync-bot"]);
+    }
+
+    #[test]
+    fn reminders_before_and_at_due_once_each() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let n = crate::worker::store::NewTask {
+            title: "Sign the contract".into(),
+            assignee_user_id: Some("u1".into()),
+            due_ms: Some(10 * 86_400_000),
+            ..Default::default()
+        };
+        crate::worker::store::insert_task(&c, &n).unwrap();
+        assert_eq!(send_reminders(&c, 8 * 86_400_000).unwrap(), 0, "too early");
+        assert_eq!(send_reminders(&c, 9 * 86_400_000 + 1).unwrap(), 1);
+        assert_eq!(send_reminders(&c, 9 * 86_400_000 + 2).unwrap(), 0, "once");
+        assert_eq!(send_reminders(&c, 10 * 86_400_000).unwrap(), 1);
+        assert_eq!(send_reminders(&c, 11 * 86_400_000).unwrap(), 0);
+        let items = crate::worker::store::inbox_for(&c, "u1").unwrap();
+        assert_eq!(items.len(), 1, "one open reminder item, updated");
+        assert_eq!(items[0].count, 2);
+        assert!(
+            crate::worker::store::inbox_for(&c, "u2").unwrap().is_empty(),
+            "personal"
+        );
     }
 
     #[test]

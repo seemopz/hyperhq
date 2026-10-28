@@ -72,6 +72,8 @@ pub fn public_router(st: Arc<FrontState>) -> Router {
         .route("/auth/logout", post(logout))
         .route("/auth/me", get(me))
         .route("/api/companies", get(list_companies))
+        .route("/api/users", get(list_users).post(create_user))
+        .route("/api/users/{id}", axum::routing::patch(update_user))
         .route("/api/companies/{slug}/{*rest}", any(proxy))
         .route("/hooks/{slug}/{routine}", post(routine_hook))
         .route(
@@ -284,6 +286,113 @@ async fn me(State(st): S, headers: HeaderMap) -> Response {
     match current_user(&st, &headers).await {
         Some(u) => Json(json!({ "user": u })).into_response(),
         None => error(StatusCode::UNAUTHORIZED, "log in first"),
+    }
+}
+
+async fn require_instance_admin(st: &FrontState, headers: &HeaderMap) -> Result<User, Box<Response>> {
+    match current_user(st, headers).await {
+        Some(u) if u.instance_admin => Ok(u),
+        Some(_) => Err(Box::new(error(StatusCode::FORBIDDEN, "instance admins only"))),
+        None => Err(Box::new(error(StatusCode::UNAUTHORIZED, "log in first"))),
+    }
+}
+
+/// People of the instance, for adding them to companies (instance admins only).
+async fn list_users(State(st): S, headers: HeaderMap) -> Response {
+    if let Err(r) = require_instance_admin(&st, &headers).await {
+        return *r;
+    }
+    let res = st
+        .db
+        .call(|c| {
+            let mut q = c.prepare("SELECT id, email, name, instance_admin, disabled FROM users ORDER BY name")?;
+            Ok(q.query_map([], |r| {
+                Ok(json!({"id": r.get::<_, String>(0)?, "email": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?,
+                          "instance_admin": r.get::<_, bool>(3)?, "disabled": r.get::<_, bool>(4)?}))
+            })?
+            .collect::<Result<Vec<_>, _>>()?)
+        })
+        .await;
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => {
+            tracing::error!("users: {e:#}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewUser {
+    email: String,
+    name: String,
+    /// A first password the person changes later (at least 12 characters).
+    password: String,
+}
+
+async fn create_user(State(st): S, headers: HeaderMap, Json(b): Json<NewUser>) -> Response {
+    if !csrf_ok(&Method::POST, &headers) {
+        return error(StatusCode::FORBIDDEN, "cross-site or non-JSON write refused");
+    }
+    let admin = match require_instance_admin(&st, &headers).await {
+        Ok(u) => u,
+        Err(r) => return *r,
+    };
+    let res =
+        st.db
+            .call(move |c| {
+                let u = auth::add_user(c, &b.email, &b.name, &b.password, false)?;
+                c.execute(
+                "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.add', ?3, ?4)",
+                params![now_ms(), format!("human:{}", admin.id), u.id, json!({"email": u.email}).to_string()],
+            )?;
+                Ok(u)
+            })
+            .await;
+    match res {
+        Ok(u) => (StatusCode::CREATED, Json(json!({ "user": u }))).into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserPatch {
+    disabled: Option<bool>,
+}
+
+async fn update_user(State(st): S, headers: HeaderMap, Path(id): Path<String>, Json(p): Json<UserPatch>) -> Response {
+    if !csrf_ok(&Method::PATCH, &headers) {
+        return error(StatusCode::FORBIDDEN, "cross-site or non-JSON write refused");
+    }
+    let admin = match require_instance_admin(&st, &headers).await {
+        Ok(u) => u,
+        Err(r) => return *r,
+    };
+    if admin.id == id && p.disabled == Some(true) {
+        return error(StatusCode::BAD_REQUEST, "you cannot disable yourself");
+    }
+    let res = st
+        .db
+        .call(move |c| {
+            if let Some(d) = p.disabled {
+                c.execute("UPDATE users SET disabled=?2 WHERE id=?1", params![id, d])?;
+                if d {
+                    // Disabling logs the person out everywhere.
+                    c.execute("DELETE FROM sessions WHERE user_id=?1", [&id])?;
+                }
+                c.execute(
+                    "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.update', ?3, ?4)",
+                    params![now_ms(), format!("human:{}", admin.id), id, json!({"disabled": d}).to_string()],
+                )?;
+            }
+            Ok(())
+        })
+        .await;
+    match res {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
     }
 }
 
@@ -904,6 +1013,60 @@ mod tests {
         .await;
         assert_eq!(a, b);
         assert_eq!(a.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn instance_admins_manage_users() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let ada = session(&st).await;
+        let ((s, _), _) = send_with(public_router(st.clone()), "GET", "/api/users", "", &[("cookie", &ada)]).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "Ada is not an instance admin");
+        add_user(&st.cfg, "root@example.org", "Root", PW, true).unwrap();
+        let body = json!({"email": "root@example.org", "password": PW}).to_string();
+        let ((_, _), h) = send_with(
+            public_router(st.clone()),
+            "POST",
+            "/auth/login",
+            &body,
+            &[("content-type", "application/json")],
+        )
+        .await;
+        let root = h
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let hdrs = [("cookie", root.as_str()), ("content-type", "application/json")];
+        let ((s, users), _) = send_with(public_router(st.clone()), "GET", "/api/users", "", &hdrs).await;
+        assert_eq!((s, users.as_array().unwrap().len()), (StatusCode::OK, 2));
+        let new = json!({"email": "bea@example.org", "name": "Bea", "password": "a long first password"}).to_string();
+        let ((s, u), _) = send_with(public_router(st.clone()), "POST", "/api/users", &new, &hdrs).await;
+        assert_eq!(s, StatusCode::CREATED, "{u}");
+        let ada_id = users
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["email"] == "ada@example.org")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let ((s, _), _) = send_with(
+            public_router(st.clone()),
+            "PATCH",
+            &format!("/api/users/{ada_id}"),
+            r#"{"disabled":true}"#,
+            &hdrs,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let ((s, _), _) = send_with(public_router(st), "GET", "/auth/me", "", &[("cookie", &ada)]).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "disabling logs out");
     }
 
     #[tokio::test]

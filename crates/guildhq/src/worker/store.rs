@@ -66,6 +66,10 @@ pub struct Task {
     pub description: String,
     pub status: String,
     pub assignee_agent_id: Option<String>,
+    /// A person as the assignee (spec §4: people are workers too). Exclusive with the agent.
+    pub assignee_user_id: Option<String>,
+    /// Waiting for a person's approval before the assignee sees it.
+    pub held: bool,
     pub project_id: Option<String>,
     pub goal_id: Option<String>,
     pub parent_task_id: Option<String>,
@@ -84,6 +88,7 @@ pub struct NewTask {
     #[serde(default)]
     pub description: String,
     pub assignee_agent_id: Option<String>,
+    pub assignee_user_id: Option<String>,
     pub project_id: Option<String>,
     pub goal_id: Option<String>,
     pub parent_task_id: Option<String>,
@@ -142,6 +147,7 @@ pub struct InboxItem {
     pub created_ms: i64,
     pub updated_ms: i64,
     pub resolved_ms: Option<i64>,
+    pub user_id: Option<String>,
 }
 
 /// Creates an agent from plain fields (it is stored as an AGENT.md document with revision 1).
@@ -227,8 +233,8 @@ pub fn insert_task(c: &Connection, n: &NewTask) -> anyhow::Result<Task> {
     let id = new_id();
     c.execute(
         "INSERT INTO tasks(id,title,description,status,assignee_agent_id,project_id,goal_id,parent_task_id,labels,
-                           priority,due_ms,created_ms,updated_ms)
-         VALUES(?1,?2,?3,'open',?4,?5,?6,?7,?8,?9,?10,?11,?11)",
+                           priority,due_ms,created_ms,updated_ms,assignee_user_id)
+         VALUES(?1,?2,?3,'open',?4,?5,?6,?7,?8,?9,?10,?11,?11,?12)",
         params![
             id,
             n.title,
@@ -240,7 +246,8 @@ pub fn insert_task(c: &Connection, n: &NewTask) -> anyhow::Result<Task> {
             serde_json::to_string(&n.labels)?,
             n.priority.as_deref().unwrap_or("normal"),
             n.due_ms,
-            now
+            now,
+            n.assignee_user_id
         ],
     )?;
     Ok(get_task(c, &id)?.expect("just inserted"))
@@ -265,7 +272,7 @@ pub fn insert_simple_task(
 }
 
 const TASK_COLS: &str = "id,title,description,status,assignee_agent_id,project_id,goal_id,parent_task_id,labels,\
-priority,due_ms,created_ms,updated_ms";
+priority,due_ms,created_ms,updated_ms,assignee_user_id,held";
 
 fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -282,6 +289,8 @@ fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
         due_ms: r.get(10)?,
         created_ms: r.get(11)?,
         updated_ms: r.get(12)?,
+        assignee_user_id: r.get(13)?,
+        held: r.get(14)?,
     })
 }
 
@@ -580,9 +589,34 @@ pub fn upsert_inbox(
     Ok(())
 }
 
+/// An inbox item for one person. One open item per (person, kind, task).
+pub fn notify_user(c: &Connection, user: &str, kind: &str, task_id: Option<&str>, message: &str) -> anyhow::Result<()> {
+    let now = now_ms();
+    let updated = c.execute(
+        "UPDATE inbox SET count=count+1, message=?4, updated_ms=?5
+         WHERE user_id=?1 AND kind=?2 AND task_id IS ?3 AND resolved_ms IS NULL",
+        params![user, kind, task_id, message, now],
+    )?;
+    if updated == 0 {
+        c.execute(
+            "INSERT INTO inbox(id,kind,task_id,message,created_ms,updated_ms,user_id) VALUES(?1,?2,?3,?4,?5,?5,?6)",
+            params![new_id(), kind, task_id, message, now, user],
+        )?;
+    }
+    Ok(())
+}
+
+/// Open items for `user`: their own and the shared ones.
+pub fn inbox_for(c: &Connection, user: &str) -> anyhow::Result<Vec<InboxItem>> {
+    Ok(open_inbox(c)?
+        .into_iter()
+        .filter(|i| i.user_id.as_deref().is_none_or(|u| u == user))
+        .collect())
+}
+
 pub fn open_inbox(c: &Connection) -> anyhow::Result<Vec<InboxItem>> {
     let mut st = c.prepare(
-        "SELECT id,kind,task_id,run_id,message,count,created_ms,updated_ms,resolved_ms FROM inbox
+        "SELECT id,kind,task_id,run_id,message,count,created_ms,updated_ms,resolved_ms,user_id FROM inbox
          WHERE resolved_ms IS NULL ORDER BY updated_ms DESC",
     )?;
     Ok(st
@@ -597,6 +631,7 @@ pub fn open_inbox(c: &Connection) -> anyhow::Result<Vec<InboxItem>> {
                 created_ms: r.get(6)?,
                 updated_ms: r.get(7)?,
                 resolved_ms: r.get(8)?,
+                user_id: r.get(9)?,
             })
         })?
         .collect::<Result<_, _>>()?)

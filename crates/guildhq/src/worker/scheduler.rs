@@ -839,6 +839,9 @@ impl Scheduler {
         let mut last_log: Option<tokio::time::Instant> = None;
         let mut suppressed = 0u64;
         while !self.shutting_down.load(Ordering::SeqCst) {
+            if let Err(e) = self.db.call(|c| super::domain::send_reminders(c, now_ms())).await {
+                tracing::warn!("sending reminders failed: {e:#}");
+            }
             if let Err(e) = self.fire_routines().await {
                 tracing::warn!("firing routines failed: {e:#}");
             }

@@ -345,10 +345,11 @@ async fn me(actor: Actor) -> ApiResult<Json<serde_json::Value>> {
 async fn list_members(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::Value>> {
     db(&st, move |c| {
         check(c, &actor, Permission::Read, None)?;
-        let mut s = c.prepare("SELECT user_id, name, role FROM members ORDER BY name")?;
+        let mut s = c.prepare("SELECT user_id, name, role, reports_to FROM members ORDER BY name")?;
         let rows: Vec<serde_json::Value> = s
             .query_map([], |r| {
-                Ok(json!({"user_id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "role": r.get::<_, String>(2)?}))
+                Ok(json!({"user_id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "role": r.get::<_, String>(2)?,
+                          "reports_to": r.get::<_, Option<String>>(3)?}))
             })?
             .collect::<Result<_, _>>()?;
         Ok(Json(json!(rows)))
@@ -361,6 +362,8 @@ async fn list_members(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::
 struct MemberBody {
     name: String,
     role: Role,
+    /// The member's team lead (a user id); approves agents' tasks for them.
+    reports_to: Option<String>,
 }
 
 async fn set_member(
@@ -374,9 +377,9 @@ async fn set_member(
         let role = serde_json::to_value(b.role).map_err(anyhow::Error::from)?;
         let tx = c.transaction()?;
         tx.execute(
-            "INSERT INTO members(user_id, name, role, created_ms) VALUES(?1, ?2, ?3, ?4)
-             ON CONFLICT(user_id) DO UPDATE SET name=?2, role=?3",
-            params![user_id, b.name, role.as_str(), now_ms()],
+            "INSERT INTO members(user_id, name, role, created_ms, reports_to) VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(user_id) DO UPDATE SET name=?2, role=?3, reports_to=?5",
+            params![user_id, b.name, role.as_str(), now_ms(), b.reports_to],
         )?;
         audit::record(
             &tx,
@@ -784,6 +787,14 @@ fn validate_refs(c: &Connection, n: &NewTask) -> ApiResult<()> {
     {
         return Err(bad("unknown assignee"));
     }
+    if let Some(u) = n.assignee_user_id.as_deref().filter(|u| !u.is_empty()) {
+        if n.assignee_agent_id.as_deref().is_some_and(|a| !a.is_empty()) {
+            return Err(bad("a task has one assignee: an agent or a person"));
+        }
+        if authz::member_role(c, u)?.is_none() {
+            return Err(bad("the person is not a member of this company"));
+        }
+    }
     if let Some(p) = &n.project_id
         && domain::get_project(c, p)?.is_none()
     {
@@ -861,6 +872,9 @@ pub(crate) async fn create_task_as(st: &WorkerState, actor: Actor, mut n: NewTas
             &t.id,
             &json!({"title": t.title, "assignee": t.assignee_agent_id, "project": t.project_id, "depends_on": n.depends_on}),
         )?;
+        if let Some(p) = t.assignee_user_id.as_deref().filter(|p| *p != actor.id) {
+            store::notify_user(&tx, p, "task_assigned", Some(&t.id), &format!("New task for you: {}", t.title))?;
+        }
         let waiting = domain::has_open_dependencies(&tx, &t.id)?;
         tx.commit()?;
         Ok((t, waiting))
@@ -960,6 +974,7 @@ pub(crate) struct TaskUpdate {
     pub description: Option<String>,
     pub status: Option<String>,
     pub assignee_agent_id: Option<String>,
+    pub assignee_user_id: Option<String>,
     pub project_id: Option<String>,
     pub goal_id: Option<String>,
     pub labels: Option<Vec<String>>,
@@ -1000,6 +1015,7 @@ pub(crate) async fn update_task_as(
         }
         let refs = NewTask {
             assignee_agent_id: u.assignee_agent_id.clone(),
+            assignee_user_id: u.assignee_user_id.clone(),
             project_id: u.project_id.clone().filter(|p| !p.is_empty()),
             goal_id: u.goal_id.clone().filter(|g| !g.is_empty()),
             priority: u.priority.clone(),
@@ -1017,8 +1033,21 @@ pub(crate) async fn update_task_as(
         if let Some(d) = &u.description {
             tx.execute("UPDATE tasks SET description=?2, updated_ms=?3 WHERE id=?1", params![id, d, now])?;
         }
+        // One assignee: setting an agent clears the person and the other way round.
         if let Some(a) = &u.assignee_agent_id {
-            tx.execute("UPDATE tasks SET assignee_agent_id=?2, updated_ms=?3 WHERE id=?1", params![id, a, now])?;
+            tx.execute(
+                "UPDATE tasks SET assignee_agent_id=?2, assignee_user_id=NULL, updated_ms=?3 WHERE id=?1",
+                params![id, a, now],
+            )?;
+        }
+        if let Some(p) = u.assignee_user_id.as_deref().filter(|p| !p.is_empty()) {
+            tx.execute(
+                "UPDATE tasks SET assignee_user_id=?2, assignee_agent_id=NULL, updated_ms=?3 WHERE id=?1",
+                params![id, p, now],
+            )?;
+            if p != actor.id && !before.held {
+                store::notify_user(&tx, p, "task_assigned", Some(&id), &format!("New task for you: {}", before.title))?;
+            }
         }
         if let Some(p) = &u.project_id {
             tx.execute("UPDATE tasks SET project_id=NULLIF(?2,''), updated_ms=?3 WHERE id=?1", params![id, p, now])?;
@@ -1246,7 +1275,8 @@ async fn stop_run(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResu
 async fn inbox(State(st): S, actor: Actor) -> ApiResult<Json<Vec<store::InboxItem>>> {
     db(&st, move |c| {
         check(c, &actor, Permission::Read, None)?;
-        Ok(Json(store::open_inbox(c)?))
+        // A person sees their own items and the shared ones (spec §12: "waiting for me").
+        Ok(Json(store::inbox_for(c, &actor.id)?))
     })
     .await
 }
@@ -2965,5 +2995,53 @@ mod tests {
         let body: serde_json::Value =
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(body["skipped"], true, "overlap skip: the first task is still open");
+    }
+
+    #[tokio::test]
+    async fn tasks_for_people_land_in_their_inbox() {
+        let (app, _st, _d) = app();
+        member(&app, "bea", "member").await;
+        member(&app, "cem", "member").await;
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/tasks",
+            json!({"title": "t", "assignee_user_id": "stranger"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/tasks",
+            json!({"title": "t", "assignee_user_id": "bea", "assignee_agent_id": "x"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "one assignee");
+        let (s, t) = call(
+            &app,
+            "POST",
+            "/tasks",
+            json!({"title": "Sign the contract", "assignee_user_id": "bea", "due_ms": 1}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        assert_eq!(t["assignee_user_id"], "bea");
+        let (_, bea) = call_as(&app, Some(("bea", false)), "GET", "/inbox", json!(null)).await;
+        assert_eq!(bea[0]["kind"], "task_assigned");
+        let (_, cem) = call_as(&app, Some(("cem", false)), "GET", "/inbox", json!(null)).await;
+        assert_eq!(cem, json!([]), "the inbox is personal");
+        let a = agent_id(&app, "a").await;
+        let (_, t2) = call(
+            &app,
+            "PATCH",
+            &format!("/tasks/{}", t["id"].as_str().unwrap()),
+            json!({"assignee_agent_id": a}),
+        )
+        .await;
+        assert_eq!(
+            (t2["assignee_user_id"].clone(), t2["assignee_agent_id"].clone()),
+            (json!(null), json!(a))
+        );
     }
 }
