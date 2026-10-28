@@ -157,11 +157,12 @@ async fn rate_limit_pauses_other_company_on_same_account() {
     assert_eq!(runs.last().unwrap()["attempt"], 1);
 }
 
-/// Paperclip: restarting the server killed the run that requested it. Here a restart interrupts
-/// runs cleanly and nothing queued is lost.
+/// Paperclip: restarting the server killed the run that requested it. Normally a stop lets runs
+/// finish (`drain_secs`); with no drain time a restart interrupts them cleanly and nothing queued
+/// is lost.
 #[tokio::test]
 async fn worker_restart_keeps_queue() {
-    let mut s = Stack::start(ONE, "[limits]\nglobal_tasks = 1\n").await;
+    let mut s = Stack::start(ONE, "drain_secs = 0\n[limits]\nglobal_tasks = 1\n").await;
     let mut tasks = vec![];
     for i in 0..3 {
         let a = s
