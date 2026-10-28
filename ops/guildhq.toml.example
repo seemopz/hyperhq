@@ -7,6 +7,8 @@ claude_bin = "/usr/local/bin/claude"
 sandbox = "bwrap"
 bwrap_path = "/usr/bin/bwrap"
 task_cleanup_days = 14
+# Days a finished run's full protocol is kept (its report and usage stay for good); 0 = for ever.
+protocol_keep_days = 180
 # Workers run as other OS users and reach the front's internal socket through this group.
 front_socket_group = "guildhq-sock"
 # On stop or restart, running agent runs get this long to finish before they are interrupted and

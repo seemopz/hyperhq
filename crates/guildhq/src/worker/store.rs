@@ -484,6 +484,17 @@ pub fn enqueue_run(
     Ok(Some(id))
 }
 
+/// Deletes up to `limit` protocol lines of runs that ended before `before_ms`; returns how many,
+/// so callers delete in small batches and never hold the database for long.
+pub fn prune_protocols(c: &Connection, before_ms: i64, limit: i64) -> anyhow::Result<usize> {
+    Ok(c.execute(
+        "DELETE FROM run_events WHERE rowid IN (
+           SELECT e.rowid FROM run_events e JOIN runs r ON r.id=e.run_id
+           WHERE r.status='finished' AND r.ended_ms<?1 LIMIT ?2)",
+        params![before_ms, limit],
+    )?)
+}
+
 /// Claims a queued run. Returns false if something else claimed it first.
 pub fn mark_running(c: &Connection, run_id: &str) -> anyhow::Result<bool> {
     Ok(c.execute(
@@ -745,5 +756,34 @@ mod tests {
         assert_eq!(cfg.retry, RetryPolicy::Fixed { attempts: 2 });
         assert_eq!(cfg.ask_human, AskHuman::Assume);
         assert!(serde_json::from_str::<AgentConfig>(r#"{"limits":{"silence":1}}"#).is_err());
+    }
+
+    #[test]
+    fn old_protocols_are_pruned_in_batches_and_recent_ones_kept() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let a = insert_agent(&c, "a", "m", "medium", "p", &Default::default())
+            .unwrap()
+            .id;
+        let t = insert_simple_task(&c, "t", "d", Some(&a)).unwrap().id;
+        let run = |ended: i64| {
+            let id = enqueue_run(&c, &a, &t, "x", 1, 0).unwrap().unwrap();
+            mark_running(&c, &id).unwrap();
+            for seq in 0..3 {
+                insert_event(&c, &id, seq, 0, "{}").unwrap();
+            }
+            c.execute(
+                "UPDATE runs SET status='finished', ended_ms=?2 WHERE id=?1",
+                params![id, ended],
+            )
+            .unwrap();
+            id
+        };
+        let old = run(1_000);
+        let recent = run(9_000);
+        assert_eq!(prune_protocols(&c, 5_000, 2).unwrap(), 2, "one batch at a time");
+        assert_eq!(prune_protocols(&c, 5_000, 2).unwrap(), 1);
+        assert_eq!(prune_protocols(&c, 5_000, 2).unwrap(), 0);
+        assert!(events_after(&c, &old, -1, 10).unwrap().is_empty());
+        assert_eq!(events_after(&c, &recent, -1, 10).unwrap().len(), 3);
     }
 }

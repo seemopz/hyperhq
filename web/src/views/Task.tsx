@@ -342,7 +342,9 @@ function Protocol({ slug, run }: { slug: string; run: Run }) {
   }, [lines]);
   return (
     <div className="protocol" ref={box} aria-live="polite">
-      {lines.length === 0 && <span className="muted">No output yet.</span>}
+      {lines.length === 0 && (
+        <span className="muted">{run.status === "finished" ? "No protocol (older protocols are removed after a while)." : "No output yet."}</span>
+      )}
       {lines.map((l, i) => <div key={i} className={`l-${l.kind}`}>{l.text}</div>)}
     </div>
   );

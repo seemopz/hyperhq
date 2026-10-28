@@ -25,6 +25,10 @@ pub struct Config {
     /// Days after `done`/`cancelled` before a task folder is removed (results are copied first).
     #[serde(default = "default_cleanup_days")]
     pub task_cleanup_days: u32,
+    /// Days a finished run's full protocol (every stream line) is kept; its report, outcome and
+    /// usage stay for good. 0 keeps protocols for ever.
+    #[serde(default = "default_protocol_keep_days")]
+    pub protocol_keep_days: u32,
     /// On stop, running runs get this long to finish before they are interrupted and requeued.
     /// Keep it below the worker unit's `TimeoutStopSec`.
     #[serde(default = "default_drain_secs")]
@@ -119,6 +123,10 @@ fn default_bwrap() -> PathBuf {
 
 fn default_cleanup_days() -> u32 {
     14
+}
+
+fn default_protocol_keep_days() -> u32 {
+    180
 }
 
 fn default_drain_secs() -> u64 {

@@ -132,11 +132,22 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
     ));
     tokio::spawn(learn_account(front, slug.clone(), state.clone(), cli));
     tokio::spawn(sched.clone().run_loop(Duration::from_millis(cfg.tick_ms)));
-    let (cleaner, days) = (sched.clone(), cfg.task_cleanup_days);
+    let (cleaner, days, keep) = (sched.clone(), cfg.task_cleanup_days, cfg.protocol_keep_days);
     tokio::spawn(async move {
         let mut gate = std::collections::HashMap::new();
         loop {
             cleaner.clean_task_folders(days, &mut gate).await;
+            if keep > 0 {
+                let before = crate::db::now_ms() - i64::from(keep) * 86_400_000;
+                while let Ok(n) = cleaner
+                    .db()
+                    .call(move |c| store::prune_protocols(c, before, 5_000))
+                    .await
+                    && n > 0
+                {
+                    tokio::task::yield_now().await;
+                }
+            }
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
     });
