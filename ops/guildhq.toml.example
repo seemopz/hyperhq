@@ -25,6 +25,7 @@ listen = "127.0.0.1:8470"
 [limits]
 per_agent = 1
 # 2 while GuildHQ runs next to Paperclip on the same subscription (spec §19), 4 afterwards.
+# Concurrent task runs per company (each worker counts its own).
 global_tasks = 2
 chat_pool = 2
 
