@@ -15,6 +15,8 @@ web_dir = "$root/web/dist"
 tick_ms = 500
 [front]
 listen = "127.0.0.1:8470"
+# Plain HTTP on localhost.
+secure_cookies = false
 TOML
 if [ ! -e "$dir/data/instance.db" ]; then
     "$bin" --config "$dir/guildhq.toml" admin account-add main --kind subscription

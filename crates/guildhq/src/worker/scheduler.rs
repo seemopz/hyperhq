@@ -682,8 +682,6 @@ impl Scheduler {
 
         // Every task gets its own folder, with or without a project (spec §6.5, §18).
         let task_dir = self.cfg.tasks_dir.join(&task.id);
-        let meta = task_dir.join(".guildhq");
-        tokio::fs::create_dir_all(&meta).await?;
         let project = match task.project_id.clone() {
             Some(pid) => self.db.call(move |c| domain::get_project(c, &pid)).await?,
             None => None,
@@ -707,9 +705,10 @@ impl Scheduler {
         };
         let note = briefing::trigger_note(&run.trigger, &task.status).unwrap_or_default();
         let brief = briefing::build(&tv, &views, BRIEFING_CAP - note.len()) + note;
-        tokio::fs::write(meta.join(format!("briefing-{}.md", run.id)), &brief).await?;
         let setup = self.process_setup(&run.id, &agent.id).await?;
         let private = setup.private.clone();
+        // A copy for whoever debugs the run; never in the task folder, where agents plant links.
+        write_private(&private.join("briefing.md"), brief.as_bytes()).await?;
         let (aid, tid, trig, rid) = (agent.id.clone(), task.id.clone(), run.trigger.clone(), run.id.clone());
         let session_mode = setup.session_mode.clone();
         let resume = self
@@ -1391,8 +1390,8 @@ mod tests {
         let dir = f.s.cfg.tasks_dir.join(&t);
         assert!(dir.join(".fake-claude").is_dir(), "the CLI ran inside the task folder");
         assert!(
-            std::fs::read_dir(dir.join(".guildhq")).unwrap().count() == 1,
-            "only the briefing is in the task folder; prompt, token and MCP config live in the run's private directory"
+            !dir.join(".guildhq").exists(),
+            "nothing of GuildHQ's is in the task folder; briefing, prompt, token and MCP config live in the run's private directory"
         );
     }
 

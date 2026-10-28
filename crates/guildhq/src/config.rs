@@ -58,12 +58,16 @@ pub struct Config {
 #[serde(deny_unknown_fields, default)]
 pub struct FrontConfig {
     pub listen: SocketAddr,
+    /// Mark the session cookie `Secure`. On by default: behind `tailscale serve` the browser
+    /// speaks HTTPS even though the front listens on loopback. Off only for plain-HTTP setups.
+    pub secure_cookies: bool,
 }
 
 impl Default for FrontConfig {
     fn default() -> Self {
         Self {
             listen: SocketAddr::from(([127, 0, 0, 1], 8470)),
+            secure_cookies: true,
         }
     }
 }

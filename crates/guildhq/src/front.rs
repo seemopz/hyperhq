@@ -274,11 +274,7 @@ async fn login(State(st): S, headers: HeaderMap, Json(b): Json<LoginBody>) -> Re
     .await;
     match res {
         Ok(auth::Login::Ok { user, token }) => {
-            let secure = if st.cfg.front.listen.ip().is_loopback() {
-                ""
-            } else {
-                "; Secure"
-            };
+            let secure = if st.cfg.front.secure_cookies { "; Secure" } else { "" };
             let cookie = format!(
                 "{}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}{secure}",
                 auth::SESSION_COOKIE,
@@ -841,11 +837,20 @@ async fn pause_account(
     };
     tracing::warn!(account = %id, until_ms = p.until_ms, "billing account paused by rate limit");
     for slug in slugs {
-        let c = worker(&st, &slug);
-        let body = json!({"until_ms": p.until_ms});
+        let body = serde_json::to_vec(&json!({"until_ms": p.until_ms})).unwrap_or_default();
+        let st = st.clone();
         tokio::spawn(async move {
-            if let Err(e) = c.post_json("/internal/account-pause", &body).await {
-                tracing::warn!(company = %slug, "could not forward pause: {e:#}");
+            let res = system_request(
+                &st,
+                &slug,
+                "front",
+                Method::POST,
+                "/internal/account-pause",
+                body.into(),
+            )
+            .await;
+            if !res.as_ref().is_ok_and(|r| r.status.is_success()) {
+                tracing::warn!(company = %slug, "could not forward pause");
             }
         });
     }
@@ -883,9 +888,23 @@ pub async fn unpause_account(cfg: &Config, id: &str) -> anyhow::Result<()> {
     )?;
     let mut s = c.prepare("SELECT slug FROM companies WHERE account_id=?1")?;
     let slugs: Vec<String> = s.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    // The worker only takes this from the front: speak with the front's key (run as its user).
+    let secret = std::fs::read_to_string(cfg.data_dir.join("front.secret")).context("reading the front's key")?;
+    let headers = [
+        ("x-guildhq-front", secret.trim()),
+        ("x-guildhq-user-id", "system:admin-cli"),
+        ("x-guildhq-user-name", "admin cli"),
+        ("x-guildhq-instance-admin", "1"),
+        ("content-type", "application/json"),
+    ];
     for slug in slugs {
         let res = Client::new(cfg.worker_socket(&slug))
-            .post_json("/internal/account-unpause", &json!({}))
+            .request(
+                Method::POST,
+                "/internal/account-unpause",
+                &headers,
+                Bytes::from_static(b"{}"),
+            )
             .await;
         match res {
             Ok(r) if r.status.is_success() => println!("{slug}: resumed"),

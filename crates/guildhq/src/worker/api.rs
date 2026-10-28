@@ -3647,13 +3647,25 @@ async fn list_memory(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiR
 async fn read_memory(State(st): S, actor: Actor, Path((id, file)): Path<(String, String)>) -> ApiResult<Response> {
     agent_exists(&st, actor, &id, Permission::Read).await?;
     let path = memory_file(&st, &id, &file)?;
-    // The agent can write this directory: never follow a link it planted.
-    let real = tokio::fs::symlink_metadata(&path).await.is_ok_and(|m| m.is_file());
-    let text = if real {
-        tokio::fs::read_to_string(&path).await.ok()
-    } else {
-        None
-    };
+    // The agent can write this directory: open without following a link it planted (also not
+    // one swapped in after a check), and only a regular file.
+    let text = tokio::task::spawn_blocking(move || -> Option<String> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(&path)
+            .ok()?;
+        if !f.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut s = String::new();
+        f.read_to_string(&mut s).ok()?;
+        Some(s)
+    })
+    .await
+    .map_err(anyhow::Error::from)?;
     match text {
         Some(text) => Ok(([("content-type", "text/markdown; charset=utf-8")], text).into_response()),
         None => Err(ApiError::NotFound(format!("memory file {file}"))),
@@ -3851,18 +3863,22 @@ struct Pause {
     until_ms: i64,
 }
 
-async fn account_pause(State(st): S, Json(p): Json<Pause>) -> StatusCode {
+/// Only the front (with its secret) pauses or resumes a worker; a process that merely reaches
+/// the socket cannot stop a company's runs.
+async fn account_pause(State(st): S, actor: Actor, Json(p): Json<Pause>) -> ApiResult<StatusCode> {
+    db(&st, move |c| check(c, &actor, Permission::ManageCompany, None)).await?;
     let now = now_ms();
     if p.until_ms > now {
         st.sched.account.pause_until(p.until_ms.min(now + MAX_PAUSE_MS));
     }
-    StatusCode::NO_CONTENT
+    Ok(StatusCode::NO_CONTENT)
 }
 
-async fn account_unpause(State(st): S) -> StatusCode {
+async fn account_unpause(State(st): S, actor: Actor) -> ApiResult<StatusCode> {
+    db(&st, move |c| check(c, &actor, Permission::ManageCompany, None)).await?;
     st.sched.account.clear();
     st.sched.poke();
-    StatusCode::NO_CONTENT
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
@@ -4979,6 +4995,13 @@ mod tests {
             )
             .await
             .0,
+            StatusCode::UNAUTHORIZED,
+            "only the front may pause a worker"
+        );
+        assert_eq!(
+            call(&app, "POST", "/internal/account-pause", json!({"until_ms": until}))
+                .await
+                .0,
             StatusCode::NO_CONTENT
         );
         let (s, h) = call_as(&app, None, "GET", "/health", json!(null)).await;
@@ -4986,7 +5009,7 @@ mod tests {
         assert_eq!(h["company"], "lab");
         assert_eq!(h["paused_until_ms"], until);
         assert!(st.sched.account.is_paused(now_ms()));
-        call_as(&app, None, "POST", "/internal/account-unpause", json!({})).await;
+        call(&app, "POST", "/internal/account-unpause", json!({})).await;
         assert!(!st.sched.account.is_paused(now_ms()));
     }
 

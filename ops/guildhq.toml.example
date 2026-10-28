@@ -17,6 +17,8 @@ drain_secs = 120
 [front]
 # Loopback only; publish with `tailscale serve`.
 listen = "127.0.0.1:8470"
+# The session cookie is Secure (the browser reaches GuildHQ over HTTPS through tailscale serve).
+# secure_cookies = true
 
 [limits]
 per_agent = 1
