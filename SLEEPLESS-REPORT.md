@@ -73,6 +73,7 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | M8 8.4: hard locks: merge-less GitHub token without `may_merge`; mail only as drafts a person sends | `4f3ea44`, `bd40268` |
 | M8 8.3: approval-gate interface v1 (`docs/approval-gate-interface.md`), `request_approval`/`get_approval`, inbox decisions; checked in the browser | `f54a85a` |
 | M8 8.5: LDAP (LLDAP) sign-in, groups → instance admin and company roles, identity kept by e-mail | `c5a6112` |
+| M8 8.6: Nextcloud Deck mirror (cards ↔ tasks, GuildHQ wins conflicts, Deck version kept in the thread). Files ↔ documents not yet mirrored | `74215ac` |
 
 ## Decisions and questions
 
