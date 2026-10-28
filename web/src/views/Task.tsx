@@ -20,13 +20,14 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
   const call = co(slug);
   const { data, error, reload } = usePoll(
     async () => {
-      const [detail, runs, agents, members] = await Promise.all([
+      const [detail, runs, agents, members, tasks] = await Promise.all([
         call("GET", `/tasks/${id}`) as Promise<TaskDetail>,
         call("GET", `/tasks/${id}/runs`) as Promise<Run[]>,
         call("GET", "/agents") as Promise<Agent[]>,
         (call("GET", "/members") as Promise<{ user_id: string; name: string }[]>).catch(() => []),
+        (call("GET", "/tasks") as Promise<Task[]>).catch(() => []),
       ]);
-      return { ...detail, runs, agents, members };
+      return { ...detail, runs, agents, members, tasks };
     },
     5_000,
     [slug, id],
@@ -80,13 +81,7 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
         {task.labels.map((l) => <span key={l} className="badge label">{l}</span>)}
       </div>
       <ErrorLine error={error ?? act.error} />
-      {(data.depends_on.length > 0 || data.children.length > 0 || task.parent_task_id) && (
-        <div className="small">
-          {task.parent_task_id && <p>Part of <a href={href({ view: "task", slug, id: task.parent_task_id })}>parent task</a></p>}
-          {data.depends_on.length > 0 && <p>Waits for: {data.depends_on.map((d) => <a key={d} href={href({ view: "task", slug, id: d })}> {d.slice(-6)}</a>)}</p>}
-          {data.children.length > 0 && <p>Sub-tasks: {data.children.map((d) => <a key={d} href={href({ view: "task", slug, id: d })}> {d.slice(-6)}</a>)}</p>}
-        </div>
-      )}
+      <Related slug={slug} task={task} dependsOn={data.depends_on} children={data.children} tasks={data.tasks} done={reload} />
       <Attached slug={slug} id={id} docs={data.documents} done={reload} />
       <Results slug={slug} id={id} />
       <h3>Thread</h3>
@@ -105,6 +100,45 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
         {[...runs].reverse().map((r) => <RunItem key={r.id} slug={slug} run={r} agent={names.get(r.agent_id)} done={reload} />)}
       </ol>
     </section>
+  );
+}
+
+/// Parent, sub-tasks and what this task waits for; dependencies can be added and removed here.
+function Related(
+  { slug, task, dependsOn, children, tasks, done }:
+  { slug: string; task: Task; dependsOn: string[]; children: string[]; tasks: Task[]; done: () => void },
+) {
+  const [pick, setPick] = useState("");
+  const act = useAction();
+  const call = co(slug);
+  const title = (id: string) => tasks.find((t) => t.id === id)?.title ?? id.slice(-6);
+  const link = (id: string) => <a href={href({ view: "task", slug, id })}>{title(id)}</a>;
+  const candidates = tasks.filter((t) => t.id !== task.id && !dependsOn.includes(t.id) && !["done", "cancelled"].includes(t.status));
+  return (
+    <div className="small">
+      {task.parent_task_id && <p>Part of {link(task.parent_task_id)}</p>}
+      {children.length > 0 && <p>Sub-tasks: {children.map((d, i) => <span key={d}>{i > 0 && ", "}{link(d)}</span>)}</p>}
+      <p>
+        Waits for:{" "}
+        {dependsOn.length === 0 && <span className="muted">nothing</span>}
+        {dependsOn.map((d) => (
+          <span key={d}>
+            {link(d)}{" "}
+            <button className="link" aria-label={`Stop waiting for ${title(d)}`} disabled={act.busy}
+              onClick={() => act.run(() => call("DELETE", `/tasks/${task.id}/dependencies/${d}`), done)}>×</button>{" "}
+          </span>
+        ))}
+      </p>
+      <form className="row wrap" onSubmit={(e) => { e.preventDefault(); act.run(() => call("POST", `/tasks/${task.id}/dependencies`, { depends_on: pick }), () => { setPick(""); done(); }); }}>
+        <label className="sr-only" htmlFor="dep">Wait for</label>
+        <select id="dep" value={pick} onChange={(e) => setPick(e.target.value)}>
+          <option value="">wait for another task…</option>
+          {candidates.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}
+        </select>
+        <button type="submit" disabled={act.busy || !pick}>Add</button>
+      </form>
+      <ErrorLine error={act.error} />
+    </div>
   );
 }
 
