@@ -67,7 +67,7 @@ function Login({ onLogin, note }: { onLogin: (u: User) => void; note?: string })
         {note && <p className="small">{note}</p>}
         <label>
           E-mail or user name
-          <input type="text" autoComplete="username" autoCapitalize="none" spellCheck={false} value={email} onChange={(e) => setEmail(e.target.value)} required />
+          <input type="text" autoComplete="username" autoCapitalize="none" spellCheck={false} value={email} onChange={(e) => setEmail(e.target.value)} required autoFocus />
         </label>
         <label>
           Password
