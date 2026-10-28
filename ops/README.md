@@ -45,7 +45,7 @@ curl -s localhost:8470/health
 sudo tailscale serve --bg --https=443 http://127.0.0.1:8470
 ```
 
-Further people get their login in the UI (Company → Members → "Create a login"). Everyone changes their own password on their profile page; an instance admin resets a forgotten one next to the member ("reset password"), which logs that person out everywhere.
+Further people get their login in the UI (Company → Members → "Create a login for someone new"). Everyone changes their own password on their profile page; an instance admin resets a forgotten one next to the member ("reset password"), which logs that person out everywhere.
 
 There is no claim URL: the first admin exists before the first start.
 

@@ -1,0 +1,1051 @@
+# GuildHQ architecture
+
+A map of how GuildHQ is built, for whoever maintains it next. It was written from the code at
+commit `208afe6`; where it and the design spec
+(`docs/superpowers/specs/2026-10-27-guildhq-design.md`) or the spikes disagree, the code is right.
+Paths are relative to the repository root; `src/` means `crates/guildhq/src/`.
+
+Contents
+
+1. [The big picture](#1-the-big-picture)
+2. [Data on disk](#2-data-on-disk)
+3. [Databases](#3-databases)
+4. [Module map](#4-module-map)
+5. [Request flows](#5-request-flows)
+6. [The run lifecycle](#6-the-run-lifecycle)
+7. [Security model](#7-security-model)
+8. [Integrations](#8-integrations)
+9. [Operations internals](#9-operations-internals)
+10. [Testing](#10-testing)
+11. [Extension guide](#11-extension-guide)
+
+---
+
+## 1. The big picture
+
+GuildHQ is one Rust binary (`guildhq`, `src/main.rs`) with three long-lived roles and a set of
+admin subcommands, plus a React single-page app served by the front.
+
+```
+ Browser ──HTTPS──▶ tailscale serve :443 ──HTTP──▶ 127.0.0.1:8470
+                                                    ┌──────────────────────────────┐
+                                                    │ guildhq front   (user guildhq)│
+                                                    │ owns instance.db, front.secret│
+                                                    │ serves web/dist, /api, /auth  │
+                                                    └──┬───────────────────────▲────┘
+                         HTTP/1.1 over Unix sockets    │ proxy, system calls   │ account lookup,
+                         (identity headers + secret)   │                       │ pause, notify
+                         ┌─────────────────────────────┴───┐     ┌────────────┴───────────┐
+                         ▼                                 ▼     │  run_dir/front.sock     │
+              run_dir/home.sock                  run_dir/lab.sock└──────────▲──────────────┘
+          ┌───────────────────────────┐   ┌───────────────────────────┐     │
+          │ guildhq worker --company  │   │ guildhq worker --company  │─────┘
+          │ home        (user wb-home)│   │ lab          (user wb-lab)│
+          │ owns companies/home/…     │   │ owns companies/lab/…      │
+          └──────┬────────────────────┘   └───────────────────────────┘
+                 │ spawns one process group per run / live chat
+                 ▼
+          bwrap … -- claude -p --output-format stream-json …   (stdin: briefing, stdout: events)
+                 │ stdio JSON-RPC (MCP)
+                 ▼
+          guildhq mcp-stdio --socket run_dir/home.mcp.sock --token-file <private>/token
+                 │ HTTP over Unix socket, "Authorization: Run <token>"
+                 ▼
+          run_dir/home.mcp.sock  (the same worker, MCP routes only)
+```
+
+### Processes
+
+| Process | Started by | Runs as | What it does | Code |
+|---|---|---|---|---|
+| `guildhq front` | `guildhq-front.service` | `guildhq` | Web UI, login/sessions, instance admin API, proxy to workers, `/health`, notification delivery, internal socket for workers | `src/front.rs`, `src/notify.rs`, `src/auth.rs`, `src/ldap.rs` |
+| `guildhq worker --company <slug>` | `guildhq-worker@<slug>.service` | `wb-<slug>` | Owns one company database; company API; scheduler and run supervision; background loops | `src/worker/` |
+| `claude` CLI (one per task run or live chat) | the worker (`src/run/supervisor.rs:127`) | `wb-<slug>`, inside bubblewrap when `sandbox = "bwrap"` | The agent | `src/adapter/claude.rs` |
+| `guildhq mcp-stdio` | the CLI, from the run's `mcp.json` | same as the CLI, inside the sandbox | Bridges MCP JSON-RPC on stdio to the worker's MCP socket; needs no config file (`src/main.rs:118`) | `src/mcp_stdio.rs` |
+| `guildhq admin …` | an operator | `guildhq` or root (see §9) | Accounts, users, companies, CLI versions, update/rollback, snapshots, skill import | `src/main.rs:39`, `src/ops.rs`, `src/cli.rs` |
+
+Logs go to stderr for every role (`src/main.rs:111`), because stdout is the JSON-RPC channel of
+`mcp-stdio`.
+
+### OS users, groups and sockets
+
+Set up by `ops/install.sh`; sockets live in `run_dir` (`/run/guildhq`, created `1770
+root:guildhq-sock` by `ops/systemd/guildhq.tmpfiles.conf`, sticky so nobody removes another
+user's socket).
+
+| Name | Kind | Members / purpose |
+|---|---|---|
+| `guildhq` | user | Runs the front. Member of `guildhq-sock` and of every `wb-<slug>` group (`install.sh` adds it), so it can reach each worker socket. |
+| `wb-<slug>` | user + group | Runs one company's worker and its agent runs. Member of `guildhq-sock`. |
+| `guildhq-sock` | group | Lets workers reach `front.sock`; owns `/etc/guildhq` (config readable by workers). |
+
+| Socket | Bound by | Mode / group | Clients | Routes |
+|---|---|---|---|---|
+| `run_dir/front.sock` | front (`src/front.rs:626`) | 0660, chown to `front_socket_group` | workers | `internal_router` (`src/front.rs:612`): `/internal/companies/{slug}/account`, `/internal/accounts/{id}/pause`, `/internal/companies/{slug}/notify` |
+| `run_dir/<slug>.sock` | worker (`src/worker/mod.rs:53`) | 0660, group `wb-<slug>` | front, `admin` commands | `api::router` (`src/worker/api.rs:256`) — the whole company API |
+| `run_dir/<slug>.mcp.sock` | worker (`src/worker/mod.rs:54`) | 0660, group `wb-<slug>` | `mcp-stdio` inside runs | `api::mcp_router` (`src/worker/api.rs:249`): `/mcp/tools`, `/mcp/call` only |
+
+All sockets are bound with `uds::bind_exclusive` (`src/uds.rs:14`): a live socket means another
+process serves it, so a second worker for the same company refuses to start; a stale file is
+replaced. The front identifies the OS user on the other end of `front.sock` with `SO_PEERCRED`
+(`Peer`, `src/front.rs:841`) and `speaks_for` (`src/front.rs:855`) allows root, the front's own
+uid, or `wb-<slug>` for company `<slug>` only.
+
+### What speaks HTTP, and where
+
+| Surface | Listener | Notes |
+|---|---|---|
+| Public UI/API | TCP `front.listen`, default `127.0.0.1:8470` (`src/config.rs:73`) | Loopback only; published with `sudo tailscale serve --bg --https=443 http://127.0.0.1:8470`. A busy port is an error, never another port (`src/front.rs:621`). |
+| Front ↔ worker | HTTP/1.1 over UDS (`src/uds.rs`, hyper client, one connection per request) | Front forwards `content-type`, `content-disposition`, `content-security-policy` back (`src/uds.rs:44`). |
+| Outbound from front | `reqwest`/`lettre`/`ldap3` | Web Push, webhooks, Telegram, SMTP for notifications; LDAP. |
+| Outbound from worker | `reqwest`/`lettre`/`git` | Approval gates, Nextcloud, agent mail (SMTP), `git clone/fetch` for projects and templates. |
+| Inside runs | the CLI talks to Anthropic; bwrap shares the network (`--share-net`) | Egress filtering is nftables per `wb-<slug>` user (`ops/README.md`), not GuildHQ. |
+
+### Background loops
+
+| Loop | Process | Interval | Code |
+|---|---|---|---|
+| Scheduler tick (reminders, routines, start runs) | worker | `tick_ms` (1000 ms) or a `poke()` | `src/worker/scheduler.rs:1128` |
+| Account/CLI/front-key refresh | worker | 60 s (1 s while the front is down) | `src/worker/mod.rs:196` |
+| Notification outbox drain | worker | 5 s | `src/worker/notify.rs:97` |
+| Approval-gate polling + credential housekeeping | worker | 10 s | `src/worker/gates.rs:409` |
+| Nextcloud mirror | worker | 60 s | `src/worker/nextcloud.rs:856` |
+| Task/chat folder cleanup, protocol pruning | worker | 1 h | `src/worker/mod.rs:136` |
+| Company DB snapshot | worker | 6 h | `src/db/mod.rs:148` |
+| Instance DB snapshot | front | 6 h | `src/front.rs:633` |
+
+---
+
+## 2. Data on disk
+
+`data_dir` defaults to `/var/lib/guildhq` in production (`ops/guildhq.toml.example`). Helpers for
+the paths are on `Config` (`src/config.rs:146-177`) and `workspace::Layout`
+(`src/worker/workspace.rs:66`).
+
+```
+data_dir/                                  0751 guildhq            ── front
+├── instance.db (+ -wal, -shm)             0600                     front (admin cmds write too)
+├── front.secret                           0600  random token (64 hex chars); workers only learn its sha256
+├── vapid.key                              0600  Web Push key pair (src/notify.rs:141)
+├── snapshots/instance-<UTC>.db            0700/0600  front's six-hourly copies
+├── admin-snapshots/<label>/               root  `admin snapshot` / `admin update` copies
+│     instance-<UTC>.db, company-<slug>-<UTC>.db
+├── cli/<version>/bin/claude               pinned CLI installs (src/cli.rs:113); read-only in runs
+└── companies/                             0755 root
+    └── <slug>/                            0700 wb-<slug>            ── worker of <slug>
+        ├── company.db (+ -wal, -shm)      0600
+        ├── secret.key                     0600  32-byte vault key (src/worker/secrets.rs:42)
+        ├── snapshots/company-<UTC>.db     six-hourly copies
+        ├── run-secrets/<run-id>/          0700  private dir of a running run (removed at its end)
+        │     token, mcp.json, prompt.md, settings.json, briefing.md,
+        │     secrets/<NAME>, claude-config/, home/, skills/.claude/skills/<name>/
+        ├── tasks/<task-id>/               one folder per task (rw in the task's runs)
+        │     results/                     deliverables, copied out before cleanup
+        │     repo/                        the task's own git clone (repository projects)
+        │     project -> <folder>          symlink (folder projects)
+        │     .claude/                     masked by an empty read-only tmpfs in runs
+        ├── repos/<project-id>.git         bare clone per repository project (read-only in runs)
+        ├── staging/<task-id>/             a task clone while the worker builds it (never mounted)
+        ├── projects/<project-id>/results/<task-id>/   results kept after cleanup ("_none" without project)
+        ├── chats/<chat-id>/               working folder of a live chat
+        ├── agents/<agent-id>/memory/      Claude Code auto-memory of one agent (rw in its runs)
+        └── templates/<source-id>.git      bare clones of agent template sources
+```
+
+Ownership rules:
+
+- The front unit has `InaccessiblePaths=-/var/lib/guildhq/companies`
+  (`ops/systemd/guildhq-front.service`): the front never touches company data; everything goes
+  through the worker socket.
+- A worker unit can write only `companies/<slug>` and `run_dir`, and cannot see `instance.db` or
+  `front.secret` (`ops/systemd/guildhq-worker@.service`).
+- `run_dir` holds only sockets. Without the `secrets` setup (unit tests) runs use
+  `<company>/run-private/` instead of `run-secrets/` (`src/worker/scheduler.rs:129`).
+- `run-secrets/` is wiped on worker start (`src/worker/scheduler.rs:519`), so secret files of runs
+  that died with the worker never stay on disk.
+
+---
+
+## 3. Databases
+
+SQLite through `rusqlite` (bundled), one file per company plus one small instance file.
+
+- `db::open` (`src/db/mod.rs:48`) creates the file `0600` itself, then sets
+  `journal_mode=wal`, `foreign_keys=on`, `synchronous=full` (an acknowledged enqueue survives power
+  loss) and a 5 s busy timeout, then migrates.
+- **Migrations** (`src/db/mod.rs:185`): plain SQL files compiled in with `include_str!`
+  (`COMPANY_MIGRATIONS`, `INSTANCE_MIGRATIONS`, `src/db/mod.rs:11-46`). `PRAGMA user_version` holds
+  the number applied; each pending file runs in its own transaction and bumps the version. A
+  database with a higher version than the binary knows is refused — which is why rolling back past
+  a migration needs `admin rollback --restore` (§9).
+- **Access from async code**: `Db` wraps one `Arc<Mutex<Connection>>`; `Db::call` runs the closure
+  on tokio's blocking pool (`src/db/mod.rs:203-224`). The worker API wraps that again as `api::db`
+  (`src/worker/api.rs:107`), which flattens errors into `ApiError`.
+- Ids are UUID v7 strings (`db::new_id`), times are Unix milliseconds (`db::now_ms`).
+
+### Instance database (`instance.db`, owned by the front)
+
+| Table | Migration | Purpose |
+|---|---|---|
+| `accounts` | 001 | Billing accounts (`subscription` or `api_key`) and their rate-limit `paused_until_ms`. |
+| `companies` | 001, 006 | Slug → account; optional pinned `cli_version`. |
+| `users` | 002, 005 | People: e-mail (NOCASE, unique), argon2 hash, `instance_admin`, `disabled`, `directory` (LDAP vouches). |
+| `sessions` | 002 | `sha256(token)` → user, expiry, last seen. |
+| `login_failures` | 002 | One row per failed (or in-flight) login, keyed by the throttle key. |
+| `instance_audit` | 002 | Append-only (triggers abort UPDATE/DELETE) log of instance actions. |
+| `cli_versions` | 003 | Installed CLI versions: `candidate` / `active` / `previous` / `failed`. |
+| `user_channels` | 004 | Each person's notification channels, one JSON config per kind. |
+
+### Company database (`companies/<slug>/company.db`, owned by its worker)
+
+| Table | Migration | Purpose |
+|---|---|---|
+| `agents` | 001, 004, 016 | Agent rows: model, effort, prompt, config JSON, `front` (full AGENT.md frontmatter as JSON), `paused`, `owner_user_id` (personal agents), `template`. |
+| `agent_revisions` | 004 | Every saved AGENT.md body, with actor; restorable. |
+| `tasks` | 001, 002, 006, 009, 012 | Work items: status (fixed list), assignee agent or person, project, goal, parent, labels, priority, due date, `held` (review before delivery), creator, routine. |
+| `task_deps` | 003 | Task → task dependencies. |
+| `comments` | 001 | Task thread (human, agent or system). |
+| `runs` | 001, 006, 008, 010, 011 | One row per CLI process: kind `task`/`chat`, trigger, `queued`/`running`/`finished`, attempt, `not_before_ms`, pid, outcome, usage, report, `token_hash` (MCP token while running), `agent_report`, tokens/cost/model, `session_id`, `resumed_from`, `chat_id`. |
+| `run_events` | 001 | The run's protocol: every stdout line with sequence number. Pruned after `protocol_keep_days`. |
+| `inbox` | 001, 012 | Items for people: shared (`user_id` NULL) or personal, coalesced with a `count`. |
+| `meta` | 001 | Key/value scratch. |
+| `members` | 002, 012 | Company members: role `viewer`/`member`/`admin`, team lead (`reports_to`). |
+| `projects` | 002, 025 | Projects: optional `repo_url` or `folder`, default `connectors`. |
+| `project_rights` | 002 | Per-person right on a project: `read`/`write`/`manage`. |
+| `mission`, `goals` | 002 | The single mission row and the goal tree. |
+| `audit` | 002 | Append-only company audit log (triggers forbid UPDATE/DELETE). |
+| `service_keys` | 005 | Scoped API keys: name, scopes JSON, `sha256(token)`, last used, revoked. |
+| `approvals` | 006 | CLI permission prompts waiting for / decided by a person, keyed per task by `sha256(agent, tool, input)`. |
+| `proposals` | 006 | Proposed AGENT.md changes waiting for a person. |
+| `secrets` | 007 | Encrypted secrets: name, nonce, ciphertext. |
+| `budgets` | 008 | Monthly token budgets per project or for the company (agent budgets live in AGENT.md). |
+| `routines` | 009 | Cron/manual/webhook routines: task template, overlap policy, `webhook_hash`, `enabled`, next/last fire. |
+| `chats`, `chat_messages` | 010 | Live chats with an agent and their transcript. |
+| `settings` | 013 | Company settings; a row with a `project_id` overrides for that project. |
+| `documents`, `document_revisions`, `document_comments`, `task_documents` | 014 | Wiki pages with full revisions, passage comments, task attachments. |
+| `plans` | 015 | A manager agent's proposed sub-tasks awaiting approval. |
+| `template_sources`, `template_approvals` | 016 | Git sources of agent templates pinned to a commit; templates approved for personal agents. |
+| `notifications` | 017 | Outbox of messages to people (written with the inbox item). |
+| `connectors` | 018 | Connector library (MCP servers) as JSON. |
+| `mails` | 019 | Agent mail drafts and their fate (`draft`/`sending`/`sent`/`discarded`). |
+| `gates`, `gate_requests` | 020 | External approval gates and requests sent to them. |
+| `nextcloud_config`, `deck_boards`, `deck_cards` | 021, 024 | Deck mirror configuration and card ↔ task mapping with fingerprints. |
+| `nextcloud_folders`, `doc_files` | 022 | Document ↔ Nextcloud file mirror. |
+| `skills`, `skill_files` | 023 | Company skill library (text files per skill). |
+| (indexes) | 026 | Board and reminder indexes on `tasks`. |
+
+---
+
+## 4. Module map
+
+### Binary entry and shared plumbing
+
+| File | Responsibility |
+|---|---|
+| `src/main.rs` | CLI parsing (clap): `front`, `worker`, `mcp-stdio`, `admin …`; tracing to stderr; SIGTERM/SIGINT shutdown future. |
+| `src/lib.rs` | Module list. |
+| `src/config.rs` | `Config` from one TOML file shared by front and workers (`deny_unknown_fields`); path helpers; `validate_slug`. |
+| `src/db/mod.rs` | Open/migrate SQLite, `Db` async wrapper, snapshots (`VACUUM INTO`) and their retention. |
+| `src/db/migrations/{instance,company}/*.sql` | Schema, one file per change. |
+| `src/uds.rs` | HTTP/1.1 over Unix sockets: `bind_exclusive`, a minimal `Client`. |
+| `src/stream.rs` | Parses `claude --output-format stream-json` lines into `StreamEvent`s; reads structured fields only. |
+
+### Front
+
+| File | Responsibility |
+|---|---|
+| `src/front.rs` | `FrontState`; public router (UI files, `/auth/*`, `/api/users`, `/api/companies`, proxy, routine webhooks, `/health`); internal router for workers; CSRF rule; identity headers; admin functions that write the instance DB (`add_account`, `add_user`, `add_company`, `unpause_account`). |
+| `src/auth.rs` | Argon2 passwords, session tokens (only hashes stored), login throttle, directory users. |
+| `src/ldap.rs` | LDAP (LLDAP) sign-in: service bind, search, user bind; group → role mapping. |
+| `src/notify.rs` | Notification channels (webhook, Telegram, e-mail, Web Push), per-person channel API, SSRF-safe resolver, delivery endpoint for workers. |
+| `src/cli.rs` | Pinned CLI versions: install into `data_dir/cli/<v>`, probe, activate, roll back, per-company pin. |
+| `src/ops.rs` | `admin snapshot`, `admin update` (snapshot, swap, restart, health check, auto-rollback), `admin rollback [--restore]`, skill import. |
+| `src/mcp_stdio.rs` | The MCP stdio server inside runs; forwards `tools/list` and `tools/call` to the worker. |
+
+### Runs (shared by task runs and chats)
+
+| File | Responsibility |
+|---|---|
+| `src/adapter/mod.rs` | `RunSpec` (everything to start one run) and the `RuntimeAdapter` trait. |
+| `src/adapter/claude.rs` | `ClaudeCli` builds the `claude -p` command line; `PinnedCli` picks the active version or the configured fallback. |
+| `src/run/sandbox.rs` | `SandboxMode`, `SandboxPlan`, `bwrap_args`. |
+| `src/run/supervisor.rs` | Spawns the process group, writes the briefing, reads stdout line by line (capped), watchdog, stop escalation, stderr tail. |
+| `src/run/outcome.rs` | `StopReason`, `RunReport`, `Outcome` and `decide()`. |
+| `src/run/retry.rs` | Per-agent retry policy (backoff or fixed attempts). |
+| `src/run/resume.rs` | Optional `session: resume` and its fall-back to a fresh run. |
+| `src/run/briefing.rs` | The capped briefing (why, task, last comments) and trigger notes. |
+
+### Worker
+
+| File | Responsibility |
+|---|---|
+| `src/worker/mod.rs` | Worker start-up: open DB, bind sockets, build the scheduler (env allow-list, secrets, MCP, sandbox), recover, spawn loops, serve, drain on stop. |
+| `src/worker/api.rs` | The company HTTP API (91 route paths), the `Actor` extractor, `check()`, service-key scopes, task/comment/wake helpers used by MCP too. |
+| `src/worker/authz.rs` | `Role`, `ProjectRight`, `Permission`, `Actor::can`. |
+| `src/worker/scheduler.rs` | The run queue: tick, limits, start/execute/finish, process setup (secrets, settings, skills), MCP config, sandbox plan, recovery, shutdown/drain, cleanup. |
+| `src/worker/chat.rs` | Live chats: one CLI with open stdin per chat, chat pool, idle close, chat → task. |
+| `src/worker/mcp.rs` | GuildHQ's MCP tools for agents: `RunCaller` (run-token auth), tool schemas, dispatch, permission prompts (`approve`), questions, plans, proposals. |
+| `src/worker/workspace.rs` | Task folders, per-task git clone from a bare repo, project folder links, results copy and cleanup, the hardened `git()` helper. |
+| `src/worker/store.rs` | SQL for agents, tasks, comments, runs, inbox (plain functions on a connection). |
+| `src/worker/domain.rs` | Projects, mission, goals, settings, @mentions, reminders, dependencies and the wakes they cause. |
+| `src/worker/agents.rs` | AGENT.md parse/validate/render, revisions, permission flags → CLI permission rules, `grants_beyond`. |
+| `src/worker/secrets.rs` | The vault (XChaCha20-Poly1305), hard-lock names, per-run materialisation. |
+| `src/worker/connectors.rs` | Connector library; which connectors a run gets; render into `mcp.json` with `secret:` values resolved. |
+| `src/worker/skills.rs` | Skill library; copy an agent's skills into the run's private dir. |
+| `src/worker/gates.rs` | External approval gates (`docs/approval-gate-interface.md`): submit, poll, decide, store credentials. |
+| `src/worker/mail.rs` | Agent mail drafts and sending them after a person decides. |
+| `src/worker/nextcloud.rs` | Deck board ↔ tasks and WebDAV folder ↔ documents mirror. |
+| `src/worker/notify.rs` | Notification outbox: queue with the inbox item, drain to the front, backoff. |
+| `src/worker/routines.rs` | Routines: cron next-fire, overlap policy, firing. |
+| `src/worker/templates.rs` | Agent templates from git sources pinned to a commit (bare clones, diff before re-pinning). |
+| `src/worker/usage.rs` | Token/cost accounting, monthly budgets, 80 % warnings and 100 % stops, usage report. |
+| `src/worker/ratelimit.rs` | `AccountState`: the billing account's pause (extend-only, clamped). |
+| `src/worker/audit.rs` | Append-only audit log: `Who`, `record`, paging. |
+| `src/worker/documents.rs` | Documents with revisions (optimistic `base_revision`), passage comments, attachments, search. |
+| `src/worker/artifacts.rs` | Result files: list, open without following links (`O_NOFOLLOW` per component), content types. |
+
+### Other crates and tests
+
+| File | Responsibility |
+|---|---|
+| `crates/fake-claude/src/main.rs` | Scripted stand-in for the `claude` CLI (§10). |
+| `crates/fake-claude/scenarios/*.jsonl` | Scenario scripts selected by `--model fake:<name>`. |
+| `crates/fake-claude/fixtures/real/*.jsonl` | Recorded output of the real CLI, parsed in `src/stream.rs` tests. |
+| `crates/guildhq/tests/support/mod.rs` | `Stack`: starts real front and worker processes against fake-claude. |
+| `crates/guildhq/tests/e2e.rs` | End-to-end flows, plus the ignored real-CLI smoke test. |
+| `crates/guildhq/tests/paperclip_regressions.rs` | One test per failure mode of the predecessor (spec §18). |
+
+### Web UI (`web/src`, React 19 + Vite, no router or state library)
+
+| File | Responsibility |
+|---|---|
+| `main.tsx` | Mounts `<App/>`. |
+| `App.tsx` | Session check (`/auth/me`), login form, re-login overlay on `SESSION_ENDED`, the shell with company switcher and view selection by route. |
+| `api.ts` | `api()` fetch wrapper (always JSON, raises `ApiError`, fires `SESSION_ENDED` on 401), `apiText()`, `co(slug)` for company calls, shared types. |
+| `router.ts` | Hash routes `#/c/<slug>/<view>[/<id>]` and `#/me`: `parse`, `href`, `useRoute`. |
+| `poll.ts` | `usePoll`: load now and every N ms while the tab is visible; only the newest answer wins. |
+| `events.ts` | Turns stored stream-json lines into readable lines for the live run view. |
+| `board.ts` | Board columns and sorting. |
+| `markdown.tsx` | Minimal Markdown → React elements (no HTML), for result previews. |
+| `styles.css` | All styles. |
+| `logic.test.ts` | Vitest unit tests for router, board, events, documents, labels, markdown. |
+| `views/Inbox.tsx` | "Waiting for me": inbox items, approvals, plans, proposals, mails, gate requests, task release. |
+| `views/Board.tsx` | Kanban by status, filters, new task. |
+| `views/Task.tsx` | Task detail: thread, edit, dependencies, documents, runs with live protocol (polls `/runs/{id}/events?after=`), stop, artifacts. |
+| `views/Agents.tsx` | Org chart; agent detail with AGENT.md editor, revisions, memory, skills, templates, start chat. |
+| `views/Chat.tsx` | A live chat: messages, close, turn into task. |
+| `views/Company.tsx` | Mission, goals, projects and rights, members and logins, routines, settings, secrets, service keys, connectors, gates, Nextcloud. |
+| `views/Costs.tsx` | Monthly usage report and budgets. |
+| `views/Docs.tsx` | Documents: search, list, page with revisions and passage comments. |
+| `views/Notifications.tsx` | The person's profile: notification channels (incl. Web Push via `public/sw.js`), password change. |
+| `views/common.tsx` | `ErrorLine`, `useAction`, `when`, `Badge`. |
+
+---
+
+## 5. Request flows
+
+### 5.1 Login and session
+
+```
+Browser                      front (src/front.rs:240)                    instance.db
+  │ POST /auth/login {email,password}  (JSON)
+  │──────────────────────────▶ csrf_ok?  ──no──▶ 403
+  │                           email := trim+lowercase
+  │                           auth::login_lookup ───────────────────────▶ count failures (15 min) for throttle_key
+  │                             ≥5 ──▶ 429                                insert a failure row now
+  │                           spawn_blocking: login_check (argon2;        user row (or none)
+  │                             unknown e-mail verifies a dummy hash)
+  │                           no local match and [ldap] set?
+  │                             ldap::authenticate → directory_login → auth::directory_user
+  │                             (background: PUT /members/{id}/sync on each mapped company)
+  │                           auth::login_record ───────────────────────▶ success: clear failures, purge expired
+  │                                                                       sessions, insert sha256(token)
+  │◀── 200 {user} + Set-Cookie guildhq_session=<token>; HttpOnly; SameSite=Lax; Path=/; Max-Age=30d; Secure
+```
+
+- Throttle: `MAX_FAILURES = 5` in `FAILURE_WINDOW_MS = 15 min` (`src/auth.rs:17`), counted per
+  `throttle_key` (lowercase printable ASCII only, `src/auth.rs:179`) so every spelling of a login
+  shares one count. The attempt is recorded before the password check, so parallel guesses cannot
+  slip through (`src/auth.rs:190`).
+- Sessions: 30 days for local users, slid forward at most once an hour on use
+  (`src/auth.rs:276`); directory users get 12 hours, never extended (`DIRECTORY_SESSION_MS`).
+  `Secure` is on unless `front.secure_cookies = false` (dev only).
+- Password change (`POST /auth/password`) goes through the same throttle and ends every other
+  session (`src/auth.rs` `set_password_hash`); admin reset via `PATCH /api/users/{id}` ends all.
+- LDAP vouches only for directory users or new people; a local account with the same e-mail must be
+  linked first (`PATCH /api/users/<id> {"directory": true}`, `src/auth.rs:122`).
+
+### 5.2 A browser API call through the front to a worker
+
+Example: `PATCH /api/companies/home/tasks/<id>`.
+
+1. **Route** — `/api/companies/{slug}/{*rest}` → `proxy` (`src/front.rs:761`).
+2. **Authenticate** (`src/front.rs:184`): a `Bearer ghq_sk_<slug>_…` header is a service key and is
+   passed through unchecked (the worker checks it); anything else needs a live session cookie, and
+   mutating methods must pass `csrf_ok`.
+3. **Company check**: valid slug and a row in `companies`; otherwise 404 (after auth, so names
+   cannot be probed).
+4. **Path filter**: first segment `internal`, `health` or `mcp`, or any `.`/`..` segment → 404.
+   The raw (still percent-encoded) path and query are forwarded; body limit 16 MiB.
+5. **Identity headers** (`src/front.rs:219`), built from scratch so nothing the client sent under
+   these names survives: `x-guildhq-front: <front secret>`, `x-guildhq-user-id`,
+   `x-guildhq-user-name`, `x-guildhq-instance-admin: 0|1` — or just the `authorization` header for
+   a service key.
+6. **Worker socket** `run_dir/home.sock` (`uds::Client`).
+7. **Worker middleware** `key_scopes` (`src/worker/api.rs:201`): only for bearer requests; the
+   matched route must be in `KEY_ROUTES` with a scope the key has, else 403.
+8. **`Actor` extractor** (`src/worker/api.rs:115`): a bearer token is looked up in `service_keys`;
+   otherwise `x-guildhq-front` must hash to the `front_auth_hash` the worker learned from the front
+   (`learn_account`, `src/worker/mod.rs:196`). The role comes from `members`; instance admins are
+   `Admin` everywhere.
+9. **Handler**: runs inside `api::db(...)` on the blocking pool; calls
+   `check(c, &actor, Permission::…, project)` (`src/worker/api.rs:171`), opens a transaction,
+   changes data, writes `audit::record` in the same transaction, commits. Wakes (agent runs) are
+   enqueued after the commit (`st.sched.enqueue`, which also `poke()`s the tick loop).
+10. **Response**: the front copies status, content type, `content-disposition` and
+    `content-security-policy`, and adds `x-content-type-options: nosniff`. An unreachable worker is
+    502.
+
+`GET /api/companies` is handled by the front itself: it asks every worker `GET /me` with the
+caller's identity and lists the ones that answer (instance admins also see unreachable ones).
+
+Routine webhooks (`POST /hooks/{slug}/{routine}`, `src/front.rs:98`) skip the session: the front
+forwards only `x-guildhq-token` to the worker's `/internal/routines/{id}/webhook`, which compares
+its hash with `routines.webhook_hash`, requires `enabled = 1`, and refuses a second firing within
+60 s (`src/worker/api.rs:3263`). Every failure looks like 401 to the caller.
+
+### 5.3 An agent's tool call (MCP)
+
+```
+claude CLI ──stdin──▶ guildhq mcp-stdio (src/mcp_stdio.rs:45)
+   {"method":"tools/call","params":{"name":"comment","arguments":{…}}}
+                         │ token from --token-file (<private>/token, 0600)
+                         │ POST /mcp/call  Authorization: Run <token>   over run_dir/<slug>.mcp.sock
+                         ▼
+               worker mcp_router → RunCaller extractor (src/worker/mcp.rs:54)
+                 sha256(token) = runs.token_hash AND runs.status='running'
+                 → run id, agent, task, mentioned?, reviewing?, chat?
+               call_tool → dispatch (src/worker/mcp.rs:226) → tool → reuse api::*_as helpers
+                         ▼
+   {"content":[{"type":"text","text":…}],"isError":false|true}  ──stdout──▶ CLI
+```
+
+- `initialize` and `ping` are answered by the bridge itself; it supports MCP protocol versions
+  `2025-11-25` back to `2024-11-05` (`src/mcp_stdio.rs:15`).
+- The token is created per run in `write_mcp_config` (`src/worker/scheduler.rs:367`); only its hash
+  is stored, and `finish` sets `token_hash = NULL`, so a token is valid only while its run runs.
+- Tool errors become `isError: true` text the agent can read; `approve` (the CLI's
+  `--permission-prompt-tool mcp__guildhq__approve`) always answers a decision JSON, even on
+  internal errors (`src/worker/mcp.rs:157`).
+
+Tools (`src/worker/mcp.rs:96`): `get_task`, `get_comments`, `comment`, `set_status`,
+`create_subtask`, `ask_human`, `propose_agent_change`, `approve`, `report`, `propose_plan`,
+`send_mail`, `request_approval`, `get_approval`, `read_knowledge`, `write_knowledge`. A chat run
+gets only `get_task`, `get_comments`, `read_knowledge`, `approve` (`CHAT_TOOLS`, line 40), and
+`approve` in a chat always denies.
+
+---
+
+## 6. The run lifecycle
+
+### 6.1 States and triggers
+
+```
+           enqueue_run (coalesces per agent+task)                 finish (one transaction)
+ wake ───────────────────────────────▶ queued ──tick: mark_running──▶ running ──supervise──▶ finished
+ (assignment, comment, mention,          ▲   not_before_ms ≤ now                       outcome ┐
+  agent_comment, agent_mention,          │                                                     │
+  dependency_done, children_done,        └────── requeue: retry / rate_limit_resume / ─────────┘
+  review, approval, reopened, routine,           resume_after_shutdown / recovered /
+  …)                                             resume_fallback / mention_retry
+```
+
+- `store::enqueue_run` (`src/worker/store.rs:461`) inserts a `queued` run unless one is already
+  queued for the same agent and task; a queued run is upgraded to `review`/`approval` when such a
+  wake arrives, because those allow more.
+- `not_runnable` (`src/worker/scheduler.rs:1170`) is checked when the run starts: done/cancelled
+  tasks run only for `review`; a non-assignee runs only for mention/review triggers; a blocked task
+  runs only for `HUMAN_WAKES` (assignment, comment, mention, reopened, approval); open dependencies
+  allow only comment/mention. A skipped run is finished as `stopped` with the reason.
+- `requeue_trigger` (line 1194) keeps mention runs as `mention_retry` and reviews as `review`.
+
+### 6.2 The scheduler tick and its limits
+
+`run_loop` (`src/worker/scheduler.rs:1128`) does, every `tick_ms` or on `poke()`:
+`domain::send_reminders` → `fire_routines` → `tick`. Errors are logged at most once a minute.
+
+`tick` (line 563), under `tick_lock`:
+
+1. Stops if shutting down.
+2. **Account pause**: if the billing account is paused and the company has no
+   `ANTHROPIC_API_KEY_FALLBACK` secret, nothing starts (the tick time still advances).
+3. Loads queued runs with `not_before_ms ≤ now` and all running runs.
+4. **Limits** (`[limits]`, `src/config.rs:82`; counted per company worker):
+   `per_agent` (default 1) counts only task runs, so an open chat never blocks task work;
+   `global_tasks` (default 4; the example config sets 2) caps running task runs; `chat_pool`
+   (default 2) caps chats (enforced in `chat_send`, `src/worker/chat.rs:240`).
+5. **Budgets**: `usage::exhausted` (`src/worker/usage.rs:134`) checks the agent's AGENT.md budget,
+   the task's project budget and the company budget for the current month; a used-up budget leaves
+   the run queued and files one inbox item per scope and month.
+6. Claims with `store::mark_running` (`UPDATE … WHERE status='queued'`) and `start()`s it.
+7. Records `last_tick_ms` (shown by `/health`).
+
+**Rate limits and the fallback key.** The worker learns its account and pause from the front every
+minute. When a run ends `rate_limited`, `finish` clamps the reset time to 1 min – 8 days
+(`src/worker/ratelimit.rs:7-11`), extends the local pause and calls the `PauseSink`, which posts
+`/internal/accounts/{id}/pause` to the front; the front stores it (extend-only) and forwards
+`/internal/account-pause` to every worker of a company on that account (`src/front.rs:914`).
+During a pause, `process_setup` (`src/worker/scheduler.rs:233`) gives a run the company secret
+`ANTHROPIC_API_KEY_FALLBACK` as `ANTHROPIC_API_KEY` (removing the subscription credentials) and
+marks it `on_fallback`; if that run hits its own limit, only that run waits for its reset and the
+subscription pause is not extended. `admin account-unpause` clears the pause everywhere.
+
+### 6.3 Preparing a task run (`execute`, `src/worker/scheduler.rs:691`)
+
+1. In one transaction: load agent and task, apply `not_runnable`, move an `open`/`blocked` task
+   to `in_progress` (unless it waits for dependencies).
+2. **Task folder** (`Layout::prepare`, `src/worker/workspace.rs:118`): `tasks/<id>/results/`
+   always exists.
+   - **Repository project**: under a per-repository lock, the bare clone
+     `repos/<project>.git` is created once (`git clone --bare`) and then fetched with
+     `+refs/heads/*:refs/remotes/origin/*`; its HEAD follows the remote default branch and local
+     branch refs are deleted; the bare repo's config pins `gc.auto=0`, `gc.pruneExpire=never` and
+     `maintenance.auto=false`, because task clones borrow its objects. The task gets **its own
+     repository**, built in `staging/<task-id>` (a folder no run can reach, so an agent cannot plant
+     a filter or link while the worker's git works there) and renamed to `tasks/<id>/repo/`:
+     `git init -b task/<task-id>`, `objects/info/alternates` pointing at the bare repo's objects (by
+     the same absolute path the sandbox mounts, not a resolved one), a fetch of
+     `refs/remotes/origin/*` from the bare repo, checkout of the default branch as
+     `task/<task-id>`, `origin` set to the real URL, `push.autoSetupRemote`. A `repo` that is a
+     link, or has no real `.git` directory, is removed and rebuilt; the worker never runs git
+     inside a task's clone after creating it. The bare repo is shared by all tasks of the project
+     and is read-only in runs. (Older docs say "worktree"; the code uses this clone-with-alternates
+     since `b84f9a9`.)
+   - **Folder project**: a `project` symlink to the canonical folder.
+   - Only remote URLs are allowed (`https://`, `ssh://`, scp-style; `allowed_repo_url`, line 255).
+   - Every git call goes through `workspace::git` (line 19): hooks off, fsmonitor off, `ext::`
+     transport off, `gc.auto=0` (task clones borrow objects), no prompts, 10 min timeout; in a
+     `*.git` directory it sets `GIT_DIR`/`GIT_COMMON_DIR` and removes a planted `commondir`.
+3. **Briefing** (`src/run/briefing.rs:51`): mission/goal chain ("why"), the task, the last 10
+   comments (4 KiB each), capped at 32 KiB, plus a trigger note for reviews. It is piped to stdin,
+   never put in the environment.
+4. **Process setup** (`process_setup`, line 233) in `run-secrets/<run>/` (0700):
+   - environment = the worker's allow-listed variables (`PASS_ENV`, `src/worker/mod.rs:38`) plus
+     secrets: the agent's `secrets:` list plus the CLI credential (`ENV_SECRETS`), materialised by
+     `secrets::materialize` (§7.4);
+   - in the sandbox a fresh `CLAUDE_CONFIG_DIR` and `HOME` inside the private dir;
+   - the agent's `skills:` copied to `skills/.claude/skills/<name>/` (passed with `--add-dir`);
+   - `settings.json`: permission rules from AGENT.md flags (`agents::permission_rules`,
+     `src/worker/agents.rs:392`) and `autoMemoryDirectory = agents/<id>/memory`.
+5. **Prompt file** `prompt.md`: the agent prompt + secret-file note + language note (setting
+   `agent_language`) + where results go + the git branch note. Passed with
+   `--append-system-prompt-file`.
+6. **MCP config** `mcp.json` (`write_mcp_config`, line 367): the `guildhq` server
+   (`<exe> mcp-stdio --socket <slug>.mcp.sock --token-file <private>/token`) plus the agent's and
+   the project's connectors (personal agents get only their own; `connectors::for_run`), with
+   `secret:NAME` values resolved. Missing connectors file a `connector_missing` inbox item.
+7. **Resume**: with `session: resume` in AGENT.md, the last successful session of this agent on this
+   task is passed as `--resume` (`src/run/resume.rs:16`).
+8. **Command** (`src/adapter/claude.rs:11`):
+   `claude -p --output-format stream-json --verbose --model M --effort E --permission-mode auto
+   --setting-sources project --strict-mcp-config --append-system-prompt-file P [--resume S]
+   [--add-dir SKILLS] --settings S --mcp-config C --permission-prompt-tool mcp__guildhq__approve`,
+   run in the work directory (the clone or the task folder). The binary is the company's pinned CLI
+   (`PinnedCli`).
+
+### 6.4 The sandbox plan (`sandbox_plan`, `src/worker/scheduler.rs:451`; `bwrap_args`, `src/run/sandbox.rs:59`)
+
+| Path | Mount | Why |
+|---|---|---|
+| `/usr`, `/etc/ssl`, `/etc/resolv.conf`, `/etc/hosts`, `/etc/passwd`, `/etc/group`, `/etc/nsswitch.conf`, `/etc/ca-certificates`, `/opt` | read-only (`--ro-bind-try`) | The system (`SYSTEM_RO`) |
+| `/bin`, `/sbin`, `/lib`, `/lib64` | symlinks into `/usr` | Merged-/usr |
+| `/proc`, `/dev`, `/tmp` | fresh proc, minimal dev, tmpfs | |
+| guildhq binary, `data_dir/cli`, the fallback CLI's install prefix | read-only | Run the CLI and `mcp-stdio` (`src/worker/mod.rs:102`) |
+| connector programs (`stdio` commands) | read-only, the file only; refused if inside `data_dir` | `mount_programs`, line 432 |
+| `repos/<project>.git` | read-only | Objects of the task clone (`project_ro_paths`) |
+| `tasks/<task>` | read-write | The task folder |
+| `agents/<agent>/memory` | read-write | The agent's memory |
+| `run-secrets/<run>` | read-write | Prompt, settings, token, secrets, CLI config/home |
+| project folder (folder projects) | read-write | `project_paths`, refused if inside or above `data_dir` |
+| `<slug>.mcp.sock` | bind | The only GuildHQ socket visible |
+| `.claude/` in the task folder and work dir | empty tmpfs, remounted read-only | No planted settings/hooks load |
+| `ro_overlays` (`config`, `hooks` of a writable bare repo) | read-only over the bind | Only applies if a writable path looks like a bare repo |
+
+Flags: `--unshare-all --share-net --die-with-parent`, **no** `--new-session` (the CLI must stay in
+the process group the supervisor signals; bwrap does not forward signals), `--chdir <workdir>`.
+With `sandbox = "off"` (the default; dev machines) runs are not isolated from each other, which
+the worker logs and `/health` reports as `"sandbox": "off"`. Feasibility on a host:
+`ops/spikes/sandbox-check.sh`, background in `docs/spikes/sandbox.md`.
+
+### 6.5 Process supervision (`src/run/supervisor.rs`)
+
+- Spawn with `env_clear()` + the run's env, `process_group(0)` (the CLI leads its own group),
+  piped stdio, `kill_on_drop`; the pid is stored with the briefing size.
+- The briefing is written to stdin; for chats stdin stays open and forwards messages.
+- Stdout is read line by line, each line capped at `MAX_EVENT_BYTES` (1 MiB) + 1
+  (`read_line_capped`). Every line goes to an unbounded channel; a writer task stores batches in
+  `run_events` in one transaction, so a slow disk never blocks the pipe.
+- **Watchdog** (line 44): the silence timer (`limits.silence_timeout_min`, default 10) is paused
+  while any `tool_use` is open (matched by `tool_result` ids); `max_run_min` (default 60) always
+  applies. `0` means off. Minutes are `limit_minute_ms` long (tests shorten them).
+- **Stop escalation** (`begin_stop`, line 235): SIGINT to the group, SIGTERM after
+  `sigint_grace` (20 s), SIGKILL after `sigterm_grace` (10 s). Triggers: watchdog, a stop request
+  (`User`, `Shutdown`, `WaitingHuman`), or a rate-limit event in the stream.
+- After the CLI exits, the whole group is SIGKILLed (backgrounded tools die), stdout is drained for
+  up to 2 s, and the last 16 KiB of stderr kept.
+- **Drain on stop** (`Scheduler::shutdown`, `src/worker/scheduler.rs:1089`): no new runs or chats,
+  chats' stdin closes, running runs get `drain_secs` (120) to finish, then the rest get
+  `StopReason::Shutdown` → outcome `interrupted` → requeued without counting as a failure. The unit
+  has `KillMode=mixed`, `TimeoutStopSec=180`.
+- **Recovery on start** (`recover_on_start`, line 517): wipes `run-secrets/`, resets mails stuck in
+  `sending`, kills orphaned CLI process groups (`kill_orphan`), finishes `running` runs as
+  `interrupted` and requeues them with the same attempt number.
+
+### 6.6 Stream protocol and outcome
+
+`stream::parse_line` (`src/stream.rs:104`) reads only structured fields: `system/init`,
+`assistant` (tool_use ids, top-level `error` such as `authentication_failed`/`rate_limit`, usage per
+message id), `user` (tool_result ids), `rate_limit_event`, `result`. Model or tool text is never
+interpreted (a tool printing "please log in" is not an auth failure). Unparseable lines are stored
+and ignored.
+
+`outcome::decide` (`src/run/outcome.rs:47`):
+
+| Outcome | When | `finish` does (`src/worker/scheduler.rs:900`) |
+|---|---|---|
+| `success` | a successful `result` event | posts the agent's `report` (or the result text) as a comment |
+| `error` | an unsuccessful `result` | retry policy (or resume fallback) |
+| `crashed` | no `result` | retry policy (or resume fallback) |
+| `timeout_silence`, `timeout_max_runtime` | watchdog stop without success | retry policy |
+| `auth_failure` | `authentication_failed` in the stream | blocks the task, `auth_failure` inbox item, no retry |
+| `rate_limited` | rate-limit event or error without success | pause (§6.2), requeue at reset (`rate_limit_resume`) |
+| `interrupted` | shutdown stop | requeue now (`resume_after_shutdown`) |
+| `stopped` | stop by a person / reassignment | nothing |
+| `waiting_human` | `ask_human`, `approve`, `request_approval`, `propose_plan` ended the run, or a failure after the run asked a person | nothing (the tool already blocked the task and filed the inbox item) |
+| `resume_failed` | a resumed run failed | fresh run queued (`resume_fallback`), not a failure |
+
+Usage (`tokens`, `cost_usd`, `model`, `session_id`) is recorded for every outcome; tokens are the
+larger of the `result` figure and what was streamed (`RunReport::charged_tokens`). After every run
+`usage::warn_if_close` files one 80 % warning per scope and month.
+
+### 6.7 Retries
+
+`run::retry` (`src/run/retry.rs:40`), per agent in AGENT.md `retry:`:
+
+- `backoff` (default, `notify_after: 3`): retry after 1 min × 2^(n−1), capped at 1 h; a
+  `run_failing` inbox item every `notify_after` consecutive failures.
+- `fixed { attempts }`: retry after 1 min until `attempts` failures, then block the task with a
+  `run_failed` inbox item.
+
+`store::consecutive_failures` (`src/worker/store.rs:555`) counts back over failures only; stops,
+shutdowns and rate limits do not break the streak, and a run a person caused starts a new one.
+Setup failures before the process starts (`fail_setup`) are treated as `crashed`.
+
+### 6.8 Live chats (`src/worker/chat.rs`)
+
+A chat is one CLI process with `--input-format stream-json` and stdin kept open, run in
+`chats/<chat-id>/` with the same process setup, sandbox and MCP config as a task run (chat tool
+set). Its run row is inserted directly as `running` (never queued). `chat_send` (line 201)
+refuses while stopping, for a paused agent or an exhausted agent/company budget, and when
+`chat_pool` slots are taken. The first stdin line carries the last 30 messages as history; each
+`result` event becomes an agent message. The chat closes after `chat_idle_min` quiet minutes
+(default 10): stdin closes, SIGINT after up to 30 s. Chat runs have no silence timeout, only
+`max_run_min`. "Turn into task" creates a task from the transcript.
+
+### 6.9 Notifications and cleanup after runs
+
+- Inbox items (`store::upsert_inbox`, `store::notify_user`, `src/worker/store.rs:612`) write a
+  `notifications` outbox row in the same transaction (§8.1).
+- Hourly loop (`src/worker/mod.rs:136`): `clean_task_folders` removes folders of tasks finished
+  more than `task_cleanup_days` (14) ago — re-checked under `tick_lock`, results copied to
+  `projects/<p>/results/<task>/` first, never following links (`Layout::clean`,
+  `src/worker/workspace.rs:231`); `clean_chat_folders` removes quiet chats' folders; protocol lines
+  of runs ended more than `protocol_keep_days` (60) ago are deleted in batches of 5000
+  (`store::prune_protocols`). Reports, outcomes and usage stay.
+
+---
+
+## 7. Security model
+
+### 7.1 Trust boundaries
+
+```
+ Internet/tailnet ──▶ tailscale serve ──▶ front (TCP, loopback)          boundary A: login, CSRF, sessions
+ front ──▶ worker socket                                                  boundary B: front secret in headers
+ agent (CLI + its tools, untrusted) ──▶ <slug>.mcp.sock                   boundary C: run token, may_write rules
+ agent ──▶ files                                                          boundary D: bwrap mounts, OS user
+ company A ──✕── company B                                                boundary E: OS users, 0700 dirs, separate DBs
+```
+
+| Boundary | Enforced by |
+|---|---|
+| A | Session cookie (`HttpOnly`, `SameSite=Lax`, `Secure`), `csrf_ok`, login throttle, argon2 (`src/auth.rs`, `src/front.rs`). |
+| B | Workers accept a person's identity only with the front's secret, whose sha256 they learn from `front.sock` (`WorkerState::is_front_secret`, `src/worker/api.rs:50`). Needed because agent processes share the worker's OS user. Service keys are checked against `service_keys` and limited to `KEY_ROUTES`. |
+| C | Run tokens valid only while the run is `running`; tools act as the agent and `may_write` (`src/worker/mcp.rs:195`) limits writes to the run's task, its sub-tasks and tasks the agent created; mentioned runs may only read and comment in that thread. Reads (`get_task`, `get_comments`, `read_knowledge` by id) are not limited to the agent's own task. |
+| D | bubblewrap plan (§6.4), `.claude/` masks, secrets only in the run's private dir, hardened git, `O_NOFOLLOW` for result files and memory files, symlink-safe cleanup. |
+| E | One OS user and one 0700 directory per company; the front cannot read company dirs (`InaccessiblePaths`); `speaks_for` on `front.sock`; notifications from a worker only reach that company's members (`src/notify.rs:559`). |
+
+### 7.2 What an agent can and cannot reach (sandboxed)
+
+| Can | Cannot |
+|---|---|
+| Its task folder, its clone, the project's bare repo (read), a folder project's folder | Other tasks' folders, `company.db`, `secret.key`, snapshots, other runs' private dirs |
+| Its agent's memory dir | Other agents' memory |
+| Its run's private dir (token, its own secret files) | `<slug>.sock` (people API), `front.sock`, `instance.db`, `front.secret` |
+| `<slug>.mcp.sock` with its run token | Worker-only secrets (`MAIL_SMTP_URL`, `MAIL_FROM`, `NEXTCLOUD_MIRROR_PASSWORD`, `ANTHROPIC_API_KEY_FALLBACK` by name, gate tokens) |
+| The network (filtered by nftables outside GuildHQ) | The merge-capable `GITHUB_TOKEN` without `may_merge` |
+
+Without the sandbox (`sandbox = "off"`) an agent runs as `wb-<slug>` with full access to that
+user's files and sockets; the front secret and service-key checks still keep it out of the people
+API, and `speaks_for`/the member filter keep it from other companies on `front.sock`.
+
+### 7.3 Hard locks
+
+| Lock | Mechanism |
+|---|---|
+| **Merge** | For agents without `may_merge`, `secrets::locked_name` (`src/worker/secrets.rs:175`) hands out `GITHUB_TOKEN_NO_MERGE` under the name `GITHUB_TOKEN` (as a run secret file and as a connector `secret:` value); if the twin is missing they get nothing. Settings also deny `gh pr merge *` and `git merge *` (`agents::permission_rules`). |
+| **Mail** | Agents only call `send_mail`, which stores a draft, comments and files a `mail` inbox item. Sending is a person's `POST /mails/{id}/decide` (humans only, `src/worker/api.rs:2767`): claim `draft→sending`, send over `MAIL_SMTP_URL` (TLS required) from `MAIL_FROM`, then `sent` or back to `draft` with the error. Both secrets are worker-only. |
+| **Approvals** | Tool use that the CLI's permission rules mark `ask` goes to `mcp__guildhq__approve` (`src/worker/mcp.rs:798`): a pending `approvals` row keyed per task by `sha256(agent, tool, input)`, an inbox item, the task blocked, the run ended. A decision wakes the agent (`approval`); an allowance holds 24 h. `AskUserQuestion` becomes `ask_human`. |
+| **Approval gates** | `request_approval` submits to an external gate (§8.4); the gate's bearer token is worker-only (`secrets::worker_only` checks `gates.token_secret`); the credential is stored encrypted and readable only through `get_approval` by that agent on that task until it expires. |
+| **Agent self-edit** | `propose_agent_change` applies directly only with `may_edit_agents`, for itself or a direct report, and never when `agents::grants_beyond` finds rights, budget or limits beyond the editor's; otherwise a `proposals` row for a person. |
+| **Delivery to people** | With `review_before_delivery` (default on), a task an agent creates for a person is `held` until their team lead or an admin releases it (`src/worker/api.rs:1183`). |
+| **Plans** | With `plan_approval` (default on), `create_subtask` refuses and managers must use `propose_plan`, decided by a person. |
+
+Soft rules (CLI permission rules from AGENT.md flags, `src/worker/agents.rs:392`): `may_push`,
+`may_push_protected`, `may_delete_data`, `may_restart_servers`, `may_send_mail` become
+`deny`/`ask` entries in the run's `settings.json`. They depend on the CLI honouring them.
+
+### 7.4 Secrets vault (`src/worker/secrets.rs`)
+
+- Per company key `companies/<slug>/secret.key` (32 random bytes, 0600, created on first start).
+- XChaCha20-Poly1305 with a random 24-byte nonce; the secret's **name is the associated data**, so
+  ciphertexts cannot be swapped between names.
+- Every `put`, `read` and `delete` writes an audit row (`secret.write`/`secret.read`/`secret.delete`).
+- API: `GET /secrets` lists names only; `PUT/DELETE /secrets/{name}` need `ManageCompany`.
+- Per run (`materialize`, line 190): names from the agent's `secrets:` plus `CLAUDE_CODE_OAUTH_TOKEN`
+  and `ANTHROPIC_API_KEY`; worker-only and invalid names are skipped; the two CLI credentials go
+  into the environment, everything else into `<private>/secrets/<NAME>` (0600, dir 0700) and the
+  prompt tells the agent where. The private dir is removed when the run ends and on worker start.
+- `WORKER_ONLY_SECRETS` (line 142): `MAIL_SMTP_URL`, `MAIL_FROM`, `NEXTCLOUD_MIRROR_PASSWORD`,
+  `ANTHROPIC_API_KEY_FALLBACK` (handed to runs only during a pause, as `ANTHROPIC_API_KEY`), plus
+  every gate's token secret.
+- Instance-level channel secrets (Telegram bot token, SMTP password, LDAP bind password) are files
+  named in the config, readable by `guildhq` only; the config itself is group-readable by workers.
+
+### 7.5 CSRF rule (`src/front.rs:165`)
+
+A cookie-authenticated `POST`/`PUT`/`PATCH`/`DELETE` must have `content-type: application/json`
+and, if the browser sends `Origin`, its host must equal the `Host` header. Together with
+`SameSite=Lax` this blocks cross-site forms. Applied in `proxy`, `login`, `change_password`,
+`create_user`, `update_user` and the channel routes in `src/notify.rs`. Bearer (service-key)
+requests skip it; `POST /auth/logout` does not check it.
+
+### 7.6 Rights checks (`src/worker/authz.rs`, `src/worker/api.rs:171`)
+
+`check(c, &actor, Permission, project)` loads the person's `project_rights` row when a project is
+given and calls `Actor::can`:
+
+| Actor | Rule |
+|---|---|
+| Human, no membership | nothing |
+| Human `admin` (or instance admin) | everything |
+| Human with a project right (inside that project) | `manage` → Read, WriteTasks, ManageProject; `write` → Read, WriteTasks; `read` → Read. Replaces the company role up or down. |
+| Human `member` / `viewer` | Read + WriteTasks / Read |
+| Service key | Read + WriteTasks, further limited per route by `KEY_ROUTES` + scopes (`tasks:read`, `tasks:write`, `comments:write`, `agents:read`, `runs:read`) |
+| Agent (MCP) | Read + WriteTasks, further limited by `may_write` |
+| System | everything |
+
+`Permission` values: `Read`, `WriteTasks`, `ManageProject`, `ManageAgents`, `ManageCompany`.
+Rights come from roles, never from who created something. Personal agents (`owner_user_id`) can be
+given work only by their owner, an agent manager or the agent itself (`may_use_agent`,
+`src/worker/api.rs:2506`). The front's own calls (`system_request`, `src/front.rs:661`) use the
+identity `system:<who>` with instance-admin rights.
+
+### 7.7 Audit log
+
+- Company: `audit` table, append-only by trigger, written with `audit::record`
+  (`src/worker/audit.rs:22`) **inside the same transaction** as the change; actor kinds `human`,
+  `agent`, `service_key`, `system`. Read with `GET /audit`.
+- Instance: `instance_audit` for user creation, password changes, CLI activation/rollback, account
+  unpause (`src/front.rs`, `src/cli.rs`).
+
+---
+
+## 8. Integrations
+
+### 8.1 Notifications
+
+```
+worker tx: inbox item ──▶ notifications row (dedup: same person+kind+task within 1 h is not re-sent)
+worker drain_loop (5 s) ──▶ POST front.sock /internal/companies/<slug>/notify {items}
+front: speaks_for? → GET /members from that worker → drop non-members
+       for each item: every enabled channel of that person → {"retry": [ids that reached none]}
+worker: mark sent / back off 10 s·2^n up to 1 h; give up after 20 attempts (inbox item stays)
+```
+
+- Recipients: personal items go to that person; shared items go to every company admin and, for
+  an item on a task, to the person who created that task (`src/worker/notify.rs:20`).
+- Channels (`src/notify.rs:54`), one per (person, kind) in `user_channels`: `webhook` (https,
+  public host name, HMAC with the person's secret), `telegram` (instance bot token file),
+  `email` (instance SMTP), `push` (Web Push with the instance VAPID key `vapid.key`; a 404/410
+  subscription is switched off). Webhook and push targets resolve through `PublicOnly`
+  (`src/notify.rs:164`), which refuses private, loopback, link-local and Tailscale CGNAT addresses.
+- People manage channels at `/api/me/channels…` and test them with `…/test`; `public_url` builds
+  links to tasks.
+
+### 8.2 LDAP (`src/ldap.rs`)
+
+Config `[ldap]`: URL (`ldaps://` or `ldap://` + `starttls`), service `bind_dn` with
+`bind_password_file`, `base_dn`, mail/name attributes, optional `admin_group`, and
+`[[ldap.groups]]` group → company → role. Sign-in: service bind, search `(|(uid=…)(mail=…))`,
+exactly one entry, bind as that DN with the password. `roles()` takes the highest role per mapped
+company (`None` removes membership) and the admin flag; the front pushes them to workers via
+`PUT /members/{id}/sync` in the background, newest sign-in wins (`src/front.rs:358`).
+
+### 8.3 Nextcloud mirror (`src/worker/nextcloud.rs`)
+
+Configured per company (`PUT /nextcloud` with URL and user; password in the worker-only secret
+`NEXTCLOUD_MIRROR_PASSWORD`). Every 60 s: each mapped project ↔ a Deck board (tasks ↔ cards,
+compared by content fingerprints; when both changed GuildHQ wins and Deck's version is kept as a
+comment plus an inbox item), and each mapped folder ↔ documents over WebDAV (etags +
+document revisions). Agents never wait on it.
+
+### 8.4 Approval gates (`src/worker/gates.rs`, `docs/approval-gate-interface.md`)
+
+A company admin registers a gate (name, URL, token secret). `request_approval` submits
+`POST {base}/v1/requests`, blocks the task and ends the run; the poll loop reads
+`GET {base}/v1/requests/{gate_id}` every 10 s; a final state stores any credential in the vault
+(`credential_secret(id)`), files the result and wakes the agent with trigger `approval`. If the
+gate says `decidable_elsewhere`, people can decide from the inbox
+(`POST /gate-requests/{id}/decide` → `POST …/decision`). Requests expire after 7 days pending.
+
+### 8.5 Routines and webhooks (`src/worker/routines.rs`)
+
+A routine has a task template, optional five-field cron (server local time, `croner`), an overlap
+policy (`skip`: comment on the open task instead; `queue`: the new task depends on the open one;
+`parallel`), `enabled`, and an optional webhook token (only its hash is stored). The tick fires due
+routines once per slot (no catch-up after downtime). Firing creates the task, audits
+`routine.fire` and wakes the assignee unless the task waits for a dependency. Manual firing:
+`POST /routines/{id}/fire`; webhook: §5.2.
+
+### 8.6 Templates (`src/worker/templates.rs`)
+
+Template sources are git repositories pinned to a full commit hash; the worker keeps a bare copy in
+`templates/<id>.git` (one fetch at a time). Every `AGENT.md` at that commit is a template. Moving a
+source to a new commit shows the diff first (`/templates/sources/{id}/preview`). Agents created from
+a template record `<source>@<commit>:<path>`. Admins approve templates for personal agents
+(`personal_agents` setting, per-person limit and default monthly budget).
+
+### 8.7 Connectors (`src/worker/connectors.rs`)
+
+The company library of MCP servers: `stdio` (a program on the server, args, env) or `http` (URL,
+headers). Values `secret:NAME` are resolved per run (worker-only names refused, merge lock
+applied). A run gets the agent's `connectors:` plus its project's defaults (not for personal
+agents). Stdio programs are mounted read-only into the sandbox.
+
+### 8.8 Skills (`src/worker/skills.rs`)
+
+Claude Code skills (a `SKILL.md` and text files) stored in `skills`/`skill_files`. Agents list them
+under `skills:`; each run gets a fresh copy under `<private>/skills/.claude/skills/<name>/` and the
+CLI flag `--add-dir`. `admin skills-import` reads folders and uploads them through the worker
+(`src/ops.rs:310`).
+
+---
+
+## 9. Operations internals
+
+### 9.1 `ops/install.sh`
+
+Idempotent, run as root; never starts services or touches nftables. Creates group `guildhq-sock`,
+user `guildhq` (home `/var/lib/guildhq`, locked), installs the binary to `/usr/local/bin/guildhq`
+(`--binary`), swaps the whole web UI directory `/usr/local/share/guildhq/web` (`--web`), creates
+`/var/lib/guildhq` 0751, `companies/` 0755 root, `/etc/guildhq` 0750 root:guildhq-sock, writes the
+example config if missing (0640), installs the two units and the tmpfiles rule. Per `--company`:
+user `wb-<slug>`, added to `guildhq-sock`, `guildhq` added to group `wb-<slug>`, directory 0700.
+The front joins a new worker group only on restart.
+
+### 9.2 systemd units (`ops/systemd/`)
+
+| Unit | Key settings |
+|---|---|
+| `guildhq-front.service` | `User=guildhq`, `SupplementaryGroups=guildhq-sock`, `UMask=0007`, full hardening (`ProtectSystem=strict`, `ProtectHome`, `RestrictNamespaces`, …), `ReadWritePaths=/var/lib/guildhq /run/guildhq`, `InaccessiblePaths=-/var/lib/guildhq/companies`. |
+| `guildhq-worker@.service` | `User=wb-%i`, `SupplementaryGroups=guildhq-sock`, `UMask=0077`, optional `EnvironmentFile=-/etc/guildhq/worker-%i.env`, `KillMode=mixed`, `TimeoutStopSec=180`, `ReadWritePaths=/var/lib/guildhq/companies/%i /run/guildhq`, `InaccessiblePaths` for `instance.db` and `front.secret`. `RestrictNamespaces`, `PrivateUsers`, `ProtectKernelTunables`, `ProtectControlGroups` are left out on purpose: they break bubblewrap. |
+| `guildhq.tmpfiles.conf` | `d /run/guildhq 1770 root guildhq-sock`. |
+
+### 9.3 `admin` subcommands (`src/main.rs:39`)
+
+| Command | What it does | Runs as |
+|---|---|---|
+| `account-add <id> --kind subscription\|api_key` | Insert into `accounts`. | `guildhq` |
+| `account-unpause <id>` | Clear `paused_until_ms`, audit, tell each worker (`/internal/account-unpause` with the front key). | `guildhq` |
+| `company-add <slug> --account <id>` | Insert into `companies`. | `guildhq` |
+| `user-add <email> --name … [--instance-admin]` | Password from stdin's first line (≥ 12 chars). | `guildhq` |
+| `cli-install <version>` | Run `cli_installer` (default `npm install -g --prefix {dir} @anthropic-ai/claude-code@{version}`) into `cli/<v>.installing`, rename, probe with `cli_probe_model` (one `-p` run must return a successful `result`), then mark `active` (old one `previous`). Never reinstalls an active/previous version. Workers pick it up within a minute. | `guildhq` (with a token for the probe) |
+| `cli-rollback` | Swap `active` with the newest `previous`. | `guildhq` |
+| `cli-pin <company> [version]` | Pin a company to a probed version, or follow the active one again (`src/cli.rs:47`). | `guildhq` |
+| `skills-import --company <slug> <dir>` | Upload skill folders through the worker with the front key. | `guildhq` |
+| `snapshot [--label]` | Copy every DB (no migration) into `admin-snapshots/<label>/`. | root |
+| `update <binary> [--target]` | See below. | root |
+| `rollback [--restore <dir>] [--target]` | See below. | root |
+
+**Update** (`src/ops.rs:134`): check the new binary runs `--version` and is not the installed one;
+snapshot everything into `admin-snapshots/before-update-<UTC>/`; copy the installed binary to
+`guildhq.previous`; atomically install the new one; `systemctl restart` the front and every worker;
+poll `http://<front.listen>/health` for up to 60 s. Unhealthy or failed restart → put the previous
+binary back and restart again. On success keep the last 5 `before-update-*` snapshots.
+
+**Rollback** (`src/ops.rs:207`): needs `guildhq.previous`; with `--restore`, stop all units and
+copy that directory's databases back (all written and synced first, then renamed, owners kept);
+save the current binary as `.failed`, install the previous one, restart, require health.
+
+### 9.4 Snapshots and retention (`src/db/mod.rs:72-176`)
+
+| Copy | Where | When | Kept |
+|---|---|---|---|
+| Company DB | `companies/<slug>/snapshots/company-<UTC>.db` | every 6 h (at start only if the newest is older) | 7 days: all of the last day, then the newest per day |
+| Instance DB | `snapshots/instance-<UTC>.db` | every 6 h, front | same |
+| Before update | `admin-snapshots/before-update-<UTC>/` | each `admin update` | last 5 |
+| Labelled | `admin-snapshots/<label>/` | `admin snapshot` | until removed by hand |
+
+Snapshots use `VACUUM INTO` on a separate read-only connection (never blocking the scheduler),
+are 0600 and fsynced.
+
+### 9.5 `/health`
+
+Front `GET /health` (`src/front.rs:698`, unauthenticated): asks each worker's `/health` (2 s
+timeout) and returns 200 `{"status":"ok"}` only if every worker is reachable, its last successful
+tick is younger than `3 × tick_ms + 5 s`, and it has learned the front's key (`front_linked`);
+otherwise 503 `degraded`. Per worker: `reachable`, `tick_age_ms`, `queued`, `running`,
+`paused_until_ms`, `sandbox`, `snapshot_age_ms`; plus `instance_snapshot_age_ms`. Company names
+appear only for a logged-in instance admin. The worker's own `/health` (`src/worker/api.rs:374`) is
+not reachable through the proxy.
+
+---
+
+## 10. Testing
+
+| Layer | Where | Run |
+|---|---|---|
+| Rust unit tests (~250) | `#[cfg(test)]` modules next to the code; worker API and MCP tests drive the axum routers in memory (`api.rs` `app()`/`call()`, `mcp.rs` `Fx`) | `cargo test --workspace` |
+| fake-claude self-tests | `crates/fake-claude/tests/fake.rs` | same |
+| End-to-end | `crates/guildhq/tests/e2e.rs` with `tests/support/mod.rs` | same |
+| Regression suite | `crates/guildhq/tests/paperclip_regressions.rs` | same |
+| Real CLI smoke | `e2e.rs` `smoke_real_claude_success`, `#[ignore]` | `cargo test -p guildhq --test e2e -- --ignored smoke` |
+| Web | `web/src/logic.test.ts` (Vitest) + `tsc` | `cd web && pnpm test && pnpm typecheck` |
+
+**fake-claude** (`crates/fake-claude/src/main.rs`) is invoked exactly like the real CLI.
+`--model fake:<name>` selects `scenarios/<name>.jsonl`; steps are `emit`, `emit_raw`,
+`emit_big_line`, `stderr`, `sleep_ms`, `emit_every_ms`, `hang`, `exit`, `crash`,
+`spawn_grandchild`, `mcp_call` (starts the MCP server from `--mcp-config` and calls a GuildHQ tool
+for real) and `on_sigint`/signal handlers (`exit`, `ignore`, `emit_then_exit`). It reads stdin to
+EOF and records argv, environment and briefing size/hash in `.fake-claude/<pid>.json` in its working
+directory. With `--input-format stream-json` it acts as a chat that echoes. Scenarios: `success`,
+`tool_call_long`, `silence`, `max_runtime`, `exit143_after_success`, `sigint_graceful`,
+`ignores_signals`, `rate_limit`, `rate_limit_no_reset`, `rate_limit_past_reset`, `auth_error`,
+`login_text_in_tool_output`, `crash`, `garbage_lines`, `spawn_grandchild`, `result_then_linger`,
+`delegate`, `ask_then_finish`, `approval_then_finish`. A new scenario must also be added to the
+`scenarios!` list.
+
+**E2E harness** (`tests/support/mod.rs`): `Stack::start` writes a config (temp `data_dir` and
+`run_dir`, `claude_bin` = fake-claude, `tick_ms = 100`, `limit_minute_ms = 500`, a free port), adds
+accounts/companies/an admin through the real `admin` commands, starts real `front` and `worker`
+processes, logs in, and offers helpers (`agent`, `task`, `api`, `wait_run_outcome`,
+`stop_worker`/`start_worker`, `fake_records`). Requires `cargo test --workspace` so fake-claude is
+built.
+
+**Smoke test**: swaps `claude_bin` for the `claude` on `PATH`, runs one task with
+`claude-haiku-5-5`, and checks the success outcome and that the `init` event lists the GuildHQ
+tools (so the CLI accepted their schemas).
+
+**CI** (`.github/workflows/ci.yml`, Ubuntu 24.04): `cargo fmt --check`, `cargo clippy --workspace
+--all-targets -D warnings`, `cargo test --workspace`, release build; web: `pnpm install
+--frozen-lockfile`, typecheck, test, build. `release-please.yml` manages versions.
+
+**Local stack**: `scripts/dev-stack.sh` runs front + worker `lab` against fake-claude with the
+built UI on `http://localhost:8470` (`dev@example.org` / `development password`, data in
+`/tmp/guildhq-dev`). `pnpm dev` proxies `/api`, `/auth`, `/health` to it.
+
+---
+
+## 11. Extension guide
+
+### A new company API endpoint
+
+1. Add the route in `api::router` (`src/worker/api.rs:256`). The front needs no change: it proxies
+   everything under `/api/companies/<slug>/` except `internal`, `health`, `mcp`.
+2. Write the handler like the others (e.g. `put_secret`, `src/worker/api.rs:3945`):
+
+   ```rust
+   async fn thing(State(st): S, actor: Actor, Path(id): Path<String>, Json(b): Json<Body>) -> ApiResult<Json<Value>> {
+       db(&st, move |c| {
+           check(c, &actor, Permission::WriteTasks, project.as_deref())?;
+           let tx = c.transaction()?;
+           // … change data …
+           audit::record(&tx, actor.who(), "thing.verb", &id, &json!({ … }))?;
+           tx.commit()?;
+           Ok(Json(json!({ … })))
+       })
+       .await
+       // enqueue wakes here, after the commit: st.sched.enqueue(agent, task, "trigger").await?
+   }
+   ```
+
+   Use `#[serde(deny_unknown_fields)]` on request bodies, `bad(…)`/`ApiError::NotFound` for errors.
+3. Service keys: add `(method, route, scope)` to `KEY_ROUTES` (`src/worker/api.rs:188`) and a new
+   scope to `KEY_SCOPES` (line 3980); otherwise keys get 403.
+4. Test in the `api.rs` tests module with `app()`, `call()`/`call_as()`.
+5. Instance-level endpoints (users, channels) go into `front::public_router`
+   (`src/front.rs:75`); call `csrf_ok` for writes and `require_instance_admin`/`current_user`, and
+   write `instance_audit`.
+
+### A new MCP tool
+
+1. Add its schema to `mcp::tools()` (`src/worker/mcp.rs:96`) — the description is what the agent
+   reads.
+2. Add an arm in `dispatch` (line 226). For writes use `writable_task`/`may_write`; refuse
+   `caller.mentioned` where a mentioned run must not act; reuse `api::create_task_as`,
+   `update_task_as`, `comment_as` so rights, audit and wakes stay in one place.
+3. If the tool makes the agent wait for a person, block the task and file the inbox item in one
+   transaction, then `st.sched.stop_run_soon(run_id, StopReason::WaitingHuman)` (see `ask_human`,
+   line 748).
+4. Add it to `CHAT_TOOLS` only if it is read-only and safe in a chat.
+5. Test in `mcp.rs` tests; for a full path through `mcp-stdio`, a fake-claude scenario with an
+   `mcp_call` step; add the name to the smoke test's list in `tests/e2e.rs` so the real CLI checks
+   the schema.
+
+### A migration
+
+1. Add `src/db/migrations/company/0NN_name.sql` (or `instance/`) — the next number, a comment on
+   why. Never edit a file that has shipped.
+2. Append its `include_str!` to `COMPANY_MIGRATIONS`/`INSTANCE_MIGRATIONS` (`src/db/mod.rs:11`).
+3. Remember: after an update with a migration, the old binary refuses the database; rollback then
+   needs `admin rollback --restore`. Prefer additive changes (`ALTER TABLE … ADD COLUMN … DEFAULT`).
+4. `company_migrations_apply_and_are_idempotent` covers applying; add a test for the new behaviour.
+
+### A notification channel
+
+1. Add a variant to `notify::Channel` (`src/notify.rs:54`) with its fields, and cases in `kind()`
+   and `validate()`; route any URL through `check_webhook_url` and the `PublicOnly` client.
+2. Implement sending in `Notifier::send` (`src/notify.rs:293`); return the `Gone` error for a
+   target that will never work again.
+3. Instance secrets go into a file referenced from `NotifyConfig`, never into the TOML itself.
+4. UI: extend `Kind` and the form in `web/src/views/Notifications.tsx`.
+
+### A UI view
+
+1. Create `web/src/views/<Name>.tsx`; load with `usePoll(() => co(slug)("GET", "/…"), ms, [slug])`,
+   act with `useAction()`, show errors with `ErrorLine`.
+2. Add the route to `Route`, `parse` and `href` in `web/src/router.ts`; render it in `Shell`
+   (`web/src/App.tsx:146-156`) and add a nav link.
+3. Put pure logic in a `.ts` module and test it in `logic.test.ts`.
+
+### Other common changes
+
+| Change | Where |
+|---|---|
+| A company setting | `domain::SETTINGS` (`src/worker/domain.rs:327`) and `check_setting`; read with `domain::setting`/`is_on`. |
+| An agent permission flag | `agents::PERMISSIONS` (`src/worker/agents.rs:17`) and `permission_rules`. |
+| A secret runs must never see | `secrets::WORKER_ONLY_SECRETS` (`src/worker/secrets.rs:142`). |
+| A config key | `Config` (`src/config.rs:11`, `deny_unknown_fields`) and `ops/guildhq.toml.example` (a test parses it). |
+| A new wake trigger | `store::enqueue_run` callers; consider `HUMAN_WAKES`, `not_runnable`, `requeue_trigger` and `consecutive_failures`. |
+| A new run outcome | `run::outcome` (`decide`, `as_str`, `counts_as_failure`) and the `match` in `Scheduler::finish`. |
