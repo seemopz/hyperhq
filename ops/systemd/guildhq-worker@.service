@@ -18,7 +18,7 @@ UMask=0077
 # SIGTERM goes to the worker only; it interrupts its runs with SIGINT first and requeues them.
 # Whatever is left after TimeoutStopSec is killed with the whole cgroup.
 KillMode=mixed
-TimeoutStopSec=60
+TimeoutStopSec=180
 
 NoNewPrivileges=yes
 CapabilityBoundingSet=

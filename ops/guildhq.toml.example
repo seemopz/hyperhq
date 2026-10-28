@@ -44,3 +44,7 @@ chat_pool = 2
 # group = "cn=homelab,ou=groups,dc=example,dc=org"
 # company = "home"
 # role = "member"
+
+# On stop or restart, running agent runs get this long to finish before they are interrupted and
+# requeued (never counted as failures). Keep it below TimeoutStopSec of guildhq-worker@.service.
+# drain_secs = 120

@@ -150,8 +150,8 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
     let server = tokio::spawn(async move { server.await });
     let mcp_server = tokio::spawn(async move { axum::serve(mcp_listener, mcp_app).await });
     shutdown.await;
-    tracing::info!(company = %slug, "stopping: interrupting running runs");
-    sched.shutdown().await;
+    tracing::info!(company = %slug, drain_secs = cfg.drain_secs, "stopping: no new runs; running ones may finish");
+    sched.shutdown(Duration::from_secs(cfg.drain_secs)).await;
     let _ = tx.send(());
     let _ = server.await;
     mcp_server.abort();

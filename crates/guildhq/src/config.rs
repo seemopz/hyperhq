@@ -25,6 +25,10 @@ pub struct Config {
     /// Days after `done`/`cancelled` before a task folder is removed (results are copied first).
     #[serde(default = "default_cleanup_days")]
     pub task_cleanup_days: u32,
+    /// On stop, running runs get this long to finish before they are interrupted and requeued.
+    /// Keep it below the worker unit's `TimeoutStopSec`.
+    #[serde(default = "default_drain_secs")]
+    pub drain_secs: u64,
     /// `off` (default; dev machines) or `bwrap` (Linux with unprivileged user namespaces).
     #[serde(default)]
     pub sandbox: crate::run::sandbox::SandboxMode,
@@ -111,6 +115,10 @@ fn default_bwrap() -> PathBuf {
 
 fn default_cleanup_days() -> u32 {
     14
+}
+
+fn default_drain_secs() -> u64 {
+    120
 }
 
 fn default_limit_minute_ms() -> u64 {

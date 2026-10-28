@@ -941,13 +941,20 @@ impl Scheduler {
     }
 
     /// Stops starting runs, interrupts the running ones (SIGINT first) and waits for them.
-    pub async fn shutdown(&self) {
+    /// Stops starting runs and gives running ones up to `drain` to finish (spec §18: a restart
+    /// must not kill work); what is still running then is interrupted and requeued, which never
+    /// counts as a failure.
+    pub async fn shutdown(&self, drain: Duration) {
         // Taking the tick lock means no tick is between its checks and `start()`.
         let guard = self.tick_lock.lock().await;
         self.shutting_down.store(true, Ordering::SeqCst);
         drop(guard);
         // Live chats end by closing their stdin; the CLI finishes its answer and exits.
         self.chats.lock().await.clear();
+        let deadline = tokio::time::Instant::now() + drain;
+        while tokio::time::Instant::now() < deadline && !self.running.lock().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         let handles: Vec<JoinHandle<()>> = {
             let mut map = self.running.lock().await;
             for r in map.values() {
@@ -1221,7 +1228,7 @@ mod tests {
         agents.sort();
         agents.dedup();
         assert_eq!(agents.len(), 4, "never two runs of one agent");
-        f.s.shutdown().await;
+        f.s.shutdown(Duration::ZERO).await;
     }
 
     #[tokio::test]
@@ -1238,7 +1245,21 @@ mod tests {
             }
         }
         assert_eq!(queued, 1);
-        f.s.shutdown().await;
+        f.s.shutdown(Duration::ZERO).await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_lets_running_runs_finish_within_the_drain_time() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:tool_call_long", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        // The run takes about 3 s; a 20 s drain lets it end on its own.
+        f.s.shutdown(Duration::from_secs(20)).await;
+        let r = runs(&f.s, &t).await;
+        assert_eq!(r[0].outcome.as_deref(), Some("success"));
+        assert_eq!(f.s.tick().await.unwrap(), 0, "no new runs after a stop");
     }
 
     #[tokio::test]
@@ -1398,7 +1419,7 @@ mod tests {
         f.s.enqueue(&a, &t, "comment").await.unwrap();
         f.s.tick().await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        f.s.shutdown().await;
+        f.s.shutdown(Duration::ZERO).await;
         let rs = runs(&f.s, &t).await;
         assert_eq!(rs[1].outcome.as_deref(), Some("interrupted"));
         assert_eq!((rs[2].status.as_str(), rs[2].attempt), ("queued", 1));
