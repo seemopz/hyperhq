@@ -266,6 +266,8 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                     (None, None) => None,
                 };
                 if let Some(d) = doc {
+                    // The page's own project decides whether documents are on there.
+                    api::documents_on(c, d.project_id.as_deref())?;
                     let open: Vec<Value> = documents::comments(c, &d.id)?
                         .into_iter()
                         .filter(|cm| cm.resolved_ms.is_none())
@@ -1152,6 +1154,27 @@ mod tests {
         );
         let (_, v) = call(&fx, &fx.token, "read_knowledge", json!({"query": "php"})).await;
         assert!(text(&v).contains("Runbook"));
+        // A page of a project with documents switched off stays closed, even by id.
+        let (_, p) = human(&fx, "POST", "/projects", json!({"name": "hr"})).await;
+        let pid = p["id"].as_str().unwrap().to_owned();
+        let (_, d) = human(
+            &fx,
+            "POST",
+            "/documents",
+            json!({"title": "Salaries", "project_id": pid}),
+        )
+        .await;
+        let did = d["id"].as_str().unwrap().to_owned();
+        let (s, _) = human(
+            &fx,
+            "PUT",
+            "/settings/documents",
+            json!({"value": "off", "project_id": pid}),
+        )
+        .await;
+        assert!(s.is_success());
+        let (_, v) = call(&fx, &fx.token, "read_knowledge", json!({"id": did})).await;
+        assert_eq!(v["isError"], true, "{v}");
     }
 
     #[tokio::test]
