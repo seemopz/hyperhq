@@ -51,6 +51,8 @@ enum AdminCmd {
     CliInstall { version: String },
     /// Re-activate the previous claude CLI version.
     CliRollback,
+    /// Keep one company on an installed claude CLI version; without a version it follows the active one again.
+    CliPin { company: String, version: Option<String> },
     /// Add a local user. The password is read from the first line of stdin.
     UserAdd {
         email: String,
@@ -132,6 +134,16 @@ async fn main() -> anyhow::Result<()> {
         } => {
             let path = guildhq::cli::install(&cfg, &version).await?;
             println!("active: {version} ({path}); workers switch within a minute");
+            Ok(())
+        }
+        Cmd::Admin {
+            cmd: AdminCmd::CliPin { company, version },
+        } => {
+            guildhq::cli::pin(&cfg, &company, version.as_deref())?;
+            match version {
+                Some(v) => println!("{company} stays on {v}; its worker switches within a minute"),
+                None => println!("{company} follows the active version again"),
+            }
             Ok(())
         }
         Cmd::Admin {

@@ -28,7 +28,7 @@ Then, once:
 
 1. Check the sandbox: `sudo sh ops/spikes/sandbox-check.sh wb-home` (must print `RESULT: sandbox feasible`; otherwise set `sandbox = "off"` and know that agents of a company are not isolated from each other).
 2. Copy the nftables rules of the matching Paperclip user (`pc-home` → `wb-home`) and reload with `systemctl reload nftables`.
-3. Install the CLI: `sudo -u guildhq env CLAUDE_CODE_OAUTH_TOKEN=… guildhq --config /etc/guildhq/guildhq.toml admin cli-install <version>` (or point `claude_bin` at an existing install). The token is only for the probe run that must pass before the version becomes active; a version in use is never reinstalled, and `admin cli-rollback` returns to the previous one.
+3. Install the CLI: `sudo -u guildhq env CLAUDE_CODE_OAUTH_TOKEN=… guildhq --config /etc/guildhq/guildhq.toml admin cli-install <version>` (or point `claude_bin` at an existing install). The token is only for the probe run that must pass before the version becomes active; a version in use is never reinstalled, and `admin cli-rollback` returns to the previous one. To try a new version on one company first, keep the others where they are (`admin cli-pin home <current version>`), install the new one, and later `admin cli-pin home` (no version) to follow the active one again.
 
 ## First start
 

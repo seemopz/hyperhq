@@ -25,6 +25,52 @@ pub fn active(c: &Connection) -> anyhow::Result<Option<String>> {
     )
 }
 
+/// The CLI a company's runs use: its own pinned version while that is still a probed one, else the
+/// instance's active version.
+pub fn for_company(c: &Connection, slug: &str) -> anyhow::Result<Option<String>> {
+    let pinned: Option<String> = c
+        .query_row(
+            "SELECT v.path FROM companies co JOIN cli_versions v ON v.version=co.cli_version
+             WHERE co.slug=?1 AND v.status IN ('active', 'previous')",
+            [slug],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match pinned {
+        Some(p) => Ok(Some(p)),
+        None => active(c),
+    }
+}
+
+/// Pins `slug` to an installed and probed `version`, or (`None`) lets it follow the instance's
+/// active version again. Workers pick the change up within a minute.
+pub fn pin(cfg: &Config, slug: &str, version: Option<&str>) -> anyhow::Result<()> {
+    let c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
+    if let Some(v) = version {
+        let status: Option<String> = c
+            .query_row("SELECT status FROM cli_versions WHERE version=?1", [v], |r| r.get(0))
+            .optional()?;
+        anyhow::ensure!(
+            matches!(status.as_deref(), Some("active" | "previous")),
+            "{v} is not an installed version that passed its probe (see admin cli-install)"
+        );
+    }
+    let tx = c.unchecked_transaction()?;
+    anyhow::ensure!(
+        tx.execute(
+            "UPDATE companies SET cli_version=?2 WHERE slug=?1",
+            params![slug, version]
+        )? == 1,
+        "no company {slug:?}"
+    );
+    tx.execute(
+        "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, 'system:admin-cli', 'cli.pin', ?2, ?3)",
+        params![now_ms(), slug, serde_json::json!({ "version": version }).to_string()],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// One `-p` run that must end with a successful `result` event.
 pub async fn probe(bin: &std::path::Path, model: &str) -> anyhow::Result<()> {
     // Run in the install directory, never wherever the admin happens to stand.
@@ -192,5 +238,28 @@ mod tests {
             install(&good, "1.0.0").await.is_err(),
             "an active or previous version is never reinstalled"
         );
+    }
+
+    #[tokio::test]
+    async fn a_company_can_stay_on_its_own_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = cfg(dir.path(), "fake:success");
+        crate::front::add_account(&good, "a", "subscription").unwrap();
+        crate::front::add_company(&good, "home", "a").unwrap();
+        crate::front::add_company(&good, "test", "a").unwrap();
+        let p1 = install(&good, "1.0.0").await.unwrap();
+        let p2 = install(&good, "2.0.0").await.unwrap();
+        pin(&good, "home", Some("1.0.0")).unwrap();
+        let c = open(&good.instance_db(), INSTANCE_MIGRATIONS).unwrap();
+        assert_eq!(for_company(&c, "home").unwrap(), Some(p1));
+        assert_eq!(
+            for_company(&c, "test").unwrap(),
+            Some(p2.clone()),
+            "others follow the active one"
+        );
+        assert!(pin(&good, "home", Some("9.9.9")).is_err(), "only probed versions");
+        assert!(pin(&good, "nope", Some("1.0.0")).is_err());
+        pin(&good, "home", None).unwrap();
+        assert_eq!(for_company(&c, "home").unwrap(), Some(p2));
     }
 }

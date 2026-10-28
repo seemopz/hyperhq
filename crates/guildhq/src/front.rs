@@ -847,12 +847,12 @@ async fn company_account(
                 .query_row(
                     "SELECT a.id, COALESCE(a.paused_until_ms, 0) FROM companies c JOIN accounts a ON a.id=c.account_id
                      WHERE c.slug=?1",
-                    [slug],
+                    [&slug],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
                 )
                 .optional()?;
             match row {
-                Some((id, until)) => Ok(Some((id, until, crate::cli::active(c)?))),
+                Some((id, until)) => Ok(Some((id, until, crate::cli::for_company(c, &slug)?))),
                 None => Ok(None),
             }
         })
