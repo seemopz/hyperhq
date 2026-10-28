@@ -108,7 +108,11 @@ impl Vault {
                 },
             )
             .map_err(|_| anyhow::anyhow!("secret {name} cannot be decrypted (wrong key or tampered)"))?;
-        audit::record(c, who, "secret.read", name, &serde_json::json!({}))?;
+        // GuildHQ's own reads (the mirror every minute, gate polls every 10 s) would flood the log;
+        // every read for a run or a person is recorded.
+        if who != Who::SYSTEM {
+            audit::record(c, who, "secret.read", name, &serde_json::json!({}))?;
+        }
         Ok(Some(String::from_utf8(plain).context("secret is not UTF-8")?))
     }
 }
@@ -279,7 +283,11 @@ mod tests {
             "CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
             "nope".to_owned(),
         ];
-        let (env, missing) = materialize(&vault, &c, &names, &out, Who::SYSTEM, true).unwrap();
+        let run = Who {
+            kind: "agent",
+            id: "a1",
+        };
+        let (env, missing) = materialize(&vault, &c, &names, &out, run, true).unwrap();
         assert_eq!(env, [("CLAUDE_CODE_OAUTH_TOKEN".to_owned(), "sk-oauth".to_owned())]);
         assert_eq!(missing, ["nope"]);
         assert_eq!(std::fs::read_to_string(out.join("github:token")).unwrap(), "ghp");
@@ -289,7 +297,14 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(reads, 2, "every access is audited");
+        assert_eq!(reads, 2, "every access for a run is audited");
+        vault.read(&c, "github:token", Who::SYSTEM).unwrap();
+        let reads_after: i64 = c
+            .query_row("SELECT COUNT(*) FROM audit WHERE action='secret.read'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(reads_after, 2, "GuildHQ's own polling reads are not");
     }
 
     #[test]
