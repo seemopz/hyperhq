@@ -105,6 +105,12 @@ fn chat(args: &[String]) -> ! {
         emit(&json!({"type": "system", "subtype": "init", "session_id": "fake-chat", "model": "fake"}).to_string());
         // The last line is the newest message; earlier lines are the history briefing.
         let last = text.lines().last().unwrap_or("").to_owned();
+        // A message asking for it makes the chat hit the rate limit, as the real CLI reports one.
+        if last == "/rate-limit" {
+            emit(&json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 4102444800i64,
+                         "rateLimitType": "five_hour"}, "session_id": "fake-chat"}).to_string());
+            std::process::exit(1);
+        }
         let reply = format!("You said: {last}");
         emit(&json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}, "session_id": "fake-chat"}).to_string());
         emit(&json!({"type": "result", "subtype": "success", "is_error": false, "result": reply, "session_id": "fake-chat",

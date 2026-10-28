@@ -2048,6 +2048,19 @@ mod tests {
         assert!(!f.s.chat_is_live(&chat.id).await);
         f.s.account.clear();
         f.s.chat_send(&chat.id, "u1", "hello").await.unwrap();
+        wait_for_reply(&f.s, &chat.id, 1).await;
+        // A chat that hits the limit itself pauses the subscription, like a task run.
+        f.s.chat_send(&chat.id, "u1", "/rate-limit").await.unwrap();
+        for _ in 0..100 {
+            if f.s.account.is_paused(now_ms()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            f.s.account.is_paused(now_ms()),
+            "the chat's rate limit paused the account"
+        );
     }
 
     #[tokio::test]
