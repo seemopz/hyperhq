@@ -910,7 +910,14 @@ async fn propose_agent_change(st: &WorkerState, caller: &RunCaller, args: Value)
             .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("caller agent missing")))?;
         let may_edit = me.front.permissions.get("may_edit_agents").copied().unwrap_or(false);
         let is_self = target_id == c2.agent_id;
-        let is_report = reports_to.as_deref() == Some(c2.agent_name.as_str());
+        // A personal agent leads nobody: it could otherwise take over a reporting line whose
+        // manager was renamed or removed, just by its name.
+        let personal: bool = c.query_row(
+            "SELECT owner_user_id IS NOT NULL FROM agents WHERE id=?1",
+            [&c2.agent_id],
+            |r| r.get(0),
+        )?;
+        let is_report = !personal && reports_to.as_deref() == Some(c2.agent_name.as_str());
         let current = agents::doc_of(c, &target_id)?;
         let widens = agents::grants_beyond(&me.front, current.as_ref().map(|d| &d.front), &doc.front);
         let tx = c.transaction()?;
