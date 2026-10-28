@@ -608,6 +608,8 @@ async fn health(State(st): S, headers: HeaderMap) -> Response {
                     "company": slug, "reachable": true, "tick_age_ms": tick_age,
                     "queued": v["queued"], "running": v["running"], "paused_until_ms": v["paused_until_ms"],
                     "sandbox": v["sandbox"],
+                    // Informational: a monitor may alert when it exceeds ~13 h (two missed copies).
+                    "snapshot_age_ms": v["last_snapshot_ms"].as_i64().map(|t| now_ms() - t),
                 })
             }
             _ => {
@@ -628,7 +630,12 @@ async fn health(State(st): S, headers: HeaderMap) -> Response {
     };
     (
         status,
-        Json(json!({"status": if ok { "ok" } else { "degraded" }, "workers": workers})),
+        Json(json!({
+            "status": if ok { "ok" } else { "degraded" },
+            "workers": workers,
+            "instance_snapshot_age_ms": crate::db::newest_snapshot_ms(&st.cfg.data_dir.join("snapshots"), "instance")
+                .map(|t| now_ms() - t),
+        })),
     )
         .into_response()
 }

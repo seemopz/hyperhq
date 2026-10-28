@@ -105,6 +105,18 @@ pub fn snapshot(
     Ok(path)
 }
 
+/// When the newest `name-*.db` copy in `dir` was written (ms since the epoch), for `/health`.
+pub fn newest_snapshot_ms(dir: &Path, name: &str) -> Option<i64> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&format!("{name}-")))
+        .filter_map(|e| e.metadata().and_then(|m| m.modified()).ok())
+        .max()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+}
+
 /// Takes a snapshot every `SNAPSHOT_EVERY` (at start too, unless a recent copy exists, so a
 /// crash loop does not fill the disk). It reads through a connection of its own, so the copy
 /// never holds the database lock the scheduler and the API use. Failures are logged.

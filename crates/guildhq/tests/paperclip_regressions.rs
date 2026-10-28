@@ -318,6 +318,12 @@ async fn health_shows_a_missing_worker_and_scheduler_progress() {
     let (status, h) = s.front_get("/health").await;
     assert_eq!(status, 200, "{h}");
     assert!(h["workers"][0]["tick_age_ms"].as_i64().unwrap() < 5_000);
+    let me = &s;
+    wait_for("a snapshot age in /health", || async move {
+        let (_, h) = me.front_get("/health").await;
+        h["workers"][0]["snapshot_age_ms"].as_i64().filter(|a| *a < 60_000)
+    })
+    .await;
     s.stop_worker("lab");
     let (status, h) = s.front_get("/health").await;
     assert_eq!((status, h["workers"][0]["reachable"].clone()), (503, json!(false)));

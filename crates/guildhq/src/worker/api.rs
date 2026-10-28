@@ -379,6 +379,7 @@ async fn health(State(st): S) -> ApiResult<Json<serde_json::Value>> {
         "paused_until_ms": st.sched.account.paused_until(),
         "front_linked": st.front_hash.read().map(|h| h.is_some()).unwrap_or(false),
         "sandbox": if st.sched.sandboxed() { "bwrap" } else { "off" },
+        "last_snapshot_ms": crate::db::newest_snapshot_ms(&st.sched.layout().company_dir.join("snapshots"), "company"),
     })))
 }
 
