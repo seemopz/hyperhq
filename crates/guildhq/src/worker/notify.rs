@@ -16,13 +16,19 @@ const BATCH: i64 = 50;
 /// After this many failed hand-overs a message is dropped (the inbox item stays).
 const MAX_ATTEMPTS: i64 = 20;
 
-/// Queues a message for `user`, or for every company admin when the item is shared.
+/// Queues a message for `user`, or, when the item is shared, for every company admin and the
+/// person who created its task (an agent's question on their task is news for them).
 pub fn queue(c: &Connection, user: Option<&str>, kind: &str, task: Option<&str>, message: &str) -> anyhow::Result<()> {
     let recipients: Vec<String> = match user {
         Some(u) => vec![u.to_owned()],
         None => c
-            .prepare("SELECT user_id FROM members WHERE role='admin'")?
-            .query_map([], |r| r.get(0))?
+            .prepare(
+                "SELECT user_id FROM members WHERE role='admin'
+                 UNION
+                 SELECT m.user_id FROM tasks t JOIN members m ON m.user_id=t.created_by_id
+                 WHERE t.id=?1 AND t.created_by_kind='human'",
+            )?
+            .query_map([task], |r| r.get(0))?
             .collect::<Result<_, _>>()?,
     };
     let now = now_ms();
@@ -165,6 +171,22 @@ mod tests {
         assert_eq!(pending(&c, now_ms()).unwrap().len(), 1, "the failed one waits");
         mark_sent(&c, &ids[1..], now_ms()).unwrap();
         assert!(pending(&c, now_ms() + REPEAT_WINDOW_MS).unwrap().len() == 1);
+        // A shared item on a task a member created reaches that member too.
+        c.execute(
+            "INSERT INTO tasks(id, title, description, status, priority, created_ms, updated_ms, created_by_kind, created_by_id)
+             VALUES('t9', 't', '', 'open', 'normal', 0, 0, 'human', 'm1')",
+            [],
+        )
+        .unwrap();
+        queue(&c, None, "question", Some("t9"), "Which disk?").unwrap();
+        let mut asked: Vec<String> = pending(&c, now_ms())
+            .unwrap()
+            .into_iter()
+            .filter(|o| o.kind == "question")
+            .map(|o| o.user_id)
+            .collect();
+        asked.sort();
+        assert_eq!(asked, ["a1", "m1"]);
     }
     #[test]
     fn only_the_items_the_front_names_are_tried_again() {
