@@ -1605,6 +1605,50 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn send_mail_only_drafts_for_a_person() {
+        let fx = fx().await;
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "send_mail",
+            json!({"to": ["kim@example.org"], "subject": "Offer", "body": "Hello Kim"}),
+        )
+        .await;
+        assert_eq!(v["isError"], false, "{v}");
+        assert!(text(&v).contains("draft"));
+        let (_, mails) = human(&fx, "GET", "/mails", Value::Null).await;
+        assert_eq!(mails[0]["subject"], "Offer", "{mails}");
+        assert_eq!(mails[0]["status"], "draft", "nothing goes out without a person");
+        let (_, inbox) = human(&fx, "GET", "/inbox", Value::Null).await;
+        assert!(inbox.to_string().contains("wants to send a mail"), "{inbox}");
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "send_mail",
+            json!({"to": ["not an address"], "subject": "x"}),
+        )
+        .await;
+        assert_eq!(v["isError"], true, "{v}");
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "send_mail",
+            json!({"to": ["kim@example.org"], "subject": "two\nlines"}),
+        )
+        .await;
+        assert_eq!(v["isError"], true, "headers cannot be smuggled in: {v}");
+        let mentioned = mention_run(&fx).await;
+        let (_, v) = call(
+            &fx,
+            &mentioned,
+            "send_mail",
+            json!({"to": ["kim@example.org"], "subject": "y"}),
+        )
+        .await;
+        assert_eq!(v["isError"], true, "a mentioned agent only answers in the thread: {v}");
+    }
+
     /// A second run of `helper`, started by an @mention on the lead's task.
     async fn mention_run(fx: &Fx) -> String {
         let (token, hash) = crate::auth::new_token();
