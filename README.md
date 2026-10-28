@@ -6,9 +6,9 @@ Status: feature-complete against the design, not yet run on its target host. The
 
 ## What it does
 
-- **Work:** tasks with sub-tasks, dependencies, due dates and a board; agents and people as assignees; @mentions; review gates; manager agents propose plans that a person approves.
+- **Work:** tasks with sub-tasks, dependencies, due dates, labels and a board; agents and people as assignees; @mentions; review gates (a person, an agent, or an agent then a person); manager agents propose plans that a person approves; routines that create tasks by cron, by hand or by webhook.
 - **Agents:** defined as `AGENT.md` (model, rights, budget, secrets, connectors, skills) with revisions; templates from git repositories pinned to a commit; personal agents for people.
-- **Runs:** the CLI gets a capped briefing on stdin and GuildHQ's tools over MCP (task, comments, delegation, questions to people, documents, mail drafts, approval gates). Hangs, rate limits, auth failures and restarts are handled without losing queued work.
+- **Runs:** the CLI gets a capped briefing on stdin and GuildHQ's tools over MCP (task, comments, delegation, questions to people, documents, mail drafts, approval gates). Hangs, rate limits (optionally switching to an API key meanwhile), auth failures and restarts are handled without losing queued work. The CLI version is pinned and probed before use, per instance or per company.
 - **People:** inbox ("waiting for me"), questions and approvals, notifications by Web Push, Telegram, e-mail or webhook, local logins or LDAP.
 - **Knowledge:** documents with revisions and passage comments, agent memory, result files with previews, a company skill library, an optional Nextcloud mirror (Deck board and files).
 - **Control:** roles plus per-project rights, an append-only audit log, scoped service keys, encrypted secrets handed to each run only as needed, hard locks (no merge token without `may_merge`, mail only after a person sends it), monthly token budgets per agent, project and company.
