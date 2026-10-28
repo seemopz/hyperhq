@@ -111,13 +111,13 @@ pub async fn drain_loop(db: Db, front: Client, slug: String) {
             .await;
         // The front names the items that reached none of their person's channels; everything
         // else is done. Without an answer, the whole batch is tried again later.
+        // 202 (an older front) means all done; a 200 must name what to retry, or all is retried.
         let retry: Option<Vec<String>> = match &res {
-            Ok(r) if r.status.is_success() => Some(
-                r.json::<serde_json::Value>()
-                    .ok()
-                    .and_then(|v| serde_json::from_value(v["retry"].clone()).ok())
-                    .unwrap_or_default(),
-            ),
+            Ok(r) if r.status.as_u16() == 202 => Some(Vec::new()),
+            Ok(r) if r.status.is_success() => r
+                .json::<serde_json::Value>()
+                .ok()
+                .and_then(|v| serde_json::from_value(v["retry"].clone()).ok()),
             _ => None,
         };
         let ok = retry.is_some();

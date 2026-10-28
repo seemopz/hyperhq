@@ -610,6 +610,7 @@ impl Scheduler {
 
     async fn start(self: &Arc<Self>, run: Run) {
         let (tx, rx) = watch::channel(None);
+        let rx2 = tx.subscribe();
         let this = self.clone();
         let entry_ids = (run.id.clone(), run.agent_id.clone(), run.task_id.clone());
         // Hold the map lock while spawning so the task cannot remove its entry before it exists.
@@ -622,8 +623,13 @@ impl Scheduler {
                     tracing::error!(run = %id, "recording the failure failed too: {e2:#}; retrying every minute");
                     // E.g. a full disk: keep trying, or the run stays "running" and blocks its
                     // agent until the worker restarts.
+                    // A shutdown ends the wait; the next start recovers the run anyway.
+                    let mut stop = rx2;
                     while !this.shutting_down.load(Ordering::SeqCst) {
-                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                            _ = stop.changed() => break,
+                        }
                         if this.fail_setup(&run, format!("{e:#}")).await.is_ok() {
                             break;
                         }

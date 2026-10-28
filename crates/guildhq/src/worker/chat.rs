@@ -187,9 +187,12 @@ impl Scheduler {
         let mut n = 0;
         for id in quiet {
             let dir = root.join(&id);
-            if dir.exists() && !self.chat_is_live(&id).await && tokio::fs::remove_dir_all(&dir).await.is_ok() {
+            // Held while removing: a chat starting meanwhile waits and then makes a fresh folder.
+            let live = self.chats.lock().await;
+            if dir.exists() && !live.contains_key(&id) && tokio::fs::remove_dir_all(&dir).await.is_ok() {
                 n += 1;
             }
+            drop(live);
         }
         n
     }
