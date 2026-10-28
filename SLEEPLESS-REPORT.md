@@ -67,6 +67,8 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | M7 7.4: review gate (person or agent), plan approval with `propose_plan`, settings UI, release buttons; checked in the browser | `c649b2c` |
 | M7 7.5: artifacts (results list, previews, downloads; links never followed, sandbox CSP); checked in the browser | `8ef050e` |
 | M7 7.6: agent templates from git pinned to commits (diff before update), personal agents with limits; checked in the browser | `dbf5962` |
+| M7 review (subagent): 11 of 12 findings fixed | `f88e866` |
+| M8 plan; M8 8.1 notifications (outbox, webhook, Telegram, e-mail, Notifications page) | `296d8bf`, `f679f09` |
 
 ## Decisions and questions
 
@@ -106,6 +108,8 @@ M4 review (subagent), all fixed in `9271d92`. Serious ones: **pinned CLIs and pr
 
 **Real-CLI finding (M3):** `claude` refuses to start when the `--permission-prompt-tool` names a tool the MCP server does not list. The smoke test caught it; `approve` now exists (denies until the inbox flow lands in Task 3.4).
 
+
+M7 review (subagent), fixed in `f88e866`. Serious ones: **review runs never started** (the scheduler stopped every run of a non-assignee unless it was a mention), so an agent reviewer left tasks in `in_review` forever and review after completion never ran; the tests had bypassed the scheduler. **Anyone could read and drive another person's chat with their personal agent**, and mentions could wake someone's personal agent. Also: rejecting a held task skipped dependency and parent wakes, a plan approval could fail halfway and leave the task blocked, personal inbox items were never resolved, removed members could still release tasks of former reports, and the document editor could overwrite a newer revision after a page reload. Open (low): assigning a person never checks their project rights, and removing a member leaves their tasks and personal agents in place.
 
 M5/M6 review (subagent), fixed in `3e0134e`. Serious ones: **chats ran without the agent's permission rules, memory directory, credential and sandbox**, and ignored a paused agent and used-up budgets; **stopped or timed-out runs were charged 0 tokens** (now the tokens streamed so far); **a failed resume could be resumed again** in a loop. Also: an old chat process could remove a newer session of the same chat, chats had no max run time, refused messages were stored anyway, chats took an agent's task slot, routine crons accepted seconds, re-enabling a routine fired every missed slot, webhooks fired disabled routines without a rate limit, and the UI could show a slow, stale poll answer over a newer one.
 
