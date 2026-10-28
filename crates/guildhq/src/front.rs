@@ -370,7 +370,14 @@ async fn directory_login(
         return Ok(None);
     };
     let (st, u) = (st.clone(), user.clone());
+    let (seq, turn) = role_sync_turn(&u.id);
     tokio::spawn(async move {
+        // Pushes for one person go out one after another, newest last; an older one that has not
+        // started yet is dropped, so roles from a stale sign-in never overwrite fresher ones.
+        let _turn = turn.lock().await;
+        if !role_sync_is_latest(&u.id, seq) {
+            return;
+        }
         for (company, role) in roles {
             let body = serde_json::to_vec(&json!({"name": u.name, "role": role})).unwrap_or_default();
             let uri = format!("/members/{}/sync", u.id);
@@ -382,6 +389,22 @@ async fn directory_login(
         }
     });
     Ok(Some(user))
+}
+
+type RoleSyncs = std::collections::HashMap<String, (u64, Arc<tokio::sync::Mutex<()>>)>;
+static ROLE_SYNCS: std::sync::LazyLock<std::sync::Mutex<RoleSyncs>> = std::sync::LazyLock::new(Default::default);
+
+/// A number for this sign-in's role push (higher is newer) and the person's push lock.
+fn role_sync_turn(user: &str) -> (u64, Arc<tokio::sync::Mutex<()>>) {
+    let mut all = ROLE_SYNCS.lock().unwrap_or_else(|p| p.into_inner());
+    let entry = all.entry(user.to_owned()).or_default();
+    entry.0 += 1;
+    (entry.0, entry.1.clone())
+}
+
+fn role_sync_is_latest(user: &str, seq: u64) -> bool {
+    let all = ROLE_SYNCS.lock().unwrap_or_else(|p| p.into_inner());
+    all.get(user).is_some_and(|e| e.0 == seq)
 }
 
 async fn logout(State(st): S, headers: HeaderMap) -> Response {
@@ -1216,6 +1239,20 @@ mod tests {
             send(internal(st), "POST", "/internal/companies/one/notify", &body).await,
             (StatusCode::OK, json!({"retry": ["n1"]}))
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_role_push_of_a_person_goes_out() {
+        let (old, lock) = role_sync_turn("rs-ada");
+        let (new, same) = role_sync_turn("rs-ada");
+        assert!(Arc::ptr_eq(&lock, &same), "one lock per person");
+        assert!(new > old && role_sync_is_latest("rs-ada", new));
+        assert!(
+            !role_sync_is_latest("rs-ada", old),
+            "the older sign-in's push is dropped"
+        );
+        let (bob, _) = role_sync_turn("rs-bob");
+        assert!(role_sync_is_latest("rs-bob", bob), "people do not affect each other");
     }
 
     async fn send(router: Router, method: &str, uri: &str, body: &str) -> (StatusCode, serde_json::Value) {
