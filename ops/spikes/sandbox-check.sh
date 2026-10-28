@@ -18,12 +18,12 @@ show "bwrap setuid bit" "$( [ -u "$(command -v bwrap 2>/dev/null || echo /nonexi
 command -v bwrap >/dev/null || { echo "FAIL: bubblewrap not installed (apt install bubblewrap)"; exit 2; }
 
 task=$(mktemp -d /tmp/ghq-sbx.XXXXXX)
-# A planted settings dir and a repo config, as GuildHQ hides and protects them in every run.
-mkdir -p "$task/.claude" "$task/repo.git"
+trap 'rm -rf "$task"' EXIT
+# A planted settings dir, a repo config and hooks, as GuildHQ hides and protects them in every run.
+mkdir -p "$task/.claude" "$task/repo.git/hooks"
 echo planted >"$task/.claude/settings.json"
 echo '[core]' >"$task/repo.git/config"
 chown -R "$user" "$task"
-trap 'rm -rf "$task"' EXIT
 
 # Exactly the hardening of ops/systemd/guildhq-worker@.service, so a pass here means the real
 # unit works too. RestrictNamespaces, PrivateUsers, ProtectKernelTunables and ProtectControlGroups
@@ -38,17 +38,20 @@ if systemd-run --quiet --wait --pipe --collect \
       --ro-bind /etc/resolv.conf /etc/resolv.conf --ro-bind /etc/ssl /etc/ssl \
       --proc /proc --dev /dev --tmpfs /tmp --bind "$task" /work \
       --ro-bind "$task/repo.git/config" /work/repo.git/config \
+      --ro-bind "$task/repo.git/hooks" /work/repo.git/hooks \
       --tmpfs /work/.claude --remount-ro /work/.claude --chdir /work \
       /bin/sh -c 'id -u >/work/uid; touch /work/ok; if ls /var/lib >/dev/null 2>&1; then touch /work/leak; fi
         if [ -e /work/.claude/settings.json ]; then touch /work/settings-seen; fi
         if touch /work/.claude/x 2>/dev/null; then touch /work/mask-writable; fi
-        if echo x >>/work/repo.git/config 2>/dev/null; then touch /work/config-writable; fi'
+        if echo x >>/work/repo.git/config 2>/dev/null; then touch /work/config-writable; fi
+        if touch /work/repo.git/hooks/post-checkout 2>/dev/null; then touch /work/hooks-writable; fi'
 then :; else echo "FAIL: bwrap could not start inside the hardened unit"; fail=1; fi
 
 [ -e "$task/ok" ] && show "write to task folder" ok || { show "write to task folder" FAIL; fail=1; }
 [ -e "$task/leak" ] && { show "host /var/lib hidden" FAIL; fail=1; } || show "host /var/lib hidden" ok
 [ -e "$task/settings-seen" ] || [ -e "$task/mask-writable" ] && { show ".claude/ hidden and read-only" FAIL; fail=1; } || show ".claude/ hidden and read-only" ok
 [ -e "$task/config-writable" ] && { show "repo config read-only" FAIL; fail=1; } || show "repo config read-only" ok
+[ -e "$task/hooks-writable" ] && { show "repo hooks read-only" FAIL; fail=1; } || show "repo hooks read-only" ok
 
 [ "$fail" -eq 0 ] && echo "RESULT: sandbox feasible" || echo "RESULT: sandbox NOT feasible (see above)"
 exit "$fail"
