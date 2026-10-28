@@ -1453,7 +1453,7 @@ pub(crate) struct TaskUpdate {
     pub due_ms: Option<i64>,
 }
 
-const STATUSES: &[&str] = &["open", "in_progress", "in_review", "done", "blocked", "cancelled"];
+pub(crate) const STATUSES: &[&str] = &["open", "in_progress", "in_review", "done", "blocked", "cancelled"];
 
 /// Changing the assignee, or moving a task back to `open`, wakes the assignee. Reassigning or
 /// closing a task stops whoever is still working on it.
@@ -5029,6 +5029,9 @@ mod tests {
                 .0,
             StatusCode::NO_CONTENT
         );
+        let typo = json!({"board_id": 1, "stacks": {"open": 10, "Done": 30}});
+        let (s, _) = call(&app, "PUT", &format!("/projects/{pid}/deck"), typo).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "only real statuses map to stacks");
         let map = json!({"board_id": 1, "stacks": {"open": 10, "in_progress": 20, "done": 30}});
         assert_eq!(
             call(&app, "PUT", &format!("/projects/{pid}/deck"), map).await.0,
@@ -5058,6 +5061,20 @@ mod tests {
             );
         }
         assert_eq!(sync().await.1["changed"], 0, "nothing changed, nothing written");
+        // Blocked has no stack of its own (it shares open's): a text edit in Deck keeps it blocked.
+        call(&app, "PATCH", &format!("/tasks/{tid}"), json!({"status": "blocked"})).await;
+        sync().await;
+        {
+            let mut d = deck.lock().unwrap();
+            d.cards[0].1["description"] = json!("more detail");
+            d.cards[0].1["lastModified"] = json!(4000);
+        }
+        sync().await;
+        let (_, t) = call(&app, "GET", &format!("/tasks/{tid}"), json!(null)).await;
+        assert_eq!(
+            (t["task"]["description"].as_str(), t["task"]["status"].as_str()),
+            (Some("more detail"), Some("blocked"))
+        );
         // Someone moves the card to Done and renames it in Deck.
         {
             let mut d = deck.lock().unwrap();

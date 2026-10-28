@@ -73,6 +73,10 @@ pub fn set_board(c: &Connection, project: &str, map: Option<&BoardMap>) -> anyho
     match map {
         Some(m) => {
             ensure!(m.stacks.contains_key("open"), "map at least the open status to a stack");
+            // An unknown status would make every pass fail on the first card in that stack.
+            if let Some(bad) = m.stacks.keys().find(|k| !super::api::STATUSES.contains(&k.as_str())) {
+                anyhow::bail!("{bad:?} is not a task status ({})", super::api::STATUSES.join(", "));
+            }
             c.execute(
                 "INSERT INTO deck_boards(project_id, board_id, stacks) VALUES(?1, ?2, ?3)
                  ON CONFLICT(project_id) DO UPDATE SET board_id=?2, stacks=?3",
@@ -271,26 +275,22 @@ fn links(c: &Connection, board: i64) -> anyhow::Result<Vec<Link>> {
     .collect::<Result<_, _>>()?)
 }
 
-async fn save_link(st: &WorkerState, task: &str, board: i64, card: &Card, stack: i64) -> anyhow::Result<()> {
+/// Records a card as matching the task state `fp` (what was pushed or pulled), never the task's
+/// current row: an edit made during the pass must still count as a change next time.
+async fn save_link(
+    st: &WorkerState,
+    task: &str,
+    fp: String,
+    board: i64,
+    card: &Card,
+    stack: i64,
+) -> anyhow::Result<()> {
     let (t, cid, modified) = (task.to_owned(), card.id, card.last_modified);
     let card_fp = card_fingerprint(card, stack);
     st.sched
         .db()
         .call(move |c| {
-            let (updated, fp): (i64, String) = c.query_row(
-                "SELECT updated_ms, title, description, status FROM tasks WHERE id=?1",
-                [&t],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        fingerprint(
-                            &r.get::<_, String>(1)?,
-                            &r.get::<_, String>(2)?,
-                            &r.get::<_, String>(3)?,
-                        ),
-                    ))
-                },
-            )?;
+            let updated: i64 = c.query_row("SELECT updated_ms FROM tasks WHERE id=?1", [&t], |r| r.get(0))?;
             c.execute(
                 "INSERT INTO deck_cards(task_id, board_id, card_id, stack_id, card_modified, task_updated_ms,
                    task_fingerprint, card_fingerprint)
@@ -320,7 +320,8 @@ async fn push(
     let card = deck
         .update(map.board_id, to, card_id, &task.title, &task.description)
         .await?;
-    save_link(st, &task.id, map.board_id, &card, to).await
+    let fp = fingerprint(&task.title, &task.description, &task.status);
+    save_link(st, &task.id, fp, map.board_id, &card, to).await
 }
 
 /// One pass over one board. Returns how many cards or tasks changed.
@@ -358,16 +359,40 @@ async fn sync_board(st: &WorkerState, deck: &Deck, project: &str, map: &BoardMap
         let ours_changed = fingerprint(&task.title, &task.description, &task.status) != l.task_fingerprint;
         match (deck_changed, ours_changed) {
             (true, false) => {
+                // Someone may have edited the task since this pass read it: then both changed,
+                // which the next pass handles as a conflict instead of Deck overwriting the edit.
+                let (t, before) = (task.id.clone(), l.task_fingerprint.clone());
+                let unchanged = st
+                    .sched
+                    .db()
+                    .call(move |c| {
+                        let now = store::get_task(c, &t)?;
+                        Ok(now.is_some_and(|n| fingerprint(&n.title, &n.description, &n.status) == before))
+                    })
+                    .await?;
+                if !unchanged {
+                    continue;
+                }
                 let u = TaskUpdate {
                     title: Some(card.title.clone()).filter(|t| *t != task.title && !t.trim().is_empty()),
                     description: Some(card.description.clone().unwrap_or_default()).filter(|d| *d != task.description),
-                    status: status_for(map, stack).filter(|s| *s != task.status),
+                    // Only a move to another stack changes the status: statuses without a stack of
+                    // their own (or sharing one) must survive an edit of the card's text.
+                    status: (stack != stack_for(map, &task.status))
+                        .then(|| status_for(map, stack))
+                        .flatten()
+                        .filter(|s| *s != task.status),
                     ..Default::default()
                 };
+                let fp = fingerprint(
+                    u.title.as_deref().unwrap_or(&task.title),
+                    u.description.as_deref().unwrap_or(&task.description),
+                    u.status.as_deref().unwrap_or(&task.status),
+                );
                 update_task_as(st, mirror_actor(), task.id.clone(), u)
                     .await
                     .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-                save_link(st, &task.id, map.board_id, &card, stack).await?;
+                save_link(st, &task.id, fp, map.board_id, &card, stack).await?;
                 changed += 1;
             }
             (true, true) => {
@@ -403,7 +428,8 @@ async fn sync_board(st: &WorkerState, deck: &Deck, project: &str, map: &BoardMap
         }
         let stack = stack_for(map, &task.status);
         let card = deck.create(map.board_id, stack, &task.title, &task.description).await?;
-        save_link(st, &task.id, map.board_id, &card, stack).await?;
+        let fp = fingerprint(&task.title, &task.description, &task.status);
+        save_link(st, &task.id, fp, map.board_id, &card, stack).await?;
         changed += 1;
     }
     // New cards become tasks.
@@ -417,7 +443,9 @@ async fn sync_board(st: &WorkerState, deck: &Deck, project: &str, map: &BoardMap
         let t = create_task_as(st, mirror_actor(), n)
             .await
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let mut status = t.status.clone();
         if let Some(s) = status_for(map, stack).filter(|s| s != "open") {
+            status = s.clone();
             let u = TaskUpdate {
                 status: Some(s),
                 ..Default::default()
@@ -426,7 +454,8 @@ async fn sync_board(st: &WorkerState, deck: &Deck, project: &str, map: &BoardMap
                 .await
                 .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         }
-        save_link(st, &t.id, map.board_id, &card, stack).await?;
+        let fp = fingerprint(&t.title, &t.description, &status);
+        save_link(st, &t.id, fp, map.board_id, &card, stack).await?;
         changed += 1;
     }
     Ok(changed)
@@ -637,12 +666,13 @@ fn mirror_who() -> super::audit::Who<'static> {
     }
 }
 
-async fn save_file_link(st: &WorkerState, doc: &str, path: &str, etag: &str) -> anyhow::Result<()> {
+/// Records a file as matching revision `rev` of the document (the one written or read), never the
+/// current one: an edit made during the pass must still count as a change next time.
+async fn save_file_link(st: &WorkerState, doc: &str, rev: i64, path: &str, etag: &str) -> anyhow::Result<()> {
     let (d, p, e) = (doc.to_owned(), path.to_owned(), etag.to_owned());
     st.sched
         .db()
         .call(move |c| {
-            let rev: i64 = c.query_row("SELECT revision FROM documents WHERE id=?1", [&d], |r| r.get(0))?;
             c.execute(
                 "INSERT INTO doc_files(document_id, path, etag, doc_revision) VALUES(?1, ?2, ?3, ?4)
                  ON CONFLICT(document_id) DO UPDATE SET path=?2, etag=?3, doc_revision=?4",
@@ -708,11 +738,21 @@ async fn sync_folder(st: &WorkerState, deck: &Deck, project: Option<&str>, folde
             (true, false) => {
                 let text = deck.read_file(folder, &name).await?;
                 let (id, rev) = (doc.id.clone(), doc.revision);
-                st.sched
+                // A person's edit since this pass read the page wins the race: the next pass sees
+                // both sides changed and keeps both texts.
+                let updated = st
+                    .sched
                     .db()
-                    .call(move |c| super::documents::update(c, &id, None, &text, rev, mirror_who()).map_err(doc_err))
+                    .call(
+                        move |c| match super::documents::update(c, &id, None, &text, rev, mirror_who()) {
+                            Ok(d) => Ok(Some(d)),
+                            Err(super::documents::DocError::Conflict { .. }) => Ok(None),
+                            Err(e) => Err(doc_err(e)),
+                        },
+                    )
                     .await?;
-                save_file_link(st, &doc.id, &l.path, &etag).await?;
+                let Some(updated) = updated else { continue };
+                save_file_link(st, &doc.id, updated.revision, &l.path, &etag).await?;
                 changed += 1;
             }
             (true, true) => {
@@ -731,12 +771,12 @@ async fn sync_folder(st: &WorkerState, deck: &Deck, project: Option<&str>, folde
                     })
                     .await?;
                 let new = deck.write_file(folder, &name, &doc.body).await?;
-                save_file_link(st, &doc.id, &l.path, &new).await?;
+                save_file_link(st, &doc.id, doc.revision, &l.path, &new).await?;
                 changed += 1;
             }
             (false, true) => {
                 let new = deck.write_file(folder, &name, &doc.body).await?;
-                save_file_link(st, &doc.id, &l.path, &new).await?;
+                save_file_link(st, &doc.id, doc.revision, &l.path, &new).await?;
                 changed += 1;
             }
             (false, false) => {}
@@ -745,13 +785,13 @@ async fn sync_folder(st: &WorkerState, deck: &Deck, project: Option<&str>, folde
     for doc in docs.values().filter(|d| !linked.contains(&d.id)) {
         let name = file_name(&doc.title);
         if files.remove(&name).is_some() {
-            // A file of that name exists but is not linked: link it; both changed next pass, so
-            // GuildHQ's text wins and the file's is kept as a copy.
-            save_file_link(st, &doc.id, &format!("{folder}/{name}"), "").await?;
+            // A file of that name exists but is not linked: link it as matching no revision and no
+            // etag, so both changed next pass: GuildHQ's text wins and the file's is kept as a copy.
+            save_file_link(st, &doc.id, 0, &format!("{folder}/{name}"), "").await?;
             continue;
         }
         let etag = deck.write_file(folder, &name, &doc.body).await?;
-        save_file_link(st, &doc.id, &format!("{folder}/{name}"), &etag).await?;
+        save_file_link(st, &doc.id, doc.revision, &format!("{folder}/{name}"), &etag).await?;
         changed += 1;
     }
     for (name, etag) in files {
@@ -764,7 +804,7 @@ async fn sync_folder(st: &WorkerState, deck: &Deck, project: Option<&str>, folde
             .await;
         // A title taken by another page stays unmirrored rather than overwriting it.
         if let Ok(d) = created {
-            save_file_link(st, &d.id, &format!("{folder}/{name}"), &etag).await?;
+            save_file_link(st, &d.id, d.revision, &format!("{folder}/{name}"), &etag).await?;
             changed += 1;
         }
     }
