@@ -408,6 +408,10 @@ fn role_sync_is_latest(user: &str, seq: u64) -> bool {
 }
 
 async fn logout(State(st): S, headers: HeaderMap) -> Response {
+    // A cross-site form must not log people out.
+    if !csrf_ok(&Method::POST, &headers) {
+        return error(StatusCode::FORBIDDEN, "cross-site or non-JSON write refused");
+    }
     if let Some(token) = session_token(&headers) {
         let _ = st.db.call(move |c| auth::logout(c, &token)).await;
     }
@@ -1329,6 +1333,15 @@ mod tests {
             "/auth/logout",
             "",
             &[("cookie", &cookie)],
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "a cross-site form cannot log people out");
+        let ((s, _), _) = send_with(
+            public_router(st.clone()),
+            "POST",
+            "/auth/logout",
+            "",
+            &[("cookie", &cookie), ("content-type", "application/json")],
         )
         .await;
         assert_eq!(s, StatusCode::NO_CONTENT);
