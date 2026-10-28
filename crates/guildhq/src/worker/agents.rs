@@ -282,6 +282,16 @@ pub fn save(c: &Connection, id: Option<&str>, doc: &AgentDoc, who: Who) -> Resul
     let created = id.is_none();
     let id = match id {
         Some(id) => {
+            let old_name: Option<String> = c
+                .query_row("SELECT name FROM agents WHERE id=?1", [id], |r| r.get(0))
+                .optional()?;
+            // Renamed: the agents reporting to it follow (`doc_of` reads the column).
+            if let Some(old) = old_name.filter(|o| *o != f.name) {
+                c.execute(
+                    "UPDATE agents SET reports_to=?2 WHERE reports_to=?1 AND id!=?3",
+                    params![old, f.name, id],
+                )?;
+            }
             let n = c.execute(
                 "UPDATE agents SET name=?2, model=?3, effort=?4, prompt=?5, config=?6, description=?7, title=?8,
                  role=?9, reports_to=?10, front=?11 WHERE id=?1",
@@ -675,5 +685,13 @@ You are Heimdall, the server operator… (job description = prompt)
         );
         let dup = parse("---\nname: heimdall\nmodel: m\n---\n").unwrap();
         assert!(matches!(save(&c, None, &dup, who), Err(SaveError::Invalid(_))));
+        // Renaming the manager keeps its reports.
+        let mut renamed = doc_of(&c, &sapi.id).unwrap().unwrap();
+        renamed.front.name = "chief".into();
+        save(&c, Some(&sapi.id), &renamed, who).unwrap();
+        assert_eq!(
+            doc_of(&c, &h.id).unwrap().unwrap().front.reports_to.as_deref(),
+            Some("chief")
+        );
     }
 }
