@@ -31,7 +31,7 @@ pub struct RunCaller {
     pub mentioned: bool,
     /// A run woken to review the task (review gate or after completion): it may move the task on.
     pub reviewing: bool,
-    /// A live chat: no task of its own (`task_id` is empty), so only [`CHAT_TOOLS`].
+    /// A live chat: no task of its own (`task_id` is empty), so only `CHAT_TOOLS`.
     pub chat: bool,
 }
 
