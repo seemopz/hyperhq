@@ -243,22 +243,29 @@ fn mirror_actor() -> Actor {
 struct Link {
     task_id: String,
     card_id: i64,
-    stack_id: i64,
-    card_modified: i64,
-    task_updated_ms: i64,
+    task_fingerprint: String,
+    card_fingerprint: String,
+}
+
+fn card_fingerprint(card: &Card, stack: i64) -> String {
+    let desc = card.description.clone().unwrap_or_default();
+    crate::auth::sha256_hex(&format!("{}\u{0}{desc}\u{0}{stack}", card.title))
+}
+
+/// What the mirror shows of a task; a different fingerprint means it changed in GuildHQ.
+fn fingerprint(title: &str, description: &str, status: &str) -> String {
+    crate::auth::sha256_hex(&format!("{title}\u{0}{description}\u{0}{status}"))
 }
 
 fn links(c: &Connection, board: i64) -> anyhow::Result<Vec<Link>> {
-    let mut q = c.prepare(
-        "SELECT task_id, card_id, stack_id, card_modified, task_updated_ms FROM deck_cards WHERE board_id=?1",
-    )?;
+    let mut q =
+        c.prepare("SELECT task_id, card_id, task_fingerprint, card_fingerprint FROM deck_cards WHERE board_id=?1")?;
     Ok(q.query_map([board], |r| {
         Ok(Link {
             task_id: r.get(0)?,
             card_id: r.get(1)?,
-            stack_id: r.get(2)?,
-            card_modified: r.get(3)?,
-            task_updated_ms: r.get(4)?,
+            task_fingerprint: r.get(2)?,
+            card_fingerprint: r.get(3)?,
         })
     })?
     .collect::<Result<_, _>>()?)
@@ -266,15 +273,31 @@ fn links(c: &Connection, board: i64) -> anyhow::Result<Vec<Link>> {
 
 async fn save_link(st: &WorkerState, task: &str, board: i64, card: &Card, stack: i64) -> anyhow::Result<()> {
     let (t, cid, modified) = (task.to_owned(), card.id, card.last_modified);
+    let card_fp = card_fingerprint(card, stack);
     st.sched
         .db()
         .call(move |c| {
-            let updated: i64 = c.query_row("SELECT updated_ms FROM tasks WHERE id=?1", [&t], |r| r.get(0))?;
+            let (updated, fp): (i64, String) = c.query_row(
+                "SELECT updated_ms, title, description, status FROM tasks WHERE id=?1",
+                [&t],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        fingerprint(
+                            &r.get::<_, String>(1)?,
+                            &r.get::<_, String>(2)?,
+                            &r.get::<_, String>(3)?,
+                        ),
+                    ))
+                },
+            )?;
             c.execute(
-                "INSERT INTO deck_cards(task_id, board_id, card_id, stack_id, card_modified, task_updated_ms)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(task_id) DO UPDATE SET card_id=?3, stack_id=?4, card_modified=?5, task_updated_ms=?6",
-                params![t, board, cid, stack, modified, updated],
+                "INSERT INTO deck_cards(task_id, board_id, card_id, stack_id, card_modified, task_updated_ms,
+                   task_fingerprint, card_fingerprint)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(task_id) DO UPDATE SET card_id=?3, stack_id=?4, card_modified=?5, task_updated_ms=?6,
+                   task_fingerprint=?7, card_fingerprint=?8",
+                params![t, board, cid, stack, modified, updated, fp, card_fp],
             )?;
             Ok(())
         })
@@ -329,8 +352,8 @@ async fn sync_board(st: &WorkerState, deck: &Deck, project: &str, map: &BoardMap
             linked_tasks.remove(&l.task_id);
             continue;
         };
-        let deck_changed = card.last_modified > l.card_modified || stack != l.stack_id;
-        let ours_changed = task.updated_ms > l.task_updated_ms;
+        let deck_changed = card_fingerprint(&card, stack) != l.card_fingerprint;
+        let ours_changed = fingerprint(&task.title, &task.description, &task.status) != l.task_fingerprint;
         match (deck_changed, ours_changed) {
             (true, false) => {
                 let u = TaskUpdate {
