@@ -619,7 +619,15 @@ impl Scheduler {
             if let Err(e) = this.execute(run.clone(), rx).await {
                 tracing::error!(run = %id, "run failed to execute: {e:#}");
                 if let Err(e2) = this.fail_setup(&run, format!("{e:#}")).await {
-                    tracing::error!(run = %id, "recording the failure failed too: {e2:#}");
+                    tracing::error!(run = %id, "recording the failure failed too: {e2:#}; retrying every minute");
+                    // E.g. a full disk: keep trying, or the run stays "running" and blocks its
+                    // agent until the worker restarts.
+                    while !this.shutting_down.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        if this.fail_setup(&run, format!("{e:#}")).await.is_ok() {
+                            break;
+                        }
+                    }
                 }
             }
             this.running.lock().await.remove(&id);
@@ -1090,15 +1098,26 @@ impl Scheduler {
         let mut last_log: Option<tokio::time::Instant> = None;
         let mut suppressed = 0u64;
         while !self.shutting_down.load(Ordering::SeqCst) {
-            if let Err(e) = self.db.call(|c| super::domain::send_reminders(c, now_ms())).await {
-                tracing::warn!("sending reminders failed: {e:#}");
-            }
-            if let Err(e) = self.fire_routines().await {
-                tracing::warn!("firing routines failed: {e:#}");
-            }
-            if let Err(e) = self.tick().await {
+            let reminders = self
+                .db
+                .call(|c| super::domain::send_reminders(c, now_ms()))
+                .await
+                .map(|_| ())
+                .map_err(|e| anyhow::anyhow!("sending reminders failed: {e:#}"));
+            let routines = self
+                .fire_routines()
+                .await
+                .map(|_| ())
+                .map_err(|e| anyhow::anyhow!("firing routines failed: {e:#}"));
+            let ticked = self
+                .tick()
+                .await
+                .map(|_| ())
+                .map_err(|e| anyhow::anyhow!("scheduler tick failed: {e:#}"));
+            // A broken database fails every second; one line a minute says so.
+            for e in [reminders, routines, ticked].into_iter().filter_map(Result::err) {
                 if last_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
-                    tracing::error!(suppressed, "scheduler tick failed: {e:#}");
+                    tracing::error!(suppressed, "{e:#}");
                     last_log = Some(tokio::time::Instant::now());
                     suppressed = 0;
                 } else {
