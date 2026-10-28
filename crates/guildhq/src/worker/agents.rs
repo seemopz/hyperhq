@@ -362,9 +362,12 @@ pub fn grants_beyond(editor: &Front, current: Option<&Front>, new: &Front) -> bo
         _ => false,
     };
     let longer = |old: u32, n: u32| old > 0 && (n == 0 || n > old);
+    let chat_idle = |m: u32| if m == 0 { 10 } else { m };
     let more_limits = current.is_some_and(|c| {
         longer(c.limits.max_run_min, new.limits.max_run_min)
             || longer(c.limits.silence_timeout_min, new.limits.silence_timeout_min)
+            // 0 is the default of 10 minutes here, not "off".
+            || chat_idle(new.limits.chat_idle_min) > chat_idle(c.limits.chat_idle_min)
     });
     let renamed = current.is_some_and(|c| c.name != new.name);
     let new_skill = outside(&new.skills, &editor.skills, current.map(|c| c.skills.as_slice()));
@@ -607,6 +610,7 @@ You are Heimdall, the server operator… (job description = prompt)
             "---\nname: helper\nmodel: m\nrole: manager\nbudget: {monthly_tokens: 100}\nlimits: {silence_timeout_min: 10, max_run_min: 60}\n---\n",
             "---\nname: helper\nmodel: m\nask_human: assume\nbudget: {monthly_tokens: 100}\nlimits: {silence_timeout_min: 10, max_run_min: 60}\n---\n",
             "---\nname: helper\nmodel: m\nskills: [x]\nbudget: {monthly_tokens: 100}\nlimits: {silence_timeout_min: 10, max_run_min: 60}\n---\n",
+            "---\nname: helper\nmodel: m\nbudget: {monthly_tokens: 100}\nlimits: {silence_timeout_min: 10, max_run_min: 60, chat_idle_min: 600}\n---\n",
         ] {
             assert!(grants_beyond(&lead, Some(&helper), &f(md)), "{md}");
         }
