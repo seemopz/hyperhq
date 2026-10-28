@@ -95,6 +95,8 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 | Cross-milestone security audit (subagent): all 11 findings fixed | `9e2b507`, `c34e54f`, `b88e7ff`, `a609ab2` |
 | After the audit: sandbox check script covers the new masks; personal agents lead nobody; chat e2e; run protocols kept 180 days (`protocol_keep_days`) | `2ba4a1a`, `416cf2e`, `60ef0ca`, `a877357` |
 | Quality: docs layout table and CLI help texts; person assignees need write access to the task's project (closes the open M7 low finding); rustdoc clean | `fd7761e`, `296913f`, `9e8ac4e`, `5751ca0` |
+| Quality: example config tested with its commented sections; project link points at the folder the sandbox mounts | `414d778`, `13a9d8c` |
+| Review of everything since the audit (subagent): all 4 findings fixed | `c0d39f1`, `9c7c944`, `3b2b5bb` |
 
 ## Decisions and questions
 
@@ -127,6 +129,8 @@ Source: owner's prompt ("get as close to 1.0 as possible, plan and create tasks 
 - **License:** no license chosen yet (owner's decision).
 
 ## Findings
+
+Post-audit review (subagent), all fixed. Medium: **the new assignee check could be skipped** by sending an empty person along with a project move (`c0d39f1`). Low: plans named people who could not work in the project and failed only at approval; failures while removing old protocols were silent; the sandbox check did not cover the read-only repo hooks (the more dangerous overlay).
 
 M2 review (subagent), all fixed in `094ba7c` and `f4b27aa`. The serious one: **workers trusted identity headers from anyone who could reach their socket**, and agent runs share the worker's OS user. Now the front proves itself with a secret only its OS user can read (`data_dir/front.secret`); workers learn only its hash. Others: mention retries lost, comments starting tasks that wait on dependencies, cancelled dependencies blocking forever, legacy agents not exportable, coarse service-key scopes, sub-tasks escaping project rights, argon2 holding the DB lock, stop audit before effect, non-atomic run start, company names visible anonymously.
 
