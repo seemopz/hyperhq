@@ -45,8 +45,8 @@ function Login({ onLogin }: { onLogin: (u: User) => void }) {
       <form onSubmit={submit} className="card">
         <h1>GuildHQ</h1>
         <label>
-          E-mail
-          <input type="email" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} required />
+          E-mail or user name
+          <input type="text" autoComplete="username" autoCapitalize="none" spellCheck={false} value={email} onChange={(e) => setEmail(e.target.value)} required />
         </label>
         <label>
           Password
