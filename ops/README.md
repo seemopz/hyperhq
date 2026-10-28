@@ -74,4 +74,15 @@ Sharing one subscription across a team is not allowed; team members bring their 
 
 ## Updates
 
-`guildhq` is one binary: stop the units, replace `/usr/local/bin/guildhq`, start them. Migrations run on start; a database from a newer binary is refused rather than downgraded. Built-in snapshots and an `update` command with rollback come in M9.
+```bash
+cargo build --release -p guildhq
+sudo guildhq --config /etc/guildhq/guildhq.toml admin update target/release/guildhq
+```
+
+The update snapshots every database into `/var/lib/guildhq/snapshots/before-update-<time>/`, keeps the running binary as `guildhq.previous`, swaps in the new one, restarts the front and every worker, and waits up to 60 s for `/health`. If it does not turn healthy, the previous binary goes back by itself. Workers drain on restart: running runs get `drain_secs` (120 s) to finish.
+
+`admin rollback` returns to the previous binary later. A database the new binary already migrated is refused by the old one; then `admin rollback --restore /var/lib/guildhq/snapshots/before-update-<time>` stops the units, puts those databases back (owners kept) and starts the old binary. Work done since that snapshot is lost, so prefer fixing forward when possible.
+
+## Backups
+
+Each worker copies its company database every 6 h into `companies/<slug>/snapshots/` and the front copies the instance database into `snapshots/`; copies are kept 7 days. `admin snapshot --label <name>` takes copies of everything on demand (kept until removed by hand). Proxmox Backup Server stays the disaster layer.

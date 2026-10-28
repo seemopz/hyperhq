@@ -66,6 +66,21 @@ enum AdminCmd {
         #[arg(long)]
         account: String,
     },
+    /// Install a new guildhq binary: snapshot, swap, restart, and roll back if /health fails.
+    Update {
+        binary: PathBuf,
+        /// The installed binary (default: this one).
+        #[arg(long)]
+        target: Option<PathBuf>,
+    },
+    /// Go back to the binary before the last update.
+    Rollback {
+        /// Also put back the databases from this snapshot directory (units are stopped meanwhile).
+        #[arg(long)]
+        restore: Option<PathBuf>,
+        #[arg(long)]
+        target: Option<PathBuf>,
+    },
     /// Copy every database into data_dir/snapshots/<label>/ (kept until removed by hand).
     Snapshot {
         #[arg(long, default_value = "manual")]
@@ -139,6 +154,22 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Admin {
             cmd: AdminCmd::CompanyAdd { slug, account },
         } => guildhq::front::add_company(&cfg, &slug, &account),
+        Cmd::Admin {
+            cmd: AdminCmd::Update { binary, target },
+        } => {
+            let plan = guildhq::ops::UpdatePlan::new(&cfg, &binary, target.as_deref())?;
+            let snaps = guildhq::ops::update(&cfg, &plan).await?;
+            println!("updated and healthy; snapshots taken before: {}", snaps.display());
+            Ok(())
+        }
+        Cmd::Admin {
+            cmd: AdminCmd::Rollback { restore, target },
+        } => {
+            let plan = guildhq::ops::UpdatePlan::new(&cfg, std::path::Path::new(""), target.as_deref())?;
+            guildhq::ops::rollback(&cfg, &plan, restore.as_deref()).await?;
+            println!("the previous binary runs and is healthy");
+            Ok(())
+        }
         Cmd::Admin {
             cmd: AdminCmd::Snapshot { label },
         } => {
