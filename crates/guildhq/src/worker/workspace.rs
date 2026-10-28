@@ -102,13 +102,7 @@ impl Layout {
                 bail!("repository URL must be https://, ssh:// or user@host:path, got {url:?}");
             }
             let bare = self.bare_repo(&p.id);
-            if bare.exists() {
-                git(
-                    &["fetch", "--prune", "origin", "+refs/heads/*:refs/heads/*"],
-                    Some(&bare),
-                )
-                .await?;
-            } else {
+            if !bare.exists() {
                 tokio::fs::create_dir_all(bare.parent().expect("has parent")).await?;
                 git(
                     &["clone", "--bare", url, bare.to_str().context("path is not UTF-8")?],
@@ -116,6 +110,15 @@ impl Layout {
                 )
                 .await?;
             }
+            // Remote branches go to refs/remotes/origin/*, never onto the local task branches the
+            // worktrees have checked out (and may hold unpushed work on).
+            git(
+                &["fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"],
+                Some(&bare),
+            )
+            .await?;
+            let default = git(&["symbolic-ref", "--short", "HEAD"], Some(&bare)).await?;
+            let start = format!("refs/remotes/origin/{}", default.trim());
             let branch = format!("task/{task_id}");
             git(
                 &[
@@ -124,6 +127,7 @@ impl Layout {
                     "-B",
                     &branch,
                     work.to_str().context("path is not UTF-8")?,
+                    &start,
                 ],
                 Some(&bare),
             )
@@ -283,6 +287,56 @@ mod tests {
             layout.task_dir("t2").join("repo/README.md").exists(),
             "other worktrees stay"
         );
+    }
+
+    #[tokio::test]
+    async fn new_tasks_never_touch_other_tasks_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            company_dir: dir.path().join("co"),
+        };
+        let origin_dir = origin(dir.path()).await;
+        let p = project("p1", Some(origin_dir.clone()), None);
+        let commit = |cwd: PathBuf, file: &'static str| async move {
+            std::fs::write(cwd.join(file), "x").unwrap();
+            git(&["add", "."], Some(&cwd)).await.unwrap();
+            git(
+                &[
+                    "-c",
+                    "user.email=t@example.org",
+                    "-c",
+                    "user.name=t",
+                    "commit",
+                    "-q",
+                    "-m",
+                    file,
+                ],
+                Some(&cwd),
+            )
+            .await
+            .unwrap();
+        };
+        // Task 1 commits without pushing; task 2 commits and pushes its branch (as `may_push` allows).
+        let w1 = layout.prepare("t1", Some(&p)).await.unwrap();
+        commit(w1.clone(), "one.txt").await;
+        let w2 = layout.prepare("t2", Some(&p)).await.unwrap();
+        commit(w2.clone(), "two.txt").await;
+        git(&["push", "-q", "origin", "task/t2"], Some(&w2)).await.unwrap();
+        // Upstream moves on.
+        commit(PathBuf::from(&origin_dir), "upstream.txt").await;
+        let w3 = layout.prepare("t3", Some(&p)).await.unwrap();
+        assert!(
+            w3.join("upstream.txt").exists(),
+            "a new task starts from the latest default branch"
+        );
+        assert!(!w3.join("one.txt").exists() && !w3.join("two.txt").exists());
+        let log = git(&["log", "--format=%s"], Some(&w1)).await.unwrap();
+        assert_eq!(
+            log.lines().collect::<Vec<_>>(),
+            ["one.txt", "init"],
+            "task 1 keeps its unpushed work"
+        );
+        git(&["status"], Some(&w2)).await.unwrap();
     }
 
     #[tokio::test]
