@@ -11,8 +11,8 @@ Spec §19. Nothing is imported from Paperclip; agents are rebuilt by hand. Paper
 
 ## 1. Install next to Paperclip
 
-1. `sudo sh ops/install.sh --binary target/release/guildhq --company test` (creates `guildhq`, `guildhq-sock`, `wb-test`, units, `/etc/guildhq/guildhq.toml`).
-2. In `/etc/guildhq/guildhq.toml`: `[limits] global_tasks = 2` while both systems share the subscription; `sandbox = "bwrap"`; `web_dir` pointing at the built UI.
+1. `sudo sh ops/install.sh --binary target/release/guildhq --web web/dist --company test` (creates `guildhq`, `guildhq-sock`, `wb-test`, units, `/etc/guildhq/guildhq.toml`).
+2. In `/etc/guildhq/guildhq.toml`: `[limits] global_tasks = 2` while both systems share the subscription; `sandbox = "bwrap"` (the UI is in `/usr/local/share/guildhq/web`, the default `web_dir`).
 3. Copy the nftables rules of `pc-home` for `wb-test` (later `wb-home`), `systemctl reload nftables`.
 4. `admin cli-install <version>` with the token in the environment (the probe must pass).
 5. First admin, account, company: see `ops/README.md` "First start". Store the token as company secret `CLAUDE_CODE_OAUTH_TOKEN`.

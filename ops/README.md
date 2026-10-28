@@ -18,7 +18,8 @@ Who can reach what: the front reaches each worker through the worker's own group
 
 ```bash
 cargo build --release -p guildhq
-sudo sh ops/install.sh --binary target/release/guildhq --company home
+(cd web && pnpm install && pnpm build)
+sudo sh ops/install.sh --binary target/release/guildhq --web web/dist --company home
 ```
 
 Then, once:
@@ -83,7 +84,7 @@ cargo build --release -p guildhq
 sudo guildhq --config /etc/guildhq/guildhq.toml admin update target/release/guildhq
 ```
 
-Before the first update to a version with new unit files, run `sudo sh ops/install.sh --binary target/release/guildhq --company <each slug>` again: it refreshes the units (for example the stop timeout that the drain needs).
+Before the first update to a version with new unit files, run `sudo sh ops/install.sh --company <each slug>` again: it refreshes the units (for example the stop timeout that the drain needs). A new web UI goes in with `sudo sh ops/install.sh --web web/dist` (after `pnpm build`); the front serves it at once.
 
 The update snapshots every database into `/var/lib/guildhq/admin-snapshots/before-update-<time>/`, keeps the running binary as `guildhq.previous`, swaps in the new one, restarts the front and every worker, and waits up to 60 s for `/health`. If it does not turn healthy, the previous binary goes back by itself. Workers drain on restart: running runs get `drain_secs` (120 s) to finish.
 

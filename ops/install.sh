@@ -1,20 +1,26 @@
 #!/bin/sh
 # Installs or updates GuildHQ on a Debian host. Idempotent; run as root.
-#   sh install.sh --binary ./guildhq [--company home] [--company lab]
+#   sh install.sh [--binary ./guildhq] [--web ./web/dist] [--company home] [--company lab]
+# --binary installs the binary (later updates: `guildhq admin update`), --web the built UI.
 # It never starts services and never touches nftables; ops/README.md has the next steps.
 set -eu
 
 binary=""
+web=""
 companies=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --binary) binary=$2; shift 2 ;;
+        --web) web=$2; shift 2 ;;
         --company) companies="$companies $2"; shift 2 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
-[ -n "$binary" ] || { echo "--binary <path> is required" >&2; exit 2; }
+[ -n "$binary" ] || [ -e /usr/local/bin/guildhq ] || { echo "--binary <path> is required on the first install" >&2; exit 2; }
+if [ -n "$web" ]; then
+    [ -f "$web/index.html" ] || { echo "--web must be the built UI (web/dist with index.html)" >&2; exit 2; }
+fi
 here=$(cd "$(dirname "$0")" && pwd)
 
 ensure_group() { getent group "$1" >/dev/null || groupadd --system "$1"; }
@@ -30,7 +36,21 @@ ensure_group guildhq-sock
 ensure_user guildhq /var/lib/guildhq
 usermod --append --groups guildhq-sock guildhq
 
-install -D -m 0755 "$binary" /usr/local/bin/guildhq
+if [ -n "$binary" ]; then
+    install -D -m 0755 "$binary" /usr/local/bin/guildhq
+fi
+if [ -n "$web" ]; then
+    # Swap the whole directory, so old assets never mix with new ones.
+    ui=/usr/local/share/guildhq/web
+    install -d -m 0755 /usr/local/share/guildhq
+    rm -rf "$ui.new" "$ui.old"
+    cp -R "$web" "$ui.new"
+    chmod -R u=rwX,go=rX "$ui.new"
+    if [ -d "$ui" ]; then mv "$ui" "$ui.old"; fi
+    mv "$ui.new" "$ui"
+    rm -rf "$ui.old"
+    echo "web UI installed in $ui"
+fi
 install -d -m 0751 -o guildhq -g guildhq /var/lib/guildhq
 install -d -m 0755 -o root -g root /var/lib/guildhq/companies
 install -d -m 0750 -o root -g guildhq-sock /etc/guildhq
