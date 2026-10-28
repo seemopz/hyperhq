@@ -984,6 +984,10 @@ pub fn add_account(cfg: &Config, id: &str, kind: &str) -> anyhow::Result<()> {
     let c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
     c.execute("INSERT INTO accounts(id, kind) VALUES(?1, ?2)", params![id, kind])
         .context("adding account")?;
+    c.execute(
+        "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, 'system:admin-cli', 'account.add', ?2, ?3)",
+        params![now_ms(), id, json!({"kind": kind}).to_string()],
+    )?;
     Ok(())
 }
 
@@ -1044,6 +1048,10 @@ pub fn add_company(cfg: &Config, slug: &str, account: &str) -> anyhow::Result<()
         params![slug, account, now_ms()],
     )
     .context("adding company (does the account exist?)")?;
+    c.execute(
+        "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, 'system:admin-cli', 'company.add', ?2, ?3)",
+        params![now_ms(), slug, json!({"account": account}).to_string()],
+    )?;
     Ok(())
 }
 
@@ -1147,6 +1155,23 @@ mod tests {
         }
         let db = open_instance(&c).unwrap();
         Arc::new(FrontState::new(c, db).unwrap())
+    }
+
+    #[tokio::test]
+    async fn admin_commands_leave_an_audit_trail() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let actions: Vec<String> = st
+            .db
+            .call(|c| {
+                let mut q = c.prepare("SELECT action || ':' || target FROM instance_audit ORDER BY seq")?;
+                Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+            })
+            .await
+            .unwrap();
+        for want in ["account.add:a", "account.add:b", "company.add:one", "company.add:three"] {
+            assert!(actions.iter().any(|a| a == want), "{want} missing in {actions:?}");
+        }
     }
 
     /// The internal router as the front's own OS user would reach it.
