@@ -292,9 +292,11 @@ impl Notifier {
     }
 
     pub async fn send(&self, ch: &Channel, m: &Message) -> anyhow::Result<()> {
+        // Telegram takes at most 4096 characters; the link always fits after the text.
+        let short = cut(&m.text, 3000);
         let text = match &m.link {
-            Some(l) => format!("[{}] {}\n{l}", m.company, m.text),
-            None => format!("[{}] {}", m.company, m.text),
+            Some(l) => format!("[{}] {short}\n{l}", m.company),
+            None => format!("[{}] {short}", m.company),
         };
         match ch {
             Channel::Webhook { url, secret } => {
@@ -333,7 +335,9 @@ impl Notifier {
             Channel::Push { endpoint, p256dh, auth } => {
                 use web_push_native::{Auth, WebPushBuilder, p256::PublicKey};
                 let ua = PublicKey::from_sec1_bytes(&b64(p256dh)?).context("bad push key")?;
-                let payload = json!({"title": format!("GuildHQ · {}", m.company), "body": m.text, "url": m.link});
+                // A push message carries about 4 KB once encrypted.
+                let payload =
+                    json!({"title": format!("GuildHQ · {}", m.company), "body": cut(&m.text, 1500), "url": m.link});
                 let req = WebPushBuilder::new(endpoint.parse()?, ua, Auth::clone_from_slice(&b64(auth)?))
                     .with_vapid(&self.vapid, &self.vapid_contact)
                     .build(serde_json::to_vec(&payload)?)
@@ -364,6 +368,18 @@ impl Notifier {
         }
         Ok(())
     }
+}
+
+/// At most `max` bytes of `s`, cut at a character boundary and marked with `…`.
+fn cut(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    if s.len() <= max {
+        return s.into();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end]).into()
 }
 
 fn hex(b: &[u8]) -> String {
@@ -662,6 +678,17 @@ pub(crate) fn notifier_for_tests(telegram_api: String) -> Notifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_texts_are_cut_to_fit_each_channel() {
+        assert_eq!(cut("short", 10), "short");
+        let long = "ä".repeat(2000);
+        let c = cut(&long, 3001);
+        assert!(
+            c.len() <= 3001 + "…".len() && c.ends_with('…'),
+            "cut on a character boundary"
+        );
+    }
 
     #[test]
     fn channels_are_validated() {
