@@ -190,17 +190,22 @@ pub fn report(c: &Connection, y: i64, m: i64) -> anyhow::Result<Value> {
         "SELECT r.model, r.model, {sum} FROM runs r WHERE {window} AND r.model IS NOT NULL GROUP BY r.model ORDER BY 3 DESC"
     ))?;
     let mut budgets = Vec::new();
-    let mut q = c.prepare("SELECT scope, scope_id, monthly_tokens FROM budgets ORDER BY scope, scope_id")?;
-    let rows: Vec<(String, String, i64)> = q
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    let mut q = c.prepare(
+        "SELECT b.scope, b.scope_id, b.monthly_tokens, p.name FROM budgets b
+         LEFT JOIN projects p ON b.scope='project' AND p.id=b.scope_id ORDER BY b.scope, b.scope_id",
+    )?;
+    let rows: Vec<(String, String, i64, Option<String>)> = q
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<Result<_, _>>()?;
-    for (scope, id, limit) in rows {
+    for (scope, id, limit, name) in rows {
         let l = Limit {
             scope: if scope == "project" { "project" } else { "company" },
             id: id.clone(),
             monthly_tokens: limit,
         };
-        budgets.push(json!({"scope": scope, "id": id, "monthly_tokens": limit, "used": spent(c, &l, from, to)?}));
+        budgets.push(
+            json!({"scope": scope, "id": id, "name": name, "monthly_tokens": limit, "used": spent(c, &l, from, to)?}),
+        );
     }
     for a in store::list_agents(c)? {
         if let Some(Some(t)) = super::agents::doc_of(c, &a.id)?.map(|d| d.front.budget.and_then(|b| b.monthly_tokens)) {
