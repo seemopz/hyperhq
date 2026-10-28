@@ -204,6 +204,8 @@ impl Scheduler {
                 "GuildHQ is restarting; try again in a minute".into(),
             ));
         }
+        // Held from the count to the start: two chats starting at once must not both see a free slot.
+        let mut sessions = self.chats.lock().await;
         let cid = chat_id.to_owned();
         let (chat, refused, running) = self
             .db()
@@ -227,7 +229,6 @@ impl Scheduler {
         if let Some(why) = refused {
             return Err(ChatError::Refused(why));
         }
-        let mut sessions = self.chats.lock().await;
         if let Some(s) = sessions.get(chat_id) {
             *s.last.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
             self.store_user_message(chat_id, user, text).await?;
