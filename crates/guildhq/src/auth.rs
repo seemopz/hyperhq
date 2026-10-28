@@ -173,13 +173,25 @@ pub enum Lookup {
     Candidate(Candidate),
 }
 
+/// The name failed logins are counted under. The directory matches names loosely (it drops
+/// invisible characters and folds look-alikes), so every spelling must land on one count: only
+/// plain ASCII is kept, and anything else collapses into it.
+pub fn throttle_key(login: &str) -> String {
+    login
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_graphic())
+        .collect()
+}
+
 /// Step 1 of a login (fast, needs the database). Counts the attempt as failed right away, in the
 /// same step as the check, so parallel attempts cannot all pass it; a success clears the count.
 pub fn login_lookup(c: &Connection, email: &str) -> anyhow::Result<Lookup> {
     let now = now_ms();
     let failures: i64 = c.query_row(
         "SELECT COUNT(*) FROM login_failures WHERE email=?1 AND ts_ms>?2",
-        params![email, now - FAILURE_WINDOW_MS],
+        params![throttle_key(email), now - FAILURE_WINDOW_MS],
         |r| r.get(0),
     )?;
     if failures >= MAX_FAILURES {
@@ -187,7 +199,7 @@ pub fn login_lookup(c: &Connection, email: &str) -> anyhow::Result<Lookup> {
     }
     c.execute(
         "INSERT INTO login_failures(email, ts_ms) VALUES(?1, ?2)",
-        params![email, now],
+        params![throttle_key(email), now],
     )?;
     let row = c
         .query_row(
@@ -239,7 +251,7 @@ pub fn login_record(c: &Connection, email: &str, user: Option<User>) -> anyhow::
         c.execute("DELETE FROM login_failures WHERE ts_ms < ?1", [now - FAILURE_WINDOW_MS])?;
         return Ok(Login::Invalid);
     };
-    c.execute("DELETE FROM login_failures WHERE email=?1", [email])?;
+    c.execute("DELETE FROM login_failures WHERE email=?1", [throttle_key(email)])?;
     // Expired sessions of anyone go too; nothing else ever removes them.
     c.execute("DELETE FROM sessions WHERE expires_ms < ?1", [now])?;
     let (token, hash) = new_token();
@@ -366,6 +378,24 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM login_failures", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn invisible_characters_share_one_failure_count() {
+        let c = db();
+        let spellings = [
+            "ada",
+            "a\u{00AD}da",
+            "a\u{200B}da",
+            "ADA ",
+            "\u{FEFF}ada",
+            "a\u{2060}da",
+        ];
+        let passed = spellings
+            .iter()
+            .filter(|s| matches!(login_lookup(&c, s).unwrap(), Lookup::Candidate(_)))
+            .count();
+        assert_eq!(passed, MAX_FAILURES as usize, "six spellings, one count");
     }
 
     #[test]

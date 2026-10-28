@@ -335,7 +335,7 @@ async fn change_password(State(st): S, headers: HeaderMap, Json(b): Json<Passwor
         st.db
             .call(move |c| {
                 auth::set_password_hash(c, &user.id, &hash, Some(&token))?;
-                c.execute("DELETE FROM login_failures WHERE email=?1", [&user.email])?;
+                c.execute("DELETE FROM login_failures WHERE email=?1", [auth::throttle_key(&user.email)])?;
                 c.execute(
                     "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.password', ?3, '{}')",
                     params![now_ms(), format!("human:{}", user.id), user.id],
