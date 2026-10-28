@@ -81,6 +81,12 @@ enum AdminCmd {
         #[arg(long)]
         target: Option<PathBuf>,
     },
+    /// Import skill folders (each with a SKILL.md, as in ~/.claude/skills) into a company.
+    SkillsImport {
+        #[arg(long)]
+        company: String,
+        from: PathBuf,
+    },
     /// Copy every database into data_dir/snapshots/<label>/ (kept until removed by hand).
     Snapshot {
         #[arg(long, default_value = "manual")]
@@ -168,6 +174,14 @@ async fn main() -> anyhow::Result<()> {
             let plan = guildhq::ops::UpdatePlan::new(&cfg, std::path::Path::new(""), target.as_deref())?;
             guildhq::ops::rollback(&cfg, &plan, restore.as_deref()).await?;
             println!("the previous binary runs and is healthy");
+            Ok(())
+        }
+        Cmd::Admin {
+            cmd: AdminCmd::SkillsImport { company, from },
+        } => {
+            for line in guildhq::ops::import_skills(&cfg, &company, &from).await? {
+                println!("{line}");
+            }
             Ok(())
         }
         Cmd::Admin {

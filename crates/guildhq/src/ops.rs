@@ -227,6 +227,79 @@ fn restore_snapshots(cfg: &Config, dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The text files of one skill folder (relative path → text); links and binary files are left
+/// out and named in the second list.
+pub fn read_skill_dir(dir: &Path) -> anyhow::Result<(std::collections::BTreeMap<String, String>, Vec<String>)> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut skipped = Vec::new();
+    let mut stack = vec![dir.to_owned()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d)?.flatten() {
+            let meta = e.path().symlink_metadata()?;
+            let rel = e.path().strip_prefix(dir)?.to_string_lossy().into_owned();
+            if meta.is_dir() {
+                stack.push(e.path());
+            } else if meta.is_file() {
+                match std::fs::read_to_string(e.path()) {
+                    Ok(t) => {
+                        files.insert(rel, t);
+                    }
+                    Err(_) => skipped.push(rel),
+                }
+            } else {
+                skipped.push(rel);
+            }
+        }
+    }
+    Ok((files, skipped))
+}
+
+/// Imports every skill folder under `from` (each with a `SKILL.md`, as in `~/.claude/skills`)
+/// into a company, through its worker. Run it as the front's user: it speaks with the front's key.
+pub async fn import_skills(cfg: &Config, company: &str, from: &Path) -> anyhow::Result<Vec<String>> {
+    let secret = std::fs::read_to_string(cfg.data_dir.join("front.secret"))
+        .context("reading the front's key (run this as the guildhq user)")?;
+    let worker = crate::uds::Client::new(cfg.worker_socket(company));
+    let headers = [
+        ("x-guildhq-front", secret.trim()),
+        ("x-guildhq-user-id", "system:skills-import"),
+        ("x-guildhq-user-name", "skills import"),
+        ("x-guildhq-instance-admin", "1"),
+        ("content-type", "application/json"),
+    ];
+    let mut report = Vec::new();
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(from)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join("SKILL.md").is_file() && p.symlink_metadata().is_ok_and(|m| m.is_dir()))
+        .collect();
+    dirs.sort();
+    for d in dirs {
+        let name = d.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        let (files, skipped) = read_skill_dir(&d)?;
+        let body = serde_json::to_vec(&serde_json::json!({ "files": files }))?;
+        let r = worker
+            .request(
+                axum::http::Method::PUT,
+                &format!("/skills/{name}"),
+                &headers,
+                body.into(),
+            )
+            .await
+            .with_context(|| format!("reaching the worker of {company}"))?;
+        let mut line = if r.status.is_success() {
+            format!("{name}: imported ({} files)", files.len())
+        } else {
+            format!("{name}: refused: {}", String::from_utf8_lossy(&r.body))
+        };
+        if !skipped.is_empty() {
+            line.push_str(&format!("; skipped {}", skipped.join(", ")));
+        }
+        report.push(line);
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,5 +415,19 @@ mod tests {
         let c = db::open(&cfg.company_db("home"), COMPANY_MIGRATIONS).unwrap();
         let text: String = c.query_row("SELECT text FROM mission", [], |r| r.get(0)).unwrap();
         assert_eq!(text, "before");
+    }
+
+    #[test]
+    fn skill_folders_are_read_as_text_without_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("deploy");
+        std::fs::create_dir_all(skill.join("scripts")).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\ndescription: d\n---\n").unwrap();
+        std::fs::write(skill.join("scripts/run.sh"), "echo").unwrap();
+        std::fs::write(skill.join("logo.png"), [0xff, 0xfe, 0x00]).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", skill.join("passwd")).unwrap();
+        let (files, skipped) = read_skill_dir(&skill).unwrap();
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["SKILL.md", "scripts/run.sh"]);
+        assert_eq!(skipped.len(), 2);
     }
 }

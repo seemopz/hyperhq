@@ -70,6 +70,8 @@ pub(super) struct ProcessSetup {
     pub connectors: Vec<String>,
     /// Whether the agent may merge (decides which GitHub token it gets).
     pub may_merge: bool,
+    /// The agent's skills, for `--add-dir` (spec §9).
+    pub skills_dir: Option<PathBuf>,
 }
 
 /// The `guildhq` binary and the worker socket the `mcp-stdio` bridge connects to.
@@ -221,8 +223,8 @@ impl Scheduler {
             .db
             .call(move |c| Ok(super::agents::doc_of(c, &aid)?.map(|d| d.front)))
             .await?;
-        let (perms, secret_names, session_mode, connectors) = front
-            .map(|f| (f.permissions, f.secrets, f.session, f.connectors))
+        let (perms, secret_names, session_mode, connectors, skills) = front
+            .map(|f| (f.permissions, f.secrets, f.session, f.connectors, f.skills))
             .unwrap_or_default();
         let may_merge = perms.get("may_merge").copied().unwrap_or(false);
         let mut env = self.cfg.env.clone();
@@ -280,6 +282,21 @@ impl Scheduler {
             env.push(("CLAUDE_CONFIG_DIR".into(), cfg_dir.display().to_string()));
             env.push(("HOME".into(), home.display().to_string()));
         }
+        // The agent's skills from the company library (spec §9), in a folder of this run's own.
+        let skills_dir = if skills.is_empty() {
+            None
+        } else {
+            let root = private.join("skills");
+            let (r, rid) = (root.clone(), run_id.to_owned());
+            let missing = self
+                .db
+                .call(move |c| super::skills::materialize(c, &skills, &r))
+                .await?;
+            if !missing.is_empty() {
+                tracing::warn!(run = %rid, ?missing, "agent lists skills that do not exist");
+            }
+            Some(root)
+        };
         // Permission rules from the agent's rights (spec §7) and Claude Code's auto-memory, one
         // directory per agent (spec §10).
         let settings_file = private.join("settings.json");
@@ -297,6 +314,7 @@ impl Scheduler {
             session_mode,
             connectors,
             may_merge,
+            skills_dir,
         })
     }
 
@@ -678,6 +696,7 @@ impl Scheduler {
             settings_file: Some(setup.settings_file.clone()),
             chat: false,
             resume,
+            skills_dir: setup.skills_dir.clone(),
             sandbox: self.sandbox_plan(
                 &setup,
                 &task_dir,

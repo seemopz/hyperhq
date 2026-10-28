@@ -298,6 +298,7 @@ impl Scheduler {
             chat: true,
             resume: None,
             sandbox: self.sandbox_plan(&setup, &dir, &dir, Vec::new()),
+            skills_dir: setup.skills_dir.clone(),
         };
         let max_run = (agent.config.limits.max_run_min > 0).then(|| self.cfg.minute * agent.config.limits.max_run_min);
         let (tx, rx) = mpsc::channel::<Vec<u8>>(16);

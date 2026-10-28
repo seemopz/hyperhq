@@ -18,6 +18,7 @@ pub mod ratelimit;
 pub mod routines;
 pub mod scheduler;
 pub mod secrets;
+pub mod skills;
 pub mod store;
 pub mod templates;
 pub mod usage;

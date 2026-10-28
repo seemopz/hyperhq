@@ -352,6 +352,7 @@ pub(crate) mod tests {
             mcp_config: None,
             settings_file: None,
             sandbox: None,
+            skills_dir: None,
             chat: false,
             resume: None,
         }

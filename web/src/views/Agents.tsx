@@ -34,6 +34,7 @@ export function Agents({ slug }: { slug: string }) {
         <NewAgent slug={slug} done={reload} />
       </div>
       <FromTemplate slug={slug} done={reload} />
+      <Skills slug={slug} />
     </section>
   );
 }
@@ -92,6 +93,56 @@ function FromTemplate({ slug, done }: { slug: string; done: () => void }) {
           </li>
         ))}
       </ul>
+    </>
+  );
+}
+
+const SKILL = `---
+name: new-skill
+description: What it does and when to use it.
+---
+Steps…`;
+
+/// The company's skill library (spec §9); agents list the ones they use under skills: in their AGENT.md.
+function Skills({ slug }: { slug: string }) {
+  const call = co(slug);
+  const { data, error, reload } = usePoll(() => call("GET", "/skills") as Promise<{ name: string; description: string }[]>, 0, [slug]);
+  const [edit, setEdit] = useState<{ name: string; md: string; other: Record<string, string> } | null>(null);
+  const act = useAction();
+  const open = (name: string) =>
+    act.run(async () => {
+      const s = await call("GET", `/skills/${name}`);
+      const { "SKILL.md": md, ...other } = s.files as Record<string, string>;
+      setEdit({ name, md, other });
+    });
+  const save = () =>
+    act.run(() => call("PUT", `/skills/${edit!.name}`, { files: { ...edit!.other, "SKILL.md": edit!.md } }), () => { setEdit(null); reload(); });
+  return (
+    <>
+      <h3>Skills</h3>
+      <p className="muted small">Agents use the ones listed under <code>skills:</code> in their AGENT.md. Import existing ones with <code>guildhq admin skills-import</code>.</p>
+      <ErrorLine error={error ?? act.error} />
+      <ul className="list">
+        {data?.map((s) => (
+          <li key={s.name} className="row wrap">
+            <button className="link" onClick={() => open(s.name)}>{s.name}</button>
+            <span className="muted small">{s.description}</span>
+          </li>
+        ))}
+      </ul>
+      {edit ? (
+        <div className="card form">
+          <label>Name <input value={edit.name} onChange={(e) => setEdit({ ...edit, name: e.target.value })} /></label>
+          <label>SKILL.md<textarea className="code" rows={12} value={edit.md} onChange={(e) => setEdit({ ...edit, md: e.target.value })} /></label>
+          {Object.keys(edit.other).length > 0 && <p className="muted small">Also: {Object.keys(edit.other).join(", ")}</p>}
+          <div className="row">
+            <button disabled={act.busy} onClick={save}>Save</button>
+            <button className="link" onClick={() => setEdit(null)}>Cancel</button>
+          </div>
+        </div>
+      ) : (
+        <button onClick={() => setEdit({ name: "new-skill", md: SKILL, other: {} })}>New skill</button>
+      )}
     </>
   );
 }

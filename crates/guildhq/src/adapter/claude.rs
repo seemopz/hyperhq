@@ -27,6 +27,9 @@ impl RuntimeAdapter for ClaudeCli {
         if spec.chat {
             cmd.args(["--input-format", "stream-json"]);
         }
+        if let Some(dir) = &spec.skills_dir {
+            cmd.arg("--add-dir").arg(dir);
+        }
         if let Some(settings) = &spec.settings_file {
             cmd.arg("--settings").arg(settings);
         }
@@ -90,6 +93,7 @@ mod tests {
             mcp_config: Some("/w/.guildhq/mcp.json".into()),
             settings_file: Some("/w/.guildhq/settings.json".into()),
             sandbox: None,
+            skills_dir: Some("/p/skills".into()),
             chat: false,
             resume: None,
         };
@@ -106,6 +110,10 @@ mod tests {
         assert!(!args.iter().any(|a| a == "--append-system-prompt"));
         assert!(args.windows(2).any(|w| w == ["--permission-mode", "auto"]));
         assert!(args.windows(2).any(|w| w == ["--mcp-config", "/w/.guildhq/mcp.json"]));
+        assert!(
+            args.windows(2).any(|w| w == ["--add-dir", "/p/skills"]),
+            "the agent's skills"
+        );
         assert!(
             args.windows(2)
                 .any(|w| w == ["--settings", "/w/.guildhq/settings.json"])

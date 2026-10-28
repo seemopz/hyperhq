@@ -349,6 +349,8 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/gate-requests/{id}/decide", post(decide_gate_request))
         .route("/mails", get(list_mails))
         .route("/mails/{id}/decide", post(decide_mail))
+        .route("/skills", get(list_skills))
+        .route("/skills/{name}", get(get_skill).put(put_skill).delete(delete_skill))
         .route("/connectors", get(list_connectors))
         .route("/connectors/{name}", put(put_connector).delete(delete_connector))
         .route("/secrets", get(list_secrets))
@@ -2586,6 +2588,65 @@ async fn decide_mail(
     Ok(Json(m))
 }
 
+// ---- skills (spec §9) --------------------------------------------------------------------------
+
+use super::skills;
+
+async fn list_skills(State(st): S, actor: Actor) -> ApiResult<Json<Vec<skills::Skill>>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        Ok(Json(skills::list(c)?))
+    })
+    .await
+}
+
+async fn get_skill(State(st): S, actor: Actor, Path(name): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        let files = skills::files(c, &name)?;
+        if files.is_empty() {
+            return Err(ApiError::NotFound(format!("skill {name}")));
+        }
+        Ok(Json(json!({"name": name, "files": files})))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillBody {
+    files: std::collections::BTreeMap<String, String>,
+}
+
+async fn put_skill(
+    State(st): S,
+    actor: Actor,
+    Path(name): Path<String>,
+    Json(b): Json<SkillBody>,
+) -> ApiResult<Json<skills::Skill>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageAgents, None)?;
+        let tx = c.transaction()?;
+        let s = skills::save(&tx, &name, &b.files).map_err(|e| bad(format!("{e:#}")))?;
+        audit::record(&tx, actor.who(), "skill.set", &name, &json!({"files": b.files.len()}))?;
+        tx.commit()?;
+        Ok(Json(s))
+    })
+    .await
+}
+
+async fn delete_skill(State(st): S, actor: Actor, Path(name): Path<String>) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageAgents, None)?;
+        if !skills::delete(c, &name)? {
+            return Err(ApiError::NotFound(format!("skill {name}")));
+        }
+        audit::record(c, actor.who(), "skill.delete", &name, &json!({}))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
 // ---- connectors (spec §9) ---------------------------------------------------------------------
 
 use super::connectors;
@@ -4524,6 +4585,23 @@ mod tests {
         sync().await;
         let (_, list) = call(&app, "GET", "/documents?q=one", json!(null)).await;
         assert!(list.as_array().unwrap().iter().any(|d| d["title"] == "Ideas"));
+    }
+
+    #[tokio::test]
+    async fn skills_are_managed_by_agent_managers_and_readable_by_members() {
+        let (app, _st, _d) = app();
+        member(&app, "m", "member").await;
+        let body = json!({"files": {"SKILL.md": "---\ndescription: Checks backups\n---\nRun the check."}});
+        let m = Some(("m", false));
+        assert_eq!(
+            call_as(&app, m, "PUT", "/skills/backup-check", body.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(call(&app, "PUT", "/skills/backup-check", body).await.0, StatusCode::OK);
+        let (_, list) = call_as(&app, m, "GET", "/skills", json!(null)).await;
+        assert_eq!(list[0]["description"], "Checks backups");
+        let (_, s) = call_as(&app, m, "GET", "/skills/backup-check", json!(null)).await;
+        assert!(s["files"]["SKILL.md"].as_str().unwrap().contains("Run the check."));
     }
 
     #[tokio::test]

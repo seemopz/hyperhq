@@ -27,6 +27,8 @@ pub struct RunSpec {
     pub resume: Option<String>,
     /// Run inside bubblewrap with this plan.
     pub sandbox: Option<crate::run::sandbox::SandboxPlan>,
+    /// A directory with `.claude/skills/` holding the agent's skills (`--add-dir`).
+    pub skills_dir: Option<PathBuf>,
 }
 
 pub trait RuntimeAdapter: Send + Sync {

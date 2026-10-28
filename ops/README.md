@@ -48,6 +48,10 @@ Runs authenticate with a long-lived token, not with a shared login file (see `do
 2. Store it as the company secret `CLAUDE_CODE_OAUTH_TOKEN`: `PUT /api/companies/home/secrets/CLAUDE_CODE_OAUTH_TOKEN` with `{"value": "…"}` (instance admin). Every run of the company receives it in its environment; nothing else does.
 3. For an API-key company, store `ANTHROPIC_API_KEY` instead.
 
+### Skills
+
+Import existing Claude Code skills once: `sudo -u guildhq guildhq --config /etc/guildhq/guildhq.toml admin skills-import --company home ~/.claude/skills` (text files only; links and binaries are skipped and listed). Agents use the skills listed under `skills:` in their AGENT.md; each run gets its own copy.
+
 ### GitHub tokens (hard lock)
 
 Store two fine-grained tokens as company secrets: `GITHUB_TOKEN` (may merge) and `GITHUB_TOKEN_NO_MERGE` (contents and pull requests write, no merge or administration). Agents without `may_merge: true` that list `GITHUB_TOKEN` (as a secret or through a connector's `secret:GITHUB_TOKEN`) receive the merge-less one under the same name; if it is missing they get none.
