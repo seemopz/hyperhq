@@ -4153,7 +4153,8 @@ mod tests {
         });
         let cfg = SchedulerConfig {
             limits: Limits::default(),
-            tasks_dir: dir.path().join("tasks"),
+            // Mirror `<data>/companies/<slug>` so the temp dir is HyperHQ's data, not its parent.
+            tasks_dir: dir.path().join("companies/lab/tasks"),
             env: vec![],
             minute: Duration::from_secs(60),
             sigint_grace: Duration::from_millis(100),
