@@ -287,6 +287,7 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/templates/sources/{id}/personal", put(approve_template))
         .route("/agents/{id}", get(get_agent).patch(patch_agent))
         .route("/agents/{id}/agent.md", get(get_agent_md).put(put_agent_md))
+        .route("/agents/{id}/doc", get(get_agent_doc).put(put_agent_doc))
         .route("/agents/{id}/revisions", get(agent_revisions))
         .route("/agents/{id}/memory", get(list_memory))
         .route("/agents/{id}/memory/{file}", get(read_memory).put(write_memory))
@@ -1004,6 +1005,40 @@ async fn put_agent_md(
     Json(b): Json<AgentMdBody>,
 ) -> ApiResult<Json<store::Agent>> {
     let doc = agents::parse(&b.agent_md).map_err(bad)?;
+    save_agent(&st, actor, Some(id), doc, b.base_revision).await.map(Json)
+}
+
+/// The agent's AGENT.md as fields, for the form editor.
+async fn get_agent_doc(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+    let doc = db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        agents::doc_of(c, &id)?.ok_or(ApiError::NotFound(format!("agent {id}")))
+    })
+    .await?;
+    Ok(Json(json!({"front": doc.front, "prompt": doc.prompt})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentDocBody {
+    front: agents::Front,
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    base_revision: Option<i64>,
+}
+
+/// Saves the form editor's fields; the same checks and revision history as an AGENT.md upload.
+async fn put_agent_doc(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(b): Json<AgentDocBody>,
+) -> ApiResult<Json<store::Agent>> {
+    let doc = agents::AgentDoc {
+        front: b.front,
+        prompt: b.prompt.trim().to_owned(),
+    };
     save_agent(&st, actor, Some(id), doc, b.base_revision).await.map(Json)
 }
 
@@ -5650,6 +5685,21 @@ mod tests {
         let fresh = json!({"agent_md": edited, "base_revision": 3});
         let (s, _) = call(&app, "PUT", &format!("/agents/{id}/agent.md"), fresh).await;
         assert_eq!(s, StatusCode::OK);
+        // The form editor reads and writes the same document as fields.
+        let (s, mut doc) = call(&app, "GET", &format!("/agents/{id}/doc"), json!(null)).await;
+        assert_eq!((s, doc["front"]["role"].clone()), (StatusCode::OK, json!("manager")));
+        doc["front"]["title"] = json!("Gatekeeper");
+        let body = json!({"front": doc["front"], "prompt": "  You hold the line.\n", "base_revision": 4});
+        let (s, a) = call(&app, "PUT", &format!("/agents/{id}/doc"), body).await;
+        assert_eq!(
+            (s, a["title"].clone(), a["prompt"].clone()),
+            (StatusCode::OK, json!("Gatekeeper"), json!("You hold the line."))
+        );
+        let bad = json!({"front": {"name": "heimdall", "model": "m", "effort": "huge"}});
+        assert_eq!(
+            call(&app, "PUT", &format!("/agents/{id}/doc"), bad).await.0,
+            StatusCode::BAD_REQUEST
+        );
         // Paused agents keep their queue but start nothing.
         let (_, p) = call(&app, "PATCH", &format!("/agents/{id}"), json!({"paused": true})).await;
         assert_eq!(p["paused"], true);
