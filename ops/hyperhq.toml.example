@@ -1,0 +1,57 @@
+# /etc/hyperhq/hyperhq.toml
+data_dir = "/var/lib/hyperhq"
+run_dir = "/run/hyperhq"
+# The pinned CLI (hyperhq admin cli-install) takes precedence over this fallback.
+claude_bin = "/usr/local/bin/claude"
+# off on hosts without unprivileged user namespaces; then agents of one company are not isolated.
+sandbox = "bwrap"
+bwrap_path = "/usr/bin/bwrap"
+task_cleanup_days = 14
+# Days a finished run's full protocol is kept (its report and usage stay for good); 0 = for ever.
+protocol_keep_days = 60
+# Workers run as other OS users and reach the front's internal socket through this group.
+front_socket_group = "hyperhq-sock"
+# On stop or restart, running agent runs get this long to finish before they are interrupted and
+# requeued (never counted as failures). drain_secs + 40 must stay below TimeoutStopSec (180) of
+# hyperhq-worker@.service.
+drain_secs = 120
+
+[front]
+# Loopback only; publish with `tailscale serve`.
+listen = "127.0.0.1:8470"
+# The session cookie is Secure (the browser reaches HyperHQ over HTTPS through tailscale serve).
+# secure_cookies = true
+
+[limits]
+per_agent = 1
+# 2 while HyperHQ runs next to Paperclip on the same subscription (spec §19), 4 afterwards.
+# Concurrent task runs per company (each worker counts its own).
+global_tasks = 2
+chat_pool = 2
+
+# Notifications (spec §12). Secrets live in files only the hyperhq user can read, never here:
+# this file is readable by the workers' group.
+# [notify]
+# public_url = "https://hyperhq.example.ts.net"
+# telegram_bot_token_file = "/var/lib/hyperhq/telegram.token"
+# [notify.smtp]
+# host = "smtp.example.org"
+# port = 587
+# username = "hyperhq@example.org"
+# password_file = "/var/lib/hyperhq/smtp.password"
+# from = "HyperHQ <hyperhq@example.org>"
+
+# Sign-in through LLDAP besides local passwords (spec §14). A local user with the same e-mail keeps
+# its id once an instance admin links it (PATCH /api/users/<id> with {"directory": true}); until
+# then the directory sign-in is refused. LDAP decides membership in every company that one of the
+# ldap.groups entries names.
+# [ldap]
+# url = "ldaps://lldap.example.ts.net:6360"
+# bind_dn = "uid=hyperhq,ou=people,dc=example,dc=org"
+# bind_password_file = "/var/lib/hyperhq/ldap.password"
+# base_dn = "ou=people,dc=example,dc=org"
+# admin_group = "cn=hyperhq_admins,ou=groups,dc=example,dc=org"
+# [[ldap.groups]]
+# group = "cn=homelab,ou=groups,dc=example,dc=org"
+# company = "home"
+# role = "member"

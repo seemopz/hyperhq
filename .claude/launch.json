@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "hyperhq-dev",
+      "runtimeExecutable": "sh",
+      "runtimeArgs": ["scripts/dev-stack.sh"],
+      "port": 8470
+    }
+  ]
+}

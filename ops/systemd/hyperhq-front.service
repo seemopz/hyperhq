@@ -1,0 +1,40 @@
+[Unit]
+Description=HyperHQ front server (UI, API, health)
+Documentation=https://github.com/seemopz/hyperhq/blob/main/ops/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=hyperhq
+Group=hyperhq
+SupplementaryGroups=hyperhq-sock
+ExecStart=/usr/local/bin/hyperhq --config /etc/hyperhq/hyperhq.toml front
+Restart=on-failure
+RestartSec=5
+UMask=0007
+
+# Hardening, as for the Paperclip units on the same host.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/hyperhq /run/hyperhq
+# The front never needs company data.
+InaccessiblePaths=-/var/lib/hyperhq/companies
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

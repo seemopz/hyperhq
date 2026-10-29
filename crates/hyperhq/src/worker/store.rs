@@ -1,0 +1,868 @@
+//! SQL for the company database. Plain functions on a connection, called inside `Db::call`.
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use super::agents;
+use super::audit::{self, Who};
+use crate::db::{new_id, now_ms};
+use crate::run::retry::RetryPolicy;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AskHuman {
+    #[default]
+    Block,
+    Assume,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct AgentLimits {
+    /// `0` = off.
+    pub silence_timeout_min: u32,
+    /// `0` = off.
+    pub max_run_min: u32,
+    /// A live chat closes after this many quiet minutes (spec §6.8); `0` = the default, 10.
+    pub chat_idle_min: u32,
+}
+
+impl Default for AgentLimits {
+    fn default() -> Self {
+        AgentLimits {
+            silence_timeout_min: 10,
+            max_run_min: 60,
+            chat_idle_min: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct AgentConfig {
+    pub limits: AgentLimits,
+    pub retry: RetryPolicy,
+    pub ask_human: AskHuman,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Agent {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub effort: String,
+    pub prompt: String,
+    pub config: AgentConfig,
+    pub created_ms: i64,
+    pub description: String,
+    pub title: Option<String>,
+    pub role: Option<String>,
+    pub reports_to: Option<String>,
+    /// A paused agent keeps its queue but starts no runs.
+    pub paused: bool,
+    /// A personal agent's person: only they (and admins) give it work or chat with it.
+    pub owner_user_id: Option<String>,
+    /// The template it was made from, `<source>@<commit>:<path>`.
+    pub template: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Task {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub status: String,
+    pub assignee_agent_id: Option<String>,
+    /// A person as the assignee (spec §4: people are workers too). Exclusive with the agent.
+    pub assignee_user_id: Option<String>,
+    /// Waiting for a person's approval before the assignee sees it.
+    pub held: bool,
+    pub project_id: Option<String>,
+    pub goal_id: Option<String>,
+    pub parent_task_id: Option<String>,
+    pub labels: Vec<String>,
+    pub priority: String,
+    pub due_ms: Option<i64>,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
+/// Fields of a new task; everything but the title is optional.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewTask {
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub assignee_agent_id: Option<String>,
+    pub assignee_user_id: Option<String>,
+    pub project_id: Option<String>,
+    pub goal_id: Option<String>,
+    pub parent_task_id: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    pub priority: Option<String>,
+    pub due_ms: Option<i64>,
+    /// Tasks that must be done before this one starts.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+}
+
+pub const PRIORITIES: &[&str] = &["low", "normal", "high", "urgent"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: String,
+    pub task_id: String,
+    pub author_kind: String,
+    pub author_id: Option<String>,
+    pub body: String,
+    pub created_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Run {
+    pub id: String,
+    pub agent_id: String,
+    pub task_id: Option<String>,
+    pub kind: String,
+    pub trigger: String,
+    pub status: String,
+    pub attempt: i64,
+    pub not_before_ms: i64,
+    pub started_ms: Option<i64>,
+    pub ended_ms: Option<i64>,
+    pub pid: Option<i64>,
+    pub exit_code: Option<i64>,
+    pub signal: Option<i64>,
+    pub outcome: Option<String>,
+    pub outcome_detail: Option<String>,
+    pub briefing_bytes: Option<i64>,
+    pub usage: Option<serde_json::Value>,
+    pub report: Option<String>,
+    pub created_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InboxItem {
+    pub id: String,
+    pub kind: String,
+    pub task_id: Option<String>,
+    pub run_id: Option<String>,
+    pub message: String,
+    pub count: i64,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+    pub resolved_ms: Option<i64>,
+    pub user_id: Option<String>,
+}
+
+/// Creates an agent from plain fields (it is stored as an AGENT.md document with revision 1).
+pub fn insert_agent(
+    c: &Connection,
+    name: &str,
+    model: &str,
+    effort: &str,
+    prompt: &str,
+    config: &AgentConfig,
+) -> anyhow::Result<Agent> {
+    let doc = agents::AgentDoc {
+        front: agents::front_from(name, model, Some(effort), config),
+        prompt: prompt.into(),
+    };
+    agents::save(c, None, &doc, Who::SYSTEM).map_err(|e| match e {
+        agents::SaveError::Invalid(m) => anyhow::anyhow!(m),
+        agents::SaveError::Db(e) => e,
+    })
+}
+
+pub fn get_agent(c: &Connection, id: &str) -> anyhow::Result<Option<Agent>> {
+    let row = c
+        .query_row(
+            "SELECT id,name,model,effort,prompt,config,created_ms,description,title,role,reports_to,paused,
+                    owner_user_id,template
+             FROM agents WHERE id=?1",
+            [id],
+            |r| {
+                Ok((
+                    (
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ),
+                    (
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, String>(7)?,
+                    ),
+                    (
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, bool>(11)?,
+                    ),
+                    (r.get::<_, Option<String>>(12)?, r.get::<_, Option<String>>(13)?),
+                ))
+            },
+        )
+        .optional()?;
+    row.map(
+        |(
+            (id, name, model, effort),
+            (prompt, config, created_ms, description),
+            (title, role, reports_to, paused),
+            (owner_user_id, template),
+        )| {
+            Ok(Agent {
+                id,
+                name,
+                model,
+                effort,
+                prompt,
+                config: serde_json::from_str(&config)?,
+                created_ms,
+                description,
+                title,
+                role,
+                reports_to,
+                paused,
+                owner_user_id,
+                template,
+            })
+        },
+    )
+    .transpose()
+}
+
+pub fn list_agents(c: &Connection) -> anyhow::Result<Vec<Agent>> {
+    let ids: Vec<String> = c
+        .prepare("SELECT id FROM agents ORDER BY name")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    ids.iter().filter_map(|id| get_agent(c, id).transpose()).collect()
+}
+
+pub fn insert_task(c: &Connection, n: &NewTask) -> anyhow::Result<Task> {
+    let now = now_ms();
+    let id = new_id();
+    c.execute(
+        "INSERT INTO tasks(id,title,description,status,assignee_agent_id,project_id,goal_id,parent_task_id,labels,
+                           priority,due_ms,created_ms,updated_ms,assignee_user_id)
+         VALUES(?1,?2,?3,'open',?4,?5,?6,?7,?8,?9,?10,?11,?11,?12)",
+        params![
+            id,
+            n.title,
+            n.description,
+            n.assignee_agent_id,
+            n.project_id,
+            n.goal_id,
+            n.parent_task_id,
+            serde_json::to_string(&n.labels)?,
+            n.priority.as_deref().unwrap_or("normal"),
+            n.due_ms,
+            now,
+            n.assignee_user_id
+        ],
+    )?;
+    Ok(get_task(c, &id)?.expect("just inserted"))
+}
+
+/// Shorthand used by tests and internal callers.
+pub fn insert_simple_task(
+    c: &Connection,
+    title: &str,
+    description: &str,
+    assignee: Option<&str>,
+) -> anyhow::Result<Task> {
+    insert_task(
+        c,
+        &NewTask {
+            title: title.into(),
+            description: description.into(),
+            assignee_agent_id: assignee.map(str::to_owned),
+            ..Default::default()
+        },
+    )
+}
+
+const TASK_COLS: &str = "id,title,description,status,assignee_agent_id,project_id,goal_id,parent_task_id,labels,\
+priority,due_ms,created_ms,updated_ms,assignee_user_id,held";
+
+fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
+    Ok(Task {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        description: r.get(2)?,
+        status: r.get(3)?,
+        assignee_agent_id: r.get(4)?,
+        project_id: r.get(5)?,
+        goal_id: r.get(6)?,
+        parent_task_id: r.get(7)?,
+        labels: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
+        priority: r.get(9)?,
+        due_ms: r.get(10)?,
+        created_ms: r.get(11)?,
+        updated_ms: r.get(12)?,
+        assignee_user_id: r.get(13)?,
+        held: r.get(14)?,
+    })
+}
+
+pub fn get_task(c: &Connection, id: &str) -> anyhow::Result<Option<Task>> {
+    Ok(
+        c.query_row(&format!("SELECT {TASK_COLS} FROM tasks WHERE id=?1"), [id], task_row)
+            .optional()?,
+    )
+}
+
+/// Every unfinished task (of a project), plus the 500 most recently finished ones.
+pub fn list_tasks(c: &Connection, project_id: Option<&str>) -> anyhow::Result<Vec<Task>> {
+    let mut st = c.prepare(&format!(
+        "SELECT {TASK_COLS} FROM tasks WHERE (?1 IS NULL OR project_id=?1)
+           AND (status NOT IN ('done', 'cancelled') OR id IN (
+             SELECT id FROM tasks WHERE (?1 IS NULL OR project_id=?1) AND status IN ('done', 'cancelled')
+             ORDER BY updated_ms DESC LIMIT 500))
+         ORDER BY created_ms DESC"
+    ))?;
+    Ok(st.query_map([project_id], task_row)?.collect::<Result<_, _>>()?)
+}
+
+/// Sets a task's status and records the change in the audit log.
+pub fn set_task_status(c: &Connection, who: Who, id: &str, status: &str) -> anyhow::Result<()> {
+    let old: Option<String> = c
+        .query_row("SELECT status FROM tasks WHERE id=?1", [id], |r| r.get(0))
+        .optional()?;
+    if old.as_deref() == Some(status) {
+        return Ok(());
+    }
+    c.execute(
+        "UPDATE tasks SET status=?2, updated_ms=?3 WHERE id=?1",
+        params![id, status, now_ms()],
+    )?;
+    audit::record(
+        c,
+        who,
+        "task.status",
+        id,
+        &serde_json::json!({"from": old, "to": status}),
+    )?;
+    Ok(())
+}
+
+pub fn insert_comment(
+    c: &Connection,
+    task_id: &str,
+    author_kind: &str,
+    author_id: Option<&str>,
+    body: &str,
+) -> anyhow::Result<Comment> {
+    let cm = Comment {
+        id: new_id(),
+        task_id: task_id.into(),
+        author_kind: author_kind.into(),
+        author_id: author_id.map(str::to_owned),
+        body: body.into(),
+        created_ms: now_ms(),
+    };
+    c.execute(
+        "INSERT INTO comments(id,task_id,author_kind,author_id,body,created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![cm.id, cm.task_id, cm.author_kind, cm.author_id, cm.body, cm.created_ms],
+    )?;
+    Ok(cm)
+}
+
+/// The newest `limit` comments, oldest first.
+pub fn recent_comments(c: &Connection, task_id: &str, limit: usize) -> anyhow::Result<Vec<Comment>> {
+    let mut st = c.prepare(
+        "SELECT id,task_id,author_kind,author_id,body,created_ms FROM comments WHERE task_id=?1
+         ORDER BY created_ms DESC, id DESC LIMIT ?2",
+    )?;
+    let mut rows: Vec<Comment> = st
+        .query_map(params![task_id, limit as i64], |r| {
+            Ok(Comment {
+                id: r.get(0)?,
+                task_id: r.get(1)?,
+                author_kind: r.get(2)?,
+                author_id: r.get(3)?,
+                body: r.get(4)?,
+                created_ms: r.get(5)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    rows.reverse();
+    Ok(rows)
+}
+
+const RUN_COLS: &str = "id,agent_id,task_id,kind,trigger,status,attempt,not_before_ms,started_ms,ended_ms,pid,exit_code,\
+signal,outcome,outcome_detail,briefing_bytes,usage,report,created_ms";
+
+fn run_row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
+    Ok(Run {
+        id: r.get(0)?,
+        agent_id: r.get(1)?,
+        task_id: r.get(2)?,
+        kind: r.get(3)?,
+        trigger: r.get(4)?,
+        status: r.get(5)?,
+        attempt: r.get(6)?,
+        not_before_ms: r.get(7)?,
+        started_ms: r.get(8)?,
+        ended_ms: r.get(9)?,
+        pid: r.get(10)?,
+        exit_code: r.get(11)?,
+        signal: r.get(12)?,
+        outcome: r.get(13)?,
+        outcome_detail: r.get(14)?,
+        briefing_bytes: r.get(15)?,
+        usage: r
+            .get::<_, Option<String>>(16)?
+            .and_then(|s| serde_json::from_str(&s).ok()),
+        report: r.get(17)?,
+        created_ms: r.get(18)?,
+    })
+}
+
+pub fn get_run(c: &Connection, id: &str) -> anyhow::Result<Option<Run>> {
+    Ok(
+        c.query_row(&format!("SELECT {RUN_COLS} FROM runs WHERE id=?1"), [id], run_row)
+            .optional()?,
+    )
+}
+
+pub fn runs_for_task(c: &Connection, task_id: &str) -> anyhow::Result<Vec<Run>> {
+    let mut st = c.prepare(&format!(
+        "SELECT {RUN_COLS} FROM runs WHERE task_id=?1 ORDER BY created_ms, id"
+    ))?;
+    Ok(st.query_map([task_id], run_row)?.collect::<Result<_, _>>()?)
+}
+
+pub fn queued_runs(c: &Connection, now: i64) -> anyhow::Result<Vec<Run>> {
+    let mut st = c.prepare(&format!(
+        "SELECT {RUN_COLS} FROM runs WHERE status='queued' AND not_before_ms<=?1
+           AND agent_id NOT IN (SELECT id FROM agents WHERE paused=1)
+         ORDER BY not_before_ms, created_ms, id"
+    ))?;
+    Ok(st.query_map([now], run_row)?.collect::<Result<_, _>>()?)
+}
+
+pub fn running_runs(c: &Connection) -> anyhow::Result<Vec<Run>> {
+    let mut st = c.prepare(&format!("SELECT {RUN_COLS} FROM runs WHERE status='running'"))?;
+    Ok(st.query_map([], run_row)?.collect::<Result<_, _>>()?)
+}
+
+pub fn count_by_status(c: &Connection, status: &str) -> anyhow::Result<i64> {
+    Ok(c.query_row("SELECT COUNT(*) FROM runs WHERE status=?1", [status], |r| r.get(0))?)
+}
+
+/// Inserts a queued run unless one is already queued for the same agent and task (wakes coalesce).
+/// Callers that combine it with other writes wrap it in their transaction.
+pub fn enqueue_run(
+    c: &Connection,
+    agent_id: &str,
+    task_id: &str,
+    trigger: &str,
+    attempt: i64,
+    not_before_ms: i64,
+) -> anyhow::Result<Option<String>> {
+    let exists: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE agent_id=?1 AND task_id=?2 AND status='queued')",
+        params![agent_id, task_id],
+        |r| r.get(0),
+    )?;
+    if exists {
+        // A queued run takes over a review or a person's decision, which allow more than other
+        // wakes (moving a reviewed task on; running on a task blocked for that decision).
+        if matches!(trigger, "review" | "approval") {
+            // A person's decision does not wait out a retry's backoff either.
+            c.execute(
+                "UPDATE runs SET trigger=?3, not_before_ms=MIN(not_before_ms, ?4)
+                 WHERE agent_id=?1 AND task_id=?2 AND status='queued' AND trigger NOT IN ('review', 'approval')",
+                params![agent_id, task_id, trigger, not_before_ms],
+            )?;
+        }
+        // A person stepping in while a retry waits out its backoff: the agent runs now, and as a
+        // run that person caused (which starts a new failure streak). A mentioned agent's retry is
+        // taken over by a new mention only: its trigger is what limits it to answering.
+        if matches!(trigger, "assignment" | "comment" | "mention" | "reopened") {
+            c.execute(
+                "UPDATE runs SET trigger=?3, not_before_ms=MIN(not_before_ms, ?4)
+                 WHERE agent_id=?1 AND task_id=?2 AND status='queued'
+                   AND (trigger='retry' OR (trigger='mention_retry' AND ?3='mention'))",
+                params![agent_id, task_id, trigger, not_before_ms],
+            )?;
+        }
+        return Ok(None);
+    }
+    let id = new_id();
+    c.execute(
+        "INSERT INTO runs(id,agent_id,task_id,kind,trigger,status,attempt,not_before_ms,created_ms)
+         VALUES(?1,?2,?3,'task',?4,'queued',?5,?6,?7)",
+        params![id, agent_id, task_id, trigger, attempt, not_before_ms, now_ms()],
+    )?;
+    Ok(Some(id))
+}
+
+/// Deletes up to `limit` protocol lines of runs that ended before `before_ms`; returns how many,
+/// so callers delete in small batches and never hold the database for long.
+pub fn prune_protocols(c: &Connection, before_ms: i64, limit: i64) -> anyhow::Result<usize> {
+    Ok(c.execute(
+        "DELETE FROM run_events WHERE rowid IN (
+           SELECT e.rowid FROM run_events e JOIN runs r ON r.id=e.run_id
+           WHERE r.status='finished' AND r.ended_ms<?1 LIMIT ?2)",
+        params![before_ms, limit],
+    )?)
+}
+
+/// Claims a queued run. Returns false if something else claimed it first.
+pub fn mark_running(c: &Connection, run_id: &str) -> anyhow::Result<bool> {
+    Ok(c.execute(
+        "UPDATE runs SET status='running', started_ms=?2 WHERE id=?1 AND status='queued'",
+        params![run_id, now_ms()],
+    )? == 1)
+}
+
+pub fn set_run_pid(c: &Connection, run_id: &str, pid: u32, briefing_bytes: usize) -> anyhow::Result<()> {
+    c.execute(
+        "UPDATE runs SET pid=?2, briefing_bytes=?3 WHERE id=?1",
+        params![run_id, pid, briefing_bytes as i64],
+    )?;
+    Ok(())
+}
+
+pub struct Finish<'a> {
+    pub outcome: &'a str,
+    pub detail: Option<&'a str>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub usage: Option<&'a serde_json::Value>,
+    pub report: Option<&'a str>,
+}
+
+/// Finishes a run that is still `running`. Returns false if it was already finished.
+pub fn finish_run(c: &Connection, run_id: &str, f: &Finish) -> anyhow::Result<bool> {
+    let n = c.execute(
+        "UPDATE runs SET status='finished', ended_ms=?2, outcome=?3, outcome_detail=?4, exit_code=?5, signal=?6,
+         usage=?7, report=?8 WHERE id=?1 AND status='running'",
+        params![
+            run_id,
+            now_ms(),
+            f.outcome,
+            f.detail,
+            f.exit_code,
+            f.signal,
+            f.usage.map(|u| u.to_string()),
+            f.report
+        ],
+    )?;
+    Ok(n == 1)
+}
+
+pub const FAILURE_OUTCOMES: &[&str] = &["error", "crashed", "timeout_silence", "timeout_max_runtime"];
+
+/// Failed runs in a row, counted back from the newest finished run of this agent on this task.
+/// Runs that neither failed nor succeeded (stops, shutdowns, rate limits) do not break the streak.
+/// A run a person caused (assignment, comment, mention, reopening) starts a new streak.
+pub fn consecutive_failures(c: &Connection, agent_id: &str, task_id: &str) -> anyhow::Result<u32> {
+    let mut st = c.prepare(
+        "SELECT outcome, trigger FROM runs WHERE agent_id=?1 AND task_id=?2 AND status='finished'
+         ORDER BY ended_ms DESC, id DESC",
+    )?;
+    let rows = st.query_map(params![agent_id, task_id], |r| {
+        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut n = 0;
+    for row in rows {
+        let (outcome, trigger) = row?;
+        match outcome.as_deref() {
+            Some(o) if FAILURE_OUTCOMES.contains(&o) => n += 1,
+            // Neither success nor failure: they neither count nor end the streak.
+            Some("stopped" | "interrupted" | "rate_limited" | "resume_failed" | "waiting_human") => {}
+            _ => break,
+        }
+        if matches!(
+            trigger.as_str(),
+            "assignment" | "comment" | "mention" | "reopened" | "approval"
+        ) {
+            break;
+        }
+    }
+    Ok(n)
+}
+
+pub fn insert_event(c: &Connection, run_id: &str, seq: u64, ts_ms: i64, event: &str) -> anyhow::Result<()> {
+    c.execute(
+        "INSERT INTO run_events(run_id,seq,ts_ms,event) VALUES(?1,?2,?3,?4)",
+        params![run_id, seq as i64, ts_ms, event],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunEvent {
+    pub seq: i64,
+    pub ts_ms: i64,
+    pub event: String,
+}
+
+pub fn events_after(c: &Connection, run_id: &str, after: i64, limit: i64) -> anyhow::Result<Vec<RunEvent>> {
+    let mut st =
+        c.prepare("SELECT seq,ts_ms,event FROM run_events WHERE run_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3")?;
+    Ok(st
+        .query_map(params![run_id, after, limit], |r| {
+            Ok(RunEvent {
+                seq: r.get(0)?,
+                ts_ms: r.get(1)?,
+                event: r.get(2)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?)
+}
+
+/// One open item per (task, kind): a repeated problem bumps `count` instead of adding items.
+pub fn upsert_inbox(
+    c: &Connection,
+    kind: &str,
+    task_id: Option<&str>,
+    run_id: Option<&str>,
+    message: &str,
+) -> anyhow::Result<()> {
+    let now = now_ms();
+    let updated = c.execute(
+        "UPDATE inbox SET count=count+1, message=?3, run_id=?4, updated_ms=?5
+         WHERE kind=?1 AND task_id IS ?2 AND user_id IS NULL AND resolved_ms IS NULL",
+        params![kind, task_id, message, run_id, now],
+    )?;
+    if updated == 0 {
+        c.execute(
+            "INSERT INTO inbox(id,kind,task_id,run_id,message,created_ms,updated_ms) VALUES(?1,?2,?3,?4,?5,?6,?6)",
+            params![new_id(), kind, task_id, run_id, message, now],
+        )?;
+    }
+    super::notify::queue(c, None, kind, task_id, message)?;
+    Ok(())
+}
+
+/// An inbox item for one person. One open item per (person, kind, task).
+pub fn notify_user(c: &Connection, user: &str, kind: &str, task_id: Option<&str>, message: &str) -> anyhow::Result<()> {
+    let now = now_ms();
+    let updated = c.execute(
+        "UPDATE inbox SET count=count+1, message=?4, updated_ms=?5
+         WHERE user_id=?1 AND kind=?2 AND task_id IS ?3 AND resolved_ms IS NULL",
+        params![user, kind, task_id, message, now],
+    )?;
+    if updated == 0 {
+        c.execute(
+            "INSERT INTO inbox(id,kind,task_id,message,created_ms,updated_ms,user_id) VALUES(?1,?2,?3,?4,?5,?5,?6)",
+            params![new_id(), kind, task_id, message, now, user],
+        )?;
+    }
+    super::notify::queue(c, Some(user), kind, task_id, message)?;
+    Ok(())
+}
+
+/// Open items for `user`: their own and the shared ones.
+pub fn inbox_for(c: &Connection, user: &str) -> anyhow::Result<Vec<InboxItem>> {
+    Ok(open_inbox(c)?
+        .into_iter()
+        .filter(|i| i.user_id.as_deref().is_none_or(|u| u == user))
+        .collect())
+}
+
+pub fn open_inbox(c: &Connection) -> anyhow::Result<Vec<InboxItem>> {
+    let mut st = c.prepare(
+        "SELECT id,kind,task_id,run_id,message,count,created_ms,updated_ms,resolved_ms,user_id FROM inbox
+         WHERE resolved_ms IS NULL ORDER BY updated_ms DESC",
+    )?;
+    Ok(st
+        .query_map([], |r| {
+            Ok(InboxItem {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                task_id: r.get(2)?,
+                run_id: r.get(3)?,
+                message: r.get(4)?,
+                count: r.get(5)?,
+                created_ms: r.get(6)?,
+                updated_ms: r.get(7)?,
+                resolved_ms: r.get(8)?,
+                user_id: r.get(9)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{COMPANY_MIGRATIONS, open_memory};
+
+    fn setup() -> (Connection, Agent, Task) {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let a = insert_agent(&c, "a", "fake:success", "medium", "p", &AgentConfig::default()).unwrap();
+        let t = insert_simple_task(&c, "t", "d", Some(&a.id)).unwrap();
+        (c, a, t)
+    }
+
+    #[test]
+    fn listing_keeps_every_open_task_and_the_latest_finished() {
+        let (c, _a, t) = setup();
+        c.execute("UPDATE tasks SET created_ms=0 WHERE id=?1", [&t.id]).unwrap();
+        for i in 0..600 {
+            let d = insert_simple_task(&c, &format!("d{i}"), "", None).unwrap();
+            c.execute(
+                "UPDATE tasks SET status='done', updated_ms=?2 WHERE id=?1",
+                params![d.id, i],
+            )
+            .unwrap();
+        }
+        let list = list_tasks(&c, None).unwrap();
+        assert!(
+            list.iter().any(|x| x.id == t.id),
+            "the oldest open task is still listed"
+        );
+        assert_eq!(list.iter().filter(|x| x.status == "done").count(), 500);
+        assert!(list.iter().any(|x| x.title == "d599") && !list.iter().any(|x| x.title == "d0"));
+    }
+
+    #[test]
+    fn enqueue_coalesces() {
+        let (c, a, t) = setup();
+        assert!(enqueue_run(&c, &a.id, &t.id, "assignment", 1, 0).unwrap().is_some());
+        assert!(enqueue_run(&c, &a.id, &t.id, "comment", 1, 0).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_person_cuts_a_retry_backoff_short() {
+        let (c, a, t) = setup();
+        let later = now_ms() + 3_600_000;
+        let id = enqueue_run(&c, &a.id, &t.id, "retry", 2, later).unwrap().unwrap();
+        let now = now_ms();
+        assert!(enqueue_run(&c, &a.id, &t.id, "comment", 1, now).unwrap().is_none());
+        let r = get_run(&c, &id).unwrap().unwrap();
+        assert_eq!((r.trigger.as_str(), r.not_before_ms), ("comment", now));
+        // A mentioned agent's retry: a comment leaves it (and its limits) alone, a new mention runs it now.
+        c.execute(
+            "UPDATE runs SET trigger='mention_retry', not_before_ms=?2 WHERE id=?1",
+            params![id, later],
+        )
+        .unwrap();
+        assert!(enqueue_run(&c, &a.id, &t.id, "comment", 1, now).unwrap().is_none());
+        assert_eq!(get_run(&c, &id).unwrap().unwrap().trigger, "mention_retry");
+        assert!(enqueue_run(&c, &a.id, &t.id, "mention", 1, now).unwrap().is_none());
+        let r = get_run(&c, &id).unwrap().unwrap();
+        assert_eq!((r.trigger.as_str(), r.not_before_ms), ("mention", now));
+        // A person's approval also starts a waiting run now.
+        c.execute(
+            "UPDATE runs SET trigger='retry', not_before_ms=?2 WHERE id=?1",
+            params![id, later],
+        )
+        .unwrap();
+        assert!(enqueue_run(&c, &a.id, &t.id, "approval", 1, now).unwrap().is_none());
+        let r = get_run(&c, &id).unwrap().unwrap();
+        assert_eq!((r.trigger.as_str(), r.not_before_ms), ("approval", now));
+    }
+
+    #[test]
+    fn streak_skips_neutral_outcomes() {
+        let (c, a, t) = setup();
+        for outcome in ["success", "crashed", "rate_limited", "error"] {
+            let id = enqueue_run(&c, &a.id, &t.id, "x", 1, 0).unwrap().unwrap();
+            mark_running(&c, &id).unwrap();
+            let f = Finish {
+                outcome,
+                detail: None,
+                exit_code: None,
+                signal: None,
+                usage: None,
+                report: None,
+            };
+            finish_run(&c, &id, &f).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(consecutive_failures(&c, &a.id, &t.id).unwrap(), 2);
+    }
+
+    #[test]
+    fn human_wake_starts_new_streak() {
+        let (c, a, t) = setup();
+        for trigger in ["assignment", "retry", "retry", "comment", "retry"] {
+            let id = enqueue_run(&c, &a.id, &t.id, trigger, 1, 0).unwrap().unwrap();
+            mark_running(&c, &id).unwrap();
+            let f = Finish {
+                outcome: "crashed",
+                detail: None,
+                exit_code: None,
+                signal: None,
+                usage: None,
+                report: None,
+            };
+            assert!(finish_run(&c, &id, &f).unwrap());
+            assert!(
+                !finish_run(&c, &id, &f).unwrap(),
+                "a finished run is never finished twice"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(consecutive_failures(&c, &a.id, &t.id).unwrap(), 2);
+    }
+
+    #[test]
+    fn inbox_upsert_counts() {
+        let (c, _a, t) = setup();
+        // A person's own item of the same kind stays theirs; the shared one is kept apart.
+        notify_user(&c, "u1", "run_failing", Some(&t.id), "yours").unwrap();
+        upsert_inbox(&c, "run_failing", Some(&t.id), None, "m1").unwrap();
+        upsert_inbox(&c, "run_failing", Some(&t.id), None, "m2").unwrap();
+        let mine: String = c
+            .query_row("SELECT message FROM inbox WHERE user_id='u1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mine, "yours");
+        c.execute("DELETE FROM inbox WHERE user_id='u1'", []).unwrap();
+        let items = open_inbox(&c).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].count, 2);
+        assert_eq!(items[0].message, "m2");
+    }
+
+    #[test]
+    fn agent_config_parses_spec_fields() {
+        let cfg: AgentConfig = serde_json::from_str(
+            r#"{"limits":{"silence_timeout_min":10,"max_run_min":60},"retry":{"mode":"fixed","attempts":2},"ask_human":"assume"}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.retry, RetryPolicy::Fixed { attempts: 2 });
+        assert_eq!(cfg.ask_human, AskHuman::Assume);
+        assert!(serde_json::from_str::<AgentConfig>(r#"{"limits":{"silence":1}}"#).is_err());
+    }
+
+    #[test]
+    fn old_protocols_are_pruned_in_batches_and_recent_ones_kept() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let a = insert_agent(&c, "a", "m", "medium", "p", &Default::default())
+            .unwrap()
+            .id;
+        let t = insert_simple_task(&c, "t", "d", Some(&a)).unwrap().id;
+        let run = |ended: i64| {
+            let id = enqueue_run(&c, &a, &t, "x", 1, 0).unwrap().unwrap();
+            mark_running(&c, &id).unwrap();
+            for seq in 0..3 {
+                insert_event(&c, &id, seq, 0, "{}").unwrap();
+            }
+            c.execute(
+                "UPDATE runs SET status='finished', ended_ms=?2 WHERE id=?1",
+                params![id, ended],
+            )
+            .unwrap();
+            id
+        };
+        let old = run(1_000);
+        let recent = run(9_000);
+        assert_eq!(prune_protocols(&c, 5_000, 2).unwrap(), 2, "one batch at a time");
+        assert_eq!(prune_protocols(&c, 5_000, 2).unwrap(), 1);
+        assert_eq!(prune_protocols(&c, 5_000, 2).unwrap(), 0);
+        assert!(events_after(&c, &old, -1, 10).unwrap().is_empty());
+        assert_eq!(events_after(&c, &recent, -1, 10).unwrap().len(), 3);
+    }
+}

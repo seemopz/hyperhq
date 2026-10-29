@@ -1,0 +1,1863 @@
+//! The front server: public API and `/health` on TCP, account coordination for workers on a Unix
+//! socket. It owns the instance database; company data stays with the workers.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use axum::{Json, Router};
+use rusqlite::{OptionalExtension, params};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::auth::{self, User};
+use crate::config::{Config, validate_slug};
+use crate::db::{Db, INSTANCE_MIGRATIONS, now_ms, open};
+use crate::uds::{self, Client};
+
+pub struct FrontState {
+    pub cfg: Config,
+    pub db: Db,
+    /// Proves to workers that identity headers come from the front (spec §7: agent runs share the
+    /// worker's OS user and could otherwise reach its socket and claim to be anyone).
+    pub secret: String,
+    pub notifier: crate::notify::Notifier,
+}
+
+impl FrontState {
+    pub fn new(cfg: Config, db: Db) -> anyhow::Result<Self> {
+        let secret = load_or_create_secret(&cfg.data_dir.join("front.secret"))?;
+        let notifier = crate::notify::Notifier::new(&cfg.notify, &cfg.data_dir)?;
+        Ok(FrontState {
+            cfg,
+            db,
+            secret,
+            notifier,
+        })
+    }
+}
+
+/// The front's secret lives in a file only the front's OS user can read; workers only learn its hash.
+fn load_or_create_secret(path: &std::path::Path) -> anyhow::Result<String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Ok(s) = std::fs::read_to_string(path) {
+        let s = s.trim().to_owned();
+        if s.len() >= 32 {
+            return Ok(s);
+        }
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let (secret, _) = auth::new_token();
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(secret.as_bytes())?;
+    Ok(secret)
+}
+
+type S = State<Arc<FrontState>>;
+
+pub fn open_instance(cfg: &Config) -> anyhow::Result<Db> {
+    Ok(Db::new(open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?))
+}
+
+pub fn public_router(st: Arc<FrontState>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/auth/login", post(login))
+        .route("/auth/logout", post(logout))
+        .route("/auth/me", get(me))
+        .route("/auth/password", post(change_password))
+        .route("/api/companies", get(list_companies))
+        .route("/api/users", get(list_users).post(create_user))
+        .route("/api/users/{id}", axum::routing::patch(update_user))
+        .route("/api/companies/{slug}/{*rest}", any(proxy))
+        .route("/hooks/{slug}/{routine}", post(routine_hook))
+        .merge(crate::notify::routes())
+        .route(
+            "/api/{*rest}",
+            any(|| async { error(StatusCode::NOT_FOUND, "not found") }),
+        )
+        .fallback_service(web_app(&st.cfg.web_dir))
+        .with_state(st)
+}
+
+/// A routine's webhook (spec §6.6, off unless enabled). No session: the routine's token, checked by
+/// the worker, is the credential.
+async fn routine_hook(State(st): S, Path((slug, routine)): Path<(String, String)>, headers: HeaderMap) -> Response {
+    let token = headers
+        .get("x-hyperhq-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    if validate_slug(&slug).is_err() || token.is_empty() || routine.contains('/') {
+        return error(StatusCode::UNAUTHORIZED, "token required");
+    }
+    let hdrs = [("x-hyperhq-token", token.as_str())];
+    match worker(&st, &slug)
+        .request(
+            Method::POST,
+            &format!("/internal/routines/{routine}/webhook"),
+            &hdrs,
+            Bytes::new(),
+        )
+        .await
+    {
+        Ok(r) => {
+            let mut resp = Response::new(Body::from(r.body));
+            *resp.status_mut() = r.status;
+            resp
+        }
+        // The same answer as a wrong token: callers learn nothing about which companies exist.
+        Err(_) => error(StatusCode::UNAUTHORIZED, "token required"),
+    }
+}
+
+/// The single-page app: real files from `web_dir`, `index.html` for every other path (client-side
+/// routes). `index.html` is never cached, so a new version is picked up on reload.
+fn web_app(dir: &std::path::Path) -> axum::routing::MethodRouter {
+    use tower_http::services::{ServeDir, ServeFile};
+    use tower_http::set_header::SetResponseHeaderLayer;
+    let index = tower::ServiceBuilder::new()
+        .layer(SetResponseHeaderLayer::overriding(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache"),
+        ))
+        .service(ServeFile::new(dir.join("index.html")));
+    axum::routing::get_service(ServeDir::new(dir).fallback(index))
+}
+
+pub(crate) fn error(status: StatusCode, msg: &str) -> Response {
+    (status, Json(json!({ "error": msg }))).into_response()
+}
+
+fn session_token(headers: &HeaderMap) -> Option<String> {
+    let header = headers.get("cookie")?.to_str().ok()?;
+    auth::cookie(header, auth::SESSION_COOKIE).map(str::to_owned)
+}
+
+pub(crate) async fn current_user(st: &FrontState, headers: &HeaderMap) -> Option<User> {
+    let token = session_token(headers)?;
+    st.db.call(move |c| auth::session_user(c, &token)).await.ok().flatten()
+}
+
+/// Who is calling: a logged-in person, or a company-scoped service key passed through to the worker.
+enum Caller {
+    User(User),
+    ServiceKey(String),
+}
+
+const MUTATING: &[Method] = &[Method::POST, Method::PUT, Method::PATCH, Method::DELETE];
+
+/// Cookie-authenticated writes must be JSON and, when the browser says where they come from,
+/// come from this host. Together with `SameSite=Lax` this stops cross-site request forgery.
+pub(crate) fn csrf_ok(method: &Method, headers: &HeaderMap) -> bool {
+    if !MUTATING.contains(method) {
+        return true;
+    }
+    let json = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+    let origin_ok = match (headers.get("origin"), headers.get("host")) {
+        (None, _) => true,
+        (Some(o), Some(h)) => {
+            let (o, h) = (o.to_str().unwrap_or(""), h.to_str().unwrap_or("-"));
+            o.split_once("://").is_some_and(|(_, rest)| rest == h)
+        }
+        (Some(_), None) => false,
+    };
+    json && origin_ok
+}
+
+async fn authenticate(
+    st: &FrontState,
+    method: &Method,
+    headers: &HeaderMap,
+    slug: &str,
+) -> Result<Caller, Box<Response>> {
+    if let Some(bearer) = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    {
+        let prefix = format!("ghq_sk_{slug}_");
+        return if bearer.starts_with(&prefix) {
+            Ok(Caller::ServiceKey(bearer.to_owned()))
+        } else {
+            Err(Box::new(error(
+                StatusCode::UNAUTHORIZED,
+                "this key does not belong to this company",
+            )))
+        };
+    }
+    let Some(user) = current_user(st, headers).await else {
+        return Err(Box::new(error(StatusCode::UNAUTHORIZED, "log in first")));
+    };
+    if !csrf_ok(method, headers) {
+        return Err(Box::new(error(
+            StatusCode::FORBIDDEN,
+            "cross-site or non-JSON write refused",
+        )));
+    }
+    Ok(Caller::User(user))
+}
+
+/// Headers the worker trusts. Built from scratch, so nothing a client sends under these names
+/// reaches the worker.
+fn identity_headers(st: &FrontState, caller: &Caller) -> Vec<(&'static str, String)> {
+    match caller {
+        Caller::User(u) => vec![
+            ("x-hyperhq-front", st.secret.clone()),
+            ("x-hyperhq-user-id", u.id.clone()),
+            ("x-hyperhq-user-name", u.name.clone()),
+            (
+                "x-hyperhq-instance-admin",
+                if u.instance_admin { "1" } else { "0" }.to_owned(),
+            ),
+        ],
+        Caller::ServiceKey(k) => vec![("authorization", format!("Bearer {k}"))],
+    }
+}
+
+#[derive(Deserialize)]
+struct LoginBody {
+    email: String,
+    password: String,
+}
+
+async fn login(State(st): S, headers: HeaderMap, Json(b): Json<LoginBody>) -> Response {
+    if !csrf_ok(&Method::POST, &headers) {
+        return error(StatusCode::FORBIDDEN, "cross-site or non-JSON write refused");
+    }
+    // One throttle per person, however the login is spelled (LDAP matches uid and mail without
+    // regard to case, and so do local e-mails).
+    let email = b.email.trim().to_lowercase();
+    let e1 = email.clone();
+    let res = async {
+        match st.db.call(move |c| auth::login_lookup(c, &e1)).await? {
+            auth::Lookup::Throttled => Ok(auth::Login::Throttled),
+            auth::Lookup::Candidate(cand) => {
+                let pw = b.password.clone();
+                let mut user = tokio::task::spawn_blocking(move || auth::login_check(cand, &pw)).await?;
+                // Not a local password: the directory may know the person (spec §14).
+                if user.is_none()
+                    && let Some(cfg) = st.cfg.ldap.clone()
+                {
+                    match crate::ldap::authenticate(&cfg, &email, &b.password).await {
+                        Ok(Some(du)) => {
+                            user = directory_login(&st, &cfg, du).await?;
+                            if user.is_none() {
+                                tracing::warn!(
+                                    "LDAP vouched for {email}, but that account is disabled or not linked to the directory"
+                                );
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => tracing::warn!("LDAP sign-in failed: {e:#}"),
+                    }
+                }
+                st.db.call(move |c| auth::login_record(c, &email, user)).await
+            }
+        }
+    }
+    .await;
+    match res {
+        Ok(auth::Login::Ok { user, token }) => {
+            let secure = if st.cfg.front.secure_cookies { "; Secure" } else { "" };
+            let cookie = format!(
+                "{}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}{secure}",
+                auth::SESSION_COOKIE,
+                auth::SESSION_TTL_MS / 1000
+            );
+            let mut resp = Json(json!({ "user": user })).into_response();
+            if let Ok(v) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().insert("set-cookie", v);
+            }
+            resp
+        }
+        Ok(auth::Login::Invalid) => error(StatusCode::UNAUTHORIZED, "invalid e-mail or password"),
+        Ok(auth::Login::Throttled) => error(StatusCode::TOO_MANY_REQUESTS, "too many failed logins; try again later"),
+        Err(e) => {
+            tracing::error!("login: {e:#}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordChange {
+    current: String,
+    new: String,
+}
+
+/// A person changes their own local password. The current one is checked like a login (same
+/// throttle); every other session of theirs ends.
+async fn change_password(State(st): S, headers: HeaderMap, Json(b): Json<PasswordChange>) -> Response {
+    if !csrf_ok(&Method::POST, &headers) {
+        return error(StatusCode::FORBIDDEN, "cross-site or non-JSON write refused");
+    }
+    let (Some(user), Some(token)) = (current_user(&st, &headers).await, session_token(&headers)) else {
+        return error(StatusCode::UNAUTHORIZED, "log in first");
+    };
+    if let Err(e) = auth::check_new_password(&b.new) {
+        return error(StatusCode::BAD_REQUEST, &format!("{e:#}"));
+    }
+    let email = user.email.to_lowercase();
+    let res: anyhow::Result<Response> = async {
+        let e1 = email.clone();
+        let cand = match st.db.call(move |c| auth::login_lookup(c, &e1)).await? {
+            auth::Lookup::Throttled => {
+                return Ok(error(StatusCode::TOO_MANY_REQUESTS, "too many failed attempts; try again later"));
+            }
+            auth::Lookup::Candidate(cand) => cand,
+        };
+        let hash = tokio::task::spawn_blocking(move || {
+            auth::login_check(cand, &b.current).map(|_| auth::hash_password(&b.new)).transpose()
+        })
+        .await??;
+        let Some(hash) = hash else {
+            st.db.call(move |c| auth::login_record(c, &email, None)).await?;
+            return Ok(error(StatusCode::FORBIDDEN, "the current password is wrong"));
+        };
+        st.db
+            .call(move |c| {
+                auth::set_password_hash(c, &user.id, &hash, Some(&token))?;
+                c.execute("DELETE FROM login_failures WHERE email=?1", [auth::throttle_key(&user.email)])?;
+                c.execute(
+                    "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.password', ?3, '{}')",
+                    params![now_ms(), format!("human:{}", user.id), user.id],
+                )?;
+                Ok(())
+            })
+            .await
+            .map(|()| StatusCode::NO_CONTENT.into_response())
+            .or_else(|e| Ok(error(StatusCode::BAD_REQUEST, &format!("{e:#}"))))
+    }
+    .await;
+    res.unwrap_or_else(|e| {
+        tracing::error!("password change: {e:#}");
+        error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+    })
+}
+
+/// The local user for a person LDAP vouched for, with company roles from their groups. Roles are
+/// pushed to the workers in the background; a worker that is down catches up at the next login.
+async fn directory_login(
+    st: &Arc<FrontState>,
+    cfg: &crate::ldap::LdapConfig,
+    du: crate::ldap::DirUser,
+) -> anyhow::Result<Option<User>> {
+    let (admin, roles) = crate::ldap::roles(cfg, &du.groups);
+    let (email, name) = (du.email.clone(), du.name.clone());
+    let Some(user) = st
+        .db
+        .call(move |c| auth::directory_user(c, &email, &name, admin))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let (st, u) = (st.clone(), user.clone());
+    let (seq, turn) = role_sync_turn(&u.id);
+    tokio::spawn(async move {
+        // Pushes for one person go out one after another, newest last; an older one that has not
+        // started yet is dropped, so roles from a stale sign-in never overwrite fresher ones.
+        let _turn = turn.lock().await;
+        if !role_sync_is_latest(&u.id, seq) {
+            return;
+        }
+        for (company, role) in roles {
+            let body = serde_json::to_vec(&json!({"name": u.name, "role": role})).unwrap_or_default();
+            let uri = format!("/members/{}/sync", u.id);
+            match system_request(&st, &company, "ldap", Method::PUT, &uri, body.into()).await {
+                Ok(r) if r.status.is_success() => {}
+                Ok(r) => tracing::warn!(%company, "LDAP role sync refused: {}", r.status),
+                Err(e) => tracing::warn!(%company, "LDAP role sync failed: {e:#}"),
+            }
+        }
+    });
+    Ok(Some(user))
+}
+
+type RoleSyncs = std::collections::HashMap<String, (u64, Arc<tokio::sync::Mutex<()>>)>;
+static ROLE_SYNCS: std::sync::LazyLock<std::sync::Mutex<RoleSyncs>> = std::sync::LazyLock::new(Default::default);
+
+/// A number for this sign-in's role push (higher is newer) and the person's push lock.
+fn role_sync_turn(user: &str) -> (u64, Arc<tokio::sync::Mutex<()>>) {
+    let mut all = ROLE_SYNCS.lock().unwrap_or_else(|p| p.into_inner());
+    let entry = all.entry(user.to_owned()).or_default();
+    entry.0 += 1;
+    (entry.0, entry.1.clone())
+}
+
+fn role_sync_is_latest(user: &str, seq: u64) -> bool {
+    let all = ROLE_SYNCS.lock().unwrap_or_else(|p| p.into_inner());
+    all.get(user).is_some_and(|e| e.0 == seq)
+}
+
+async fn logout(State(st): S, headers: HeaderMap) -> Response {
+    // A cross-site form must not log people out.
+    if !csrf_ok(&Method::POST, &headers) {
+        return error(StatusCode::FORBIDDEN, "cross-site or non-JSON write refused");
+    }
+    if let Some(token) = session_token(&headers) {
+        let _ = st.db.call(move |c| auth::logout(c, &token)).await;
+    }
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    let clear = format!("{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0", auth::SESSION_COOKIE);
+    if let Ok(v) = HeaderValue::from_str(&clear) {
+        resp.headers_mut().insert("set-cookie", v);
+    }
+    resp
+}
+
+async fn me(State(st): S, headers: HeaderMap) -> Response {
+    match current_user(&st, &headers).await {
+        Some(u) => Json(json!({ "user": u })).into_response(),
+        None => error(StatusCode::UNAUTHORIZED, "log in first"),
+    }
+}
+
+async fn require_instance_admin(st: &FrontState, headers: &HeaderMap) -> Result<User, Box<Response>> {
+    match current_user(st, headers).await {
+        Some(u) if u.instance_admin => Ok(u),
+        Some(_) => Err(Box::new(error(StatusCode::FORBIDDEN, "instance admins only"))),
+        None => Err(Box::new(error(StatusCode::UNAUTHORIZED, "log in first"))),
+    }
+}
+
+/// People of the instance, for adding them to companies (instance admins only).
+async fn list_users(State(st): S, headers: HeaderMap) -> Response {
+    if let Err(r) = require_instance_admin(&st, &headers).await {
+        return *r;
+    }
+    let res = st
+        .db
+        .call(|c| {
+            let mut q =
+                c.prepare("SELECT id, email, name, instance_admin, disabled, directory FROM users ORDER BY name")?;
+            Ok(q.query_map([], |r| {
+                Ok(json!({"id": r.get::<_, String>(0)?, "email": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?,
+                          "instance_admin": r.get::<_, bool>(3)?, "disabled": r.get::<_, bool>(4)?,
+                          "directory": r.get::<_, bool>(5)?}))
+            })?
+            .collect::<Result<Vec<_>, _>>()?)
+        })
+        .await;
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => {
+            tracing::error!("users: {e:#}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewUser {
+    email: String,
+    name: String,
+    /// A first password the person changes later (at least 12 characters).
+    password: String,
+}
+
+async fn create_user(State(st): S, headers: HeaderMap, Json(b): Json<NewUser>) -> Response {
+    if !csrf_ok(&Method::POST, &headers) {
+        return error(StatusCode::FORBIDDEN, "cross-site or non-JSON write refused");
+    }
+    let admin = match require_instance_admin(&st, &headers).await {
+        Ok(u) => u,
+        Err(r) => return *r,
+    };
+    let res =
+        st.db
+            .call(move |c| {
+                let u = auth::add_user(c, &b.email, &b.name, &b.password, false)?;
+                c.execute(
+                "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.add', ?3, ?4)",
+                params![now_ms(), format!("human:{}", admin.id), u.id, json!({"email": u.email}).to_string()],
+            )?;
+                Ok(u)
+            })
+            .await;
+    match res {
+        Ok(u) => (StatusCode::CREATED, Json(json!({ "user": u }))).into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserPatch {
+    disabled: Option<bool>,
+    /// A new local password set by an instance admin; the person's sessions end.
+    password: Option<String>,
+    /// Lets LDAP vouch for this (local) user from now on, keeping its id (spec §14).
+    directory: Option<bool>,
+}
+
+async fn update_user(State(st): S, headers: HeaderMap, Path(id): Path<String>, Json(p): Json<UserPatch>) -> Response {
+    if !csrf_ok(&Method::PATCH, &headers) {
+        return error(StatusCode::FORBIDDEN, "cross-site or non-JSON write refused");
+    }
+    let admin = match require_instance_admin(&st, &headers).await {
+        Ok(u) => u,
+        Err(r) => return *r,
+    };
+    if admin.id == id && p.disabled == Some(true) {
+        return error(StatusCode::BAD_REQUEST, "you cannot disable yourself");
+    }
+    // A stolen session must not be enough to take over the account.
+    if admin.id == id && p.password.is_some() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "change your own password on your profile page; it needs the current one",
+        );
+    }
+    let hash = match p.password.clone() {
+        None => None,
+        Some(pw) => {
+            if let Err(e) = auth::check_new_password(&pw) {
+                return error(StatusCode::BAD_REQUEST, &format!("{e:#}"));
+            }
+            match tokio::task::spawn_blocking(move || auth::hash_password(&pw)).await {
+                Ok(Ok(h)) => Some(h),
+                _ => return error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+            }
+        }
+    };
+    let res = st
+        .db
+        .call(move |c| {
+            let c = c.transaction()?;
+            if let Some(h) = &hash {
+                auth::set_password_hash(&c, &id, h, None)?;
+                c.execute(
+                    "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.password', ?3, '{}')",
+                    params![now_ms(), format!("human:{}", admin.id), id],
+                )?;
+            }
+            if let Some(d) = p.directory {
+                c.execute("UPDATE users SET directory=?2 WHERE id=?1", params![id, d])?;
+                c.execute(
+                    "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.update', ?3, ?4)",
+                    params![now_ms(), format!("human:{}", admin.id), id, json!({"directory": d}).to_string()],
+                )?;
+            }
+            if let Some(d) = p.disabled {
+                c.execute("UPDATE users SET disabled=?2 WHERE id=?1", params![id, d])?;
+                if d {
+                    // Disabling logs the person out everywhere.
+                    c.execute("DELETE FROM sessions WHERE user_id=?1", [&id])?;
+                }
+                c.execute(
+                    "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.update', ?3, ?4)",
+                    params![now_ms(), format!("human:{}", admin.id), id, json!({"disabled": d}).to_string()],
+                )?;
+            }
+            c.commit()?;
+            Ok(())
+        })
+        .await;
+    match res {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+/// Companies the caller belongs to (instance admins see all), with the caller's role.
+async fn list_companies(State(st): S, headers: HeaderMap) -> Response {
+    let Some(user) = current_user(&st, &headers).await else {
+        return error(StatusCode::UNAUTHORIZED, "log in first");
+    };
+    let list = match companies(&st.db).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!("companies: {e:#}");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
+    let caller = Caller::User(user);
+    let ident = identity_headers(&st, &caller);
+    let hdrs: Vec<(&str, &str)> = ident.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let mut out = Vec::new();
+    for (slug, _) in list {
+        let r = worker(&st, &slug)
+            .request(Method::GET, "/me", &hdrs, Bytes::new())
+            .await;
+        match r {
+            Ok(r) if r.status.is_success() => {
+                let me: serde_json::Value = r.json().unwrap_or_default();
+                out.push(json!({ "slug": slug, "role": me["role"], "reachable": true }));
+            }
+            Ok(_) => {}
+            Err(_) if matches!(&caller, Caller::User(u) if u.instance_admin) => {
+                out.push(json!({ "slug": slug, "role": "admin", "reachable": false }));
+            }
+            Err(_) => {}
+        }
+    }
+    Json(out).into_response()
+}
+
+pub fn internal_router(st: Arc<FrontState>) -> Router {
+    Router::new()
+        .route("/internal/companies/{slug}/account", get(company_account))
+        .route("/internal/accounts/{id}/pause", post(pause_account))
+        .merge(crate::notify::internal_routes())
+        .with_state(st)
+}
+
+/// Binds both listeners. A busy port is an error; another port is never chosen (spec §18).
+pub async fn serve(st: Arc<FrontState>, shutdown: impl Future<Output = ()> + Send + 'static) -> anyhow::Result<()> {
+    let addr = st.cfg.front.listen;
+    let tcp = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("port {} busy or not bindable", addr))?;
+    let internal = uds::bind_exclusive(&st.cfg.front_socket())?;
+    if let Some(name) = &st.cfg.front_socket_group {
+        let group = nix::unistd::Group::from_name(name)?
+            .with_context(|| format!("front_socket_group {name:?} does not exist"))?;
+        std::os::unix::fs::chown(st.cfg.front_socket(), None, Some(group.gid.as_raw()))
+            .with_context(|| format!("giving the front socket to group {name}"))?;
+    }
+    tokio::spawn(crate::db::snapshot_loop(
+        st.cfg.instance_db(),
+        st.cfg.data_dir.join("snapshots"),
+        "instance",
+    ));
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown.await;
+        let _ = tx.send(true);
+    });
+    let wait = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+        let _ = rx.wait_for(|v| *v).await;
+    };
+    let internal_srv = axum::serve(
+        internal,
+        internal_router(st.clone()).into_make_service_with_connect_info::<Peer>(),
+    )
+    .with_graceful_shutdown(wait(rx.clone()));
+    let public_srv = axum::serve(tcp, public_router(st.clone())).with_graceful_shutdown(wait(rx));
+    tracing::info!(%addr, "front listening");
+    let (a, b) = tokio::join!(public_srv, internal_srv);
+    let _ = std::fs::remove_file(st.cfg.front_socket());
+    a?;
+    b?;
+    Ok(())
+}
+
+/// A request to a worker as the front itself (`system:<who>`, instance admin).
+pub(crate) async fn system_request(
+    st: &FrontState,
+    slug: &str,
+    who: &str,
+    method: Method,
+    uri: &str,
+    body: Bytes,
+) -> anyhow::Result<crate::uds::Response> {
+    let ident = identity_headers(
+        st,
+        &Caller::User(User {
+            id: format!("system:{who}"),
+            email: String::new(),
+            name: who.to_owned(),
+            instance_admin: true,
+        }),
+    );
+    let mut headers: Vec<(&str, &str)> = ident.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    headers.push(("content-type", "application/json"));
+    worker(st, slug).request(method, uri, &headers, body).await
+}
+
+fn worker(st: &FrontState, slug: &str) -> Client {
+    Client::new(st.cfg.worker_socket(slug))
+}
+
+async fn companies(db: &Db) -> anyhow::Result<Vec<(String, String)>> {
+    db.call(|c| {
+        let mut s = c.prepare("SELECT slug, account_id FROM companies ORDER BY slug")?;
+        Ok(s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?)
+    })
+    .await
+}
+
+/// For an external monitor: overall status and per-worker state. Company names are shown only to a
+/// logged-in instance admin.
+async fn health(State(st): S, headers: HeaderMap) -> Response {
+    let show_names = current_user(&st, &headers).await.is_some_and(|u| u.instance_admin);
+    let list = match companies(&st.db).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!("health: {e:#}");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"status": "degraded", "error": "instance db"})),
+            )
+                .into_response();
+        }
+    };
+    let stale_after = 3 * st.cfg.tick_ms as i64 + 5_000;
+    let mut workers = Vec::new();
+    let mut ok = true;
+    for (slug, _) in list {
+        let h = tokio::time::timeout(Duration::from_secs(2), worker(&st, &slug).get("/health")).await;
+        let entry = match h {
+            Ok(Ok(r)) if r.status.is_success() => {
+                let v: serde_json::Value = r.json().unwrap_or_default();
+                let tick_age = now_ms() - v["last_tick_ms"].as_i64().unwrap_or(0);
+                // A worker that has not learned the front's key refuses every person's request.
+                let linked = v["front_linked"].as_bool().unwrap_or(false);
+                if tick_age > stale_after || !linked {
+                    ok = false;
+                }
+                json!({
+                    "company": slug, "reachable": true, "tick_age_ms": tick_age,
+                    "queued": v["queued"], "running": v["running"], "paused_until_ms": v["paused_until_ms"],
+                    "sandbox": v["sandbox"],
+                    // Informational: a monitor may alert when it exceeds ~13 h (two missed copies).
+                    "snapshot_age_ms": v["last_snapshot_ms"].as_i64().map(|t| now_ms() - t),
+                })
+            }
+            _ => {
+                ok = false;
+                json!({"company": slug, "reachable": false})
+            }
+        };
+        let mut entry = entry;
+        if !show_names && let Some(o) = entry.as_object_mut() {
+            o.remove("company");
+        }
+        workers.push(entry);
+    }
+    let status = if ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(json!({
+            "status": if ok { "ok" } else { "degraded" },
+            "workers": workers,
+            "instance_snapshot_age_ms": crate::db::newest_snapshot_ms(&st.cfg.data_dir.join("snapshots"), "instance")
+                .map(|t| now_ms() - t),
+        })),
+    )
+        .into_response()
+}
+
+async fn proxy(State(st): S, Path((slug, rest)): Path<(String, String)>, req: Request) -> Response {
+    // Authenticate first, so company names cannot be probed without logging in.
+    let caller = match authenticate(&st, req.method(), req.headers(), &slug).await {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let s = slug.clone();
+    let known = validate_slug(&slug).is_ok()
+        && matches!(
+            st.db
+                .call(move |c| Ok(c
+                    .query_row("SELECT 1 FROM companies WHERE slug=?1", [s], |_| Ok(()))
+                    .optional()?
+                    .is_some()))
+                .await,
+            Ok(true)
+        );
+    if !known {
+        return error(StatusCode::NOT_FOUND, "unknown company");
+    }
+    let rest = rest.trim_start_matches('/');
+    let first = rest.split('/').next().unwrap_or("");
+    // Worker-internal routes, its unauthenticated health and agents' MCP endpoint stay off the API.
+    if matches!(first, "internal" | "health" | "mcp") || rest.split('/').any(|seg| seg == ".." || seg == ".") {
+        return error(StatusCode::NOT_FOUND, "not found");
+    }
+    let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
+    // Forward the path as the browser encoded it: `rest` is decoded, and a space, a non-ASCII
+    // letter or `%3F` in a file name would otherwise break the request or turn into a query.
+    let raw = req
+        .uri()
+        .path()
+        .strip_prefix(&format!("/api/companies/{slug}"))
+        .unwrap_or("/");
+    let uri = format!("/{}{query}", raw.trim_start_matches('/'));
+    let method: Method = req.method().clone();
+    let ct = req
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body: Bytes = match axum::body::to_bytes(req.into_body(), 16 << 20).await {
+        Ok(b) => b,
+        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+    };
+    let ident = identity_headers(&st, &caller);
+    let mut headers: Vec<(&str, &str)> = ident.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    if let Some(c) = ct.as_deref() {
+        headers.push(("content-type", c));
+    }
+    match worker(&st, &slug).request(method, &uri, &headers, body).await {
+        Ok(r) => {
+            let mut resp = Response::new(Body::from(r.body));
+            *resp.status_mut() = r.status;
+            if let Some(ct) = r.content_type.and_then(|c| HeaderValue::from_str(&c).ok()) {
+                resp.headers_mut().insert("content-type", ct);
+            }
+            for (k, v) in r.passed {
+                if let (Ok(k), Ok(v)) = (axum::http::HeaderName::try_from(k), HeaderValue::from_str(&v)) {
+                    resp.headers_mut().insert(k, v);
+                }
+            }
+            // Agent-made files come through here: the browser must never guess a scriptable type.
+            resp.headers_mut()
+                .insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+            resp
+        }
+        Err(e) => {
+            tracing::warn!(company = %slug, "worker unreachable: {e:#}");
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": "company worker unreachable"})),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// The OS user on the other end of the internal socket.
+#[derive(Clone, Copy, Debug)]
+pub struct Peer {
+    pub uid: u32,
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::UnixListener>> for Peer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
+        Peer {
+            uid: stream.io().peer_cred().map(|c| c.uid()).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+/// Companies a caller may speak for: all of them for root or the front's own user (single-user
+/// setups, admin tools), else only the one whose worker user it is (`wb-<slug>`).
+pub(crate) fn speaks_for(peer: Peer, slug: &str) -> bool {
+    let me = nix::unistd::getuid().as_raw();
+    if peer.uid == 0 || peer.uid == me {
+        return true;
+    }
+    nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(peer.uid))
+        .ok()
+        .flatten()
+        .is_some_and(|u| u.name == format!("wb-{slug}"))
+}
+
+async fn company_account(
+    State(st): S,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<Peer>,
+    Path(slug): Path<String>,
+) -> Response {
+    if !speaks_for(peer, &slug) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let res = st
+        .db
+        .call(move |c| {
+            let row = c
+                .query_row(
+                    "SELECT a.id, COALESCE(a.paused_until_ms, 0) FROM companies c JOIN accounts a ON a.id=c.account_id
+                     WHERE c.slug=?1",
+                    [&slug],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()?;
+            match row {
+                Some((id, until)) => Ok(Some((id, until, crate::cli::for_company(c, &slug)?))),
+                None => Ok(None),
+            }
+        })
+        .await;
+    match res {
+        Ok(Some((id, until, cli))) => Json(json!({
+            "account_id": id,
+            "paused_until_ms": until,
+            "front_auth_hash": auth::sha256_hex(&st.secret),
+            "cli_path": cli,
+        }))
+        .into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            tracing::error!("account lookup: {e:#}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pause {
+    until_ms: i64,
+}
+
+/// Persists the pause (extend-only) and tells every worker of a company on that account.
+async fn pause_account(
+    State(st): S,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<Peer>,
+    Path(id): Path<String>,
+    Json(p): Json<Pause>,
+) -> StatusCode {
+    // Only a worker of a company on this account may pause it.
+    let i = id.clone();
+    let slugs: Vec<String> = st
+        .db
+        .call(move |c| {
+            let mut q = c.prepare("SELECT slug FROM companies WHERE account_id=?1")?;
+            Ok(q.query_map([i], |r| r.get(0))?.collect::<Result<_, _>>()?)
+        })
+        .await
+        .unwrap_or_default();
+    if !slugs.iter().any(|s| speaks_for(peer, s)) {
+        return StatusCode::FORBIDDEN;
+    }
+    let p = Pause {
+        until_ms: p.until_ms.min(now_ms() + crate::worker::ratelimit::MAX_PAUSE_MS),
+    };
+    let i = id.clone();
+    let res = st
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE accounts SET paused_until_ms = MAX(COALESCE(paused_until_ms, 0), ?2) WHERE id=?1",
+                params![i, p.until_ms],
+            )?;
+            let mut s = c.prepare("SELECT slug FROM companies WHERE account_id=?1")?;
+            Ok(s.query_map([&i], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+        .await;
+    let slugs = match res {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!("pause: {e:#}");
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+    };
+    tracing::warn!(account = %id, until_ms = p.until_ms, "billing account paused by rate limit");
+    for slug in slugs {
+        let body = serde_json::to_vec(&json!({"until_ms": p.until_ms})).unwrap_or_default();
+        let st = st.clone();
+        tokio::spawn(async move {
+            let res = system_request(
+                &st,
+                &slug,
+                "front",
+                Method::POST,
+                "/internal/account-pause",
+                body.into(),
+            )
+            .await;
+            if !res.as_ref().is_ok_and(|r| r.status.is_success()) {
+                tracing::warn!(company = %slug, "could not forward pause");
+            }
+        });
+    }
+    StatusCode::NO_CONTENT
+}
+
+/// `hyperhq admin` commands write the instance database directly.
+pub fn add_account(cfg: &Config, id: &str, kind: &str) -> anyhow::Result<()> {
+    let c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
+    c.execute("INSERT INTO accounts(id, kind) VALUES(?1, ?2)", params![id, kind])
+        .context("adding account")?;
+    c.execute(
+        "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, 'system:admin-cli', 'account.add', ?2, ?3)",
+        params![now_ms(), id, json!({"kind": kind}).to_string()],
+    )?;
+    Ok(())
+}
+
+pub fn add_user(cfg: &Config, email: &str, name: &str, password: &str, instance_admin: bool) -> anyhow::Result<()> {
+    let c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
+    let u = auth::add_user(&c, email, name, password, instance_admin).context("adding user")?;
+    c.execute(
+        "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, 'system:admin-cli', 'user.add', ?2, ?3)",
+        params![now_ms(), u.id, json!({"email": u.email, "instance_admin": instance_admin}).to_string()],
+    )?;
+    Ok(())
+}
+
+/// Ends a rate-limit pause now, in the instance DB and in every running worker on the account.
+pub async fn unpause_account(cfg: &Config, id: &str) -> anyhow::Result<()> {
+    let c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
+    let n = c.execute("UPDATE accounts SET paused_until_ms=NULL WHERE id=?1", [id])?;
+    if n == 0 {
+        anyhow::bail!("no account {id}");
+    }
+    c.execute(
+        "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, 'system:admin-cli', 'account.unpause', ?2, '{}')",
+        params![now_ms(), id],
+    )?;
+    let mut s = c.prepare("SELECT slug FROM companies WHERE account_id=?1")?;
+    let slugs: Vec<String> = s.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    // The worker only takes this from the front: speak with the front's key (run as its user).
+    let secret = std::fs::read_to_string(cfg.data_dir.join("front.secret")).context("reading the front's key")?;
+    let headers = [
+        ("x-hyperhq-front", secret.trim()),
+        ("x-hyperhq-user-id", "system:admin-cli"),
+        ("x-hyperhq-user-name", "admin cli"),
+        ("x-hyperhq-instance-admin", "1"),
+        ("content-type", "application/json"),
+    ];
+    for slug in slugs {
+        let res = Client::new(cfg.worker_socket(&slug))
+            .request(
+                Method::POST,
+                "/internal/account-unpause",
+                &headers,
+                Bytes::from_static(b"{}"),
+            )
+            .await;
+        match res {
+            Ok(r) if r.status.is_success() => println!("{slug}: resumed"),
+            _ => println!("{slug}: worker not reachable; it resumes on its next start"),
+        }
+    }
+    Ok(())
+}
+
+pub fn add_company(cfg: &Config, slug: &str, account: &str) -> anyhow::Result<()> {
+    validate_slug(slug)?;
+    let c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
+    c.execute(
+        "INSERT INTO companies(slug, account_id, created_ms) VALUES(?1, ?2, ?3)",
+        params![slug, account, now_ms()],
+    )
+    .context("adding company (does the account exist?)")?;
+    c.execute(
+        "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, 'system:admin-cli', 'company.add', ?2, ?3)",
+        params![now_ms(), slug, json!({"account": account}).to_string()],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn cfg(dir: &std::path::Path) -> Config {
+        toml::from_str(&format!(
+            "data_dir = {:?}\nrun_dir = {:?}\n[front]\nlisten = \"127.0.0.1:0\"",
+            dir.join("data"),
+            dir.join("run")
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn serves_index_for_unknown_paths_but_not_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg(dir.path());
+        let web = dir.path().join("web");
+        std::fs::create_dir_all(web.join("assets")).unwrap();
+        std::fs::write(web.join("index.html"), "<!doctype html><title>HyperHQ</title>").unwrap();
+        std::fs::write(web.join("assets/app.js"), "console.log(1)").unwrap();
+        c.web_dir = web;
+        let db = open_instance(&c).unwrap();
+        let st = Arc::new(FrontState::new(c, db).unwrap());
+        let ((s, _), h) = send_with(public_router(st.clone()), "GET", "/c/home/board", "", &[]).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(h.get("cache-control").unwrap(), "no-cache");
+        let ((s, _), _) = send_with(public_router(st.clone()), "GET", "/assets/app.js", "", &[]).await;
+        assert_eq!(s, StatusCode::OK);
+        let ((s, _), _) = send_with(public_router(st.clone()), "GET", "/api/nope", "", &[]).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "unknown API paths are not the app");
+        let ((_, v), _) = send_with(public_router(st), "GET", "/health", "", &[]).await;
+        assert_eq!(v["status"], "ok", "health is still the JSON health check");
+    }
+
+    #[tokio::test]
+    async fn busy_port_fails_fast() {
+        let dir = tempfile::tempdir().unwrap();
+        let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut c = cfg(dir.path());
+        c.front.listen = taken.local_addr().unwrap();
+        let db = open_instance(&c).unwrap();
+        let err = serve(Arc::new(FrontState::new(c, db).unwrap()), std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("busy"), "{err:#}");
+    }
+
+    /// A stand-in worker that records what it receives.
+    fn fake_worker(path: std::path::PathBuf, healthy: bool) -> Arc<Mutex<Vec<String>>> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let listener = uds::bind_exclusive(&path).unwrap();
+        let app = Router::new()
+            .route(
+                "/health",
+                get(move || async move {
+                    Json(json!({"company":"x","last_tick_ms": if healthy { now_ms() } else { 1 },"queued":0,"running":0,"paused_until_ms":0,"front_linked":true}))
+                }),
+            )
+            .route(
+                "/internal/account-pause",
+                post(move |body: String| {
+                    let s = s.clone();
+                    async move {
+                        s.lock().unwrap().push(body);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route("/tasks/{id}", get(|Path(id): Path<String>| async move { Json(json!({"id": id})) }))
+            .route("/me", get(|| async { Json(json!({"role": "member"})) }))
+            .route(
+                "/echo",
+                any(|headers: HeaderMap| async move {
+                    let pick = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(str::to_owned);
+                    Json(json!({
+                        "user": pick("x-hyperhq-user-id"),
+                        "admin": pick("x-hyperhq-instance-admin"),
+                        "auth": pick("authorization"),
+                    }))
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        seen
+    }
+
+    const PW: &str = "correct horse battery";
+
+    async fn state(dir: &std::path::Path) -> Arc<FrontState> {
+        let c = cfg(dir);
+        add_user(&c, "ada@example.org", "Ada", PW, false).unwrap();
+        add_account(&c, "a", "subscription").unwrap();
+        add_account(&c, "b", "subscription").unwrap();
+        for (slug, acc) in [("one", "a"), ("two", "a"), ("three", "b")] {
+            add_company(&c, slug, acc).unwrap();
+        }
+        let db = open_instance(&c).unwrap();
+        Arc::new(FrontState::new(c, db).unwrap())
+    }
+
+    #[tokio::test]
+    async fn admin_commands_leave_an_audit_trail() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let actions: Vec<String> = st
+            .db
+            .call(|c| {
+                let mut q = c.prepare("SELECT action || ':' || target FROM instance_audit ORDER BY seq")?;
+                Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+            })
+            .await
+            .unwrap();
+        for want in ["account.add:a", "account.add:b", "company.add:one", "company.add:three"] {
+            assert!(actions.iter().any(|a| a == want), "{want} missing in {actions:?}");
+        }
+    }
+
+    /// The internal router as the front's own OS user would reach it.
+    fn internal(st: Arc<FrontState>) -> Router {
+        internal_router(st).layer(axum::extract::connect_info::MockConnectInfo(Peer {
+            uid: nix::unistd::getuid().as_raw(),
+        }))
+    }
+
+    #[tokio::test]
+    async fn other_os_users_cannot_speak_for_other_companies() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        // uid 1 is `daemon` on macOS and Debian: neither root, nor us, nor a wb-* user.
+        let stranger = internal_router(st).layer(axum::extract::connect_info::MockConnectInfo(Peer { uid: 1 }));
+        let (s, _) = send(stranger.clone(), "GET", "/internal/companies/one/account", "").await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s, _) = send(stranger, "POST", "/internal/accounts/a/pause", r#"{"until_ms":123}"#).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn worker_notifications_reach_a_persons_webhook() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let app = Router::new().fallback(move |body: String| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(body);
+                StatusCode::OK
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let cfg =
+            json!({"kind": "webhook", "url": format!("http://{addr}/h"), "secret": "0123456789abcdef"}).to_string();
+        let uid = st
+            .db
+            .call(move |c| {
+                let uid: String =
+                    c.query_row("SELECT id FROM users WHERE email='ada@example.org'", [], |r| r.get(0))?;
+                c.execute(
+                    "INSERT INTO user_channels(user_id, kind, config) VALUES(?1, 'webhook', ?2)",
+                    rusqlite::params![uid, cfg],
+                )?;
+                Ok(uid)
+            })
+            .await
+            .unwrap();
+        // The company's worker knows who its members are; "mallory" is not one of them.
+        let members = json!([{"user_id": uid}]);
+        let wapp = Router::new().route("/members", get(move || async move { Json(members) }));
+        std::fs::create_dir_all(&st.cfg.run_dir).unwrap();
+        let sock = tokio::net::UnixListener::bind(st.cfg.worker_socket("one")).unwrap();
+        tokio::spawn(async move { axum::serve(sock, wapp).await });
+        let body = json!({"items": [
+            {"id": "n0", "user_id": "mallory", "kind": "question", "task_id": "t1", "message": "Phish"},
+            {"id": "n1", "user_id": uid, "kind": "question", "task_id": "t1", "message": "Which disk?"}]})
+        .to_string();
+        let stranger = internal_router(st.clone()).layer(axum::extract::connect_info::MockConnectInfo(Peer { uid: 1 }));
+        assert_eq!(
+            send(stranger, "POST", "/internal/companies/one/notify", &body).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(internal(st.clone()), "POST", "/internal/companies/one/notify", &body).await,
+            (StatusCode::OK, json!({"retry": []}))
+        );
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&got).unwrap();
+        assert_eq!(
+            (v["company"].as_str(), v["text"].as_str()),
+            (Some("one"), Some("Which disk?"))
+        );
+        assert!(rx.try_recv().is_err(), "nothing went to a non-member");
+        // A channel that fails: only that person's item comes back for a retry.
+        let dead = json!({"kind": "webhook", "url": "http://127.0.0.1:1/h", "secret": "0123456789abcdef"}).to_string();
+        let u2 = uid.clone();
+        st.db
+            .call(move |c| {
+                Ok(c.execute(
+                    "UPDATE user_channels SET config=?2 WHERE user_id=?1",
+                    rusqlite::params![u2, dead],
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            send(internal(st), "POST", "/internal/companies/one/notify", &body).await,
+            (StatusCode::OK, json!({"retry": ["n1"]}))
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_role_push_of_a_person_goes_out() {
+        let (old, lock) = role_sync_turn("rs-ada");
+        let (new, same) = role_sync_turn("rs-ada");
+        assert!(Arc::ptr_eq(&lock, &same), "one lock per person");
+        assert!(new > old && role_sync_is_latest("rs-ada", new));
+        assert!(
+            !role_sync_is_latest("rs-ada", old),
+            "the older sign-in's push is dropped"
+        );
+        let (bob, _) = role_sync_turn("rs-bob");
+        assert!(role_sync_is_latest("rs-bob", bob), "people do not affect each other");
+    }
+
+    async fn send(router: Router, method: &str, uri: &str, body: &str) -> (StatusCode, serde_json::Value) {
+        send_with(router, method, uri, body, &[("content-type", "application/json")])
+            .await
+            .0
+    }
+
+    async fn send_with(
+        router: Router,
+        method: &str,
+        uri: &str,
+        body: &str,
+        headers: &[(&str, &str)],
+    ) -> ((StatusCode, serde_json::Value), HeaderMap) {
+        use tower::ServiceExt;
+        let mut req = Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let resp = router
+            .oneshot(req.body(Body::from(body.to_owned())).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let h = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        ((status, serde_json::from_slice(&bytes).unwrap_or_default()), h)
+    }
+
+    /// Logs in as Ada and returns the cookie header value.
+    async fn session(st: &Arc<FrontState>) -> String {
+        let body = json!({"email": "ada@example.org", "password": PW}).to_string();
+        let ((s, _), h) = send_with(
+            public_router(st.clone()),
+            "POST",
+            "/auth/login",
+            &body,
+            &[("content-type", "application/json")],
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let set = h.get("set-cookie").unwrap().to_str().unwrap().to_owned();
+        assert!(set.contains("HttpOnly") && set.contains("SameSite=Lax"), "{set}");
+        set.split(';').next().unwrap().to_owned()
+    }
+
+    async fn authed(st: &Arc<FrontState>, method: &str, uri: &str, body: &str) -> (StatusCode, serde_json::Value) {
+        let cookie = session(st).await;
+        send_with(
+            public_router(st.clone()),
+            method,
+            uri,
+            body,
+            &[("content-type", "application/json"), ("cookie", &cookie)],
+        )
+        .await
+        .0
+    }
+
+    #[tokio::test]
+    async fn people_manage_their_own_notification_channels() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let cookie = session(&st).await;
+        let json_h = [("cookie", cookie.as_str()), ("content-type", "application/json")];
+        let hook = json!({"channel": {"kind": "webhook", "url": "https://hooks.example.org/gh", "secret": "0123456789abcdef"}})
+            .to_string();
+        let put = |path: &'static str, body: String, h: Vec<(&'static str, String)>| {
+            let st = st.clone();
+            async move {
+                let h: Vec<(&str, &str)> = h.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                send_with(public_router(st), "PUT", path, &body, &h).await.0.0
+            }
+        };
+        let with = |extra: bool| {
+            let mut h = vec![("cookie", cookie.clone())];
+            if extra {
+                h.push(("content-type", "application/json".to_owned()));
+            }
+            h
+        };
+        assert_eq!(
+            put("/api/me/channels/webhook", hook.clone(), vec![]).await,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "JSON only (refused before the handler)"
+        );
+        assert_eq!(
+            put(
+                "/api/me/channels/webhook",
+                hook.clone(),
+                vec![("content-type", "application/json".to_owned())]
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            put("/api/me/channels/telegram", hook.clone(), with(true)).await,
+            StatusCode::BAD_REQUEST,
+            "kind and path differ"
+        );
+        let private =
+            json!({"channel": {"kind": "webhook", "url": "https://127.0.0.1/h", "secret": "0123456789abcdef"}})
+                .to_string();
+        assert_eq!(
+            put("/api/me/channels/webhook", private, with(true)).await,
+            StatusCode::BAD_REQUEST,
+            "no private addresses"
+        );
+        assert_eq!(
+            put("/api/me/channels/webhook", hook, with(true)).await,
+            StatusCode::NO_CONTENT
+        );
+        let ((s, list), _) = send_with(public_router(st.clone()), "GET", "/api/me/channels", "", &json_h).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(list["channels"][0]["url"], "https://hooks.example.org/gh");
+        assert!(
+            list["channels"][0].get("secret").is_none(),
+            "the secret is write-only: {list}"
+        );
+        let ((s, _), _) = send_with(
+            public_router(st.clone()),
+            "DELETE",
+            "/api/me/channels/webhook",
+            "",
+            &json_h,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let ((_, list), _) = send_with(public_router(st.clone()), "GET", "/api/me/channels", "", &json_h).await;
+        assert_eq!(list["channels"], json!([]));
+        // The browser asks for the instance's push key before subscribing: an uncompressed P-256
+        // point, base64url, the same on every call.
+        let ((s, k), _) = send_with(public_router(st.clone()), "GET", "/api/push/key", "", &json_h).await;
+        assert_eq!(s, StatusCode::OK);
+        let key = k["key"].as_str().unwrap().to_owned();
+        assert_eq!(key.len(), 87, "{key}");
+        assert!(key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        let ((_, again), _) = send_with(public_router(st.clone()), "GET", "/api/push/key", "", &json_h).await;
+        assert_eq!(again["key"], key);
+        let ((s, _), _) = send_with(public_router(st), "GET", "/api/push/key", "", &[]).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn login_sets_session_cookie_and_me_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let cookie = session(&st).await;
+        let ((s, me), _) = send_with(public_router(st.clone()), "GET", "/auth/me", "", &[("cookie", &cookie)]).await;
+        assert_eq!(
+            (s, me["user"]["email"].clone()),
+            (StatusCode::OK, json!("ada@example.org"))
+        );
+        let ((s, _), _) = send_with(
+            public_router(st.clone()),
+            "POST",
+            "/auth/logout",
+            "",
+            &[("cookie", &cookie)],
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "a cross-site form cannot log people out");
+        let ((s, _), _) = send_with(
+            public_router(st.clone()),
+            "POST",
+            "/auth/logout",
+            "",
+            &[("cookie", &cookie), ("content-type", "application/json")],
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let ((s, _), _) = send_with(public_router(st), "GET", "/auth/me", "", &[("cookie", &cookie)]).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn wrong_password_and_unknown_email_look_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let a = send(
+            public_router(st.clone()),
+            "POST",
+            "/auth/login",
+            r#"{"email":"ada@example.org","password":"nope"}"#,
+        )
+        .await;
+        let b = send(
+            public_router(st),
+            "POST",
+            "/auth/login",
+            r#"{"email":"bob@example.org","password":"nope"}"#,
+        )
+        .await;
+        assert_eq!(a, b);
+        assert_eq!(a.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn spelling_a_login_differently_does_not_reset_the_throttle() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        for _ in 0..5 {
+            send(
+                public_router(st.clone()),
+                "POST",
+                "/auth/login",
+                r#"{"email":"ada@example.org","password":"nope"}"#,
+            )
+            .await;
+        }
+        let (s, _) = send(
+            public_router(st),
+            "POST",
+            "/auth/login",
+            r#"{"email":" ADA@Example.org","password":"nope"}"#,
+        )
+        .await;
+        assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn instance_admins_manage_users() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let ada = session(&st).await;
+        let ((s, _), _) = send_with(public_router(st.clone()), "GET", "/api/users", "", &[("cookie", &ada)]).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "Ada is not an instance admin");
+        add_user(&st.cfg, "root@example.org", "Root", PW, true).unwrap();
+        let body = json!({"email": "root@example.org", "password": PW}).to_string();
+        let ((_, _), h) = send_with(
+            public_router(st.clone()),
+            "POST",
+            "/auth/login",
+            &body,
+            &[("content-type", "application/json")],
+        )
+        .await;
+        let root = h
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let hdrs = [("cookie", root.as_str()), ("content-type", "application/json")];
+        let ((s, users), _) = send_with(public_router(st.clone()), "GET", "/api/users", "", &hdrs).await;
+        assert_eq!((s, users.as_array().unwrap().len()), (StatusCode::OK, 2));
+        let new = json!({"email": "bea@example.org", "name": "Bea", "password": "a long first password"}).to_string();
+        let ((s, u), _) = send_with(public_router(st.clone()), "POST", "/api/users", &new, &hdrs).await;
+        assert_eq!(s, StatusCode::CREATED, "{u}");
+        let bea = format!("/api/users/{}", u["user"]["id"].as_str().unwrap());
+        let reset = r#"{"password":"set by the admin"}"#;
+        let ((s, _), _) = send_with(public_router(st.clone()), "PATCH", &bea, reset, &hdrs).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let login = json!({"email": "bea@example.org", "password": "set by the admin"}).to_string();
+        let ((s, _), _) = send_with(
+            public_router(st.clone()),
+            "POST",
+            "/auth/login",
+            &login,
+            &[("content-type", "application/json")],
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "an admin reset the password");
+        let ((_, me), _) = send_with(public_router(st.clone()), "GET", "/auth/me", "", &hdrs).await;
+        let own = format!("/api/users/{}", me["user"]["id"].as_str().unwrap());
+        let ((s, _), _) = send_with(public_router(st.clone()), "PATCH", &own, reset, &hdrs).await;
+        assert_eq!(
+            s,
+            StatusCode::BAD_REQUEST,
+            "an admin's own password needs the current one"
+        );
+        let ada_id = users
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["email"] == "ada@example.org")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let ((s, _), _) = send_with(
+            public_router(st.clone()),
+            "PATCH",
+            &format!("/api/users/{ada_id}"),
+            r#"{"disabled":true}"#,
+            &hdrs,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let ((s, _), _) = send_with(public_router(st), "GET", "/auth/me", "", &[("cookie", &ada)]).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "disabling logs out");
+    }
+
+    #[tokio::test]
+    async fn people_change_their_own_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let (here, elsewhere) = (session(&st).await, session(&st).await);
+        let change = |current: &str, new: &str| json!({"current": current, "new": new}).to_string();
+        let post = |body: String| {
+            let (st, here) = (st.clone(), here.clone());
+            async move {
+                let hdrs = [("cookie", here.as_str()), ("content-type", "application/json")];
+                send_with(public_router(st), "POST", "/auth/password", &body, &hdrs)
+                    .await
+                    .0
+                    .0
+            }
+        };
+        assert_eq!(
+            post(change("wrong password!", "a brand new password")).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(post(change(PW, "short")).await, StatusCode::BAD_REQUEST);
+        assert_eq!(post(change(PW, "a brand new password")).await, StatusCode::NO_CONTENT);
+        let me = |cookie: String| {
+            let st = st.clone();
+            async move {
+                send_with(public_router(st), "GET", "/auth/me", "", &[("cookie", &cookie)])
+                    .await
+                    .0
+                    .0
+            }
+        };
+        assert_eq!(me(here.clone()).await, StatusCode::OK, "this session stays");
+        assert_eq!(me(elsewhere).await, StatusCode::UNAUTHORIZED, "other sessions end");
+        let login = |pw: &str| {
+            let (st, body) = (
+                st.clone(),
+                json!({"email": "ada@example.org", "password": pw}).to_string(),
+            );
+            async move {
+                send_with(
+                    public_router(st),
+                    "POST",
+                    "/auth/login",
+                    &body,
+                    &[("content-type", "application/json")],
+                )
+                .await
+                .0
+                .0
+            }
+        };
+        assert_eq!(login(PW).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(login("a brand new password").await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn api_requires_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        fake_worker(st.cfg.worker_socket("one"), true);
+        assert_eq!(
+            send(public_router(st.clone()), "GET", "/api/companies/one/tasks/t1", "")
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(public_router(st), "GET", "/api/companies", "").await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn client_identity_headers_are_stripped() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        fake_worker(st.cfg.worker_socket("one"), true);
+        let cookie = session(&st).await;
+        let ((s, v), _) = send_with(
+            public_router(st),
+            "GET",
+            "/api/companies/one/echo",
+            "",
+            &[
+                ("cookie", &cookie),
+                ("x-hyperhq-user-id", "forged"),
+                ("x-hyperhq-instance-admin", "1"),
+            ],
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_ne!(v["user"], "forged");
+        assert_eq!(v["admin"], "0");
+    }
+
+    #[tokio::test]
+    async fn cookie_writes_need_json_and_same_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        fake_worker(st.cfg.worker_socket("one"), true);
+        let cookie = session(&st).await;
+        let post = |hdrs: Vec<(&'static str, String)>| {
+            let st = st.clone();
+            let cookie = cookie.clone();
+            async move {
+                let mut h: Vec<(&str, &str)> = vec![("cookie", cookie.as_str())];
+                h.extend(hdrs.iter().map(|(k, v)| (*k, v.as_str())));
+                send_with(public_router(st), "POST", "/api/companies/one/echo", "{}", &h)
+                    .await
+                    .0
+                    .0
+            }
+        };
+        assert_eq!(
+            post(vec![("content-type", "text/plain".into())]).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post(vec![
+                ("content-type", "application/json".into()),
+                ("origin", "https://evil.example".into()),
+                ("host", "ghq.local".into())
+            ])
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post(vec![
+                ("content-type", "application/json".into()),
+                ("origin", "https://ghq.local".into()),
+                ("host", "ghq.local".into())
+            ])
+            .await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn bearer_key_passes_through_to_matching_company_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        fake_worker(st.cfg.worker_socket("one"), true);
+        let ((s, v), _) = send_with(
+            public_router(st.clone()),
+            "POST",
+            "/api/companies/one/echo",
+            "{}",
+            &[("authorization", "Bearer ghq_sk_one_abc")],
+        )
+        .await;
+        assert_eq!((s, v["auth"].clone()), (StatusCode::OK, json!("Bearer ghq_sk_one_abc")));
+        let ((s, _), _) = send_with(
+            public_router(st),
+            "GET",
+            "/api/companies/one/echo",
+            "",
+            &[("authorization", "Bearer ghq_sk_two_abc")],
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn companies_list_shows_memberships() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        fake_worker(st.cfg.worker_socket("one"), true);
+        let (s, v) = authed(&st, "GET", "/api/companies", "").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v, json!([{"slug": "one", "role": "member", "reachable": true}]));
+    }
+
+    #[tokio::test]
+    async fn pause_fans_out_to_companies_on_same_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let one = fake_worker(st.cfg.worker_socket("one"), true);
+        let two = fake_worker(st.cfg.worker_socket("two"), true);
+        let three = fake_worker(st.cfg.worker_socket("three"), true);
+        let (s, _) = send(
+            internal(st.clone()),
+            "POST",
+            "/internal/accounts/a/pause",
+            r#"{"until_ms":123}"#,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(one.lock().unwrap().len(), 1);
+        assert_eq!(two.lock().unwrap().len(), 1);
+        assert!(three.lock().unwrap().is_empty());
+        let (_, acc) = send(internal(st.clone()), "GET", "/internal/companies/two/account", "").await;
+        assert_eq!(
+            (acc["account_id"].clone(), acc["paused_until_ms"].clone()),
+            (json!("a"), json!(123))
+        );
+        assert_eq!(
+            acc["front_auth_hash"],
+            json!(auth::sha256_hex(&st.secret)),
+            "workers learn only the hash"
+        );
+        // Extend-only.
+        send(
+            internal(st.clone()),
+            "POST",
+            "/internal/accounts/a/pause",
+            r#"{"until_ms":5}"#,
+        )
+        .await;
+        let (_, acc) = send(internal(st), "GET", "/internal/companies/one/account", "").await;
+        assert_eq!(acc["paused_until_ms"], 123);
+    }
+
+    #[tokio::test]
+    async fn health_degraded_when_worker_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        fake_worker(st.cfg.worker_socket("one"), true);
+        fake_worker(st.cfg.worker_socket("two"), true);
+        let (s, h) = send(public_router(st.clone()), "GET", "/health", "").await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{h}");
+        assert_eq!(
+            h["workers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|w| w["reachable"] == false)
+                .count(),
+            1
+        );
+        fake_worker(st.cfg.worker_socket("three"), true);
+        let (s, h) = send(public_router(st), "GET", "/health", "").await;
+        assert_eq!(s, StatusCode::OK, "{h}");
+    }
+
+    #[tokio::test]
+    async fn health_degraded_when_scheduler_stalls() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        fake_worker(st.cfg.worker_socket("one"), true);
+        fake_worker(st.cfg.worker_socket("two"), false);
+        fake_worker(st.cfg.worker_socket("three"), true);
+        let (s, _) = send(public_router(st), "GET", "/health", "").await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn proxy_forwards_to_worker_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        fake_worker(st.cfg.worker_socket("one"), true);
+        let (s, v) = authed(&st, "GET", "/api/companies/one/tasks/t1", "").await;
+        assert_eq!((s, v), (StatusCode::OK, json!({"id": "t1"})));
+        let (s, v) = authed(&st, "GET", "/api/companies/one/tasks/Bericht%20Q3%3F%C3%BC.md", "").await;
+        assert_eq!(
+            (s, v),
+            (StatusCode::OK, json!({"id": "Bericht Q3?ü.md"})),
+            "encoded names reach the worker intact"
+        );
+        for path in [
+            "/api/companies/one/tasks/%2e%2e/internal/account-pause",
+            "/api/companies/one/%69nternal/account-pause",
+        ] {
+            assert_eq!(authed(&st, "POST", path, "{}").await.0, StatusCode::NOT_FOUND, "{path}");
+        }
+        assert_eq!(
+            authed(&st, "GET", "/api/companies/nope/tasks/t1", "").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            authed(&st, "GET", "/api/companies/two/tasks/t1", "").await.0,
+            StatusCode::BAD_GATEWAY
+        );
+        for path in [
+            "/api/companies/one/internal/account-pause",
+            "/api/companies/one//internal/account-pause",
+            "/api/companies/one/tasks/../internal/account-pause",
+        ] {
+            assert_eq!(authed(&st, "POST", path, "{}").await.0, StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+}

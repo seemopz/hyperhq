@@ -1,0 +1,226 @@
+//! A company worker: owns one company's database and runs its agents.
+
+pub mod agents;
+pub mod api;
+pub mod artifacts;
+pub mod audit;
+pub mod authz;
+pub mod chat;
+pub mod connectors;
+pub mod documents;
+pub mod domain;
+pub mod gates;
+pub mod mail;
+pub mod mcp;
+pub mod nextcloud;
+pub mod notify;
+pub mod ratelimit;
+pub mod routines;
+pub mod scheduler;
+pub mod secrets;
+pub mod skills;
+pub mod store;
+pub mod templates;
+pub mod usage;
+pub mod workspace;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::adapter::claude::PinnedCli;
+use crate::config::{Config, validate_slug};
+use crate::db::{COMPANY_MIGRATIONS, Db, open};
+use crate::run::sandbox::SandboxMode;
+use crate::uds::{self, Client};
+use scheduler::{Scheduler, SchedulerConfig};
+
+/// Variables a run may inherit from the worker's own environment. Everything else is dropped.
+const PASS_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "USER",
+    "LOGNAME",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+];
+
+pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> + Send + 'static) -> anyhow::Result<()> {
+    validate_slug(&slug)?;
+    let db = Db::new(open(&cfg.company_db(&slug), COMPANY_MIGRATIONS)?);
+    let listener = uds::bind_exclusive(&cfg.worker_socket(&slug))?;
+    let mcp_listener = uds::bind_exclusive(&cfg.worker_mcp_socket(&slug))?;
+    let exe = std::env::current_exe()?;
+    let front = Client::new(cfg.front_socket());
+    let sink_front = front.clone();
+    let pause_sink: scheduler::PauseSink = Arc::new(move |account, until| {
+        let c = sink_front.clone();
+        tokio::spawn(async move {
+            let uri = format!("/internal/accounts/{account}/pause");
+            if let Err(e) = c.post_json(&uri, &serde_json::json!({ "until_ms": until })).await {
+                tracing::warn!("could not report account pause to the front: {e:#}");
+            }
+        });
+    });
+    let cli = Arc::new(PinnedCli::new(cfg.claude_bin.clone()));
+    let sched = Scheduler::new(
+        db,
+        SchedulerConfig {
+            limits: cfg.limits.clone(),
+            tasks_dir: cfg.company_dir(&slug).join("tasks"),
+            env: PASS_ENV
+                .iter()
+                .filter_map(|k| std::env::var(k).ok().map(|v| ((*k).to_owned(), v)))
+                .collect(),
+            minute: Duration::from_millis(cfg.limit_minute_ms),
+            sigint_grace: Duration::from_secs(20),
+            sigterm_grace: Duration::from_secs(10),
+            secrets: Some(scheduler::SecretSetup {
+                vault: Arc::new(secrets::Vault::open(&cfg.company_dir(&slug).join("secret.key"))?),
+                root: {
+                    use std::os::unix::fs::DirBuilderExt;
+                    let root = cfg.company_dir(&slug).join("run-secrets");
+                    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root)?;
+                    root
+                },
+            }),
+            chat_idle: Duration::from_secs(600),
+            mcp: Some(scheduler::McpSetup {
+                exe: exe.clone(),
+                socket: cfg.worker_mcp_socket(&slug),
+            }),
+            sandbox: match cfg.sandbox {
+                SandboxMode::Off => {
+                    tracing::warn!(company = %slug, "sandbox is off: agents of this company are not isolated from each other");
+                    None
+                }
+                SandboxMode::Bwrap => Some(scheduler::SandboxSetup {
+                    bwrap: cfg.bwrap_path.clone(),
+                    // Pinned CLI versions live under data_dir/cli; the fallback may live elsewhere.
+                    ro_paths: [
+                        Some(exe.clone()),
+                        Some(cfg.data_dir.join("cli")),
+                        cli_install_dir(&cfg.claude_bin),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+                }),
+            },
+        },
+        cli.clone(),
+        pause_sink,
+    );
+    let recovered = sched.recover_on_start().await?;
+    if recovered > 0 {
+        tracing::warn!(recovered, "requeued runs interrupted by the last stop");
+    }
+    let state = Arc::new(api::WorkerState::new(slug.clone(), sched.clone()));
+    tokio::spawn(gates::poll_loop(state.sched.clone()));
+    tokio::spawn(crate::db::snapshot_loop(
+        cfg.company_db(&slug),
+        cfg.company_dir(&slug).join("snapshots"),
+        "company",
+    ));
+    tokio::spawn(nextcloud::sync_loop(state.clone()));
+    tokio::spawn(notify::drain_loop(
+        state.sched.db().clone(),
+        front.clone(),
+        slug.clone(),
+    ));
+    tokio::spawn(learn_account(front, slug.clone(), state.clone(), cli));
+    tokio::spawn(sched.clone().run_loop(Duration::from_millis(cfg.tick_ms)));
+    let (cleaner, days, keep) = (sched.clone(), cfg.task_cleanup_days, cfg.protocol_keep_days);
+    tokio::spawn(async move {
+        let mut gate = std::collections::HashMap::new();
+        loop {
+            cleaner.clean_task_folders(days, &mut gate).await;
+            cleaner.clean_chat_folders(days).await;
+            if keep > 0 {
+                let before = crate::db::now_ms() - i64::from(keep) * 86_400_000;
+                loop {
+                    match cleaner
+                        .db()
+                        .call(move |c| store::prune_protocols(c, before, 5_000))
+                        .await
+                    {
+                        Ok(0) => break,
+                        Ok(_) => tokio::task::yield_now().await,
+                        Err(e) => {
+                            tracing::warn!("removing old run protocols failed: {e:#}");
+                            break;
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    });
+
+    let mcp_app = api::mcp_router(state.clone());
+    let app = api::router(state);
+    tracing::info!(company = %slug, "worker listening");
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async {
+        let _ = rx.await;
+    });
+    let server = tokio::spawn(async move { server.await });
+    let mcp_server = tokio::spawn(async move { axum::serve(mcp_listener, mcp_app).await });
+    shutdown.await;
+    tracing::info!(company = %slug, drain_secs = cfg.drain_secs, "stopping: no new runs; running ones may finish");
+    sched.shutdown(Duration::from_secs(cfg.drain_secs)).await;
+    let _ = tx.send(());
+    let _ = server.await;
+    mcp_server.abort();
+    let _ = std::fs::remove_file(cfg.worker_socket(&slug));
+    let _ = std::fs::remove_file(cfg.worker_mcp_socket(&slug));
+    Ok(())
+}
+
+/// The directory a run must be able to read to start the CLI: for `<prefix>/bin/claude` the whole
+/// prefix (npm installs keep the code under `<prefix>/lib`).
+fn cli_install_dir(bin: &std::path::Path) -> Option<std::path::PathBuf> {
+    let path = if bin.components().count() > 1 {
+        bin.to_owned()
+    } else {
+        std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(bin)).find(|c| c.exists()))?
+    };
+    path.parent()?.parent().map(|p| p.to_owned())
+}
+
+/// Learns from the front which billing account this company uses, whether it is paused, the
+/// front's key hash and the active CLI; refreshes every minute. Logs at most every 10 minutes
+/// while the front does not answer.
+async fn learn_account(front: Client, slug: String, state: Arc<api::WorkerState>, cli: Arc<PinnedCli>) {
+    let sched = state.sched.clone();
+    let mut last_log: Option<tokio::time::Instant> = None;
+    loop {
+        match front.get(&format!("/internal/companies/{slug}/account")).await {
+            Ok(r) if r.status.is_success() => {
+                if let Ok(v) = r.json::<serde_json::Value>() {
+                    sched.account.set_account(v["account_id"].as_str().map(str::to_owned));
+                    sched.account.pause_until(v["paused_until_ms"].as_i64().unwrap_or(0));
+                    state.set_front_hash(v["front_auth_hash"].as_str().map(str::to_owned));
+                    cli.set_active(v["cli_path"].as_str().map(std::path::PathBuf::from));
+                    sched.poke();
+                    // Keep in step with the front (CLI activations, restarts) without hammering it.
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    continue;
+                }
+            }
+            res => {
+                if last_log.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
+                    let why = match res {
+                        Ok(r) => format!("status {}", r.status),
+                        Err(e) => format!("{e:#}"),
+                    };
+                    tracing::warn!(company = %slug, "front not answering account lookup ({why}); retrying");
+                    last_log = Some(tokio::time::Instant::now());
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}

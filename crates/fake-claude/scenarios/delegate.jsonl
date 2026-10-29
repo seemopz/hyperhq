@@ -1,0 +1,4 @@
+{"emit":{"type":"system","subtype":"init","session_id":"fake-session","model":"fake"}}
+{"mcp_call":{"name":"create_subtask","arguments":{"title":"Check the disks","assignee":"helper"}}}
+{"mcp_call":{"name":"comment","arguments":{"body":"Delegated to helper."}}}
+{"emit":{"type":"result","subtype":"success","is_error":false,"result":"Done.","num_turns":1,"session_id":"fake-session"}}

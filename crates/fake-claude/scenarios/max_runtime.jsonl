@@ -1,0 +1,2 @@
+{"emit":{"type":"system","subtype":"init","session_id":"fake-session","model":"fake","permissionMode":"auto","apiKeySource":"none"}}
+{"emit_every_ms":200,"event":{"type":"system","subtype":"thinking_tokens","session_id":"fake-session"}}

@@ -1,0 +1,103 @@
+import { describe as suite, expect, it } from "vitest";
+import { href, parse } from "./router";
+import { groupByStatus } from "./board";
+import { splitLabels } from "./views/Board";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createElement } from "react";
+import { Markdown } from "./markdown";
+import { describe } from "./events";
+import { annotate, type DocComment, type Task } from "./api";
+
+suite("router", () => {
+  it("parses and builds routes", () => {
+    expect(parse("#/")).toEqual({ view: "home" });
+    expect(parse("#/c/home")).toEqual({ view: "inbox", slug: "home" });
+    expect(parse("#/c/home/board")).toEqual({ view: "board", slug: "home" });
+    expect(parse("#/c/home/tasks/t%2F1")).toEqual({ view: "task", slug: "home", id: "t/1" });
+    expect(parse("#/c/home/costs")).toEqual({ view: "costs", slug: "home" });
+    expect(parse("#/c/home/docs")).toEqual({ view: "docs", slug: "home" });
+    expect(parse("#/c/home/secrets")).toEqual({ view: "secrets", slug: "home" });
+    expect(parse(href({ view: "doc", slug: "home", id: "d1" }))).toEqual({ view: "doc", slug: "home", id: "d1" });
+    expect(parse(href({ view: "chat", slug: "home", id: "c1" }))).toEqual({ view: "chat", slug: "home", id: "c1" });
+    for (const r of [parse("#/c/home/agents/a1"), parse("#/c/lab/company"), parse("#/c/x/tasks/1")]) {
+      expect(parse(href(r))).toEqual(r);
+    }
+  });
+});
+
+const task = (id: string, status: string, priority = "normal", updated_ms = 0): Task => ({
+  id, title: id, description: "", status, assignee_agent_id: null, assignee_user_id: null, held: false, project_id: null, goal_id: null,
+  parent_task_id: null, labels: [], priority, due_ms: null, created_ms: 0, updated_ms,
+});
+
+suite("board", () => {
+  it("groups tasks by status in the fixed order", () => {
+    const cols = groupByStatus(
+      [task("a", "open", "low", 5), task("b", "open", "urgent", 1), task("c", "cancelled"), task("d", "blocked")],
+      false,
+    );
+    expect(Object.keys(cols)).toEqual(["open", "in_progress", "in_review", "blocked", "done"]);
+    expect(cols.open.map((t) => t.id)).toEqual(["b", "a"]);
+    expect(groupByStatus([task("c", "cancelled")], true).cancelled).toHaveLength(1);
+  });
+});
+
+suite("events", () => {
+  it("renders stream events as readable lines", () => {
+    const tool = JSON.stringify({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "Checking." }, { type: "tool_use", name: "Bash", input: { command: "df -h" } }] },
+    });
+    expect(describe(tool)).toEqual([
+      { kind: "text", text: "Checking." },
+      { kind: "tool", text: "Bash: df -h" },
+    ]);
+    expect(describe(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "Done." }))).toEqual([
+      { kind: "result", text: "Done." },
+    ]);
+    expect(describe(JSON.stringify({ type: "result", subtype: "success", is_error: true, result: "Not logged in" }))[0].kind).toBe("error");
+    expect(describe("garbage")).toEqual([]);
+    const result = JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", content: "x".repeat(400) }] } });
+    expect(describe(result)[0].text).toHaveLength(2 + 300 + 1);
+  });
+});
+
+suite("documents", () => {
+  const c = (id: string, quote: string, created_ms: number, resolved_ms: number | null = null): DocComment => ({
+    id, revision: 1, quote, body: "", author_kind: "human", author_id: null, created_ms, resolved_ms,
+  });
+  it("puts open comments first and flags changed passages", () => {
+    const out = annotate([c("a", "old words", 1, 5), c("b", "kept", 2), c("c", "gone", 3)], "text that kept going");
+    expect(out.map((x) => [x.id, x.outdated])).toEqual([["b", false], ["c", true], ["a", true]]);
+  });
+});
+
+suite("labels", () => {
+  it("splits a comma-separated field", () => {
+    expect(splitLabels(" ops, infra,,  ")).toEqual(["ops", "infra"]);
+    expect(splitLabels("")).toEqual([]);
+  });
+});
+
+suite("markdown", () => {
+  const html = (text: string) => renderToStaticMarkup(createElement(Markdown, { text }));
+  it("renders the common blocks", () => {
+    expect(html("# Report\n\nAll **good**, see `df -h`.\n\n- one\n- two\n\n```\nraw <b>\n```")).toBe(
+      '<div class="markdown"><h3>Report</h3><p>All <strong>good</strong>, see <code>df -h</code>.</p>'
+        + "<ul><li>one</li><li>two</li></ul><pre><code>raw &lt;b&gt;</code></pre></div>",
+    );
+  });
+  it("stays fast on hostile input", () => {
+    for (const evil of ["# a" + " ".repeat(20000) + "x", "_a ".repeat(40000), "[a".repeat(60000), "*a ".repeat(40000), "`a".repeat(60000)]) {
+      const t = performance.now();
+      html(evil);
+      expect(performance.now() - t, evil.slice(0, 8)).toBeLessThan(1000);
+    }
+  });
+  it("never lets markup or script links through", () => {
+    expect(html("<script>alert(1)</script> [x](javascript:alert(1)) [ok](https://example.org)")).toBe(
+      '<div class="markdown"><p>&lt;script&gt;alert(1)&lt;/script&gt; [x](javascript:alert(1)) '
+        + '<a href="https://example.org" target="_blank" rel="noopener noreferrer">ok</a></p></div>',
+    );
+  });
+});

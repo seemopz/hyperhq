@@ -1,0 +1,4 @@
+{"on_sigint":{"emit_then_exit":[{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"fake-session"},0]}}
+{"emit":{"type":"system","subtype":"init","session_id":"fake-session","model":"fake"}}
+{"mcp_call":{"name":"ask_human","arguments":{"question":"Which disk?"}}}
+{"hang":true}
