@@ -4,3 +4,33 @@
 # Records the fake CLI writes into its working directory during tests.
 .fake-claude/
 .DS_Store
+node_modules
+dist
+*.tsbuildinfo
+
+# Secrets and real configs; only *.example files belong in the repo.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+hyperhq.toml
+
+# Runtime data: databases, snapshots, local instances.
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+.hyperhq-local/
+/data/
+/run/
+
+# Logs and editor/tool state.
+*.log
+.idea/
+.vscode/
+*.swp
+.claude/settings.local.json
+.claude/worktrees/
