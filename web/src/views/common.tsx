@@ -41,3 +41,13 @@ export function Badge({ value }: { value: string | null | undefined }) {
   if (!value) return null;
   return <span className={`badge b-${value}`}>{value.replace(/_/g, " ")}</span>;
 }
+
+/// Initial in a tile: agents get a rounded square with the horizon glow, people a plain circle.
+export function Avatar({ name, agent, size = 24 }: { name: string; agent?: boolean; size?: number }) {
+  const initial = name.replace(/^@/, "").charAt(0).toUpperCase() || "?";
+  return (
+    <span className={agent ? "avatar agent" : "avatar"} style={{ width: size, height: size, fontSize: size * 0.45 }} aria-hidden="true">
+      {initial}
+    </span>
+  );
+}

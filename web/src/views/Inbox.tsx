@@ -97,11 +97,17 @@ export function Inbox({ slug }: { slug: string }) {
     <section>
       <h2>Waiting for you</h2>
       <ErrorLine error={error} />
-      {empty && <p className="muted">Nothing is waiting. Good.</p>}
+      {empty && (
+        <div className="empty">
+          <span className="empty-mark" aria-hidden="true">✓</span>
+          <p>Nothing is waiting.</p>
+          <p className="muted small">Questions, approvals and failing runs show up here.</p>
+        </div>
+      )}
       {data && data.mine.length > 0 && (
         <>
           <h3>My tasks</h3>
-          <ul>
+          <ul className="list">
             {data.mine.map((t) => (
               <li key={t.id}>
                 <a href={href({ view: "task", slug, id: t.id })}>{t.title}</a>{" "}
@@ -120,12 +126,12 @@ export function Inbox({ slug }: { slug: string }) {
       {data?.items.map((i) => (
         <article key={i.id} className={`card inbox k-${i.kind}`}>
           <div className="row">
-            <strong>{i.kind.split(":")[0].replace(/_/g, " ")}</strong>
+            <span className="kind">{i.kind.split(":")[0].replace(/_/g, " ")}</span>
             {i.count > 1 && <span className="badge">×{i.count}</span>}
             <span className="spacer" />
             <span className="muted small">{when(i.updated_ms)}</span>
           </div>
-          <p>{i.message}</p>
+          <p className="message">{i.message}</p>
           <div className="row wrap">
             {i.kind === "delivery_review" && i.task_id && <Release slug={slug} task={i.task_id} done={reload} />}
             {i.task_id && <a href={href({ view: "task", slug, id: i.task_id })}>Open task →</a>}

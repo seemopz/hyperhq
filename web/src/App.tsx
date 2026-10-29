@@ -10,6 +10,8 @@ import { Costs } from "./views/Costs";
 import { ChatView } from "./views/Chat";
 import { Docs, DocView } from "./views/Docs";
 import { Notifications } from "./views/Notifications";
+import { Avatar } from "./views/common";
+import { usePoll } from "./poll";
 
 export function App() {
   const [user, setUser] = useState<User | null | undefined>(undefined);
@@ -62,7 +64,8 @@ function Login({ onLogin, note }: { onLogin: (u: User) => void; note?: string })
   };
   return (
     <main className="login">
-      <form onSubmit={submit} className="card">
+      <form onSubmit={submit}>
+        <span className="mark" aria-hidden="true" />
         <h1>GuildHQ</h1>
         {note && <p className="small">{note}</p>}
         <label>
@@ -117,29 +120,46 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
         ["company", "Company"],
       ] as const).filter(([view]) => !(view === "board" && off.has("board")) && !(view === "docs" && off.has("documents")))
     : [];
+  // Count for the nav: what waits for a person in this company.
+  const waiting = usePoll(async () => (slug ? ((await co(slug)("GET", "/inbox")) as unknown[]).length : 0), 15_000, [slug]).data ?? 0;
   const current =
     route.view === "task" ? "board" : route.view === "agent" || route.view === "chat" ? "agents" : route.view === "doc" ? "docs" : route.view;
   return (
-    <>
-      <header className="top">
-        <strong className="brand">GuildHQ</strong>
-        {companies && companies.length > 1 && slug && (
-          <select aria-label="Company" value={slug} onChange={(e) => (location.hash = href({ view: "inbox", slug: e.target.value }))}>
-            {companies.map((c) => (
-              <option key={c.slug} value={c.slug}>{c.slug}</option>
+    <div className="app">
+      <aside className="side">
+        <div className="side-inner">
+          <a className="brand" href={slug ? href({ view: "inbox", slug }) : "#"}>
+            <span className="mark" aria-hidden="true" />
+            GuildHQ
+          </a>
+          {companies && companies.length > 1 && slug && (
+            <select aria-label="Company" value={slug} onChange={(e) => (location.hash = href({ view: "inbox", slug: e.target.value }))}>
+              {companies.map((c) => (
+                <option key={c.slug} value={c.slug}>{c.slug}</option>
+              ))}
+            </select>
+          )}
+          {companies && companies.length === 1 && (
+            <span className="company"><Avatar name={companies[0].slug} size={20} /> {companies[0].slug}</span>
+          )}
+          <nav className="nav" aria-label="Sections">
+            {nav.map(([view, text]) => (
+              <a key={view} href={href({ view, slug: slug! })} aria-current={current === view ? "page" : undefined}>
+                <Icon name={view} />
+                {text}
+                {view === "inbox" && waiting > 0 && <span className="count" aria-label={`${waiting} waiting`}>{waiting}</span>}
+              </a>
             ))}
-          </select>
-        )}
-        {companies && companies.length === 1 && <span className="muted">{companies[0].slug}</span>}
-        <nav>
-          {nav.map(([view, text]) => (
-            <a key={view} href={href({ view, slug: slug! })} aria-current={current === view ? "page" : undefined}>{text}</a>
-          ))}
-        </nav>
-        <span className="spacer" />
-        <a className="small" href={href({ view: "me" })} aria-current={route.view === "me" ? "page" : undefined}>{user.name}</a>
-        <button className="link" onClick={logout}>Log out</button>
-      </header>
+          </nav>
+          <div className="side-foot">
+            <a className="who" href={href({ view: "me" })} aria-current={route.view === "me" ? "page" : undefined} title={user.name}>
+              <Avatar name={user.name} size={22} />
+              <span>{user.name}</span>
+            </a>
+            <button className="link" onClick={logout}>Log out</button>
+          </div>
+        </div>
+      </aside>
       {/* Keyed by company and item: switching never carries a draft over to the next one. */}
       <main className="page">
         {companies && companies.length === 0 && <p className="muted">You are not a member of any company yet. An admin can add you.</p>}
@@ -155,6 +175,25 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
         {route.view === "docs" && <Docs key={route.slug} slug={route.slug} />}
         {route.view === "doc" && <DocView key={`${route.slug}/${route.id}`} slug={route.slug} id={route.id} />}
       </main>
-    </>
+    </div>
+  );
+}
+
+// 18px line glyphs, 1.5 stroke, one per nav entry.
+const ICONS: Record<string, string> = {
+  inbox: "M3 12h5l1.5 3h5L16 12h5M5.5 5h13L21 12v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-6z",
+  board: "M4 4h4v16H4zM10 4h4v10h-4zM16 4h4v13h-4z",
+  agents: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z",
+  docs: "M7 3h7l5 5v12a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM14 3v5h5M9 13h6M9 17h6",
+  costs: "M4 20V10M10 20V4M16 20v-7M22 20H2",
+  company: "M4 21V5a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v16M15 9h4a1 1 0 0 1 1 1v11M2 21h20M8 8h3M8 12h3M8 16h3",
+  me: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0",
+};
+
+function Icon({ name }: { name: string }) {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={ICONS[name]} />
+    </svg>
   );
 }

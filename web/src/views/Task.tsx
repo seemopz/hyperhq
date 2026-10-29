@@ -5,7 +5,7 @@ import { describe, type Line } from "../events";
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { splitLabels, STATUSES } from "./Board";
-import { Badge, ErrorLine, useAction, when } from "./common";
+import { Avatar, Badge, ErrorLine, useAction, when } from "./common";
 import { Release } from "./Inbox";
 import { Markdown } from "../markdown";
 
@@ -49,9 +49,34 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
         : "system";
   return (
     <section>
-      <p><a href={href({ view: "board", slug })}>← Board</a></p>
+      <p><a className="back" href={href({ view: "board", slug })}>← Board</a></p>
       <EditableText task={task} save={(patch) => update(patch)} busy={act.busy} />
-      <div className="row wrap">
+      <div className="detail">
+      <div className="detail-main">
+      <ErrorLine error={error ?? act.error} />
+      <Related slug={slug} task={task} dependsOn={data.depends_on} children={data.children} tasks={data.tasks} done={reload} />
+      <Attached slug={slug} id={id} docs={data.documents} done={reload} />
+      <Results slug={slug} id={id} />
+      <h3>Thread</h3>
+      <ol className="thread">
+        {comments.map((c) => (
+          <li key={c.id} className={`comment a-${c.author_kind}`}>
+            <Avatar name={author(c)} agent={c.author_kind === "agent"} size={28} />
+            <div className="bubble">
+              <div className="muted small"><span className="author">{author(c)}</span> · {when(c.created_ms)}</div>
+              <div className="pre">{c.body}</div>
+            </div>
+          </li>
+        ))}
+      </ol>
+      <CommentBox slug={slug} id={id} done={reload} />
+      <h3>Runs</h3>
+      {runs.length === 0 && <p className="muted">No runs yet.</p>}
+      <ol className="runs">
+        {[...runs].reverse().map((r) => <RunItem key={r.id} slug={slug} run={r} agent={names.get(r.agent_id)} done={reload} />)}
+      </ol>
+      </div>
+      <aside className="props card" aria-label="Properties">
         <label>Status
           <select value={task.status} onChange={(e) => update({ status: e.target.value })}>
             {STATUSES.map((s) => <option key={s} value={s}>{label(s)}</option>)}
@@ -91,27 +116,9 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
             {data.goals.filter((g) => g.status === "active" || g.id === task.goal_id).map((g) => <option key={g.id} value={g.id}>{g.title}</option>)}
           </select>
         </label>
-        <Labels labels={task.labels} save={(labels) => update({ labels })} busy={act.busy} />
+        <div className="field"><span>Labels</span><Labels labels={task.labels} save={(labels) => update({ labels })} busy={act.busy} /></div>
+      </aside>
       </div>
-      <ErrorLine error={error ?? act.error} />
-      <Related slug={slug} task={task} dependsOn={data.depends_on} children={data.children} tasks={data.tasks} done={reload} />
-      <Attached slug={slug} id={id} docs={data.documents} done={reload} />
-      <Results slug={slug} id={id} />
-      <h3>Thread</h3>
-      <ol className="thread">
-        {comments.map((c) => (
-          <li key={c.id} className={`comment a-${c.author_kind}`}>
-            <div className="muted small">{author(c)} · {when(c.created_ms)}</div>
-            <div className="pre">{c.body}</div>
-          </li>
-        ))}
-      </ol>
-      <CommentBox slug={slug} id={id} done={reload} />
-      <h3>Runs</h3>
-      {runs.length === 0 && <p className="muted">No runs yet.</p>}
-      <ol className="runs">
-        {[...runs].reverse().map((r) => <RunItem key={r.id} slug={slug} run={r} agent={names.get(r.agent_id)} done={reload} />)}
-      </ol>
     </section>
   );
 }

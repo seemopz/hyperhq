@@ -3,7 +3,7 @@ import { co, type Agent, type Goal, type Member, type Project, type Task } from 
 import { COLUMNS, groupByStatus, label } from "../board";
 import { href } from "../router";
 import { usePoll } from "../poll";
-import { ErrorLine, useAction } from "./common";
+import { Avatar, ErrorLine, useAction } from "./common";
 
 export const STATUSES = ["open", "in_progress", "in_review", "blocked", "done", "cancelled"];
 
@@ -30,6 +30,15 @@ export function Board({ slug }: { slug: string }) {
   const cols = groupByStatus(data?.tasks ?? [], showCancelled);
   const act = useAction();
   const move = (t: Task, status: string) => act.run(() => call("PATCH", `/tasks/${t.id}`, { status }), reload);
+  // Column a dragged card is over, for the drop highlight.
+  const [over, setOver] = useState<string | null>(null);
+  const drop = (e: React.DragEvent, status: string) => {
+    e.preventDefault();
+    setOver(null);
+    const t = data?.tasks.find((x) => x.id === e.dataTransfer.getData("text/plain"));
+    if (t && t.status !== status) move(t, status);
+  };
+  const columns = [...COLUMNS, ...(showCancelled ? ["cancelled"] : [])];
   return (
     <section>
       <div className="row wrap">
@@ -41,40 +50,44 @@ export function Board({ slug }: { slug: string }) {
             {data?.projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
         )}
-        <label className="inline">
+        <label className="inline small">
           <input type="checkbox" checked={showCancelled} onChange={(e) => setShowCancelled(e.target.checked)} /> show cancelled
         </label>
+        <NewTask
+          slug={slug}
+          agents={data?.agents ?? []}
+          members={data?.members ?? []}
+          projects={data?.projects ?? []}
+          goals={data?.goals ?? []}
+          project={project}
+          done={reload}
+        />
       </div>
-      <NewTask
-        slug={slug}
-        agents={data?.agents ?? []}
-        members={data?.members ?? []}
-        projects={data?.projects ?? []}
-        goals={data?.goals ?? []}
-        project={project}
-        done={reload}
-      />
       <ErrorLine error={error ?? act.error} />
       <div className="board">
-        {[...COLUMNS, ...(showCancelled ? ["cancelled"] : [])].map((c) => (
-          <div key={c} className="column">
+        {columns.map((c) => (
+          <div key={c} className={over === c ? "column over" : "column"} data-status={c}
+            onDragOver={(e) => { e.preventDefault(); setOver(c); }}
+            onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setOver(null); }}
+            onDrop={(e) => drop(e, c)}>
             <h3>
-              {label(c)} <span className="muted">{cols[c]?.length ?? 0}</span>
+              <span className="dot" aria-hidden="true" />{label(c)}<span className="count-s">{cols[c]?.length ?? 0}</span>
             </h3>
+            {cols[c]?.length === 0 && <p className="drop">No tasks</p>}
             {cols[c]?.map((t) => (
-              <article key={t.id} className={`card task p-${t.priority}`}>
+              <article key={t.id} className="task" draggable onDragStart={(e) => e.dataTransfer.setData("text/plain", t.id)}>
                 <a href={href({ view: "task", slug, id: t.id })} className="title">{t.title}</a>
-                <div className="row wrap small">
-                  {t.assignee_agent_id && <span className="muted">@{names.get(t.assignee_agent_id) ?? "agent"}</span>}
-                  {t.assignee_user_id && <span className="muted">👤 {people.get(t.assignee_user_id) ?? "person"}</span>}
-                  {t.held && <span className="badge">awaiting approval</span>}
-                  {t.due_ms && <span className="muted">due {new Date(t.due_ms).toLocaleDateString()}</span>}
-                  {t.priority !== "normal" && <span className="badge">{t.priority}</span>}
-                  {t.labels.map((l) => (
-                    <span key={l} className="badge label">{l}</span>
-                  ))}
+                <div className="meta">
+                  {t.priority !== "normal" && <span className={`prio prio-${t.priority}`}>{t.priority}</span>}
+                  {t.held && <span>awaiting approval</span>}
+                  {t.due_ms && <span>due {new Date(t.due_ms).toLocaleDateString()}</span>}
+                  {t.labels.map((l) => <span key={l} className="tag-s">{l}</span>)}
+                  <span className="spacer" />
+                  {t.assignee_agent_id && <span className="who-chip" title={names.get(t.assignee_agent_id)}><Avatar name={names.get(t.assignee_agent_id) ?? "agent"} agent size={18} />{names.get(t.assignee_agent_id) ?? "agent"}</span>}
+                  {t.assignee_user_id && <span className="who-chip" title={people.get(t.assignee_user_id)}><Avatar name={people.get(t.assignee_user_id) ?? "person"} size={18} />{people.get(t.assignee_user_id) ?? "person"}</span>}
                 </div>
-                <select aria-label={`Status of ${t.title}`} value={t.status} onChange={(e) => move(t, e.target.value)}>
+                {/* Dragging is mouse-only; the select keeps moving a card possible by keyboard and touch. */}
+                <select className="status" aria-label={`Status of ${t.title}`} value={t.status} onChange={(e) => move(t, e.target.value)}>
                   {STATUSES.map((s) => (
                     <option key={s} value={s}>{label(s)}</option>
                   ))}

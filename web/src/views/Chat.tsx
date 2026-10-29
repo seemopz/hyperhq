@@ -27,7 +27,7 @@ export function ChatView({ slug, id }: { slug: string; id: string }) {
   const waiting = data && data.messages.length > 0 && data.messages[data.messages.length - 1].role === "user";
   return (
     <section>
-      <p><a href={href({ view: "agents", slug })}>← Agents</a></p>
+      <p><a className="back" href={href({ view: "agents", slug })}>← Agents</a></p>
       <div className="row wrap">
         <h2>{data?.chat.title || "New chat"}</h2>
         <span className="spacer" />
@@ -46,8 +46,10 @@ export function ChatView({ slug, id }: { slug: string; id: string }) {
       <ol className="thread chat">
         {data?.messages.map((m) => (
           <li key={m.id} className={`comment a-${m.role === "agent" ? "agent" : "human"}`}>
-            <div className="muted small">{m.role === "agent" ? "agent" : "you"} · {when(m.created_ms)}</div>
-            <div className="pre">{m.body}</div>
+            <div className="bubble">
+              <div className="muted small">{m.role === "agent" ? "agent" : "you"} · {when(m.created_ms)}</div>
+              <div className="pre">{m.body}</div>
+            </div>
           </li>
         ))}
         {waiting && <li className="muted small" aria-live="polite">The agent is answering…</li>}

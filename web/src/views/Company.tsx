@@ -36,6 +36,9 @@ export function CompanyView({ slug }: { slug: string }) {
   return (
     <section>
       <h2>Company</h2>
+      <nav className="chips" aria-label="Company sections">
+        {SECTIONS.map((name) => <button key={name} className="chip" onClick={() => jump(name)}>{name}</button>)}
+      </nav>
       <Mission slug={slug} text={data.mission.ok?.text ?? ""} error={data.mission.err} done={reload} />
       <h3>Goals</h3>
       <ErrorLine error={data.goals.err} />
@@ -81,6 +84,13 @@ export function CompanyView({ slug }: { slug: string }) {
       <AuditLog slug={slug} members={data.members.ok ?? []} />
     </section>
   );
+}
+
+// The page's h3 headings in order; several sections load on their own, so they are found by text on click.
+const SECTIONS = ["Mission", "Goals", "Projects", "Members", "Settings", "Routines", "Agent templates", "Connectors", "Approval gates", "Nextcloud Deck mirror", "Secrets", "Service keys", "Audit log"];
+
+function jump(name: string) {
+  [...document.querySelectorAll(".page h3")].find((h) => h.textContent === name)?.scrollIntoView({ behavior: "smooth" });
 }
 
 const ROLES = ["viewer", "member", "admin"];

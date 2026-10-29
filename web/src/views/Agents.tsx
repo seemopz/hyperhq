@@ -2,7 +2,8 @@ import { useState } from "react";
 import { api, apiText, co, type Agent, type Template } from "../api";
 import { href } from "../router";
 import { usePoll } from "../poll";
-import { ErrorLine, useAction, when } from "./common";
+import { Avatar, ErrorLine, useAction, when } from "./common";
+import { AgentEditor, type Doc } from "./AgentEditor";
 
 /// Agents as an org chart: a tree by `reports_to` (spec §15: the org chart is edited here).
 export function Agents({ slug }: { slug: string }) {
@@ -14,11 +15,15 @@ export function Agents({ slug }: { slug: string }) {
   const children = (name: string) => agents.filter((a) => a.reports_to === name);
   const node = (a: Agent, seen: Set<string>): React.ReactNode => (
     <li key={a.id}>
-      <a href={href({ view: "agent", slug, id: a.id })}>{a.name}</a>
-      {a.title && <span className="muted"> — {a.title}</span>}
-      {a.paused && <span className="badge">paused</span>}
-      {a.owner_user_id && <span className="badge">personal</span>}
-      {a.reports_to && !names.has(a.reports_to) && <span className="muted small"> (reports to {a.reports_to})</span>}
+      <div className="agent-row">
+        <Avatar name={a.name} agent size={32} />
+        <a href={href({ view: "agent", slug, id: a.id })}>{a.name}</a>
+        {a.title && <span className="muted">{a.title}</span>}
+        <span className="spacer" />
+        {a.paused && <span className="badge b-waiting_human">paused</span>}
+        {a.owner_user_id && <span className="badge">personal</span>}
+        {a.reports_to && !names.has(a.reports_to) && <span className="muted small">reports to {a.reports_to}</span>}
+      </div>
       {!seen.has(a.name) && children(a.name).length > 0 && (
         <ul>{children(a.name).map((c) => node(c, new Set([...seen, a.name])))}</ul>
       )}
@@ -42,25 +47,51 @@ export function Agents({ slug }: { slug: string }) {
 const TEMPLATE = `---
 name: new-agent
 description: What this agent is for
-model: claude-sonnet-5-5
+model: sonnet
 role: worker
 ---
 You are …`;
 
+/// A name and a model are enough to start; everything else is set on the agent's page.
 function NewAgent({ slug, done }: { slug: string; done: () => void }) {
+  const [open, setOpen] = useState<"form" | "md" | null>(null);
+  const [name, setName] = useState("");
+  const [model, setModel] = useState("sonnet");
   const [md, setMd] = useState(TEMPLATE);
-  const [open, setOpen] = useState(false);
   const act = useAction();
-  if (!open) return <button onClick={() => setOpen(true)}>New agent</button>;
+  const opened = (a: Agent) => { location.hash = href({ view: "agent", slug, id: a.id }); };
+  if (!open) return <button onClick={() => setOpen("form")}>New agent</button>;
+  if (open === "md") {
+    return (
+      <div className="card form">
+        <label>AGENT.md<textarea className="code" rows={14} value={md} onChange={(e) => setMd(e.target.value)} /></label>
+        <ErrorLine error={act.error} />
+        <div className="row">
+          <button onClick={() => act.run(async () => opened(await co(slug)("POST", "/agents/import", { agent_md: md })), done)} disabled={act.busy}>Import</button>
+          <button className="link" onClick={() => setOpen(null)}>Cancel</button>
+        </div>
+      </div>
+    );
+  }
   return (
-    <div className="card form">
-      <label>AGENT.md<textarea className="code" rows={14} value={md} onChange={(e) => setMd(e.target.value)} /></label>
+    <form className="card form" onSubmit={(e) => {
+      e.preventDefault();
+      act.run(async () => opened(await co(slug)("POST", "/agents", { name, model, prompt: "" })), done);
+    }}>
+      <div className="grid2">
+        <label>Name<input value={name} onChange={(e) => setName(e.target.value.toLowerCase())} placeholder="e.g. heimdall" pattern="[a-z0-9-]+" required autoFocus /></label>
+        <label>Model<input list="new-agent-models" value={model} onChange={(e) => setModel(e.target.value)} required />
+          <datalist id="new-agent-models"><option value="opus" /><option value="sonnet" /><option value="haiku" /></datalist>
+        </label>
+      </div>
       <ErrorLine error={act.error} />
       <div className="row">
-        <button onClick={() => act.run(() => co(slug)("POST", "/agents/import", { agent_md: md }), () => { setOpen(false); done(); })} disabled={act.busy}>Create</button>
-        <button className="link" onClick={() => setOpen(false)}>Cancel</button>
+        <button type="submit" disabled={act.busy}>Create and set up</button>
+        <button type="button" className="link" onClick={() => setOpen("md")}>Paste an AGENT.md instead</button>
+        <span className="spacer" />
+        <button type="button" className="link" onClick={() => setOpen(null)}>Cancel</button>
       </div>
-    </div>
+    </form>
   );
 }
 
@@ -158,6 +189,8 @@ interface Revision {
   ts_ms: number;
 }
 
+const TABS = [["settings", "Settings"], ["md", "AGENT.md"], ["revisions", "Revisions"], ["memory", "Memory"]] as const;
+
 export function AgentView({ slug, id }: { slug: string; id: string }) {
   const call = co(slug);
   const path = `/api/companies/${encodeURIComponent(slug)}/agents/${encodeURIComponent(id)}`;
@@ -166,16 +199,19 @@ export function AgentView({ slug, id }: { slug: string; id: string }) {
       // Revisions before the text: if one lands in between, the text is newer than the base and a
       // save fails safely instead of undoing it.
       const revisions = (await call("GET", `/agents/${id}/revisions`)) as Revision[];
-      const [agent, md, memory] = await Promise.all([
+      const [agent, md, doc, agents, memory] = await Promise.all([
         call("GET", `/agents/${id}`) as Promise<Agent>,
         apiText(`${path}/agent.md`),
+        call("GET", `/agents/${id}/doc`) as Promise<Doc>,
+        call("GET", "/agents") as Promise<Agent[]>,
         call("GET", `/agents/${id}/memory`) as Promise<{ name: string; bytes: number }[]>,
       ]);
-      return { agent, md, revisions, memory };
+      return { agent, md, doc, agents, revisions, memory };
     },
     0,
     [slug, id],
   );
+  const [tab, setTab] = useState<(typeof TABS)[number][0]>("settings");
   const [draft, setDraft] = useState<string | null>(null);
   // The revision the draft started from; a newer one (an applied suggestion, say) makes the save fail.
   const [base, setBase] = useState<number | undefined>();
@@ -192,42 +228,69 @@ export function AgentView({ slug, id }: { slug: string; id: string }) {
   );
   return (
     <section>
-      <p><a href={href({ view: "agents", slug })}>← Agents</a></p>
-      <div className="row wrap">
-        <h2>{data.agent.name}</h2>
-        <span className="muted">{data.agent.model} · effort {data.agent.effort}</span>
+      <p><a className="back" href={href({ view: "agents", slug })}>← Agents</a></p>
+      <div className="agent-head">
+        <Avatar name={data.agent.name} agent size={56} />
+        <div>
+          <h2>{data.agent.name}</h2>
+          <div className="row wrap">
+            {data.agent.title && <span className="muted">{data.agent.title}</span>}
+            <span className="badge">{data.agent.model}</span>
+            <span className="badge">effort {data.agent.effort}</span>
+            {data.agent.paused && <span className="badge b-waiting_human">paused</span>}
+          </div>
+        </div>
         <span className="spacer" />
         <button disabled={act.busy} onClick={() => act.run(async () => {
           const c = await call("POST", "/chats", { agent_id: id });
           location.hash = href({ view: "chat", slug, id: c.id });
         })}>Chat</button>
-        <button disabled={act.busy} onClick={() => act.run(() => call("PATCH", `/agents/${id}`, { paused: !data.agent.paused }), reload)}>
+        <button className="ghost" disabled={act.busy} onClick={() => act.run(() => call("PATCH", `/agents/${id}`, { paused: !data.agent.paused }), reload)}>
           {data.agent.paused ? "Resume" : "Pause"}
         </button>
       </div>
-      <label>AGENT.md
-        <textarea className="code" rows={18} value={text} onChange={(e) => edit(e.target.value)} />
-      </label>
-      <ErrorLine error={act.error} />
-      <button onClick={save} disabled={act.busy || draft === null}>Save as new revision</button>
-      <h3>Revisions</h3>
-      <ol className="small">
-        {data.revisions.map((r) => (
-          <li key={r.rev}>
-            #{r.rev} by {r.actor_kind} {r.actor_id.slice(0, 8)} · {when(r.ts_ms)}{" "}
-            {r.rev !== data.revisions[0]?.rev && (
-              <button className="link" disabled={act.busy} onClick={() => act.run(() => call("POST", `/agents/${id}/revisions/${r.rev}/restore`), () => { setDraft(null); return reload(); })}>restore</button>
-            )}
-          </li>
+      <nav className="tabs" role="tablist" aria-label="Agent">
+        {TABS.map(([key, label]) => (
+          <button key={key} role="tab" aria-selected={tab === key} onClick={() => setTab(key)}>{label}</button>
         ))}
-      </ol>
-      <h3>Memory</h3>
-      {data.memory.length === 0 && <p className="muted">The agent has written no memory yet.</p>}
-      <ul className="small">
-        {data.memory.map((m) => (
-          <li key={m.name}><MemoryFile slug={slug} id={id} name={m.name} /></li>
-        ))}
-      </ul>
+      </nav>
+      {tab === "settings" && (
+        // Keyed by revision: after a save or restore the form starts from the stored document.
+        <AgentEditor key={data.revisions[0]?.rev} slug={slug} agent={data.agent} doc={data.doc} base={data.revisions[0]?.rev} agents={data.agents} saved={reload} />
+      )}
+      {tab === "md" && (
+        <>
+          <p className="muted small">The same document as text, for pasting or copying a whole agent.</p>
+          <textarea aria-label="AGENT.md" className="code" rows={22} value={text} onChange={(e) => edit(e.target.value)} />
+          <ErrorLine error={act.error} />
+          <button onClick={save} disabled={act.busy || draft === null}>Save as new revision</button>
+        </>
+      )}
+      {tab === "revisions" && (
+        <ol className="list">
+          {data.revisions.map((r) => (
+            <li key={r.rev} className="row wrap">
+              <span className="badge">#{r.rev}</span>
+              <span className="muted small">{r.actor_kind} {r.actor_id.slice(0, 8)} · {when(r.ts_ms)}</span>
+              <span className="spacer" />
+              {r.rev === data.revisions[0]?.rev ? <span className="muted small">current</span> : (
+                <button className="link" disabled={act.busy} onClick={() => act.run(() => call("POST", `/agents/${id}/revisions/${r.rev}/restore`), () => { setDraft(null); return reload(); })}>restore</button>
+              )}
+            </li>
+          ))}
+        </ol>
+      )}
+      {tab === "memory" && (
+        <>
+          {data.memory.length === 0 && <p className="muted">The agent has written no memory yet.</p>}
+          <ul className="list">
+            {data.memory.map((m) => (
+              <li key={m.name}><MemoryFile slug={slug} id={id} name={m.name} /></li>
+            ))}
+          </ul>
+        </>
+      )}
+      {tab !== "md" && <ErrorLine error={act.error} />}
     </section>
   );
 }
