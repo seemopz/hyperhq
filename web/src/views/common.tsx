@@ -74,6 +74,15 @@ export function Row(
   );
 }
 
+/// A click anywhere on a card opens `url`, except on its own controls or while text is being selected.
+export function openOnClick(url: string | null | undefined) {
+  if (!url) return undefined;
+  return (e: React.MouseEvent) => {
+    if ((e.target as Element).closest("a, button, input, select, textarea, label, summary") || getSelection()?.toString()) return;
+    location.hash = url;
+  };
+}
+
 export function Field({ label, hint, children }: { label: ReactNode; hint?: ReactNode; children: ReactNode }) {
   return (
     <label className="field">

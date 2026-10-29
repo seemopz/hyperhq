@@ -54,7 +54,7 @@ export function ChatView({ slug, id }: { slug: string; id: string }) {
           {waiting && <li className="hint" aria-live="polite">The agent is answering…</li>}
         </ol>
         <div ref={end} />
-        <form onSubmit={send} className="composer">
+        <form onSubmit={send} className="composer sticky">
           <label className="sr-only" htmlFor="chat-input">Message</label>
           <textarea id="chat-input" rows={3} value={text} onChange={(e) => setText(e.target.value)} required placeholder="Message" />
           <Button variant="primary" type="submit" disabled={act.busy}>Send</Button>

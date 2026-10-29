@@ -3,7 +3,7 @@ import { co, type Agent, type Goal, type Member, type Project, type Task } from 
 import { COLUMNS, groupByStatus, label } from "../board";
 import { href } from "../router";
 import { usePoll } from "../poll";
-import { Avatar, Button, Card, ErrorLine, Page, PageHeader, useAction } from "./common";
+import { Avatar, Button, Card, ErrorLine, openOnClick, Page, PageHeader, useAction } from "./common";
 
 export const STATUSES = ["open", "in_progress", "in_review", "blocked", "done", "cancelled"];
 
@@ -78,8 +78,9 @@ export function Board({ slug }: { slug: string }) {
             </h3>
             {cols[c]?.length === 0 && <p className="drop">No tasks</p>}
             {cols[c]?.map((t) => (
-              <article key={t.id} className="task" draggable onDragStart={(e) => e.dataTransfer.setData("text/plain", t.id)}>
-                <a href={href({ view: "task", slug, id: t.id })} className="title">{t.title}</a>
+              <article key={t.id} className="task" draggable onDragStart={(e) => e.dataTransfer.setData("text/plain", t.id)}
+                onClick={openOnClick(href({ view: "task", slug, id: t.id }))}>
+                <a href={href({ view: "task", slug, id: t.id })} className="title" draggable={false}>{t.title}</a>
                 <div className="meta">
                   {t.priority !== "normal" && <span className={`prio prio-${t.priority}`}>{t.priority}</span>}
                   {t.held && <span>awaiting approval</span>}
@@ -89,12 +90,6 @@ export function Board({ slug }: { slug: string }) {
                   {t.assignee_agent_id && <span className="who-chip" title={names.get(t.assignee_agent_id)}><Avatar name={names.get(t.assignee_agent_id) ?? "agent"} agent size={18} />{names.get(t.assignee_agent_id) ?? "agent"}</span>}
                   {t.assignee_user_id && <span className="who-chip" title={people.get(t.assignee_user_id)}><Avatar name={people.get(t.assignee_user_id) ?? "person"} size={18} />{people.get(t.assignee_user_id) ?? "person"}</span>}
                 </div>
-                {/* Dragging is mouse-only; the select keeps moving a card possible by keyboard and touch. */}
-                <select className="status" aria-label={`Status of ${t.title}`} value={t.status} onChange={(e) => move(t, e.target.value)}>
-                  {STATUSES.map((s) => (
-                    <option key={s} value={s}>{label(s)}</option>
-                  ))}
-                </select>
               </article>
             ))}
           </div>

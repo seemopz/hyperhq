@@ -145,7 +145,7 @@ export function DocView({ slug, id }: { slug: string; id: string }) {
           </Section>
           <Revisions slug={slug} id={id} current={d.revision} who={author} />
         </div>
-        <aside className="card props">
+        <aside className="props">
           <Section title="Attached to">
             {data.tasks.length === 0 && <p className="hint">No tasks.</p>}
             <Rows>

@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { api, co, type Goal, type Project } from "../api";
 import { usePoll } from "../poll";
-import { Button, Card, ErrorLine, Page, PageHeader, Row, Rows, SaveBar, Section, useAction, when } from "./common";
+import { Button, Card, Empty, ErrorLine, Page, PageHeader, Row, Rows, SaveBar, Section, useAction, when } from "./common";
 
 interface CompanySettings { company: Record<string, string>; projects: { key: string; project_id: string; value: string }[] }
 interface Member { user_id: string; name: string; role: string; reports_to: string | null }
@@ -9,26 +9,25 @@ interface InstanceUser { id: string; email: string; name: string; instance_admin
 interface Secret { name: string; updated_ms: number; updated_by: string }
 interface Key { id: string; name: string; scopes: string[]; created_ms: number; last_used_ms: number | null; revoked_ms: number | null }
 
-/// Mission, goals, projects, members, secrets and service keys. Sections the caller may not see
-/// show the API's "not allowed" instead of disappearing.
+/// A request's value or its error: sections the caller may not see show the API's "not allowed" instead of disappearing.
+const settle = <T,>(p: Promise<T>) => p.then((v) => ({ ok: v as T, err: null as string | null })).catch((e) => ({ ok: null as T | null, err: String(e.message ?? e) }));
+
+/// Mission, goals, projects, members, settings and the company's automation.
 export function CompanyView({ slug }: { slug: string }) {
   const call = co(slug);
-  const settle = <T,>(p: Promise<T>) => p.then((v) => ({ ok: v as T, err: null as string | null })).catch((e) => ({ ok: null as T | null, err: String(e.message ?? e) }));
   const { data, reload } = usePoll(
     async () => {
-      const [mission, goals, projects, members, secrets, keys, settings, agents] = await Promise.all([
+      const [mission, goals, projects, members, settings, agents] = await Promise.all([
         settle(call("GET", "/mission") as Promise<{ text: string | null }>),
         settle(call("GET", "/goals") as Promise<Goal[]>),
         settle(call("GET", "/projects") as Promise<Project[]>),
         settle(call("GET", "/members") as Promise<Member[]>),
-        settle(call("GET", "/secrets") as Promise<Secret[]>),
-        settle(call("GET", "/service-keys") as Promise<Key[]>),
         settle(call("GET", "/settings") as Promise<CompanySettings>),
         settle(call("GET", "/agents") as Promise<{ name: string; owner_user_id: string | null }[]>),
       ]);
       const users = await api<InstanceUser[]>("GET", "/api/users").catch(() => null);
       const me = await api<{ user: { id: string } }>("GET", "/auth/me").then((r) => r.user.id).catch(() => "");
-      return { mission, goals, projects, members, secrets, keys, settings, agents, users, me };
+      return { mission, goals, projects, members, settings, agents, users, me };
     },
     0,
     [slug],
@@ -74,18 +73,15 @@ export function CompanyView({ slug }: { slug: string }) {
       />
       <Routines slug={slug} projects={data.projects.ok ?? []} />
       <Templates slug={slug} done={reload} />
-      <Connectors slug={slug} />
       <Gates slug={slug} />
       <NextcloudMirror slug={slug} projects={data.projects.ok ?? []} />
-      <Secrets slug={slug} list={data.secrets.ok} error={data.secrets.err} done={reload} />
-      <Keys slug={slug} list={data.keys.ok} error={data.keys.err} done={reload} />
       <AuditLog slug={slug} members={data.members.ok ?? []} />
     </Page>
   );
 }
 
 // The page's section titles in order; several sections load on their own, so they are found by text on click.
-const SECTIONS = ["Mission", "Goals", "Projects", "Members", "Settings", "Routines", "Agent templates", "Connectors", "Approval gates", "Nextcloud Deck mirror", "Secrets", "Service keys", "Audit log"];
+const SECTIONS = ["Mission", "Goals", "Projects", "Members", "Settings", "Routines", "Agent templates", "Approval gates", "Nextcloud Deck mirror", "Audit log"];
 
 function jump(name: string) {
   [...document.querySelectorAll(".section-head > h2")].find((h) => h.textContent === name)?.closest(".section")?.scrollIntoView({ behavior: "smooth" });
@@ -443,7 +439,8 @@ const CONNECTOR = `{
 }`;
 
 /// MCP servers agents may use (spec §9). Values written as secret:NAME come from the secrets below.
-function Connectors({ slug }: { slug: string }) {
+/// MCP servers the company's agents may use (own page in the navigation).
+export function ConnectorsView({ slug }: { slug: string }) {
   const call = co(slug);
   const { data, error, reload } = usePoll(() => call("GET", "/connectors") as Promise<Record<string, unknown>[]>, 0, [slug]);
   const [text, setText] = useState<string | null>(null);
@@ -458,10 +455,21 @@ function Connectors({ slug }: { slug: string }) {
       await call("PUT", `/connectors/${encodeURIComponent(String(k.name))}${k.name === from ? "" : "?create=true"}`, k);
     }, () => { edit(null, null); return reload(); });
   return (
-    <Section title="Connectors" actions={text === null && <Button variant="primary" size="sm" onClick={() => edit(CONNECTOR, null)}>New connector</Button>}>
-      <Card>
-        <p className="hint">Agents list the ones they use under <code>connectors:</code> in their AGENT.md.</p>
-        <ErrorLine error={error ?? act.error} />
+    <Page kind="settings">
+      <PageHeader title="Connectors" meta={<span>Agents list the ones they use under <code>connectors:</code> in their AGENT.md.</span>}
+        actions={text === null && <Button variant="primary" onClick={() => edit(CONNECTOR, null)}>New connector</Button>} />
+      <ErrorLine error={error ?? act.error} />
+      {text !== null && (
+        <Card title={from ? `Edit ${from}` : "New connector"}>
+          <label>Connector (JSON)<textarea className="code" rows={10} value={text} onChange={(e) => setText(e.target.value)} /></label>
+          <div className="row">
+            <Button variant="primary" disabled={act.busy} onClick={save}>Save</Button>
+            <Button onClick={() => edit(null, null)}>Cancel</Button>
+          </div>
+        </Card>
+      )}
+      {data?.length === 0 && <Empty title="No connectors yet." />}
+      {!!data?.length && <Card>
         <Rows>
           {data?.map((k) => (
             <Row key={String(k.name)} title={String(k.name)} meta={`${String(k.kind)} ${String(k.command ?? k.url ?? "")}`}
@@ -471,17 +479,8 @@ function Connectors({ slug }: { slug: string }) {
               </>} />
           ))}
         </Rows>
-      </Card>
-      {text !== null && (
-        <Card>
-          <label>Connector (JSON)<textarea className="code" rows={10} value={text} onChange={(e) => setText(e.target.value)} /></label>
-          <div className="row">
-            <Button variant="primary" disabled={act.busy} onClick={save}>Save</Button>
-            <Button onClick={() => edit(null, null)}>Cancel</Button>
-          </div>
-        </Card>
-      )}
-    </Section>
+      </Card>}
+    </Page>
   );
 }
 
@@ -827,15 +826,40 @@ function SimpleCreate({ label, field, onCreate, done }: { label: string; field: 
   );
 }
 
+/// Secrets for agents and service keys for other programs (own page in the navigation).
+export function SecretsView({ slug }: { slug: string }) {
+  const call = co(slug);
+  const { data, reload } = usePoll(
+    async () => {
+      const [secrets, keys] = await Promise.all([
+        settle(call("GET", "/secrets") as Promise<Secret[]>),
+        settle(call("GET", "/service-keys") as Promise<Key[]>),
+      ]);
+      return { secrets, keys };
+    },
+    0,
+    [slug],
+  );
+  return (
+    <Page kind="settings">
+      <PageHeader title="Secrets" meta="Values go in and never come out." />
+      {data && <>
+        <Secrets slug={slug} list={data.secrets.ok} error={data.secrets.err} done={reload} />
+        <Keys slug={slug} list={data.keys.ok} error={data.keys.err} done={reload} />
+      </>}
+    </Page>
+  );
+}
+
 function Secrets({ slug, list, error, done }: { slug: string; list: Secret[] | null; error: string | null; done: () => void }) {
   const [name, setName] = useState("");
   const [value, setValue] = useState("");
   const act = useAction();
   return (
-    <Section title="Secrets">
+    <Section title="For agents">
       <Card>
         <ErrorLine error={error ?? act.error} />
-        <p className="hint">Values go in and never come out. Agents get the secrets their AGENT.md lists; CLAUDE_CODE_OAUTH_TOKEN goes to every run.</p>
+        <p className="hint">Agents get the secrets their AGENT.md lists; CLAUDE_CODE_OAUTH_TOKEN goes to every run.</p>
         <Rows>
           {list?.map((s) => (
             <Row key={s.name} title={<code>{s.name}</code>} meta={when(s.updated_ms)}

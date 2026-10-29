@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 export type Route =
   | { view: "home" }
   | { view: "me" }
-  | { view: "inbox" | "board" | "agents" | "company" | "costs" | "docs"; slug: string }
+  | { view: "inbox" | "board" | "agents" | "company" | "costs" | "docs" | "connectors" | "secrets"; slug: string }
   | { view: "task" | "agent" | "chat" | "doc"; slug: string; id: string };
 
 export function parse(hash: string): Route {
@@ -25,6 +25,8 @@ export function parse(hash: string): Route {
     case "company":
     case "costs":
     case "inbox":
+    case "connectors":
+    case "secrets":
       return { view: parts[2], slug };
     default:
       return { view: "inbox", slug };

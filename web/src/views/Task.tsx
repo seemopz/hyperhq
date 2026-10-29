@@ -54,9 +54,9 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
     <Page kind="detail">
       <Editable task={task} save={(patch) => update(patch)} busy={act.busy}
         back={{ href: href({ view: "board", slug }), label: "Board" }}
-        meta={[label(task.status), assignee, `updated ${when(task.updated_ms)}`].filter(Boolean).join(" · ")}
+        meta={`updated ${when(task.updated_ms)}`}
         aside={
-          <aside className="card props" aria-label="Properties">
+          <Props summary={[label(task.status), assignee].filter(Boolean).join(" · ")}>
             <label>Status
               <select value={task.status} onChange={(e) => update({ status: e.target.value })}>
                 {STATUSES.map((s) => <option key={s} value={s}>{label(s)}</option>)}
@@ -77,7 +77,7 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
                 <optgroup label="People">{data.members.map((m) => <option key={m.user_id} value={`u:${m.user_id}`}>{m.name}</option>)}</optgroup>
               </select>
             </label>
-            {task.held && <div className="field wide"><span className="badge">awaiting approval</span><div className="row wrap"><Release slug={slug} task={task.id} done={reload} /></div></div>}
+            {task.held && <div className="field"><span>Approval</span><div className="row wrap"><Release slug={slug} task={task.id} done={reload} /></div></div>}
             <label>Priority
               <select value={task.priority} onChange={(e) => update({ priority: e.target.value })}>
                 {["low", "normal", "high", "urgent"].map((p) => <option key={p}>{p}</option>)}
@@ -101,17 +101,17 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
               <div className="field wide"><span>Sub-tasks</span><span>{data.children.map((d, i) => <span key={d}>{i > 0 && ", "}{link(d)}</span>)}</span></div>
             )}
             <div className="field wide"><span>Labels</span><Labels labels={task.labels} save={(labels) => update({ labels })} busy={act.busy} /></div>
-          </aside>
+            <Waits slug={slug} task={task} dependsOn={data.depends_on} tasks={data.tasks} title={title} done={reload} />
+            <Attached slug={slug} id={id} docs={data.documents} done={reload} />
+          </Props>
         }>
         <ErrorLine error={error ?? act.error} />
-        <Waits slug={slug} task={task} dependsOn={data.depends_on} tasks={data.tasks} title={title} done={reload} />
-        <Attached slug={slug} id={id} docs={data.documents} done={reload} />
-        <Results slug={slug} id={id} />
         <Section title="Thread">
+          {comments.length === 0 && <p className="hint">No comments yet.</p>}
           <ol className="thread">
             {comments.map((c) => (
               <li key={c.id} className={`comment a-${c.author_kind}`}>
-                <Avatar name={author(c)} agent={c.author_kind === "agent"} size={28} />
+                {c.author_kind !== "system" && <Avatar name={author(c)} agent={c.author_kind === "agent"} size={28} />}
                 <div className="bubble">
                   <span className="meta"><span className="author">{author(c)}</span> {when(c.created_ms)}</span>
                   <div className="pre">{c.body}</div>
@@ -121,6 +121,7 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
           </ol>
           <CommentBox slug={slug} id={id} done={reload} />
         </Section>
+        <Results slug={slug} id={id} />
         <Section title="Runs">
           {runs.length === 0 && <p className="hint">No runs yet.</p>}
           <ol className="stack plain">
@@ -129,6 +130,19 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
         </Section>
       </Editable>
     </Page>
+  );
+}
+
+/// The properties rail: beside the content on wide screens, folded behind one line on phones.
+function Props({ summary, children }: { summary: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <aside className={open ? "props open" : "props"} aria-label="Properties">
+      <button className="props-toggle" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <span>Details</span><span className="meta">{summary}</span>
+      </button>
+      <div className="props-body">{children}</div>
+    </aside>
   );
 }
 
@@ -264,7 +278,7 @@ function Attached({ slug, id, docs, done }: { slug: string; id: string; docs: Do
   };
   const attachedIds = new Set(docs.map((d) => d.id));
   return (
-    <Section title="Documents" actions={all === null && <Button variant="ghost" size="sm" onClick={() => act.run(async () => setAll(await call("GET", "/documents")))}>Attach a document</Button>}>
+    <Section title="Documents" actions={all === null && <Button variant="ghost" size="sm" onClick={() => act.run(async () => setAll(await call("GET", "/documents")))}>Attach</Button>}>
       {docs.length === 0 && all === null && <p className="hint">None attached.</p>}
       {docs.length > 0 && (
         <Rows>

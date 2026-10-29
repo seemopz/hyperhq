@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import { co, type InboxItem, type Task } from "../api";
 import { href } from "../router";
 import { usePoll } from "../poll";
-import { Button, Empty, ErrorLine, Page, PageHeader, Row, Rows, Section, useAction, when } from "./common";
+import { Button, Empty, ErrorLine, openOnClick, Page, PageHeader, Row, Rows, Section, useAction, when } from "./common";
 
 interface Approval {
   id: string;
@@ -130,8 +130,9 @@ function Item(
   { kind, label, ms, title, slug, task, actions, error, children }:
   { kind: string; label: string; ms: number; title: ReactNode; slug: string; task?: string | null; actions?: ReactNode; error?: string | null; children?: ReactNode },
 ) {
+  const url = task ? href({ view: "task", slug, id: task }) : null;
   return (
-    <article className={`card inbox k-${kind}`}>
+    <article className={`card inbox k-${kind}${url ? " linked" : ""}`} onClick={openOnClick(url)}>
       <div className="row">
         <span className="kind">{label}</span>
         <span className="spacer" />
@@ -142,7 +143,7 @@ function Item(
       <div className="actions">
         {actions}
         <span className="spacer" />
-        {task && <a href={href({ view: "task", slug, id: task })}>Open task →</a>}
+        {url && <a href={url}>Open task →</a>}
       </div>
       <ErrorLine error={error ?? null} />
     </article>

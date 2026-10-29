@@ -5,7 +5,7 @@ import { Inbox } from "./views/Inbox";
 import { Board } from "./views/Board";
 import { TaskView } from "./views/Task";
 import { Agents, AgentView } from "./views/Agents";
-import { CompanyView } from "./views/Company";
+import { CompanyView, ConnectorsView, SecretsView } from "./views/Company";
 import { Costs } from "./views/Costs";
 import { ChatView } from "./views/Chat";
 import { Docs, DocView } from "./views/Docs";
@@ -127,6 +127,8 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
         ["agents", "Agents"],
         ["docs", "Docs"],
         ["costs", "Costs"],
+        ["connectors", "Connectors"],
+        ["secrets", "Secrets"],
         ["company", "Company"],
       ] as const).filter(([view]) => !(view === "board" && off.has("board")) && !(view === "docs" && off.has("documents")))
     : [];
@@ -156,7 +158,7 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
             {nav.map(([view, text]) => (
               <a key={view} href={href({ view, slug: slug! })} aria-current={current === view ? "page" : undefined}>
                 <Icon name={view} />
-                {text}
+                <span className="nav-label">{text}</span>
                 {view === "inbox" && waiting > 0 && <span className="count" aria-label={`${waiting} waiting`}>{waiting}</span>}
               </a>
             ))}
@@ -181,6 +183,8 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
         {route.view === "agent" && <AgentView key={`${route.slug}/${route.id}`} slug={route.slug} id={route.id} />}
         {route.view === "company" && <CompanyView key={route.slug} slug={route.slug} />}
         {route.view === "costs" && <Costs key={route.slug} slug={route.slug} />}
+        {route.view === "connectors" && <ConnectorsView key={route.slug} slug={route.slug} />}
+        {route.view === "secrets" && <SecretsView key={route.slug} slug={route.slug} />}
         {route.view === "chat" && <ChatView key={`${route.slug}/${route.id}`} slug={route.slug} id={route.id} />}
         {route.view === "docs" && <Docs key={route.slug} slug={route.slug} />}
         {route.view === "doc" && <DocView key={`${route.slug}/${route.id}`} slug={route.slug} id={route.id} />}
@@ -196,6 +200,8 @@ const ICONS: Record<string, string> = {
   agents: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z",
   docs: "M7 3h7l5 5v12a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM14 3v5h5M9 13h6M9 17h6",
   costs: "M4 20V10M10 20V4M16 20v-7M22 20H2",
+  connectors: "M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4",
+  secrets: "M6 11h12v10H6zM8 11V7a4 4 0 0 1 8 0v4M12 15v2",
   company: "M4 21V5a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v16M15 9h4a1 1 0 0 1 1 1v11M2 21h20M8 8h3M8 12h3M8 16h3",
   me: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0",
 };

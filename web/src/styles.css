@@ -238,11 +238,13 @@ blockquote { margin: 0; padding: 2px 14px; box-shadow: inset 2px 0 0 var(--line-
 .inbox.k-question .kind::before, .inbox.k-approval .kind::before, .inbox.k-plan .kind::before, .inbox.k-mail .kind::before, .inbox.k-gate .kind::before, .inbox.k-agent_change .kind::before, .inbox.k-delivery_review .kind::before { background: var(--warn); }
 .inbox.k-run_failed .kind::before, .inbox.k-run_failing .kind::before, .inbox.k-auth_failure .kind::before { background: var(--danger); }
 .inbox .message { font-size: 16px; color: var(--fg); }
+.inbox.linked { cursor: pointer; transition: box-shadow 0.15s; }
+.inbox.linked:hover { box-shadow: inset 0 0 0 1px var(--line-2); }
 .inbox .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .inbox .actions input { flex: 1 1 12rem; max-width: 20rem; min-height: 28px; font-size: 13px; }
 .steps { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
 
-/* Board: open columns, compact cards. Cards drag between columns; the status select shows on hover. */
+/* Board: open columns, compact cards. A card opens on click and drags between columns; the task page changes status by keyboard or touch. */
 .board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(180px, 1fr); gap: 12px; align-items: start; overflow-x: auto; padding-bottom: 8px; }
 .column { display: flex; flex-direction: column; gap: 6px; min-height: 8rem; border-radius: 12px; transition: background 0.15s, box-shadow 0.15s; }
 .column.over { background: var(--s1); box-shadow: 0 0 0 4px var(--s1); }
@@ -254,41 +256,54 @@ blockquote { margin: 0; padding: 2px 14px; box-shadow: inset 2px 0 0 var(--line-
 .column[data-status="done"] .dot, .column[data-status="cancelled"] .dot { background: #55555b; }
 .count-s { color: var(--fg-3); font-weight: 400; }
 .drop { margin: 0; padding: 14px; border: 1px dashed var(--line); border-radius: 12px; color: var(--fg-3); font-size: 13px; text-align: center; }
-.task { position: relative; display: flex; flex-direction: column; gap: 8px; padding: 12px 13px; border-radius: 12px; background: var(--s1); box-shadow: var(--hairline); cursor: grab; transition: background 0.15s; }
+.task { position: relative; display: flex; flex-direction: column; gap: 8px; padding: 12px 13px; border-radius: 12px; background: var(--s1); box-shadow: var(--hairline); cursor: pointer; transition: background 0.15s; }
 .task:hover { background: var(--s2); }
-.task:active { cursor: grabbing; }
 .task .title { color: var(--fg); text-decoration: none; font-size: 14px; font-weight: 500; line-height: 1.35; }
-.task .title:hover { text-decoration: underline; text-decoration-color: var(--line-2); }
 .task .meta { gap: 4px 8px; font-size: 12px; }
 .who-chip { display: inline-flex; align-items: center; gap: 6px; color: var(--fg-2); }
 .prio { font-weight: 500; text-transform: capitalize; }
 .prio-high { color: var(--warn); }
 .prio-urgent { color: var(--danger); }
 .tag-s { padding: 0 6px; border-radius: 4px; background: var(--s2); color: var(--fg-2); }
-.task .status { position: absolute; top: 6px; right: 6px; width: auto; min-height: 26px; font-size: 12px; padding: 0 24px 0 9px; background-position: right 9px center; border-radius: 9999px; background-color: var(--menu); opacity: 0; transition: opacity 0.15s; }
-.task:hover .status, .task:focus-within .status { opacity: 1; }
-@media (hover: none) { .task .status { position: static; opacity: 1; align-self: flex-start; } }
 
 /* Detail: content left, properties panel right. */
 .detail { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 32px; align-items: start; }
 .detail-main { display: flex; flex-direction: column; gap: 32px; min-width: 0; max-width: 720px; }
-.props { position: sticky; top: 16px; display: flex; flex-direction: column; gap: 14px; padding: 18px; }
-.props select, .props input { width: 100%; }
-.props .rows { gap: 4px; }
+/* Properties rail: quiet label/value lines; the controls read as text until hovered. */
+.props { position: sticky; top: 16px; display: flex; flex-direction: column; gap: 4px; padding-left: 24px; border-left: 1px solid var(--line); }
+.props-toggle { display: none; }
+.props-body { display: flex; flex-direction: column; gap: 4px; }
+.props-body > label, .props-body > .field { display: grid; grid-template-columns: 76px minmax(0, 1fr); align-items: center; gap: 8px; font-size: 13px; color: var(--fg-3); }
+.props-body > .wide { align-items: start; padding-top: 6px; }
+.props select, .props input:not([type="checkbox"]) { width: 100%; min-height: 30px; padding-left: 8px; font-size: 13px; background-color: transparent; border-color: transparent; }
+.props select { background-position: right 8px center; }
+.props select:hover, .props input:hover, .props select:focus, .props input:focus { background-color: var(--s2); }
+.props .section { gap: 6px; margin-top: 20px; }
+.props .section-head { min-height: 0; }
+.props .section-head > h2 { font-size: 13px; font-weight: 500; color: var(--fg-2); }
+.props .rows { gap: 2px; }
+.props .row-item { min-height: 32px; padding: 4px 8px; font-size: 13px; background: none; box-shadow: none; }
+.props .row-item.linked:hover { background: var(--s2); box-shadow: none; }
 
-/* Threads and chats: avatar plus bubble. */
-.thread { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 14px; }
+/* Threads and chats: agents (and the system) on the left, people on the right. */
+.thread { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 16px; }
 .comment { display: flex; gap: 12px; align-items: flex-start; }
 .comment .bubble { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; padding: 10px 14px; border-radius: 4px var(--r-md) var(--r-md) var(--r-md); background: var(--s1); box-shadow: var(--hairline); }
 .comment.resolved .bubble { opacity: 0.6; }
 .page-head .actions input[type="search"] { width: 16rem; max-width: 100%; }
 .comment.a-system .bubble { background: none; box-shadow: none; padding: 2px 0; color: var(--fg-3); }
 .comment .author { color: var(--fg-2); font-weight: 500; }
-.chat .comment { max-width: 78%; }
-.chat .comment.a-human { align-self: flex-end; }
-.chat .comment.a-human .bubble { border-radius: var(--r-md) 4px var(--r-md) var(--r-md); background: var(--s3); box-shadow: none; }
-.composer { display: flex; flex-direction: column; gap: 10px; }
+.comment.a-agent, .comment.a-human { max-width: 85%; }
+.comment.a-agent { align-self: flex-start; }
+.comment.a-human { align-self: flex-end; flex-direction: row-reverse; }
+.comment.a-human .bubble { border-radius: var(--r-md) 4px var(--r-md) var(--r-md); background: var(--s3); box-shadow: none; }
+.comment.a-human .meta { justify-content: flex-end; }
+/* The reply box reads as part of the conversation: one surface, the field without its own frame. */
+.composer { display: flex; flex-direction: column; gap: 8px; padding: 8px; border-radius: var(--r-lg); background: var(--s1); box-shadow: var(--hairline); transition: box-shadow 0.15s; }
+.composer:focus-within { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.3); }
+.composer textarea, .composer textarea:hover, .composer textarea:focus { border-color: transparent; background: none; padding: 8px 10px; }
 .composer .btn { align-self: flex-end; }
+.composer.sticky { position: sticky; bottom: 16px; background: var(--glass); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); box-shadow: inset 0 0 0 1px var(--line-2), 0 16px 40px -12px rgba(0, 0, 0, 0.7); }
 
 /* Agents: the reporting tree indents rows. */
 .tree { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
@@ -369,9 +384,19 @@ textarea.prompt { min-height: 16rem; font-size: 15px; line-height: 1.6; padding:
   h1 { font-size: 26px; }
   .pg { gap: 28px; }
   .detail { grid-template-columns: 1fr; gap: 24px; }
-  .props { position: static; order: -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .props > .wide, .props > .section { grid-column: 1 / -1; }
-  .chat .comment { max-width: 92%; }
+  .props { position: static; order: -1; padding: 0; border: none; }
+  .props-toggle { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 16px; border-radius: var(--r-md); background: var(--s1); box-shadow: var(--hairline); font-size: 14px; }
+  .props-toggle::after { content: "▾"; margin-left: auto; color: var(--fg-3); }
+  .props.open .props-toggle::after { content: "▴"; }
+  .props:not(.open) .props-body { display: none; }
+  .props.open .props-body { padding: 8px 4px 0; }
+  .comment.a-agent, .comment.a-human { max-width: 92%; }
+  .composer.sticky { bottom: calc(92px + env(safe-area-inset-bottom, 0px)); }
   .editor, .grid2, .grid3 { grid-template-columns: 1fr; }
   .savebar { bottom: calc(92px + env(safe-area-inset-bottom, 0px)); }
+}
+/* Eight entries leave no room for words on a phone: icons only, the names stay for screen readers. */
+@media (max-width: 520px) {
+  .nav .nav-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .nav a { padding: 11px 0; }
 }
