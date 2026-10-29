@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use hyperhq::uds::Client;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
+use hyperhq::uds::Client;
 use serde_json::{Value, json};
 
 pub fn hyperhq_bin() -> PathBuf {
