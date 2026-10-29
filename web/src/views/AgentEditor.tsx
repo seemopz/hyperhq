@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { co, type Agent } from "../api";
 import { usePoll } from "../poll";
-import { ErrorLine, useAction } from "./common";
+import { Card, SaveBar, useAction } from "./common";
 
 /// AGENT.md frontmatter as the API sends it (crates/guildhq/src/worker/agents.rs `Front`).
 export interface Front {
@@ -91,8 +91,7 @@ export function AgentEditor(
 
   return (
     <div className="editor">
-      <div className="panel">
-        <h4>Identity</h4>
+      <Card title="Identity">
         <div className="grid2">
           <label>Name<input value={f.name} onChange={(e) => set({ name: e.target.value })} pattern="[a-z0-9-]+" required />
             <span className="hint">a–z, 0–9 and “-”. People mention it as @{f.name || "name"}.</span>
@@ -110,10 +109,9 @@ export function AgentEditor(
             {agents.filter((a) => a.id !== agent.id).map((a) => <option key={a.id} value={a.name}>{a.name}</option>)}
           </select>
         </label>
-      </div>
+      </Card>
 
-      <div className="panel">
-        <h4>Model</h4>
+      <Card title="Model">
         <label>Model
           <input list="agent-models" value={f.model} onChange={(e) => set({ model: e.target.value })} required />
           <datalist id="agent-models">{models.map((m) => <option key={m} value={m} />)}</datalist>
@@ -126,25 +124,22 @@ export function AgentEditor(
           <span>Session</span>
           <Segmented value={f.session ?? "fresh"} options={[["fresh", "fresh each run"], ["resume", "resume last"]]} onChange={(v) => set({ session: v === "fresh" ? null : v })} />
         </div>
-      </div>
+      </Card>
 
-      <div className="panel wide">
-        <h4>Instructions</h4>
+      <Card title="Instructions" className="wide">
         <label className="sr-only" htmlFor="agent-prompt">Instructions</label>
         <textarea id="agent-prompt" className="prompt" rows={12} value={d.prompt} onChange={(e) => setPrompt(e.target.value)}
           placeholder="You are … Describe the job, what good work looks like, and when to ask a person." />
         <span className="hint">Appended to Claude Code's system prompt for every run.</span>
-      </div>
+      </Card>
 
-      <div className="panel">
-        <h4>Access</h4>
+      <Card title="Access">
         <Chips label="Skills" values={f.skills ?? []} options={lists?.skills ?? []} onChange={(skills) => set({ skills })} />
         <Chips label="Connectors" values={f.connectors ?? []} options={lists?.connectors ?? []} onChange={(connectors) => set({ connectors })} />
         <Chips label="Secrets" values={f.secrets ?? []} options={lists?.secrets ?? []} onChange={(secrets) => set({ secrets })} />
-      </div>
+      </Card>
 
-      <div className="panel">
-        <h4>Allowed without asking</h4>
+      <Card title="Allowed without asking">
         <div className="toggles">
           {PERMISSIONS.map(([key, text, hint]) => (
             <label key={key} className="toggle">
@@ -155,10 +150,9 @@ export function AgentEditor(
             </label>
           ))}
         </div>
-      </div>
+      </Card>
 
-      <div className="panel">
-        <h4>Limits</h4>
+      <Card title="Limits">
         <div className="grid3">
           <label>Silence timeout<span className="unit"><input type="number" min={0} value={f.limits.silence_timeout_min} onChange={(e) => set({ limits: { ...f.limits, silence_timeout_min: num(e.target.value) } })} />min</span></label>
           <label>Max run time<span className="unit"><input type="number" min={0} value={f.limits.max_run_min} onChange={(e) => set({ limits: { ...f.limits, max_run_min: num(e.target.value) } })} />min</span></label>
@@ -169,10 +163,9 @@ export function AgentEditor(
           <input type="number" min={1} value={f.budget?.monthly_tokens ?? ""} placeholder="no budget"
             onChange={(e) => set({ budget: e.target.value ? { monthly_tokens: num(e.target.value) } : null })} />
         </label>
-      </div>
+      </Card>
 
-      <div className="panel">
-        <h4>When things go wrong</h4>
+      <Card title="When things go wrong">
         <div className="field">
           <span>Retry failed runs</span>
           <Segmented value={f.retry.mode} options={[["backoff", "with backoff"], ["fixed", "fixed attempts"]]}
@@ -187,17 +180,9 @@ export function AgentEditor(
           <span>Open questions</span>
           <Segmented value={f.ask_human} options={[["block", "wait for an answer"], ["assume", "assume and go on"]]} onChange={(v) => set({ ask_human: v as Front["ask_human"] })} />
         </div>
-      </div>
+      </Card>
 
-      {draft && (
-        <div className="savebar" role="region" aria-label="Unsaved changes">
-          <span>Unsaved changes</span>
-          <ErrorLine error={act.error} />
-          <span className="spacer" />
-          <button className="link" onClick={() => setDraft(null)} disabled={act.busy}>Discard</button>
-          <button onClick={save} disabled={act.busy}>Save</button>
-        </div>
-      )}
+      {draft && <SaveBar busy={act.busy} error={act.error} onSave={save} onDiscard={() => setDraft(null)} />}
     </div>
   );
 }

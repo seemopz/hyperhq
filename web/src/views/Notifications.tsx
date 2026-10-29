@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api } from "../api";
 import { usePoll } from "../poll";
-import { ErrorLine, useAction } from "./common";
+import { Button, Card, ErrorLine, Page, PageHeader, Row, Rows, Section, useAction } from "./common";
 
 type Kind = "webhook" | "telegram" | "email" | "push";
 
@@ -34,9 +34,8 @@ export function Notifications() {
     [],
   );
   return (
-    <section>
-      <h2>Notifications</h2>
-      <p className="muted">Questions, approvals and tasks for you also reach you here. The same item is sent at most once an hour.</p>
+    <Page kind="settings">
+      <PageHeader title="Notifications" meta="Questions, approvals and tasks for you also reach you here. The same item is sent at most once an hour." />
       <ErrorLine error={error} />
       {data?.available.map((k) =>
         k === "push" ? (
@@ -46,7 +45,7 @@ export function Notifications() {
         ),
       )}
       <PasswordForm />
-    </section>
+    </Page>
   );
 }
 
@@ -56,22 +55,22 @@ function PasswordForm() {
   const [next, setNext] = useState("");
   const [saved, setSaved] = useState(false);
   const act = useAction();
-  const submit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const submit = () => {
     setSaved(false);
     act.run(() => api("POST", "/auth/password", { current, new: next }), () => { setCurrent(""); setNext(""); setSaved(true); });
   };
   return (
-    <form className="card form" onSubmit={submit}>
-      <h3>Password</h3>
-      <label>Current password<input type="password" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} required /></label>
-      <label>New password (at least 12 characters)
-        <input type="password" autoComplete="new-password" minLength={12} value={next} onChange={(e) => setNext(e.target.value)} required />
-      </label>
-      <ErrorLine error={act.error} />
-      {saved && <p className="muted">Changed. Your other sessions were logged out.</p>}
-      <button type="submit" disabled={act.busy}>Change password</button>
-    </form>
+    <Section title="Password">
+      <Card onSubmit={submit}>
+        <label>Current password<input type="password" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} required /></label>
+        <label>New password (at least 12 characters)
+          <input type="password" autoComplete="new-password" minLength={12} value={next} onChange={(e) => setNext(e.target.value)} required />
+        </label>
+        <ErrorLine error={act.error} />
+        {saved && <p className="hint">Changed. Your other sessions were logged out.</p>}
+        <Button variant="primary" type="submit" disabled={act.busy}>Change password</Button>
+      </Card>
+    </Section>
   );
 }
 
@@ -96,22 +95,22 @@ function PushForm({ devices, done }: { devices: Channel[]; done: () => void }) {
       });
     }, done);
   return (
-    <div className="card form">
-      <strong>{TITLES.push}</strong>
-      {!supported && <p className="muted small">This browser cannot receive push messages.</p>}
-      <ul className="list small">
-        {devices.map((d, i) => (
-          <li key={d.id} className="row wrap">
-            Device {i + 1}
-            <button className="link" disabled={act.busy} onClick={() => act.run(() => api("POST", `/api/me/channels/${d.id}/test`), () => setTested(true))}>Send a test</button>
-            <button className="link" disabled={act.busy} onClick={() => act.run(() => api("DELETE", `/api/me/channels/${d.id}`), done)}>Remove</button>
-          </li>
-        ))}
-      </ul>
-      <ErrorLine error={act.error} />
-      {tested && !act.error && <p className="small">Test sent.</p>}
-      <button disabled={act.busy || !supported} onClick={enable}>Enable on this device</button>
-    </div>
+    <Section title={TITLES.push}>
+      <Card>
+        {!supported && <p className="hint">This browser cannot receive push messages.</p>}
+        <Rows>
+          {devices.map((d, i) => (
+            <Row key={d.id} title={`Device ${i + 1}`} trailing={<>
+              <Button size="sm" disabled={act.busy} onClick={() => act.run(() => api("POST", `/api/me/channels/${d.id}/test`), () => setTested(true))}>Send test</Button>
+              <Button variant="danger" size="sm" disabled={act.busy} onClick={() => act.run(() => api("DELETE", `/api/me/channels/${d.id}`), done)}>Remove</Button>
+            </>} />
+          ))}
+        </Rows>
+        <ErrorLine error={act.error} />
+        {tested && !act.error && <p className="hint">Test sent.</p>}
+        <Button variant="primary" disabled={act.busy || !supported} onClick={enable}>Enable on this device</Button>
+      </Card>
+    </Section>
   );
 }
 
@@ -121,36 +120,33 @@ function ChannelForm({ kind, current, done }: { kind: Kind; current?: Channel; d
   const act = useAction();
   const path = `/api/me/channels/${kind}`;
   const value = (key: string) => values[key] ?? (current?.[key as keyof Channel] as string | undefined) ?? "";
-  const save = (e: React.FormEvent) => {
-    e.preventDefault();
+  const save = () => {
     const channel = Object.fromEntries(FIELDS[kind].map((f) => [f.key, value(f.key)]));
     act.run(() => api("PUT", path, { channel: { kind, ...channel }, enabled: current?.enabled ?? true }), () => { setValues({}); done(); });
   };
   return (
-    <form className="card form" onSubmit={save}>
-      <div className="row">
-        <strong>{TITLES[kind]}</strong>
-        {current && (
-          <label className="inline small">
-            <input type="checkbox" checked={current.enabled} disabled={act.busy || kind === "webhook"}
-              onChange={(e) => act.run(() => api("PUT", path, { channel: { ...current, enabled: undefined, id: undefined }, enabled: e.target.checked }), done)} />
-            on
+    <Section title={TITLES[kind]} actions={current && (
+      <label className="inline">
+        <input type="checkbox" checked={current.enabled} disabled={act.busy || kind === "webhook"}
+          onChange={(e) => act.run(() => api("PUT", path, { channel: { ...current, enabled: undefined, id: undefined }, enabled: e.target.checked }), done)} />
+        On
+      </label>
+    )}>
+      <Card onSubmit={save}>
+        {FIELDS[kind].map((f) => (
+          <label key={f.key}>{f.label}
+            <input type={f.secret ? "password" : "text"} autoComplete="off" value={value(f.key)} placeholder={f.placeholder}
+              onChange={(e) => setValues({ ...values, [f.key]: e.target.value })} required />
           </label>
-        )}
-      </div>
-      {FIELDS[kind].map((f) => (
-        <label key={f.key}>{f.label}
-          <input type={f.secret ? "password" : "text"} autoComplete="off" value={value(f.key)} placeholder={f.placeholder}
-            onChange={(e) => setValues({ ...values, [f.key]: e.target.value })} required />
-        </label>
-      ))}
-      <ErrorLine error={act.error} />
-      {tested && !act.error && <p className="small">Test sent.</p>}
-      <div className="row wrap">
-        <button type="submit" disabled={act.busy}>Save</button>
-        {current && <button type="button" disabled={act.busy} onClick={() => act.run(() => api("POST", `${path}/test`), () => setTested(true))}>Send a test</button>}
-        {current && <button type="button" className="link" disabled={act.busy} onClick={() => act.run(() => api("DELETE", path), done)}>Remove</button>}
-      </div>
-    </form>
+        ))}
+        <ErrorLine error={act.error} />
+        {tested && !act.error && <p className="hint">Test sent.</p>}
+        <div className="row wrap">
+          <Button variant="primary" type="submit" disabled={act.busy}>Save</Button>
+          {current && <Button disabled={act.busy} onClick={() => act.run(() => api("POST", `${path}/test`), () => setTested(true))}>Send test</Button>}
+          {current && <Button variant="danger" size="sm" disabled={act.busy} onClick={() => act.run(() => api("DELETE", path), done)}>Remove</Button>}
+        </div>
+      </Card>
+    </Section>
   );
 }

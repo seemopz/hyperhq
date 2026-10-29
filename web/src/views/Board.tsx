@@ -3,13 +3,14 @@ import { co, type Agent, type Goal, type Member, type Project, type Task } from 
 import { COLUMNS, groupByStatus, label } from "../board";
 import { href } from "../router";
 import { usePoll } from "../poll";
-import { Avatar, ErrorLine, useAction } from "./common";
+import { Avatar, Button, Card, ErrorLine, Page, PageHeader, useAction } from "./common";
 
 export const STATUSES = ["open", "in_progress", "in_review", "blocked", "done", "cancelled"];
 
 export function Board({ slug }: { slug: string }) {
   const call = co(slug);
   const [showCancelled, setShowCancelled] = useState(false);
+  const [creating, setCreating] = useState(false);
   const [project, setProject] = useState("");
   const { data, error, reload } = usePoll(
     async () => {
@@ -40,19 +41,20 @@ export function Board({ slug }: { slug: string }) {
   };
   const columns = [...COLUMNS, ...(showCancelled ? ["cancelled"] : [])];
   return (
-    <section>
-      <div className="row wrap">
-        <h2>Board</h2>
-        <span className="spacer" />
+    <Page kind="list">
+      <PageHeader title="Board" meta={data && `${data.tasks.length} tasks`} actions={<>
         {(data?.projects.length ?? 0) > 0 && (
           <select aria-label="Project" value={project} onChange={(e) => setProject(e.target.value)}>
             <option value="">all projects</option>
             {data?.projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
         )}
-        <label className="inline small">
-          <input type="checkbox" checked={showCancelled} onChange={(e) => setShowCancelled(e.target.checked)} /> show cancelled
+        <label className="inline">
+          <input type="checkbox" checked={showCancelled} onChange={(e) => setShowCancelled(e.target.checked)} /> Show cancelled
         </label>
+        {!creating && <Button variant="primary" onClick={() => setCreating(true)}>New task</Button>}
+      </>} />
+      {creating && (
         <NewTask
           slug={slug}
           agents={data?.agents ?? []}
@@ -60,9 +62,10 @@ export function Board({ slug }: { slug: string }) {
           projects={data?.projects ?? []}
           goals={data?.goals ?? []}
           project={project}
+          close={() => setCreating(false)}
           done={reload}
         />
-      </div>
+      )}
       <ErrorLine error={error ?? act.error} />
       <div className="board">
         {columns.map((c) => (
@@ -97,15 +100,14 @@ export function Board({ slug }: { slug: string }) {
           </div>
         ))}
       </div>
-    </section>
+    </Page>
   );
 }
 
 function NewTask(
-  { slug, agents, members, projects, goals, project: filtered, done }:
-  { slug: string; agents: Agent[]; members: Member[]; projects: Project[]; goals: Goal[]; project: string; done: () => void },
+  { slug, agents, members, projects, goals, project: filtered, close, done }:
+  { slug: string; agents: Agent[]; members: Member[]; projects: Project[]; goals: Goal[]; project: string; close: () => void; done: () => void },
 ) {
-  const [open, setOpen] = useState(false);
   const [project, setProject] = useState(filtered);
   const [goal, setGoal] = useState("");
   const [labels, setLabels] = useState("");
@@ -115,8 +117,7 @@ function NewTask(
   const [priority, setPriority] = useState("normal");
   const [due, setDue] = useState("");
   const act = useAction();
-  const submit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const submit = () => {
     act.run(
       () => {
         // "a:<id>" is an agent, "u:<id>" a person.
@@ -137,17 +138,16 @@ function NewTask(
         setTitle("");
         setDescription("");
         setLabels("");
-        setOpen(false);
+        close();
         done();
       },
     );
   };
-  if (!open) return <button onClick={() => { setProject(filtered); setOpen(true); }}>New task</button>;
   return (
-    <form className="card form" onSubmit={submit}>
+    <Card title="New task" onSubmit={submit}>
       <label>Title<input value={title} onChange={(e) => setTitle(e.target.value)} required autoFocus /></label>
       <label>Description<textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={4} /></label>
-      <div className="row wrap">
+      <div className="grid3">
         <label>Assignee
           <select value={assignee} onChange={(e) => setAssignee(e.target.value)}>
             <option value="">nobody yet</option>
@@ -174,7 +174,7 @@ function NewTask(
           </select>
         </label>
       </div>
-      <div className="row wrap">
+      <div className="grid3">
         {projects.length > 0 && (
           <label>Project
             <select value={project} onChange={(e) => setProject(e.target.value)}>
@@ -197,10 +197,10 @@ function NewTask(
       </div>
       <ErrorLine error={act.error} />
       <div className="row">
-        <button type="submit" disabled={act.busy}>Create</button>
-        <button type="button" className="link" onClick={() => setOpen(false)}>Cancel</button>
+        <Button variant="primary" type="submit" disabled={act.busy}>Create</Button>
+        <Button onClick={close}>Cancel</Button>
       </div>
-    </form>
+    </Card>
   );
 }
 

@@ -1,8 +1,8 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { co, type InboxItem, type Task } from "../api";
 import { href } from "../router";
 import { usePoll } from "../poll";
-import { ErrorLine, useAction, when } from "./common";
+import { Button, Empty, ErrorLine, Page, PageHeader, Row, Rows, Section, useAction, when } from "./common";
 
 interface Approval {
   id: string;
@@ -93,53 +93,69 @@ export function Inbox({ slug }: { slug: string }) {
     [slug],
   );
   const empty = data && data.mine.length + data.items.length + data.approvals.length + data.proposals.length + data.plans.length + data.mails.length + data.gates.length === 0;
+  const decisions = data && (
+    <div className="stack">
+      {data.approvals.map((a) => <ApprovalCard key={a.id} slug={slug} a={a} done={reload} />)}
+      {data.plans.map((p) => <PlanCard key={p.id} slug={slug} p={p} done={reload} />)}
+      {data.mails.map((m) => <MailCard key={m.id} slug={slug} m={m} done={reload} />)}
+      {data.gates.map((g) => <GateCard key={g.id} slug={slug} g={g} done={reload} />)}
+      {data.proposals.map((p) => <ProposalCard key={p.id} slug={slug} p={p} done={reload} />)}
+      {data.items.map((i) => <NoticeCard key={i.id} slug={slug} i={i} done={reload} />)}
+    </div>
+  );
   return (
-    <section>
-      <h2>Waiting for you</h2>
+    <Page kind="list">
+      <PageHeader title="Inbox" meta={data && !empty ? "Questions, decisions and failing runs that wait for you" : undefined} />
       <ErrorLine error={error} />
-      {empty && (
-        <div className="empty">
-          <span className="empty-mark" aria-hidden="true">✓</span>
-          <p>Nothing is waiting.</p>
-          <p className="muted small">Questions, approvals and failing runs show up here.</p>
-        </div>
-      )}
-      {data && data.mine.length > 0 && (
+      {empty && <Empty title="Nothing is waiting." hint="Questions, approvals and failing runs show up here." />}
+      {data && data.mine.length > 0 ? (
         <>
-          <h3>My tasks</h3>
-          <ul className="list">
-            {data.mine.map((t) => (
-              <li key={t.id}>
-                <a href={href({ view: "task", slug, id: t.id })}>{t.title}</a>{" "}
-                <span className="muted small">{t.status.replace(/_/g, " ")}{t.due_ms ? ` · due ${when(t.due_ms)}` : ""}</span>
-              </li>
-            ))}
-          </ul>
-          <h3>Notices</h3>
+          <Section title="My tasks">
+            <Rows>
+              {data.mine.map((t) => (
+                <Row key={t.id} href={href({ view: "task", slug, id: t.id })} title={t.title}
+                  meta={<>{t.status.replace(/_/g, " ")}{t.due_ms ? ` · due ${when(t.due_ms)}` : ""}</>} />
+              ))}
+            </Rows>
+          </Section>
+          <Section title="Notices">{decisions}</Section>
         </>
-      )}
-      {data?.approvals.map((a) => <ApprovalCard key={a.id} slug={slug} a={a} done={reload} />)}
-      {data?.plans.map((p) => <PlanCard key={p.id} slug={slug} p={p} done={reload} />)}
-      {data?.mails.map((m) => <MailCard key={m.id} slug={slug} m={m} done={reload} />)}
-      {data?.gates.map((g) => <GateCard key={g.id} slug={slug} g={g} done={reload} />)}
-      {data?.proposals.map((p) => <ProposalCard key={p.id} slug={slug} p={p} done={reload} />)}
-      {data?.items.map((i) => (
-        <article key={i.id} className={`card inbox k-${i.kind}`}>
-          <div className="row">
-            <span className="kind">{i.kind.split(":")[0].replace(/_/g, " ")}</span>
-            {i.count > 1 && <span className="badge">×{i.count}</span>}
-            <span className="spacer" />
-            <span className="muted small">{when(i.updated_ms)}</span>
-          </div>
-          <p className="message">{i.message}</p>
-          <div className="row wrap">
-            {i.kind === "delivery_review" && i.task_id && <Release slug={slug} task={i.task_id} done={reload} />}
-            {i.task_id && <a href={href({ view: "task", slug, id: i.task_id })}>Open task →</a>}
-            {!["question", "delivery_review"].includes(i.kind) && <Dismiss slug={slug} id={i.id} done={reload} />}
-          </div>
-        </article>
-      ))}
-    </section>
+      ) : decisions}
+    </Page>
+  );
+}
+
+/// One inbox item: kind and time on top, what it is about, then the decision.
+function Item(
+  { kind, label, ms, title, slug, task, actions, error, children }:
+  { kind: string; label: string; ms: number; title: ReactNode; slug: string; task?: string | null; actions?: ReactNode; error?: string | null; children?: ReactNode },
+) {
+  return (
+    <article className={`card inbox k-${kind}`}>
+      <div className="row">
+        <span className="kind">{label}</span>
+        <span className="spacer" />
+        <span className="meta">{when(ms)}</span>
+      </div>
+      <p className="message">{title}</p>
+      {children}
+      <div className="actions">
+        {actions}
+        <span className="spacer" />
+        {task && <a href={href({ view: "task", slug, id: task })}>Open task →</a>}
+      </div>
+      <ErrorLine error={error ?? null} />
+    </article>
+  );
+}
+
+function NoticeCard({ slug, i, done }: { slug: string; i: InboxItem; done: () => void }) {
+  return (
+    <Item slug={slug} kind={i.kind} label={i.kind.split(":")[0].replace(/_/g, " ") + (i.count > 1 ? ` ×${i.count}` : "")} ms={i.updated_ms} title={i.message} task={i.task_id}
+      actions={<>
+        {i.kind === "delivery_review" && i.task_id && <Release slug={slug} task={i.task_id} done={done} />}
+        {!["question", "delivery_review"].includes(i.kind) && <Dismiss slug={slug} id={i.id} done={done} />}
+      </>} />
   );
 }
 
@@ -150,21 +166,14 @@ function ApprovalCard({ slug, a, done }: { slug: string; a: Approval; done: () =
     act.run(() => co(slug)("POST", `/approvals/${a.id}/decide`, { allow, reason: reason || undefined }), done);
   const command = typeof a.input.command === "string" ? a.input.command : JSON.stringify(a.input);
   return (
-    <article className="card inbox k-approval">
-      <div className="row">
-        <strong>{a.agent} wants to use {a.tool_name}</strong>
-        <span className="spacer" />
-        <span className="muted small">{when(a.created_ms)}</span>
-      </div>
-      <pre className="cmd">{command}</pre>
-      <div className="row wrap">
+    <Item slug={slug} kind="approval" label="Approval" ms={a.created_ms} title={`${a.agent} wants to use ${a.tool_name}`} task={a.task_id} error={act.error}
+      actions={<>
         <input aria-label="Reason (optional)" placeholder="Reason (optional)" value={reason} onChange={(e) => setReason(e.target.value)} />
-        <button onClick={() => decide(true)} disabled={act.busy}>Allow</button>
-        <button className="danger" onClick={() => decide(false)} disabled={act.busy}>Deny</button>
-        <a href={href({ view: "task", slug, id: a.task_id })}>Task →</a>
-      </div>
-      <ErrorLine error={act.error} />
-    </article>
+        <Button variant="primary" size="sm" onClick={() => decide(true)} disabled={act.busy}>Allow</Button>
+        <Button variant="danger" size="sm" onClick={() => decide(false)} disabled={act.busy}>Deny</Button>
+      </>}>
+      <pre className="cmd">{command}</pre>
+    </Item>
   );
 }
 
@@ -172,7 +181,7 @@ function Dismiss({ slug, id, done }: { slug: string; id: string; done: () => voi
   const act = useAction();
   return (
     <>
-      <button className="link" disabled={act.busy} onClick={() => act.run(() => co(slug)("POST", `/inbox/${id}/dismiss`), done)}>Dismiss</button>
+      <Button variant="ghost" size="sm" disabled={act.busy} onClick={() => act.run(() => co(slug)("POST", `/inbox/${id}/dismiss`), done)}>Dismiss</Button>
       <ErrorLine error={act.error} />
     </>
   );
@@ -184,8 +193,8 @@ export function Release({ slug, task, done }: { slug: string; task: string; done
   const release = (approve: boolean) => act.run(() => co(slug)("POST", `/tasks/${task}/release`, { approve }), done);
   return (
     <>
-      <button onClick={() => release(true)} disabled={act.busy}>Let through</button>
-      <button className="danger" onClick={() => release(false)} disabled={act.busy}>Reject</button>
+      <Button variant="primary" size="sm" onClick={() => release(true)} disabled={act.busy}>Let through</Button>
+      <Button variant="danger" size="sm" onClick={() => release(false)} disabled={act.busy}>Reject</Button>
       <ErrorLine error={act.error} />
     </>
   );
@@ -195,26 +204,15 @@ function GateCard({ slug, g, done }: { slug: string; g: GateRequest; done: () =>
   const act = useAction();
   const decide = (approve: boolean) => act.run(() => co(slug)("POST", `/gate-requests/${g.id}/decide`, { approve }), done);
   return (
-    <article className="card inbox k-gate">
-      <div className="row">
-        <strong>Gate {g.gate}: {g.action}</strong>
-        <span className="spacer" />
-        <span className="muted small">{when(g.created_ms)}</span>
-      </div>
+    <Item slug={slug} kind="gate" label={`Gate ${g.gate}`} ms={g.created_ms} title={g.action} task={g.task_id} error={act.error}
+      actions={g.decidable ? (
+        <>
+          <Button variant="primary" size="sm" onClick={() => decide(true)} disabled={act.busy}>Approve</Button>
+          <Button variant="danger" size="sm" onClick={() => decide(false)} disabled={act.busy}>Deny</Button>
+        </>
+      ) : <span className="hint">Decided at the gate itself.</span>}>
       {g.detail && <p className="pre">{g.detail}</p>}
-      <div className="row wrap">
-        {g.decidable ? (
-          <>
-            <button onClick={() => decide(true)} disabled={act.busy}>Approve</button>
-            <button className="danger" onClick={() => decide(false)} disabled={act.busy}>Deny</button>
-          </>
-        ) : (
-          <span className="muted small">Decided at the gate itself.</span>
-        )}
-        <a href={href({ view: "task", slug, id: g.task_id })}>Task →</a>
-      </div>
-      <ErrorLine error={act.error} />
-    </article>
+    </Item>
   );
 }
 
@@ -222,22 +220,14 @@ function MailCard({ slug, m, done }: { slug: string; m: Mail; done: () => void }
   const act = useAction();
   const decide = (send: boolean) => act.run(() => co(slug)("POST", `/mails/${m.id}/decide`, { send }), done);
   return (
-    <article className="card inbox k-mail">
-      <div className="row">
-        <strong>Mail to {m.to.join(", ")}</strong>
-        <span className="spacer" />
-        <span className="muted small">{when(m.created_ms)}</span>
-      </div>
-      <p><strong>{m.subject}</strong></p>
+    <Item slug={slug} kind="mail" label="Mail draft" ms={m.created_ms} title={`To ${m.to.join(", ")}: ${m.subject}`} task={m.task_id} error={act.error}
+      actions={<>
+        <Button variant="primary" size="sm" onClick={() => decide(true)} disabled={act.busy}>Send</Button>
+        <Button variant="danger" size="sm" onClick={() => decide(false)} disabled={act.busy}>Discard</Button>
+      </>}>
       <pre className="doc">{m.body}</pre>
-      {m.error && <p className="error small">Last attempt failed: {m.error}</p>}
-      <div className="row wrap">
-        <button onClick={() => decide(true)} disabled={act.busy}>Send</button>
-        <button className="danger" onClick={() => decide(false)} disabled={act.busy}>Discard</button>
-        <a href={href({ view: "task", slug, id: m.task_id })}>Task →</a>
-      </div>
-      <ErrorLine error={act.error} />
-    </article>
+      {m.error && <p className="error">Last attempt failed: {m.error}</p>}
+    </Item>
   );
 }
 
@@ -247,30 +237,23 @@ function PlanCard({ slug, p, done }: { slug: string; p: Plan; done: () => void }
   const decide = (approve: boolean) =>
     act.run(() => co(slug)("POST", `/plans/${p.id}/decide`, { approve, reason: reason || undefined }), done);
   return (
-    <article className="card inbox k-plan">
-      <div className="row">
-        <strong>{p.agent} proposes a plan for {p.task_title}</strong>
-        <span className="spacer" />
-        <span className="muted small">{when(p.created_ms)}</span>
-      </div>
+    <Item slug={slug} kind="plan" label="Plan" ms={p.created_ms} title={`${p.agent} proposes a plan for ${p.task_title}`} task={p.task_id} error={act.error}
+      actions={<>
+        <input aria-label="Reason (optional)" placeholder="Reason (optional)" value={reason} onChange={(e) => setReason(e.target.value)} />
+        <Button variant="primary" size="sm" onClick={() => decide(true)} disabled={act.busy}>Approve</Button>
+        <Button variant="danger" size="sm" onClick={() => decide(false)} disabled={act.busy}>Reject</Button>
+      </>}>
       <p className="pre">{p.summary}</p>
-      <ol>
+      <ol className="steps">
         {p.steps.map((s, i) => (
           <li key={i}>
             {s.title}
-            {s.after.length > 0 && <span className="muted small"> · after {s.after.map((a) => a + 1).join(", ")}</span>}
-            {s.description && <div className="muted small pre">{s.description}</div>}
+            {s.after.length > 0 && <span className="hint">after {s.after.map((a) => a + 1).join(", ")}</span>}
+            {s.description && <span className="hint pre">{s.description}</span>}
           </li>
         ))}
       </ol>
-      <div className="row wrap">
-        <input aria-label="Reason (optional)" placeholder="Reason (optional)" value={reason} onChange={(e) => setReason(e.target.value)} />
-        <button onClick={() => decide(true)} disabled={act.busy}>Approve</button>
-        <button className="danger" onClick={() => decide(false)} disabled={act.busy}>Reject</button>
-        <a href={href({ view: "task", slug, id: p.task_id })}>Task →</a>
-      </div>
-      <ErrorLine error={act.error} />
-    </article>
+    </Item>
   );
 }
 
@@ -279,16 +262,14 @@ function ProposalCard({ slug, p, done }: { slug: string; p: Proposal; done: () =
   const [open, setOpen] = useState(false);
   const decide = (apply: boolean) => act.run(() => co(slug)("POST", `/proposals/${p.id}/decide`, { apply }), done);
   return (
-    <article className="card inbox k-agent_change">
-      <strong>{p.from} proposes a change to {p.target ?? "an agent"}</strong>
+    <Item slug={slug} kind="agent_change" label="Agent change" ms={0} title={`${p.from} proposes a change to ${p.target ?? "an agent"}`} error={act.error}
+      actions={<>
+        <Button variant="primary" size="sm" onClick={() => decide(true)} disabled={act.busy}>Apply</Button>
+        <Button variant="danger" size="sm" onClick={() => decide(false)} disabled={act.busy}>Reject</Button>
+        <Button variant="ghost" size="sm" onClick={() => setOpen(!open)} aria-expanded={open}>{open ? "Hide" : "Show"} AGENT.md</Button>
+      </>}>
       <p>{p.reason}</p>
-      <button className="link" onClick={() => setOpen(!open)} aria-expanded={open}>{open ? "Hide" : "Show"} AGENT.md</button>
       {open && <pre className="doc">{p.agent_md}</pre>}
-      <div className="row">
-        <button onClick={() => decide(true)} disabled={act.busy}>Apply</button>
-        <button className="danger" onClick={() => decide(false)} disabled={act.busy}>Reject</button>
-      </div>
-      <ErrorLine error={act.error} />
-    </article>
+    </Item>
   );
 }

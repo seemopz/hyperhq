@@ -2,27 +2,32 @@ import { useState } from "react";
 import { api, apiText, co, type Agent, type Template } from "../api";
 import { href } from "../router";
 import { usePoll } from "../poll";
-import { Avatar, ErrorLine, useAction, when } from "./common";
+import { Avatar, Button, Card, Empty, ErrorLine, Page, PageHeader, Row, Rows, Section, useAction, when } from "./common";
 import { AgentEditor, type Doc } from "./AgentEditor";
 
 /// Agents as an org chart: a tree by `reports_to` (spec §15: the org chart is edited here).
 export function Agents({ slug }: { slug: string }) {
   const call = co(slug);
   const { data, error, reload } = usePoll(() => call("GET", "/agents") as Promise<Agent[]>, 0, [slug]);
+  const [adding, setAdding] = useState<"form" | "md" | null>(null);
   const agents = data ?? [];
   const names = new Set(agents.map((a) => a.name));
   const roots = agents.filter((a) => !a.reports_to || !names.has(a.reports_to));
   const children = (name: string) => agents.filter((a) => a.reports_to === name);
+  // A tree node with the Row look; Row itself is an <li> without room for the nested list.
   const node = (a: Agent, seen: Set<string>): React.ReactNode => (
     <li key={a.id}>
-      <div className="agent-row">
+      <div className="row-item linked">
         <Avatar name={a.name} agent size={32} />
-        <a href={href({ view: "agent", slug, id: a.id })}>{a.name}</a>
-        {a.title && <span className="muted">{a.title}</span>}
-        <span className="spacer" />
-        {a.paused && <span className="badge b-waiting_human">paused</span>}
-        {a.owner_user_id && <span className="badge">personal</span>}
-        {a.reports_to && !names.has(a.reports_to) && <span className="muted small">reports to {a.reports_to}</span>}
+        <div className="row-text">
+          <a href={href({ view: "agent", slug, id: a.id })} className="row-title">{a.name}</a>
+          {a.title && <span className="meta">{a.title}</span>}
+        </div>
+        <div className="row-trail">
+          {a.paused && <span className="badge b-waiting_human">paused</span>}
+          {a.owner_user_id && <span className="badge">personal</span>}
+          {a.reports_to && !names.has(a.reports_to) && <span className="meta">reports to {a.reports_to}</span>}
+        </div>
       </div>
       {!seen.has(a.name) && children(a.name).length > 0 && (
         <ul>{children(a.name).map((c) => node(c, new Set([...seen, a.name])))}</ul>
@@ -30,17 +35,16 @@ export function Agents({ slug }: { slug: string }) {
     </li>
   );
   return (
-    <section>
-      <h2>Agents</h2>
+    <Page kind="list">
+      <PageHeader title="Agents" meta={data && `${agents.length} ${agents.length === 1 ? "agent" : "agents"}`}
+        actions={<Button variant="primary" onClick={() => setAdding("form")}>New agent</Button>} />
+      {adding && <NewAgent slug={slug} mode={adding} setMode={setAdding} done={reload} />}
       <ErrorLine error={error} />
-      {data && agents.length === 0 && <p className="muted">No agents yet.</p>}
-      <ul className="tree">{roots.map((a) => node(a, new Set()))}</ul>
-      <div className="row wrap">
-        <NewAgent slug={slug} done={reload} />
-      </div>
+      {data && agents.length === 0 && <Empty title="No agents yet." />}
+      {roots.length > 0 && <ul className="tree">{roots.map((a) => node(a, new Set()))}</ul>}
       <FromTemplate slug={slug} done={reload} />
       <Skills slug={slug} />
-    </section>
+    </Page>
   );
 }
 
@@ -53,31 +57,29 @@ role: worker
 You are …`;
 
 /// A name and a model are enough to start; everything else is set on the agent's page.
-function NewAgent({ slug, done }: { slug: string; done: () => void }) {
-  const [open, setOpen] = useState<"form" | "md" | null>(null);
+function NewAgent(
+  { slug, mode, setMode, done }:
+  { slug: string; mode: "form" | "md"; setMode: (m: "form" | "md" | null) => void; done: () => void },
+) {
   const [name, setName] = useState("");
   const [model, setModel] = useState("sonnet");
   const [md, setMd] = useState(TEMPLATE);
   const act = useAction();
   const opened = (a: Agent) => { location.hash = href({ view: "agent", slug, id: a.id }); };
-  if (!open) return <button onClick={() => setOpen("form")}>New agent</button>;
-  if (open === "md") {
+  if (mode === "md") {
     return (
-      <div className="card form">
+      <Card title="New agent">
         <label>AGENT.md<textarea className="code" rows={14} value={md} onChange={(e) => setMd(e.target.value)} /></label>
         <ErrorLine error={act.error} />
         <div className="row">
-          <button onClick={() => act.run(async () => opened(await co(slug)("POST", "/agents/import", { agent_md: md })), done)} disabled={act.busy}>Import</button>
-          <button className="link" onClick={() => setOpen(null)}>Cancel</button>
+          <Button onClick={() => act.run(async () => opened(await co(slug)("POST", "/agents/import", { agent_md: md })), done)} disabled={act.busy}>Import</Button>
+          <Button onClick={() => setMode(null)}>Cancel</Button>
         </div>
-      </div>
+      </Card>
     );
   }
   return (
-    <form className="card form" onSubmit={(e) => {
-      e.preventDefault();
-      act.run(async () => opened(await co(slug)("POST", "/agents", { name, model, prompt: "" })), done);
-    }}>
+    <Card title="New agent" onSubmit={() => act.run(async () => opened(await co(slug)("POST", "/agents", { name, model, prompt: "" })), done)}>
       <div className="grid2">
         <label>Name<input value={name} onChange={(e) => setName(e.target.value.toLowerCase())} placeholder="e.g. heimdall" pattern="[a-z0-9-]+" required autoFocus /></label>
         <label>Model<input list="new-agent-models" value={model} onChange={(e) => setModel(e.target.value)} required />
@@ -85,13 +87,13 @@ function NewAgent({ slug, done }: { slug: string; done: () => void }) {
         </label>
       </div>
       <ErrorLine error={act.error} />
-      <div className="row">
-        <button type="submit" disabled={act.busy}>Create and set up</button>
-        <button type="button" className="link" onClick={() => setOpen("md")}>Paste an AGENT.md instead</button>
+      <div className="row wrap">
+        <Button variant="primary" type="submit" disabled={act.busy}>Create and set up</Button>
+        <Button onClick={() => setMode(null)}>Cancel</Button>
         <span className="spacer" />
-        <button type="button" className="link" onClick={() => setOpen(null)}>Cancel</button>
+        <Button variant="ghost" size="sm" onClick={() => setMode("md")}>Paste an AGENT.md instead</Button>
       </div>
-    </form>
+    </Card>
   );
 }
 
@@ -108,23 +110,22 @@ function FromTemplate({ slug, done }: { slug: string; done: () => void }) {
       done,
     );
   return (
-    <>
-      <h3>From a template</h3>
+    <Section title="From a template">
       <ErrorLine error={act.error} />
-      <ul className="list">
+      <Rows>
         {data.map((t) => (
-          <li key={key(t)} className="row wrap">
-            <span><strong>{t.name ?? t.path}</strong> <span className="muted small">{t.source} · {t.path}</span></span>
-            {t.description && <span className="muted small">{t.description}</span>}
-            <span className="spacer" />
-            <input aria-label={`Name for the agent from ${t.path}`} placeholder={t.name ?? "name"} value={names[key(t)] ?? ""} size={12}
-              onChange={(e) => setNames({ ...names, [key(t)]: e.target.value })} />
-            <button disabled={act.busy} onClick={() => create(t, false)}>Create</button>
-            {t.personal && <button disabled={act.busy} onClick={() => create(t, true)}>Create for me</button>}
-          </li>
+          <Row key={key(t)} title={t.name ?? t.path} meta={<>{t.source} · {t.path}</>}
+            trailing={<>
+              <input aria-label={`Name for the agent from ${t.path}`} placeholder={t.name ?? "name"} value={names[key(t)] ?? ""} size={12}
+                onChange={(e) => setNames({ ...names, [key(t)]: e.target.value })} />
+              <Button size="sm" disabled={act.busy} onClick={() => create(t, false)}>Create</Button>
+              {t.personal && <Button size="sm" disabled={act.busy} onClick={() => create(t, true)}>Create for me</Button>}
+            </>}>
+            {t.description && <span className="hint">{t.description}</span>}
+          </Row>
         ))}
-      </ul>
-    </>
+      </Rows>
+    </Section>
   );
 }
 
@@ -153,32 +154,31 @@ function Skills({ slug }: { slug: string }) {
       () => { setEdit(null); return reload(); },
     );
   return (
-    <>
-      <h3>Skills</h3>
-      <p className="muted small">Agents use the ones listed under <code>skills:</code> in their AGENT.md. Import existing ones with <code>guildhq admin skills-import</code>.</p>
+    <Section title="Skills" actions={!edit && (
+      <Button size="sm" onClick={() => setEdit({ name: "new-skill", md: SKILL, other: {}, existing: false })}>New skill</Button>
+    )}>
+      <p className="hint">Agents use the ones listed under <code>skills:</code> in their AGENT.md. Import existing ones with <code>guildhq admin skills-import</code>.</p>
       <ErrorLine error={error ?? act.error} />
-      <ul className="list">
-        {data?.map((s) => (
-          <li key={s.name} className="row wrap">
-            <button className="link" onClick={() => open(s.name)}>{s.name}</button>
-            <span className="muted small">{s.description}</span>
-          </li>
-        ))}
-      </ul>
-      {edit ? (
-        <div className="card form">
+      {data && data.length > 0 && (
+        <Rows>
+          {data.map((s) => (
+            <Row key={s.name} title={s.name} meta={s.description}
+              trailing={<Button variant="ghost" size="sm" onClick={() => open(s.name)}>Edit</Button>} />
+          ))}
+        </Rows>
+      )}
+      {edit && (
+        <Card title={edit.existing ? edit.name : "New skill"}>
           <label>Name <input value={edit.name} readOnly={edit.existing} onChange={(e) => setEdit({ ...edit, name: e.target.value })} /></label>
           <label>SKILL.md<textarea className="code" rows={12} value={edit.md} onChange={(e) => setEdit({ ...edit, md: e.target.value })} /></label>
-          {Object.keys(edit.other).length > 0 && <p className="muted small">Also: {Object.keys(edit.other).join(", ")}</p>}
+          {Object.keys(edit.other).length > 0 && <p className="hint">Also: {Object.keys(edit.other).join(", ")}</p>}
           <div className="row">
-            <button disabled={act.busy} onClick={save}>Save</button>
-            <button className="link" onClick={() => setEdit(null)}>Cancel</button>
+            <Button variant="primary" disabled={act.busy} onClick={save}>Save</Button>
+            <Button onClick={() => setEdit(null)}>Cancel</Button>
           </div>
-        </div>
-      ) : (
-        <button onClick={() => setEdit({ name: "new-skill", md: SKILL, other: {}, existing: false })}>New skill</button>
+        </Card>
       )}
-    </>
+    </Section>
   );
 }
 
@@ -227,28 +227,27 @@ export function AgentView({ slug, id }: { slug: string; id: string }) {
     () => { setDraft(null); return reload(); },
   );
   return (
-    <section>
-      <p><a className="back" href={href({ view: "agents", slug })}>← Agents</a></p>
-      <div className="agent-head">
-        <Avatar name={data.agent.name} agent size={56} />
-        <div>
-          <h2>{data.agent.name}</h2>
-          <div className="row wrap">
-            {data.agent.title && <span className="muted">{data.agent.title}</span>}
-            <span className="badge">{data.agent.model}</span>
-            <span className="badge">effort {data.agent.effort}</span>
-            {data.agent.paused && <span className="badge b-waiting_human">paused</span>}
-          </div>
-        </div>
-        <span className="spacer" />
-        <button disabled={act.busy} onClick={() => act.run(async () => {
-          const c = await call("POST", "/chats", { agent_id: id });
-          location.hash = href({ view: "chat", slug, id: c.id });
-        })}>Chat</button>
-        <button className="ghost" disabled={act.busy} onClick={() => act.run(() => call("PATCH", `/agents/${id}`, { paused: !data.agent.paused }), reload)}>
-          {data.agent.paused ? "Resume" : "Pause"}
-        </button>
-      </div>
+    <Page kind="detail">
+      <PageHeader
+        back={{ href: href({ view: "agents", slug }), label: "Agents" }}
+        leading={<Avatar name={data.agent.name} agent size={56} />}
+        title={data.agent.name}
+        meta={<>
+          {data.agent.title && <span>{data.agent.title}</span>}
+          <span className="badge">{data.agent.model}</span>
+          <span className="badge">effort {data.agent.effort}</span>
+          {data.agent.paused && <span className="badge b-waiting_human">paused</span>}
+        </>}
+        actions={<>
+          <Button variant="primary" disabled={act.busy} onClick={() => act.run(async () => {
+            const c = await call("POST", "/chats", { agent_id: id });
+            location.hash = href({ view: "chat", slug, id: c.id });
+          })}>Chat</Button>
+          <Button disabled={act.busy} onClick={() => act.run(() => call("PATCH", `/agents/${id}`, { paused: !data.agent.paused }), reload)}>
+            {data.agent.paused ? "Resume" : "Pause"}
+          </Button>
+        </>}
+      />
       <nav className="tabs" role="tablist" aria-label="Agent">
         {TABS.map(([key, label]) => (
           <button key={key} role="tab" aria-selected={tab === key} onClick={() => setTab(key)}>{label}</button>
@@ -259,39 +258,34 @@ export function AgentView({ slug, id }: { slug: string; id: string }) {
         <AgentEditor key={data.revisions[0]?.rev} slug={slug} agent={data.agent} doc={data.doc} base={data.revisions[0]?.rev} agents={data.agents} saved={reload} />
       )}
       {tab === "md" && (
-        <>
-          <p className="muted small">The same document as text, for pasting or copying a whole agent.</p>
+        <div className="form">
+          <p className="hint">The same document as text, for pasting or copying a whole agent.</p>
           <textarea aria-label="AGENT.md" className="code" rows={22} value={text} onChange={(e) => edit(e.target.value)} />
           <ErrorLine error={act.error} />
-          <button onClick={save} disabled={act.busy || draft === null}>Save as new revision</button>
-        </>
+          <Button variant="primary" onClick={save} disabled={act.busy || draft === null}>Save as new revision</Button>
+        </div>
       )}
       {tab === "revisions" && (
-        <ol className="list">
+        <Rows>
           {data.revisions.map((r) => (
-            <li key={r.rev} className="row wrap">
-              <span className="badge">#{r.rev}</span>
-              <span className="muted small">{r.actor_kind} {r.actor_id.slice(0, 8)} · {when(r.ts_ms)}</span>
-              <span className="spacer" />
-              {r.rev === data.revisions[0]?.rev ? <span className="muted small">current</span> : (
-                <button className="link" disabled={act.busy} onClick={() => act.run(() => call("POST", `/agents/${id}/revisions/${r.rev}/restore`), () => { setDraft(null); return reload(); })}>restore</button>
-              )}
-            </li>
+            <Row key={r.rev} leading={<span className="badge">#{r.rev}</span>} title={`${r.actor_kind} ${r.actor_id.slice(0, 8)}`} meta={when(r.ts_ms)}
+              trailing={r.rev === data.revisions[0]?.rev ? <span className="meta">current</span> : (
+                <Button variant="ghost" size="sm" disabled={act.busy} onClick={() => act.run(() => call("POST", `/agents/${id}/revisions/${r.rev}/restore`), () => { setDraft(null); return reload(); })}>Restore</Button>
+              )} />
           ))}
-        </ol>
+        </Rows>
       )}
       {tab === "memory" && (
-        <>
-          {data.memory.length === 0 && <p className="muted">The agent has written no memory yet.</p>}
-          <ul className="list">
+        data.memory.length === 0 ? <Empty title="The agent has written no memory yet." /> : (
+          <Rows>
             {data.memory.map((m) => (
               <li key={m.name}><MemoryFile slug={slug} id={id} name={m.name} /></li>
             ))}
-          </ul>
-        </>
+          </Rows>
+        )
       )}
       {tab !== "md" && <ErrorLine error={act.error} />}
-    </section>
+    </Page>
   );
 }
 
@@ -302,17 +296,16 @@ function MemoryFile({ slug, id, name }: { slug: string; id: string; name: string
   if (text === null) {
     return (
       <>
-        <button className="link" disabled={act.busy} onClick={() => act.run(async () => setText(await apiText(url)))}>{name}</button>
+        <Button variant="ghost" size="sm" disabled={act.busy} onClick={() => act.run(async () => setText(await apiText(url)))}>{name}</Button>
         <ErrorLine error={act.error} />
       </>
     );
   }
   return (
-    <div className="form">
-      <strong>{name}</strong>
+    <Card title={name}>
       <textarea aria-label={name} className="code" rows={8} value={text} onChange={(e) => setText(e.target.value)} />
       <ErrorLine error={act.error} />
-      <button onClick={() => act.run(() => api("PUT", url, { text }))} disabled={act.busy}>Save</button>
-    </div>
+      <Button variant="primary" onClick={() => act.run(() => api("PUT", url, { text }))} disabled={act.busy}>Save</Button>
+    </Card>
   );
 }

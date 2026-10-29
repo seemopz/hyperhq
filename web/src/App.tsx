@@ -10,7 +10,7 @@ import { Costs } from "./views/Costs";
 import { ChatView } from "./views/Chat";
 import { Docs, DocView } from "./views/Docs";
 import { Notifications } from "./views/Notifications";
-import { Avatar } from "./views/common";
+import { Avatar, Button } from "./views/common";
 import { usePoll } from "./poll";
 
 export function App() {
@@ -24,7 +24,7 @@ export function App() {
     window.addEventListener(SESSION_ENDED, end);
     return () => window.removeEventListener(SESSION_ENDED, end);
   }, []);
-  if (user === undefined) return <p className="center muted">Loading…</p>;
+  if (user === undefined) return <p className="center hint">Loading…</p>;
   if (user === null) {
     return <Login onLogin={(u) => { setEnded(false); setUser(u); }} />;
   }
@@ -67,7 +67,7 @@ function Login({ onLogin, note }: { onLogin: (u: User) => void; note?: string })
       <form onSubmit={submit}>
         <span className="mark" aria-hidden="true" />
         <h1>GuildHQ</h1>
-        {note && <p className="small">{note}</p>}
+        {note && <p className="hint">{note}</p>}
         <label>
           E-mail or user name
           <input type="text" autoComplete="username" autoCapitalize="none" spellCheck={false} value={email} onChange={(e) => setEmail(e.target.value)} required autoFocus />
@@ -77,7 +77,7 @@ function Login({ onLogin, note }: { onLogin: (u: User) => void; note?: string })
           <input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
         </label>
         {error && <p className="error" role="alert">{error}</p>}
-        <button type="submit" disabled={busy}>Log in</button>
+        <Button variant="primary" type="submit" disabled={busy}>Log in</Button>
       </form>
     </main>
   );
@@ -92,11 +92,21 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
   useEffect(() => {
     if (route.view === "home" && companies && companies.length > 0) location.hash = href({ view: "inbox", slug: companies[0].slug });
   }, [route, companies]);
+  // A new page starts at its top; hash changes keep the old scroll position otherwise.
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [route]);
   const logout = async () => {
     await api("POST", "/auth/logout").catch(() => undefined);
     onLogout();
   };
-  const slug = "slug" in route ? route.slug : null;
+  // Pages outside a company (your notifications) keep the last company's navigation.
+  const [last, setLast] = useState<string | null>(null);
+  const routeSlug = "slug" in route ? route.slug : null;
+  useEffect(() => {
+    if (routeSlug) setLast(routeSlug);
+  }, [routeSlug]);
+  const slug = routeSlug ?? last ?? companies?.[0]?.slug ?? null;
   // Board and documents can be switched off per company (spec §4).
   const [off, setOff] = useState<Set<string>>(new Set());
   useEffect(() => {
@@ -156,13 +166,13 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
               <Avatar name={user.name} size={22} />
               <span>{user.name}</span>
             </a>
-            <button className="link" onClick={logout}>Log out</button>
+            <Button variant="ghost" size="sm" onClick={logout}>Log out</Button>
           </div>
         </div>
       </aside>
       {/* Keyed by company and item: switching never carries a draft over to the next one. */}
       <main className="page">
-        {companies && companies.length === 0 && <p className="muted">You are not a member of any company yet. An admin can add you.</p>}
+        {companies && companies.length === 0 && <p className="hint">You are not a member of any company yet. An admin can add you.</p>}
         {route.view === "me" && <Notifications />}
         {route.view === "inbox" && <Inbox key={route.slug} slug={route.slug} />}
         {route.view === "board" && <Board key={route.slug} slug={route.slug} />}

@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { apiText, co, type Agent, type Comment, type DocSummary, type Goal, type Project, type Run, type Task } from "../api";
 import { label } from "../board";
 import { describe, type Line } from "../events";
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { splitLabels, STATUSES } from "./Board";
-import { Avatar, Badge, ErrorLine, useAction, when } from "./common";
+import { Avatar, Badge, Button, Card, ErrorLine, Page, PageHeader, Row, Rows, Section, useAction, when } from "./common";
 import { Release } from "./Inbox";
 import { Markdown } from "../markdown";
 
@@ -47,118 +47,121 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
       : c.author_kind === "human"
         ? people.get(c.author_id ?? "") ?? "a person"
         : "system";
+  const assignee = task.assignee_agent_id ? `@${names.get(task.assignee_agent_id) ?? "agent"}` : task.assignee_user_id ? people.get(task.assignee_user_id) : null;
+  const title = (t: string) => data.tasks.find((x) => x.id === t)?.title ?? t.slice(-6);
+  const link = (t: string) => <a href={href({ view: "task", slug, id: t })}>{title(t)}</a>;
   return (
-    <section>
-      <p><a className="back" href={href({ view: "board", slug })}>← Board</a></p>
-      <EditableText task={task} save={(patch) => update(patch)} busy={act.busy} />
-      <div className="detail">
-      <div className="detail-main">
-      <ErrorLine error={error ?? act.error} />
-      <Related slug={slug} task={task} dependsOn={data.depends_on} children={data.children} tasks={data.tasks} done={reload} />
-      <Attached slug={slug} id={id} docs={data.documents} done={reload} />
-      <Results slug={slug} id={id} />
-      <h3>Thread</h3>
-      <ol className="thread">
-        {comments.map((c) => (
-          <li key={c.id} className={`comment a-${c.author_kind}`}>
-            <Avatar name={author(c)} agent={c.author_kind === "agent"} size={28} />
-            <div className="bubble">
-              <div className="muted small"><span className="author">{author(c)}</span> · {when(c.created_ms)}</div>
-              <div className="pre">{c.body}</div>
-            </div>
-          </li>
-        ))}
-      </ol>
-      <CommentBox slug={slug} id={id} done={reload} />
-      <h3>Runs</h3>
-      {runs.length === 0 && <p className="muted">No runs yet.</p>}
-      <ol className="runs">
-        {[...runs].reverse().map((r) => <RunItem key={r.id} slug={slug} run={r} agent={names.get(r.agent_id)} done={reload} />)}
-      </ol>
-      </div>
-      <aside className="props card" aria-label="Properties">
-        <label>Status
-          <select value={task.status} onChange={(e) => update({ status: e.target.value })}>
-            {STATUSES.map((s) => <option key={s} value={s}>{label(s)}</option>)}
-          </select>
-        </label>
-        <label>Assignee
-          <select
-            value={task.assignee_agent_id ? `a:${task.assignee_agent_id}` : task.assignee_user_id ? `u:${task.assignee_user_id}` : ""}
-            onChange={(e) => {
-              const v = e.target.value;
-              if (v === "") update({ assignee_agent_id: "" });
-              if (v.startsWith("a:")) update({ assignee_agent_id: v.slice(2) });
-              if (v.startsWith("u:")) update({ assignee_user_id: v.slice(2) });
-            }}
-          >
-            <option value="">nobody</option>
-            <optgroup label="Agents">{agents.map((a) => <option key={a.id} value={`a:${a.id}`}>{a.name}</option>)}</optgroup>
-            <optgroup label="People">{data.members.map((m) => <option key={m.user_id} value={`u:${m.user_id}`}>{m.name}</option>)}</optgroup>
-          </select>
-        </label>
-        {task.held && <><span className="badge">awaiting approval</span><Release slug={slug} task={task.id} done={reload} /></>}
-        <label>Priority
-          <select value={task.priority} onChange={(e) => update({ priority: e.target.value })}>
-            {["low", "normal", "high", "urgent"].map((p) => <option key={p}>{p}</option>)}
-          </select>
-        </label>
-        <Due ms={task.due_ms} save={(due_ms) => update({ due_ms })} />
-        <label>Project
-          <select value={task.project_id ?? ""} onChange={(e) => update({ project_id: e.target.value })}>
-            <option value="">none</option>
-            {data.projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-          </select>
-        </label>
-        <label>Goal
-          <select value={task.goal_id ?? ""} onChange={(e) => update({ goal_id: e.target.value })}>
-            <option value="">none</option>
-            {data.goals.filter((g) => g.status === "active" || g.id === task.goal_id).map((g) => <option key={g.id} value={g.id}>{g.title}</option>)}
-          </select>
-        </label>
-        <div className="field"><span>Labels</span><Labels labels={task.labels} save={(labels) => update({ labels })} busy={act.busy} /></div>
-      </aside>
-      </div>
-    </section>
+    <Page kind="detail">
+      <Editable task={task} save={(patch) => update(patch)} busy={act.busy}
+        back={{ href: href({ view: "board", slug }), label: "Board" }}
+        meta={[label(task.status), assignee, `updated ${when(task.updated_ms)}`].filter(Boolean).join(" · ")}
+        aside={
+          <aside className="card props" aria-label="Properties">
+            <label>Status
+              <select value={task.status} onChange={(e) => update({ status: e.target.value })}>
+                {STATUSES.map((s) => <option key={s} value={s}>{label(s)}</option>)}
+              </select>
+            </label>
+            <label>Assignee
+              <select
+                value={task.assignee_agent_id ? `a:${task.assignee_agent_id}` : task.assignee_user_id ? `u:${task.assignee_user_id}` : ""}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v === "") update({ assignee_agent_id: "" });
+                  if (v.startsWith("a:")) update({ assignee_agent_id: v.slice(2) });
+                  if (v.startsWith("u:")) update({ assignee_user_id: v.slice(2) });
+                }}
+              >
+                <option value="">nobody</option>
+                <optgroup label="Agents">{agents.map((a) => <option key={a.id} value={`a:${a.id}`}>{a.name}</option>)}</optgroup>
+                <optgroup label="People">{data.members.map((m) => <option key={m.user_id} value={`u:${m.user_id}`}>{m.name}</option>)}</optgroup>
+              </select>
+            </label>
+            {task.held && <div className="field wide"><span className="badge">awaiting approval</span><div className="row wrap"><Release slug={slug} task={task.id} done={reload} /></div></div>}
+            <label>Priority
+              <select value={task.priority} onChange={(e) => update({ priority: e.target.value })}>
+                {["low", "normal", "high", "urgent"].map((p) => <option key={p}>{p}</option>)}
+              </select>
+            </label>
+            <Due ms={task.due_ms} save={(due_ms) => update({ due_ms })} />
+            <label>Project
+              <select value={task.project_id ?? ""} onChange={(e) => update({ project_id: e.target.value })}>
+                <option value="">none</option>
+                {data.projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+              </select>
+            </label>
+            <label>Goal
+              <select value={task.goal_id ?? ""} onChange={(e) => update({ goal_id: e.target.value })}>
+                <option value="">none</option>
+                {data.goals.filter((g) => g.status === "active" || g.id === task.goal_id).map((g) => <option key={g.id} value={g.id}>{g.title}</option>)}
+              </select>
+            </label>
+            {task.parent_task_id && <div className="field wide"><span>Part of</span>{link(task.parent_task_id)}</div>}
+            {data.children.length > 0 && (
+              <div className="field wide"><span>Sub-tasks</span><span>{data.children.map((d, i) => <span key={d}>{i > 0 && ", "}{link(d)}</span>)}</span></div>
+            )}
+            <div className="field wide"><span>Labels</span><Labels labels={task.labels} save={(labels) => update({ labels })} busy={act.busy} /></div>
+          </aside>
+        }>
+        <ErrorLine error={error ?? act.error} />
+        <Waits slug={slug} task={task} dependsOn={data.depends_on} tasks={data.tasks} title={title} done={reload} />
+        <Attached slug={slug} id={id} docs={data.documents} done={reload} />
+        <Results slug={slug} id={id} />
+        <Section title="Thread">
+          <ol className="thread">
+            {comments.map((c) => (
+              <li key={c.id} className={`comment a-${c.author_kind}`}>
+                <Avatar name={author(c)} agent={c.author_kind === "agent"} size={28} />
+                <div className="bubble">
+                  <span className="meta"><span className="author">{author(c)}</span> {when(c.created_ms)}</span>
+                  <div className="pre">{c.body}</div>
+                </div>
+              </li>
+            ))}
+          </ol>
+          <CommentBox slug={slug} id={id} done={reload} />
+        </Section>
+        <Section title="Runs">
+          {runs.length === 0 && <p className="hint">No runs yet.</p>}
+          <ol className="stack plain">
+            {[...runs].reverse().map((r) => <RunItem key={r.id} slug={slug} run={r} agent={names.get(r.agent_id)} done={reload} />)}
+          </ol>
+        </Section>
+      </Editable>
+    </Page>
   );
 }
 
-/// Parent, sub-tasks and what this task waits for; dependencies can be added and removed here.
-function Related(
-  { slug, task, dependsOn, children, tasks, done }:
-  { slug: string; task: Task; dependsOn: string[]; children: string[]; tasks: Task[]; done: () => void },
+/// What this task waits for; dependencies can be added and removed here.
+function Waits(
+  { slug, task, dependsOn, tasks, title, done }:
+  { slug: string; task: Task; dependsOn: string[]; tasks: Task[]; title: (id: string) => string; done: () => void },
 ) {
   const [pick, setPick] = useState("");
   const act = useAction();
   const call = co(slug);
-  const title = (id: string) => tasks.find((t) => t.id === id)?.title ?? id.slice(-6);
-  const link = (id: string) => <a href={href({ view: "task", slug, id })}>{title(id)}</a>;
   const candidates = tasks.filter((t) => t.id !== task.id && !dependsOn.includes(t.id) && !["done", "cancelled"].includes(t.status));
   return (
-    <div className="small">
-      {task.parent_task_id && <p>Part of {link(task.parent_task_id)}</p>}
-      {children.length > 0 && <p>Sub-tasks: {children.map((d, i) => <span key={d}>{i > 0 && ", "}{link(d)}</span>)}</p>}
-      <p>
-        Waits for:{" "}
-        {dependsOn.length === 0 && <span className="muted">nothing</span>}
-        {dependsOn.map((d) => (
-          <span key={d}>
-            {link(d)}{" "}
-            <button className="link" aria-label={`Stop waiting for ${title(d)}`} disabled={act.busy}
-              onClick={() => act.run(() => call("DELETE", `/tasks/${task.id}/dependencies/${d}`), done)}>×</button>{" "}
-          </span>
-        ))}
-      </p>
+    <Section title="Waits for">
+      {dependsOn.length > 0 && (
+        <Rows>
+          {dependsOn.map((d) => (
+            <Row key={d} href={href({ view: "task", slug, id: d })} title={title(d)}
+              trailing={<Button variant="ghost" size="sm" aria-label={`Stop waiting for ${title(d)}`} disabled={act.busy}
+                onClick={() => act.run(() => call("DELETE", `/tasks/${task.id}/dependencies/${d}`), done)}>Remove</Button>} />
+          ))}
+        </Rows>
+      )}
       <form className="row wrap" onSubmit={(e) => { e.preventDefault(); act.run(() => call("POST", `/tasks/${task.id}/dependencies`, { depends_on: pick }), () => { setPick(""); done(); }); }}>
         <label className="sr-only" htmlFor="dep">Wait for</label>
         <select id="dep" value={pick} onChange={(e) => setPick(e.target.value)}>
-          <option value="">wait for another task…</option>
+          <option value="">{dependsOn.length ? "and another task…" : "nothing yet; pick a task…"}</option>
           {candidates.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}
         </select>
-        <button type="submit" disabled={act.busy || !pick}>Add</button>
+        <Button type="submit" disabled={act.busy || !pick}>Add</Button>
       </form>
       <ErrorLine error={act.error} />
-    </div>
+    </Section>
   );
 }
 
@@ -169,15 +172,17 @@ function Labels({ labels, save, busy }: { labels: string[]; save: (labels: strin
     return (
       <span className="row wrap">
         {labels.map((l) => <span key={l} className="badge label">{l}</span>)}
-        <button type="button" className="link" onClick={() => setText(labels.join(", "))}>{labels.length ? "edit labels" : "add labels"}</button>
+        <Button variant="ghost" size="sm" onClick={() => setText(labels.join(", "))}>{labels.length ? "Edit labels" : "Add labels"}</Button>
       </span>
     );
   }
   return (
-    <form className="row" onSubmit={async (e) => { e.preventDefault(); if (await save(splitLabels(text))) setText(null); }}>
+    <form className="form" onSubmit={async (e) => { e.preventDefault(); if (await save(splitLabels(text))) setText(null); }}>
       <input aria-label="Labels" value={text} onChange={(e) => setText(e.target.value)} placeholder="comma separated" autoFocus />
-      <button type="submit" disabled={busy}>Save</button>
-      <button type="button" className="link" onClick={() => setText(null)}>Cancel</button>
+      <div className="row">
+        <Button variant="primary" size="sm" type="submit" disabled={busy}>Save</Button>
+        <Button size="sm" onClick={() => setText(null)}>Cancel</Button>
+      </div>
     </form>
   );
 }
@@ -204,8 +209,11 @@ function localInput(ms: number | null): string {
   return new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 }
 
-/// Title and description, shown as text until someone edits them.
-function EditableText({ task, save, busy }: { task: Task; save: (patch: Record<string, unknown>) => Promise<boolean>; busy: boolean }) {
+/// The page around the task: header, then title and description shown as text until someone edits them.
+function Editable(
+  { task, save, busy, back, meta, aside, children }:
+  { task: Task; save: (patch: Record<string, unknown>) => Promise<boolean>; busy: boolean; back: { href: string; label: string }; meta: ReactNode; aside: ReactNode; children: ReactNode },
+) {
   const [edit, setEdit] = useState<{ title: string; description: string } | null>(null);
   // The text when editing began: compared against it, not the polled task, so someone else's
   // change meanwhile to the field not touched here survives.
@@ -215,31 +223,29 @@ function EditableText({ task, save, busy }: { task: Task; save: (patch: Record<s
     setBase(b);
     setEdit(b);
   };
-  if (!edit) {
-    return (
-      <>
-        <div className="row">
-          <h2>{task.title}</h2>
-          <span className="spacer" />
-          <button className="link" onClick={start}>Edit</button>
-        </div>
-        {task.description && <p className="pre">{task.description}</p>}
-      </>
-    );
-  }
   return (
-    <form className="form" onSubmit={async (e) => {
-      e.preventDefault();
-      const patch = Object.fromEntries(Object.entries(edit).filter(([k, v]) => v !== base[k as keyof typeof base]));
-      if (Object.keys(patch).length === 0 || (await save(patch))) setEdit(null);
-    }}>
-      <label>Title <input value={edit.title} onChange={(e) => setEdit({ ...edit, title: e.target.value })} required /></label>
-      <label>Description <textarea rows={6} value={edit.description} onChange={(e) => setEdit({ ...edit, description: e.target.value })} /></label>
-      <div className="row">
-        <button type="submit" disabled={busy}>Save</button>
-        <button type="button" className="link" onClick={() => setEdit(null)}>Cancel</button>
+    <>
+      <PageHeader back={back} title={task.title} meta={meta} actions={!edit && <Button onClick={start}>Edit</Button>} />
+      <div className="detail">
+        <div className="detail-main">
+          {edit ? (
+            <Card title="Edit task" onSubmit={async () => {
+              const patch = Object.fromEntries(Object.entries(edit).filter(([k, v]) => v !== base[k as keyof typeof base]));
+              if (Object.keys(patch).length === 0 || (await save(patch))) setEdit(null);
+            }}>
+              <label>Title <input value={edit.title} onChange={(e) => setEdit({ ...edit, title: e.target.value })} required /></label>
+              <label>Description <textarea rows={6} value={edit.description} onChange={(e) => setEdit({ ...edit, description: e.target.value })} /></label>
+              <div className="row">
+                <Button variant="primary" type="submit" disabled={busy}>Save</Button>
+                <Button onClick={() => setEdit(null)}>Cancel</Button>
+              </div>
+            </Card>
+          ) : task.description && <p className="pre">{task.description}</p>}
+          {children}
+        </div>
+        {aside}
       </div>
-    </form>
+    </>
   );
 }
 
@@ -258,33 +264,29 @@ function Attached({ slug, id, docs, done }: { slug: string; id: string; docs: Do
   };
   const attachedIds = new Set(docs.map((d) => d.id));
   return (
-    <div className="small">
-      <h3>Documents</h3>
-      {docs.length === 0 && <p className="muted">None attached.</p>}
-      <ul className="list">
-        {docs.map((d) => (
-          <li key={d.id}>
-            <a href={href({ view: "doc", slug, id: d.id })}>{d.title}</a>{" "}
-            <button className="link" disabled={act.busy} onClick={() => act.run(() => call("DELETE", `/tasks/${id}/documents/${d.id}`), done)}>
-              Detach
-            </button>
-          </li>
-        ))}
-      </ul>
-      {all === null ? (
-        <button className="link" onClick={() => act.run(async () => setAll(await call("GET", "/documents")))}>Attach a document…</button>
-      ) : (
+    <Section title="Documents" actions={all === null && <Button variant="ghost" size="sm" onClick={() => act.run(async () => setAll(await call("GET", "/documents")))}>Attach a document</Button>}>
+      {docs.length === 0 && all === null && <p className="hint">None attached.</p>}
+      {docs.length > 0 && (
+        <Rows>
+          {docs.map((d) => (
+            <Row key={d.id} href={href({ view: "doc", slug, id: d.id })} title={d.title}
+              trailing={<Button variant="ghost" size="sm" disabled={act.busy} onClick={() => act.run(() => call("DELETE", `/tasks/${id}/documents/${d.id}`), done)}>Detach</Button>} />
+          ))}
+        </Rows>
+      )}
+      {all !== null && (
         <form onSubmit={attach} className="row wrap">
           <label className="sr-only" htmlFor="attach-doc">Document</label>
           <select id="attach-doc" value={pick} onChange={(e) => setPick(e.target.value)} required>
             <option value="">choose…</option>
             {all.filter((d) => !attachedIds.has(d.id)).map((d) => <option key={d.id} value={d.id}>{d.title}</option>)}
           </select>
-          <button type="submit" disabled={act.busy || !pick}>Attach</button>
+          <Button variant="primary" type="submit" disabled={act.busy || !pick}>Attach</Button>
+          <Button onClick={() => setAll(null)}>Cancel</Button>
         </form>
       )}
       <ErrorLine error={act.error} />
-    </div>
+    </Section>
   );
 }
 
@@ -324,27 +326,26 @@ function Results({ slug, id }: { slug: string; id: string }) {
     if (shown.current === p) setText(body);
   };
   if (!data || data.length === 0) return <ErrorLine error={error} />;
+  const previewable = (p: string) => kind(p) === "image" || kind(p) === "text";
   return (
-    <div className="small">
-      <h3>Results</h3>
-      <ul className="list">
+    <Section title="Results">
+      <Rows>
         {data.map((f) => (
-          <li key={f.path}>
-            {kind(f.path) === "file" || kind(f.path) === "pdf" ? (
-              <a href={url(f.path)} target="_blank" rel="noopener">{f.path}</a>
-            ) : (
-              <button className="link" onClick={() => show(f.path)} aria-expanded={open === f.path}>{f.path}</button>
-            )}{" "}
-            <span className="muted">{size(f.bytes)} · {when(f.modified_ms)}</span>{" "}
-            <a href={url(f.path)} download>Download</a>
-            {open === f.path && kind(f.path) === "image" && <div><img src={url(f.path)} alt={f.path} className="preview" /></div>}
+          <Row key={f.path} title={f.path} meta={`${size(f.bytes)} · ${when(f.modified_ms)}`}
+            trailing={<>
+              {previewable(f.path)
+                ? <Button variant="ghost" size="sm" onClick={() => show(f.path)} aria-expanded={open === f.path}>{open === f.path ? "Hide" : "Show"}</Button>
+                : <a className="btn ghost sm" href={url(f.path)} target="_blank" rel="noopener">Open</a>}
+              <a className="btn ghost sm" href={url(f.path)} download>Download</a>
+            </>}>
+            {open === f.path && kind(f.path) === "image" && <img src={url(f.path)} alt={f.path} className="preview" />}
             {open === f.path && kind(f.path) === "text" && (/\.(md|markdown)$/i.test(f.path) && text !== null
               ? <div className="card"><Markdown text={text} /></div>
               : <pre className="doc">{text ?? "Loading…"}</pre>)}
-          </li>
+          </Row>
         ))}
-      </ul>
-    </div>
+      </Rows>
+    </Section>
   );
 }
 
@@ -359,11 +360,11 @@ function CommentBox({ slug, id, done }: { slug: string; id: string; done: () => 
     });
   };
   return (
-    <form onSubmit={submit} className="form">
+    <form onSubmit={submit} className="composer">
       <label className="sr-only" htmlFor="comment">Comment</label>
       <textarea id="comment" value={body} onChange={(e) => setBody(e.target.value)} rows={3} placeholder="Write a comment; @name wakes that agent" required />
       <ErrorLine error={act.error} />
-      <button type="submit" disabled={act.busy}>Comment</button>
+      <Button variant="primary" type="submit" disabled={act.busy}>Comment</Button>
     </form>
   );
 }
@@ -373,16 +374,16 @@ function RunItem({ slug, run, agent, done }: { slug: string; run: Run; agent?: s
   const act = useAction();
   const stop = () => act.run(() => co(slug)("POST", `/runs/${run.id}/stop`), done);
   return (
-    <li className="card">
+    <li className="card run">
       <div className="row wrap">
         <strong>@{agent ?? "agent"}</strong>
         <Badge value={run.status === "finished" ? run.outcome : run.status} />
-        <span className="muted small">{run.trigger} · {when(run.started_ms ?? run.created_ms)}</span>
+        <span className="meta">{run.trigger} · {when(run.started_ms ?? run.created_ms)}</span>
         <span className="spacer" />
-        {run.status === "running" && <button className="danger" onClick={stop} disabled={act.busy}>Stop</button>}
-        {run.status !== "queued" && <button className="link" onClick={() => setOpen(!open)} aria-expanded={open}>{open ? "Hide" : "Show"} protocol</button>}
+        {run.status === "running" && <Button variant="danger" size="sm" onClick={stop} disabled={act.busy}>Stop</Button>}
+        {run.status !== "queued" && <Button variant="ghost" size="sm" onClick={() => setOpen(!open)} aria-expanded={open}>{open ? "Hide" : "Show"} protocol</Button>}
       </div>
-      {run.outcome_detail && <p className="small muted pre">{run.outcome_detail.slice(0, 500)}</p>}
+      {run.outcome_detail && <p className="hint pre">{run.outcome_detail.slice(0, 500)}</p>}
       <ErrorLine error={act.error} />
       {open && <Protocol slug={slug} run={run} />}
     </li>
@@ -425,7 +426,7 @@ function Protocol({ slug, run }: { slug: string; run: Run }) {
   return (
     <div className="protocol" ref={box} aria-live="polite">
       {lines.length === 0 && (
-        <span className="muted">{run.status === "finished" ? "No protocol (older protocols are removed after a while)." : "No output yet."}</span>
+        <span className="hint">{run.status === "finished" ? "No protocol (older protocols are removed after a while)." : "No output yet."}</span>
       )}
       {lines.map((l, i) => <div key={i} className={`l-${l.kind}`}>{l.text}</div>)}
     </div>
