@@ -1,5 +1,5 @@
 #!/bin/sh
-# Sandbox feasibility check for GuildHQ runs (M0 Task 0.2).
+# Sandbox feasibility check for HyperHQ runs (M0 Task 0.2).
 # Run as root on the target host: sh sandbox-check.sh <unprivileged-test-user>
 # Read-only except for one transient systemd unit and a scratch dir under /tmp, both removed at the end.
 # Exit 0 = bwrap works for an unprivileged user inside a hardened unit.
@@ -19,13 +19,13 @@ command -v bwrap >/dev/null || { echo "FAIL: bubblewrap not installed (apt insta
 
 task=$(mktemp -d /tmp/ghq-sbx.XXXXXX)
 trap 'rm -rf "$task"' EXIT
-# A planted settings dir, a repo config and hooks, as GuildHQ hides and protects them in every run.
+# A planted settings dir, a repo config and hooks, as HyperHQ hides and protects them in every run.
 mkdir -p "$task/.claude" "$task/repo.git/hooks"
 echo planted >"$task/.claude/settings.json"
 echo '[core]' >"$task/repo.git/config"
 chown -R "$user" "$task"
 
-# Exactly the hardening of ops/systemd/guildhq-worker@.service, so a pass here means the real
+# Exactly the hardening of ops/systemd/hyperhq-worker@.service, so a pass here means the real
 # unit works too. RestrictNamespaces, PrivateUsers, ProtectKernelTunables and ProtectControlGroups
 # are deliberately absent there.
 if systemd-run --quiet --wait --pipe --collect \

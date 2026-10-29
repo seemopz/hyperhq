@@ -1165,43 +1165,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "guildhq"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "argon2",
- "axum",
- "base64ct",
- "chacha20poly1305",
- "chrono",
- "clap",
- "croner",
- "hmac 0.13.0",
- "http-body-util",
- "hyper",
- "hyper-util",
- "ldap3",
- "lettre",
- "nix",
- "rand 0.10.3",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "sha2 0.11.1",
- "tempfile",
- "tokio",
- "toml",
- "tower",
- "tower-http 0.7.1",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "web-push-native",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1406,6 +1369,43 @@ dependencies = [
  "tokio",
  "tower-service",
  "tracing",
+]
+
+[[package]]
+name = "hyperhq"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "argon2",
+ "axum",
+ "base64ct",
+ "chacha20poly1305",
+ "chrono",
+ "clap",
+ "croner",
+ "hmac 0.13.0",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ldap3",
+ "lettre",
+ "nix",
+ "rand 0.10.3",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2 0.11.1",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tower",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "web-push-native",
 ]
 
 [[package]]

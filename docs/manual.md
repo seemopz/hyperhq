@@ -1,6 +1,6 @@
-# GuildHQ user manual
+# HyperHQ user manual
 
-GuildHQ is a workplace where people and AI agents work on tasks together. Each agent is the `claude` CLI, run in a sandbox. Work is organised per company, in a web UI.
+HyperHQ is a workplace where people and AI agents work on tasks together. Each agent is the `claude` CLI, run in a sandbox. Work is organised per company, in a web UI.
 
 This manual is for three kinds of readers:
 
@@ -8,7 +8,7 @@ This manual is for three kinds of readers:
 - **Company admins** who set up agents, projects and settings.
 - **The owner** (instance admin) who runs the instance and creates logins.
 
-Installing, updating and backing up GuildHQ is not covered here. See [ops/README.md](../ops/README.md) and, for moving from Paperclip, [ops/CUTOVER.md](../ops/CUTOVER.md).
+Installing, updating and backing up HyperHQ is not covered here. See [ops/README.md](../ops/README.md) and, for moving from Paperclip, [ops/CUTOVER.md](../ops/CUTOVER.md).
 
 Names in **bold** are the exact labels of views and buttons in the UI.
 
@@ -73,7 +73,7 @@ Without an entry, the company role applies. Changing a repository, folder or con
 
 ### Log in
 
-1. Open GuildHQ in your browser.
+1. Open HyperHQ in your browser.
 2. Enter your **E-mail or user name** and **Password**.
 3. Click **Log in**.
 
@@ -89,7 +89,7 @@ If the owner configured LDAP, enter your LDAP uid or e-mail and your LDAP passwo
 
 - Your account is created at your first sign-in.
 - Your LDAP groups set your role in each company the configuration names. They are applied at every sign-in, so a role change made in the UI is overwritten at your next sign-in.
-- An LDAP session lasts 12 hours and is not extended. Change your LDAP password in LDAP, not in GuildHQ.
+- An LDAP session lasts 12 hours and is not extended. Change your LDAP password in LDAP, not in HyperHQ.
 - An existing local account keeps its history only after an instance admin links it to the directory. There is no button for this; see [ops/README.md](../ops/README.md#ldap).
 
 ### Sessions
@@ -156,7 +156,7 @@ Notices show a kind, a message, a count if it happened several times, **Open tas
 | **assignee without rights** | A person's rights changed and they can no longer work on this task. | Reassign the task. |
 | **member left** | A member was removed. Their personal agents were paused. | Reassign their open tasks. |
 | **budget warning…** / **budget exhausted…** | A budget reached 80 % or 100 % (see [Costs](#9-costs-and-budgets)). | Raise the budget or wait for next month. |
-| **sync conflict** | A task or document changed in GuildHQ and in Nextcloud at the same time. | Compare; GuildHQ's version was kept. |
+| **sync conflict** | A task or document changed in HyperHQ and in Nextcloud at the same time. | Compare; HyperHQ's version was kept. |
 
 **Dismiss** closes a notice. You can dismiss your own notices. Shared notices need a company admin. Questions and delivery reviews cannot be dismissed: answer or decide them.
 
@@ -391,7 +391,7 @@ Skills are Claude Code skills kept in the company library. Agents use the ones l
 2. Set the **Name** (`a-z`, `0-9`, `-`) and edit **SKILL.md**.
 3. Click **Save**.
 
-Extra files of a skill are kept and listed under **Also:**. They cannot be edited here. A file that starts with `#!` is made executable in each run, so a skill can call its scripts. To import existing skills, an admin runs `guildhq admin skills-import` (see [ops/README.md](../ops/README.md#skills)).
+Extra files of a skill are kept and listed under **Also:**. They cannot be edited here. A file that starts with `#!` is made executable in each run, so a skill can call its scripts. To import existing skills, an admin runs `hyperhq admin skills-import` (see [ops/README.md](../ops/README.md#skills)).
 
 ### Templates and personal agents
 
@@ -488,7 +488,7 @@ What to know:
 
 ### Turn a chat into a task
 
-Click **Turn into task**. GuildHQ creates a task for the chat's agent. The title is your first message; the description is the transcript. The page opens the task. Afterwards the chat shows **Task →**.
+Click **Turn into task**. HyperHQ creates a task for the chat's agent. The title is your first message; the description is the transcript. The page opens the task. Afterwards the chat shows **Task →**.
 
 ---
 
@@ -594,7 +594,7 @@ Click **edit** next to a project:
 |---|---|---|
 | **Name**, **Description** | | Admins, project managers |
 | **Repository (git URL; a worktree per task)** | `https://`, `ssh://` or `user@host:path`. Each task gets its own clone on a branch `task/<task id>`. Agents push their branch; they must never push the default branch. | Admins |
-| **Folder on the server (linked into each task)** | An absolute path to an existing directory outside GuildHQ's data. Runs can write in it. | Admins |
+| **Folder on the server (linked into each task)** | An absolute path to an existing directory outside HyperHQ's data. Runs can write in it. | Admins |
 | Connectors | Connectors every run in this project gets, besides the agent's own. | Admins |
 
 Click **Save**.
@@ -653,7 +653,7 @@ Other actions:
 
 - **run now** fires the routine at once, also while it is disabled (to try it before switching it on). Any member with write right in its project may do it.
 - **edit**, **delete**.
-- **add webhook** shows a URL and a token, once. Send `POST` to the URL with the header `X-GuildHQ-Token: <token>`. The webhook fires at most once a minute and answers 401 while the routine is disabled. **remove webhook** turns it off. Adding it again makes a new token.
+- **add webhook** shows a URL and a token, once. Send `POST` to the URL with the header `X-HyperHQ-Token: <token>`. The webhook fires at most once a minute and answers 401 while the routine is disabled. **remove webhook** turns it off. Adding it again makes a new token.
 
 ### Agent templates
 
@@ -690,7 +690,7 @@ Connectors are MCP servers agents may use. Admins manage them.
 
 - `kind` is `stdio` (a program on the server, absolute path) or `http` (a `url`, optional `headers`).
 - A value `secret:NAME` is replaced by the company secret `NAME` for each run. The `may_merge` lock applies here too.
-- Names use `a-z`, `0-9`, `-`. `guildhq` is reserved.
+- Names use `a-z`, `0-9`, `-`. `hyperhq` is reserved.
 
 Agents get the connectors listed under `connectors:`, plus their project's. **Edit** and **Remove** change or delete one.
 
@@ -706,18 +706,18 @@ An approval gate is an external service that decides risky requests and may hand
 
 ### Nextcloud Deck mirror
 
-The mirror shows a project's tasks as cards on a Nextcloud Deck board, and documents as files in a Nextcloud folder, in both directions. GuildHQ stays the source of truth. Admins set it up.
+The mirror shows a project's tasks as cards on a Nextcloud Deck board, and documents as files in a Nextcloud folder, in both directions. HyperHQ stays the source of truth. Admins set it up.
 
 1. Store a Nextcloud app password as the secret `NEXTCLOUD_MIRROR_PASSWORD`.
 2. Enter the Nextcloud URL and user, click **Save**.
 3. To link a board: pick a project, enter the board id and the map from task status to Deck stack id, e.g. `{"open": 1, "in_progress": 2, "done": 3}`. `open` is required; statuses without a stack use the `open` stack. Click **Link board**.
-4. To link documents: pick **company-wide documents** or a project, enter a folder like `GuildHQ/Docs`, click **Link folder**.
+4. To link documents: pick **company-wide documents** or a project, enter a folder like `HyperHQ/Docs`, click **Link folder**.
 
 The mirror runs every minute. **Sync now** runs it at once and shows how many changes it made. **Unlink** removes a board or folder link.
 
 Conflicts never lose an edit:
 
-- A task and its card both changed: GuildHQ's version wins. Deck's version goes into the task thread, with a **sync conflict** notice.
+- A task and its card both changed: HyperHQ's version wins. Deck's version goes into the task thread, with a **sync conflict** notice.
 - A document changed on both sides: Nextcloud's text is saved as a separate page, with a **sync conflict** notice.
 
 ### Secrets
@@ -771,13 +771,13 @@ Click **Show the audit log**. It lists every change, newest first, 200 at a time
 
 ### CLI version
 
-The `claude` CLI version is pinned for the instance and can be pinned per company. A new version is only used after a test run passes. The owner does this with `guildhq admin cli-install`, `cli-pin` and `cli-rollback`; see [ops/README.md](../ops/README.md#install). There is no UI for it.
+The `claude` CLI version is pinned for the instance and can be pinned per company. A new version is only used after a test run passes. The owner does this with `hyperhq admin cli-install`, `cli-pin` and `cli-rollback`; see [ops/README.md](../ops/README.md#install). There is no UI for it.
 
 ---
 
 ## 11. Notifications
 
-GuildHQ tells you when something waits for you. Set it up on your profile: click your name at the top right.
+HyperHQ tells you when something waits for you. Set it up on your profile: click your name at the top right.
 
 Which channels you see depends on the instance:
 
@@ -798,7 +798,7 @@ What you receive:
 - Shared items, if you are a company admin. Agents' questions, approvals, plans, mail drafts and failures are shared items.
 - The same item is sent at most once an hour. The inbox count still rises.
 
-Webhook messages are JSON with `company`, `kind`, `text`, `task_id` and `link`. The header `x-guildhq-signature: sha256=<hex>` is an HMAC-SHA256 of the body with your secret.
+Webhook messages are JSON with `company`, `kind`, `text`, `task_id` and `link`. The header `x-hyperhq-signature: sha256=<hex>` is an HMAC-SHA256 of the body with your secret.
 
 ---
 
@@ -811,7 +811,7 @@ Webhook messages are JSON with `company`, `kind`, `text`, `task_id` and `link`. 
 - **A `results/` folder** for files meant for people.
 - **Its secrets, skills and connectors**, as listed in its `AGENT.md`.
 - **Its memory**, one folder per agent, kept between runs.
-- **GuildHQ's tools** over MCP (below). They act as the agent, limited to its run's task, that task's sub-tasks, and tasks it created.
+- **HyperHQ's tools** over MCP (below). They act as the agent, limited to its run's task, that task's sub-tasks, and tasks it created.
 
 Each run is sandboxed when the instance runs with bubblewrap. Concurrency per company (instance defaults): one run per agent, four task runs, two chats.
 

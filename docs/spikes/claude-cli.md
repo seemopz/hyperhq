@@ -22,7 +22,7 @@ Verified in `flags.jsonl`: `system/init` reports `permissionMode: "auto"`, `memo
 | `type` / `subtype` | Notes |
 |---|---|
 | `system/init` | `session_id`, `model`, `permissionMode`, `apiKeySource`, `memory_paths`, `claude_code_version` |
-| `system/hook_started`, `system/hook_response` | from user/project hooks; GuildHQ must keep the company user's hooks out of runs |
+| `system/hook_started`, `system/hook_response` | from user/project hooks; HyperHQ must keep the company user's hooks out of runs |
 | `assistant` | `message.content[]` blocks: `text`, `thinking`, `tool_use` (`id`) |
 | `user` | `message.content[]` blocks: `tool_result` (`tool_use_id`) |
 | `rate_limit_event` | `rate_limit_info.status` (`"allowed"` seen), `resetsAt` (**Unix seconds**), `rateLimitType` (`five_hour`, …), `unifiedWindows.{five_hour,seven_day}.{utilization,resetsAt,status}` |
@@ -32,13 +32,13 @@ Verified in `flags.jsonl`: `system/init` reports `permissionMode: "auto"`, `memo
 ## Findings that change the design
 
 1. **`subtype: "success"` does not mean success.** The auth failure (`auth_error.jsonl`) ends with `subtype: "success"`, `is_error: true`, `terminal_reason: "api_error"`, exit code 1. Success = `subtype == "success" && !is_error`.
-2. **Auth failure is structured.** The synthetic assistant message carries top-level `"error": "authentication_failed"` and `"is_api_error_message": true`; the text "Not logged in · Please run /login" must not be used. GuildHQ reads the `error` field of `assistant` events (expected values per Agent SDK: `authentication_failed`, `billing_error`, `rate_limit`, `invalid_request`, `server_error`, `unknown`).
+2. **Auth failure is structured.** The synthetic assistant message carries top-level `"error": "authentication_failed"` and `"is_api_error_message": true`; the text "Not logged in · Please run /login" must not be used. HyperHQ reads the `error` field of `assistant` events (expected values per Agent SDK: `authentication_failed`, `billing_error`, `rate_limit`, `invalid_request`, `server_error`, `unknown`).
 3. **Rate limits arrive as `rate_limit_event`.** A run is rate-limited when `rate_limit_info.status` is anything other than `"allowed"` (e.g. `"rejected"`, not captured — no limit was hit) or an assistant event has `error: "rate_limit"`; the reset time is `rate_limit_info.resetsAt` (seconds → ms). `system/api_retry` (documented, not captured) is treated the same when it names a rate limit. `allowed_warning`-style statuses are informational only.
 4. **SIGINT mid-turn is clean.** `sigint_midturn.jsonl`: a `result` with `subtype: "error_during_execution"`, `is_error: true`, `terminal_reason: "aborted_streaming"`, then exit **0**.
 5. **SIGTERM mid-turn loses the result.** `sigterm_midturn.jsonl`: no `result` event, exit **143**. Confirms spec §6.2.
-6. **The process can outlive its `result`.** In `sigint_midrun`/`sigterm_midrun` Bash moved `sleep 40` to the background; the CLI emitted `result` (success) and then kept running, waiting for the background task (`task_notification` later). SIGTERM at that point gave exit 143 *after* a success result — exactly the Paperclip `adapter_failed` pattern. Rules for GuildHQ: the outcome is the **last** `result` event; a run is not finished at `result` but at process exit; the silence and max-run timers keep running after a `result`; stopping always starts with SIGINT (which ended these runs with exit 0).
+6. **The process can outlive its `result`.** In `sigint_midrun`/`sigterm_midrun` Bash moved `sleep 40` to the background; the CLI emitted `result` (success) and then kept running, waiting for the background task (`task_notification` later). SIGTERM at that point gave exit 143 *after* a success result — exactly the Paperclip `adapter_failed` pattern. Rules for HyperHQ: the outcome is the **last** `result` event; a run is not finished at `result` but at process exit; the silence and max-run timers keep running after a `result`; stopping always starts with SIGINT (which ended these runs with exit 0).
 7. **Chat mode** (`chat_roundtrip.jsonl`, `--input-format stream-json`): one `result` per user message, a fresh `system/init` per turn, the process stays alive until stdin closes. Input line: `{"type":"user","message":{"role":"user","content":"…"}}`.
-8. **Personal config leaks in by default.** Without `--setting-sources project` the owner's user hooks ran in every fixture capture. GuildHQ passes `--setting-sources project` (or narrower, see below) and `--strict-mcp-config`.
+8. **Personal config leaks in by default.** Without `--setting-sources project` the owner's user hooks ran in every fixture capture. HyperHQ passes `--setting-sources project` (or narrower, see below) and `--strict-mcp-config`.
 
 ## Config isolation (Task 0.3)
 

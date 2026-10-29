@@ -34,7 +34,7 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
   return data as T;
 }
 
-export const SESSION_ENDED = "guildhq:session-ended";
+export const SESSION_ENDED = "hyperhq:session-ended";
 
 /// A text file, never parsed as JSON. A failed load throws, so an error page never ends up in an
 /// editor where saving would write it back over the file.

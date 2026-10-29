@@ -26,7 +26,7 @@ const FIELDS: Record<Kind, { key: string; label: string; placeholder: string; se
 
 const TITLES: Record<Kind, string> = { push: "Push to browsers and phones", telegram: "Telegram", email: "E-mail", webhook: "Webhook" };
 
-/// Where GuildHQ tells you that something waits for you (spec §12).
+/// Where HyperHQ tells you that something waits for you (spec §12).
 export function Notifications() {
   const { data, error, reload } = usePoll(
     () => api<{ available: Kind[]; channels: Channel[] }>("GET", "/api/me/channels"),

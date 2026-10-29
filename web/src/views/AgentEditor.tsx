@@ -3,7 +3,7 @@ import { co, type Agent } from "../api";
 import { usePoll } from "../poll";
 import { Card, SaveBar, useAction } from "./common";
 
-/// AGENT.md frontmatter as the API sends it (crates/guildhq/src/worker/agents.rs `Front`).
+/// AGENT.md frontmatter as the API sends it (crates/hyperhq/src/worker/agents.rs `Front`).
 export interface Front {
   name: string;
   description?: string;

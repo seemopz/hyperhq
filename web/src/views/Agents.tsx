@@ -157,7 +157,7 @@ function Skills({ slug }: { slug: string }) {
     <Section title="Skills" actions={!edit && (
       <Button size="sm" onClick={() => setEdit({ name: "new-skill", md: SKILL, other: {}, existing: false })}>New skill</Button>
     )}>
-      <p className="hint">Agents use the ones listed under <code>skills:</code> in their AGENT.md. Import existing ones with <code>guildhq admin skills-import</code>.</p>
+      <p className="hint">Agents use the ones listed under <code>skills:</code> in their AGENT.md. Import existing ones with <code>hyperhq admin skills-import</code>.</p>
       <ErrorLine error={error ?? act.error} />
       {data && data.length > 0 && (
         <Rows>

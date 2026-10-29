@@ -1,0 +1,42 @@
+[Unit]
+Description=HyperHQ worker for company %i
+Documentation=https://github.com/seemopz/hyperhq/blob/main/ops/README.md
+After=network-online.target hyperhq-front.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=wb-%i
+Group=wb-%i
+SupplementaryGroups=hyperhq-sock
+ExecStart=/usr/local/bin/hyperhq --config /etc/hyperhq/hyperhq.toml worker --company %i
+# Optional: CLAUDE_CODE_OAUTH_TOKEN etc. are better stored as company secrets (ops/README.md).
+EnvironmentFile=-/etc/hyperhq/worker-%i.env
+Restart=on-failure
+RestartSec=5
+UMask=0077
+# SIGTERM goes to the worker only: it starts no new runs, lets running ones finish for drain_secs
+# (120), then interrupts the rest with SIGINT and requeues them.
+# Whatever is left after TimeoutStopSec is killed with the whole cgroup.
+KillMode=mixed
+TimeoutStopSec=180
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectProc=invisible
+SystemCallArchitectures=native
+# Not set on purpose: RestrictNamespaces= and PrivateUsers= break bubblewrap, and
+# ProtectKernelTunables=/ProtectControlGroups= put read-only overmounts on /proc and /sys that make
+# the kernel refuse bwrap's fresh /proc in a user namespace (docs/spikes/sandbox.md).
+ReadWritePaths=/var/lib/hyperhq/companies/%i /run/hyperhq
+InaccessiblePaths=-/var/lib/hyperhq/instance.db -/var/lib/hyperhq/front.secret
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

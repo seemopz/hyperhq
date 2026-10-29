@@ -1,8 +1,8 @@
-# Advisories judged not to affect GuildHQ (see SLEEPLESS-REPORT.md, Findings); each needs a major
+# Advisories judged not to affect HyperHQ (see SLEEPLESS-REPORT.md, Findings); each needs a major
 # version upstream before it can go.
 [advisories]
 ignore = [
-    # rsa, Marvin timing attack: pulled in by web push (jwt-simple); GuildHQ signs VAPID with P-256
+    # rsa, Marvin timing attack: pulled in by web push (jwt-simple); HyperHQ signs VAPID with P-256
     # and never uses RSA.
     "RUSTSEC-2023-0071",
     # crypto-bigint 0.5 timing variability: the P-256 VAPID signature, not timeable over the network.

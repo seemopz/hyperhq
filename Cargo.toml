@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/guildhq", "crates/fake-claude"]
+members = ["crates/hyperhq", "crates/fake-claude"]
 
 [workspace.package]
 edition = "2024"

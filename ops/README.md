@@ -1,4 +1,4 @@
-# Running GuildHQ
+# Running HyperHQ
 
 Target: a Debian 13 host with systemd, no Docker. One front unit, one worker unit per company, each worker under its own OS user (`wb-<company>`), runs sandboxed with bubblewrap.
 
@@ -6,15 +6,15 @@ Target: a Debian 13 host with systemd, no Docker. One front unit, one worker uni
 
 | Path | Owner | What |
 |---|---|---|
-| `/usr/local/bin/guildhq` | root | the binary (front, worker, admin, `mcp-stdio`) |
-| `/etc/guildhq/guildhq.toml` | root:guildhq-sock 0640 | configuration ([example](guildhq.toml.example)) |
-| `/var/lib/guildhq/instance.db`, `front.secret`, `vapid.key` | guildhq | users, sessions, accounts, companies; the front's secret; the Web Push key |
-| `/var/lib/guildhq/snapshots/`, `admin-snapshots/` | guildhq, root | the front's six-hourly copies of `instance.db` (7 days); copies taken by `admin snapshot` (kept until removed) and `admin update` (the last 5) |
-| `/usr/local/share/guildhq/web/` | root | the built web UI (`install.sh --web`) |
-| `/var/lib/guildhq/companies/<slug>/` | wb-<slug> 0700 | company DB, secret key, task folders, repos, agent memory, run-private dirs, six-hourly `snapshots/` |
-| `/run/guildhq/` | root:guildhq-sock 1770 | sockets: `front.sock`, `<slug>.sock`, `<slug>.mcp.sock` |
+| `/usr/local/bin/hyperhq` | root | the binary (front, worker, admin, `mcp-stdio`) |
+| `/etc/hyperhq/hyperhq.toml` | root:hyperhq-sock 0640 | configuration ([example](hyperhq.toml.example)) |
+| `/var/lib/hyperhq/instance.db`, `front.secret`, `vapid.key` | hyperhq | users, sessions, accounts, companies; the front's secret; the Web Push key |
+| `/var/lib/hyperhq/snapshots/`, `admin-snapshots/` | hyperhq, root | the front's six-hourly copies of `instance.db` (7 days); copies taken by `admin snapshot` (kept until removed) and `admin update` (the last 5) |
+| `/usr/local/share/hyperhq/web/` | root | the built web UI (`install.sh --web`) |
+| `/var/lib/hyperhq/companies/<slug>/` | wb-<slug> 0700 | company DB, secret key, task folders, repos, agent memory, run-private dirs, six-hourly `snapshots/` |
+| `/run/hyperhq/` | root:hyperhq-sock 1770 | sockets: `front.sock`, `<slug>.sock`, `<slug>.mcp.sock` |
 
-Who can reach what: the front reaches each worker through the worker's own group (`guildhq` is a member of `wb-<slug>`); workers reach `front.sock` through `guildhq-sock`; agent runs see only `<slug>.mcp.sock` inside the sandbox. Workers accept person identities only with the front's secret, which only the `guildhq` user can read.
+Who can reach what: the front reaches each worker through the worker's own group (`hyperhq` is a member of `wb-<slug>`); workers reach `front.sock` through `hyperhq-sock`; agent runs see only `<slug>.mcp.sock` inside the sandbox. Workers accept person identities only with the front's secret, which only the `hyperhq` user can read.
 
 ## Install
 
@@ -23,24 +23,24 @@ Build on Linux for the target's architecture (the binary of a Mac does not run t
 Host packages: `bubblewrap`, `git` (2.28 or newer; Debian 13 has 2.47), `nodejs` and `npm` (the default `cli_installer` runs `npm install`), `sqlite3` for inspection.
 
 ```bash
-cargo build --release -p guildhq
+cargo build --release -p hyperhq
 (cd web && pnpm install && pnpm build)
-sudo sh ops/install.sh --binary target/release/guildhq --web web/dist --company home
+sudo sh ops/install.sh --binary target/release/hyperhq --web web/dist --company home
 ```
 
 Then, once:
 
 1. Check the sandbox: `sudo sh ops/spikes/sandbox-check.sh wb-home` (must print `RESULT: sandbox feasible`; otherwise set `sandbox = "off"` and know that agents of a company are not isolated from each other).
 2. Copy the nftables rules of the matching Paperclip user (`pc-home` → `wb-home`) and reload with `systemctl reload nftables`.
-3. Install the CLI: `sudo -u guildhq env CLAUDE_CODE_OAUTH_TOKEN=… guildhq --config /etc/guildhq/guildhq.toml admin cli-install <version>` (or point `claude_bin` at an existing install). The token is only for the probe run that must pass before the version becomes active; a version in use is never reinstalled, and `admin cli-rollback` returns to the previous one. To try a new version on one company first, keep the others where they are (`admin cli-pin home <current version>`), install the new one, and later `admin cli-pin home` (no version) to follow the active one again.
+3. Install the CLI: `sudo -u hyperhq env CLAUDE_CODE_OAUTH_TOKEN=… hyperhq --config /etc/hyperhq/hyperhq.toml admin cli-install <version>` (or point `claude_bin` at an existing install). The token is only for the probe run that must pass before the version becomes active; a version in use is never reinstalled, and `admin cli-rollback` returns to the previous one. To try a new version on one company first, keep the others where they are (`admin cli-pin home <current version>`), install the new one, and later `admin cli-pin home` (no version) to follow the active one again.
 
 ## First start
 
 ```bash
-sudo -u guildhq guildhq --config /etc/guildhq/guildhq.toml admin account-add main --kind subscription
-sudo -u guildhq guildhq --config /etc/guildhq/guildhq.toml admin company-add home --account main
-sudo -u guildhq guildhq --config /etc/guildhq/guildhq.toml admin user-add you@example.org --name "You" --instance-admin   # password on stdin
-sudo systemctl enable --now guildhq-front guildhq-worker@home
+sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin account-add main --kind subscription
+sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin company-add home --account main
+sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin user-add you@example.org --name "You" --instance-admin   # password on stdin
+sudo systemctl enable --now hyperhq-front hyperhq-worker@home
 curl -s localhost:8470/health
 sudo tailscale serve --bg --https=443 http://127.0.0.1:8470
 ```
@@ -60,7 +60,7 @@ Runs authenticate with a long-lived token, not with a shared login file (see `do
 
 ### Skills
 
-Import existing Claude Code skills once, with front and worker running. The import runs as `guildhq`, which cannot read your home folder, so copy them first: `sudo cp -r ~/.claude/skills /var/lib/guildhq/skills-import && sudo chown -R guildhq: /var/lib/guildhq/skills-import`, then `sudo -u guildhq guildhq --config /etc/guildhq/guildhq.toml admin skills-import --company home /var/lib/guildhq/skills-import` (text files only; links and binaries are skipped and listed) and remove the copy. Agents use the skills listed under `skills:` in their AGENT.md; each run gets its own copy.
+Import existing Claude Code skills once, with front and worker running. The import runs as `hyperhq`, which cannot read your home folder, so copy them first: `sudo cp -r ~/.claude/skills /var/lib/hyperhq/skills-import && sudo chown -R hyperhq: /var/lib/hyperhq/skills-import`, then `sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin skills-import --company home /var/lib/hyperhq/skills-import` (text files only; links and binaries are skipped and listed) and remove the copy. Agents use the skills listed under `skills:` in their AGENT.md; each run gets its own copy.
 
 ### GitHub tokens (hard lock)
 
@@ -81,32 +81,32 @@ Sharing one subscription across a team is not allowed; team members bring their 
 - [ ] `curl -s localhost:8470/health` → 200 with `status: "ok"` (only when every worker is reachable, ticking and linked to the front), each worker `reachable: true`, `sandbox: "bwrap"`.
 - [ ] Wrong password five times → the sixth login answers 429.
 - [ ] A test agent with `model: claude-haiku-5-5` finishes a task "Reply with: ok"; its report is in the thread.
-- [ ] As `wb-home`, `ls /var/lib/guildhq` and `cat /var/lib/guildhq/instance.db` are denied; as `guildhq`, `ls /var/lib/guildhq/companies/home` is denied.
-- [ ] Inside a run (ask the agent to run `ls /var/lib/guildhq/companies/home` and `ls /var/lib/guildhq/companies/home/tasks`): besides system paths it sees only its own task folder, its agent's memory, its private run folder and, read-only, its project's repository and the CLI — no other task, no database, no `secret.key`.
-- [ ] `systemctl restart guildhq-worker@home` during a run → the run ends `interrupted` and is requeued; nothing counts as failed.
-- [ ] `systemctl stop guildhq-front` → `/health` monitor alarms; workers keep running their queues.
+- [ ] As `wb-home`, `ls /var/lib/hyperhq` and `cat /var/lib/hyperhq/instance.db` are denied; as `hyperhq`, `ls /var/lib/hyperhq/companies/home` is denied.
+- [ ] Inside a run (ask the agent to run `ls /var/lib/hyperhq/companies/home` and `ls /var/lib/hyperhq/companies/home/tasks`): besides system paths it sees only its own task folder, its agent's memory, its private run folder and, read-only, its project's repository and the CLI — no other task, no database, no `secret.key`.
+- [ ] `systemctl restart hyperhq-worker@home` during a run → the run ends `interrupted` and is requeued; nothing counts as failed.
+- [ ] `systemctl stop hyperhq-front` → `/health` monitor alarms; workers keep running their queues.
 - [ ] `/health` shows `snapshot_age_ms` for every worker and `instance_snapshot_age_ms` below 6 h after a day of running.
 - [ ] A person enables a notification channel (Notifications page, "Send a test") and gets the test message.
 - [ ] An agent without `may_merge` that lists `GITHUB_TOKEN` gets the merge-less token: its secret file `GITHUB_TOKEN` (the prompt names the folder) holds the `GITHUB_TOKEN_NO_MERGE` value; check with `GH_TOKEN=$(cat <folder>/GITHUB_TOKEN) gh api user` and a merge attempt that GitHub refuses.
-- [ ] `sudo guildhq admin update target/release/guildhq` with a fresh build ends "updated and healthy"; `admin rollback` brings the previous binary back.
-- [ ] A routine created in Company → Routines stays disabled until enabled; "run now" creates its task; its webhook (`curl -X POST -H 'X-GuildHQ-Token: …' https://…/hooks/home/<id>`) does too, and answers 401 while the routine is disabled.
+- [ ] `sudo hyperhq admin update target/release/hyperhq` with a fresh build ends "updated and healthy"; `admin rollback` brings the previous binary back.
+- [ ] A routine created in Company → Routines stays disabled until enabled; "run now" creates its task; its webhook (`curl -X POST -H 'X-HyperHQ-Token: …' https://…/hooks/home/<id>`) does too, and answers 401 while the routine is disabled.
 - [ ] Changing your password on the profile page logs out your other browsers.
 
 ## Updates
 
 ```bash
-cargo build --release -p guildhq
-sudo guildhq --config /etc/guildhq/guildhq.toml admin update target/release/guildhq
+cargo build --release -p hyperhq
+sudo hyperhq --config /etc/hyperhq/hyperhq.toml admin update target/release/hyperhq
 ```
 
-A company added later: `sudo sh ops/install.sh --company <slug>`, `sudo systemctl restart guildhq-front` (it joins the new worker's group only on restart), `admin company-add <slug> --account <name>`, `sudo systemctl enable --now guildhq-worker@<slug>`.
+A company added later: `sudo sh ops/install.sh --company <slug>`, `sudo systemctl restart hyperhq-front` (it joins the new worker's group only on restart), `admin company-add <slug> --account <name>`, `sudo systemctl enable --now hyperhq-worker@<slug>`.
 
 Before the first update to a version with new unit files, run `sudo sh ops/install.sh --company <each slug>` again: it refreshes the units (for example the stop timeout that the drain needs). A new web UI goes in with `sudo sh ops/install.sh --web web/dist` (after `pnpm build`); the front serves it at once.
 
-The update snapshots every database into `/var/lib/guildhq/admin-snapshots/before-update-<time>/` (the last 5 updates are kept), keeps the running binary as `guildhq.previous`, swaps in the new one, restarts the front and every worker, and waits up to 60 s for `/health`. If it does not turn healthy, the previous binary goes back by itself. Workers drain on restart: running runs get `drain_secs` (120 s) to finish.
+The update snapshots every database into `/var/lib/hyperhq/admin-snapshots/before-update-<time>/` (the last 5 updates are kept), keeps the running binary as `hyperhq.previous`, swaps in the new one, restarts the front and every worker, and waits up to 60 s for `/health`. If it does not turn healthy, the previous binary goes back by itself. Workers drain on restart: running runs get `drain_secs` (120 s) to finish.
 
-`admin rollback` returns to the previous binary later. A database the new binary already migrated is refused by the old one; then `admin rollback --restore /var/lib/guildhq/admin-snapshots/before-update-<time>` stops the units, puts those databases back (owners kept) and starts the old binary. Work done since that snapshot is lost, so prefer fixing forward when possible.
+`admin rollback` returns to the previous binary later. A database the new binary already migrated is refused by the old one; then `admin rollback --restore /var/lib/hyperhq/admin-snapshots/before-update-<time>` stops the units, puts those databases back (owners kept) and starts the old binary. Work done since that snapshot is lost, so prefer fixing forward when possible.
 
 ## Backups
 
-Each worker copies its company database every 6 h into `companies/<slug>/snapshots/` and the front copies the instance database into `snapshots/`; copies are kept 7 days (all of the last day, then one a day). `sudo guildhq admin snapshot --label <name>` (as root: it reads every company's folder) copies everything into `admin-snapshots/<name>/` on demand, kept until removed by hand. Proxmox Backup Server stays the disaster layer.
+Each worker copies its company database every 6 h into `companies/<slug>/snapshots/` and the front copies the instance database into `snapshots/`; copies are kept 7 days (all of the last day, then one a day). `sudo hyperhq admin snapshot --label <name>` (as root: it reads every company's folder) copies everything into `admin-snapshots/<name>/` on demand, kept until removed by hand. Proxmox Backup Server stays the disaster layer.

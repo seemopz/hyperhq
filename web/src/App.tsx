@@ -66,7 +66,7 @@ function Login({ onLogin, note }: { onLogin: (u: User) => void; note?: string })
     <main className="login">
       <form onSubmit={submit}>
         <span className="mark" aria-hidden="true" />
-        <h1>GuildHQ</h1>
+        <h1>HyperHQ</h1>
         {note && <p className="hint">{note}</p>}
         <label>
           E-mail or user name
@@ -142,7 +142,7 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
         <div className="side-inner">
           <a className="brand" href={slug ? href({ view: "inbox", slug }) : "#"}>
             <span className="mark" aria-hidden="true" />
-            GuildHQ
+            HyperHQ
           </a>
           {companies && companies.length > 1 && slug && (
             <select aria-label="Company" value={slug} onChange={(e) => (location.hash = href({ view: "inbox", slug: e.target.value }))}>

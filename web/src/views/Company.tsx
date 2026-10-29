@@ -519,7 +519,7 @@ interface Mirror {
   password_secret: string;
 }
 
-/// Deck boards mirrored to projects (spec §4). GuildHQ wins conflicts; Deck's version goes to the thread.
+/// Deck boards mirrored to projects (spec §4). HyperHQ wins conflicts; Deck's version goes to the thread.
 function NextcloudMirror({ slug, projects }: { slug: string; projects: Project[] }) {
   const call = co(slug);
   const { data, error, reload } = usePoll(() => call("GET", "/nextcloud") as Promise<Mirror>, 0, [slug]);
@@ -560,7 +560,7 @@ function NextcloudMirror({ slug, projects }: { slug: string; projects: Project[]
               <option value="">company-wide documents</option>
               {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
             </select>
-            <input aria-label="Nextcloud folder" placeholder="GuildHQ/Docs" value={folder.path} onChange={(e) => setFolder({ ...folder, path: e.target.value })} required />
+            <input aria-label="Nextcloud folder" placeholder="HyperHQ/Docs" value={folder.path} onChange={(e) => setFolder({ ...folder, path: e.target.value })} required />
             <Button type="submit" disabled={act.busy}>Link folder</Button>
           </form>
         )}

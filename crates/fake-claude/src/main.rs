@@ -130,14 +130,14 @@ fn emit_tool_pair(name: &str, result: &str) {
     emit(&json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": result}]}, "session_id": "fake-session"}).to_string());
 }
 
-/// Starts the `guildhq` MCP server from `--mcp-config` and calls one tool, like the CLI does.
+/// Starts the `hyperhq` MCP server from `--mcp-config` and calls one tool, like the CLI does.
 fn mcp_call(args: &[String], name: &str, arguments: Value) -> String {
     use std::io::BufRead;
     let Some(path) = arg_value(args, "--mcp-config") else {
         return "no --mcp-config".into();
     };
     let cfg: Value = serde_json::from_slice(&std::fs::read(&path).expect("mcp config")).expect("mcp json");
-    let server = &cfg["mcpServers"]["guildhq"];
+    let server = &cfg["mcpServers"]["hyperhq"];
     let mut child = std::process::Command::new(server["command"].as_str().expect("command"))
         .args(
             server["args"]

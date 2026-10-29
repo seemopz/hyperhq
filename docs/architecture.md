@@ -1,9 +1,9 @@
-# GuildHQ architecture
+# HyperHQ architecture
 
-A map of how GuildHQ is built, for whoever maintains it next. It was written from the code at
+A map of how HyperHQ is built, for whoever maintains it next. It was written from the code at
 commit `7549e36`; where it and the design spec
-(`docs/superpowers/specs/2026-10-27-guildhq-design.md`) or the spikes disagree, the code is right.
-Paths are relative to the repository root; `src/` means `crates/guildhq/src/`.
+(`docs/superpowers/specs/2026-10-27-hyperhq-design.md`) or the spikes disagree, the code is right.
+Paths are relative to the repository root; `src/` means `crates/hyperhq/src/`.
 
 Contents
 
@@ -23,13 +23,13 @@ Contents
 
 ## 1. The big picture
 
-GuildHQ is one Rust binary (`guildhq`, `src/main.rs`) with three long-lived roles and a set of
+HyperHQ is one Rust binary (`hyperhq`, `src/main.rs`) with three long-lived roles and a set of
 admin subcommands, plus a React single-page app served by the front.
 
 ```
  Browser ──HTTPS──▶ tailscale serve :443 ──HTTP──▶ 127.0.0.1:8470
                                                     ┌──────────────────────────────┐
-                                                    │ guildhq front   (user guildhq)│
+                                                    │ hyperhq front   (user hyperhq)│
                                                     │ owns instance.db, front.secret│
                                                     │ serves web/dist, /api, /auth  │
                                                     └──┬───────────────────────▲────┘
@@ -39,7 +39,7 @@ admin subcommands, plus a React single-page app served by the front.
                          ▼                                 ▼     │  run_dir/front.sock     │
               run_dir/home.sock                  run_dir/lab.sock└──────────▲──────────────┘
           ┌───────────────────────────┐   ┌───────────────────────────┐     │
-          │ guildhq worker --company  │   │ guildhq worker --company  │─────┘
+          │ hyperhq worker --company  │   │ hyperhq worker --company  │─────┘
           │ home        (user wb-home)│   │ lab          (user wb-lab)│
           │ owns companies/home/…     │   │ owns companies/lab/…      │
           └──────┬────────────────────┘   └───────────────────────────┘
@@ -48,7 +48,7 @@ admin subcommands, plus a React single-page app served by the front.
           bwrap … -- claude -p --output-format stream-json …   (stdin: briefing, stdout: events)
                  │ stdio JSON-RPC (MCP)
                  ▼
-          guildhq mcp-stdio --socket run_dir/home.mcp.sock --token-file <private>/token
+          hyperhq mcp-stdio --socket run_dir/home.mcp.sock --token-file <private>/token
                  │ HTTP over Unix socket, "Authorization: Run <token>"
                  ▼
           run_dir/home.mcp.sock  (the same worker, MCP routes only)
@@ -58,26 +58,26 @@ admin subcommands, plus a React single-page app served by the front.
 
 | Process | Started by | Runs as | What it does | Code |
 |---|---|---|---|---|
-| `guildhq front` | `guildhq-front.service` | `guildhq` | Web UI, login/sessions, instance admin API, proxy to workers, `/health`, notification delivery, internal socket for workers | `src/front.rs`, `src/notify.rs`, `src/auth.rs`, `src/ldap.rs` |
-| `guildhq worker --company <slug>` | `guildhq-worker@<slug>.service` | `wb-<slug>` | Owns one company database; company API; scheduler and run supervision; background loops | `src/worker/` |
+| `hyperhq front` | `hyperhq-front.service` | `hyperhq` | Web UI, login/sessions, instance admin API, proxy to workers, `/health`, notification delivery, internal socket for workers | `src/front.rs`, `src/notify.rs`, `src/auth.rs`, `src/ldap.rs` |
+| `hyperhq worker --company <slug>` | `hyperhq-worker@<slug>.service` | `wb-<slug>` | Owns one company database; company API; scheduler and run supervision; background loops | `src/worker/` |
 | `claude` CLI (one per task run or live chat) | the worker (`src/run/supervisor.rs:127`) | `wb-<slug>`, inside bubblewrap when `sandbox = "bwrap"` | The agent | `src/adapter/claude.rs` |
-| `guildhq mcp-stdio` | the CLI, from the run's `mcp.json` | same as the CLI, inside the sandbox | Bridges MCP JSON-RPC on stdio to the worker's MCP socket; needs no config file (`src/main.rs:118`) | `src/mcp_stdio.rs` |
-| `guildhq admin …` | an operator | `guildhq` or root (see §9) | Accounts, users, companies, CLI versions, update/rollback, snapshots, skill import | `src/main.rs:39`, `src/ops.rs`, `src/cli.rs` |
+| `hyperhq mcp-stdio` | the CLI, from the run's `mcp.json` | same as the CLI, inside the sandbox | Bridges MCP JSON-RPC on stdio to the worker's MCP socket; needs no config file (`src/main.rs:118`) | `src/mcp_stdio.rs` |
+| `hyperhq admin …` | an operator | `hyperhq` or root (see §9) | Accounts, users, companies, CLI versions, update/rollback, snapshots, skill import | `src/main.rs:39`, `src/ops.rs`, `src/cli.rs` |
 
 Logs go to stderr for every role (`src/main.rs:111`), because stdout is the JSON-RPC channel of
 `mcp-stdio`.
 
 ### OS users, groups and sockets
 
-Set up by `ops/install.sh`; sockets live in `run_dir` (`/run/guildhq`, created `1770
-root:guildhq-sock` by `ops/systemd/guildhq.tmpfiles.conf`, sticky so nobody removes another
+Set up by `ops/install.sh`; sockets live in `run_dir` (`/run/hyperhq`, created `1770
+root:hyperhq-sock` by `ops/systemd/hyperhq.tmpfiles.conf`, sticky so nobody removes another
 user's socket).
 
 | Name | Kind | Members / purpose |
 |---|---|---|
-| `guildhq` | user | Runs the front. Member of `guildhq-sock` and of every `wb-<slug>` group (`install.sh` adds it), so it can reach each worker socket. |
-| `wb-<slug>` | user + group | Runs one company's worker and its agent runs. Member of `guildhq-sock`. |
-| `guildhq-sock` | group | Lets workers reach `front.sock`; owns `/etc/guildhq` (config readable by workers). |
+| `hyperhq` | user | Runs the front. Member of `hyperhq-sock` and of every `wb-<slug>` group (`install.sh` adds it), so it can reach each worker socket. |
+| `wb-<slug>` | user + group | Runs one company's worker and its agent runs. Member of `hyperhq-sock`. |
+| `hyperhq-sock` | group | Lets workers reach `front.sock`; owns `/etc/hyperhq` (config readable by workers). |
 
 | Socket | Bound by | Mode / group | Clients | Routes |
 |---|---|---|---|---|
@@ -99,7 +99,7 @@ uid, or `wb-<slug>` for company `<slug>` only.
 | Front ↔ worker | HTTP/1.1 over UDS (`src/uds.rs`, hyper client, one connection per request) | Front forwards `content-type`, `content-disposition`, `content-security-policy` back (`src/uds.rs:44`). |
 | Outbound from front | `reqwest`/`lettre`/`ldap3` | Web Push, webhooks, Telegram, SMTP for notifications; LDAP. |
 | Outbound from worker | `reqwest`/`lettre`/`git` | Approval gates, Nextcloud, agent mail (SMTP), `git clone/fetch` for projects and templates. |
-| Inside runs | the CLI talks to Anthropic; bwrap shares the network (`--share-net`) | Egress filtering is nftables per `wb-<slug>` user (`ops/README.md`), not GuildHQ. |
+| Inside runs | the CLI talks to Anthropic; bwrap shares the network (`--share-net`) | Egress filtering is nftables per `wb-<slug>` user (`ops/README.md`), not HyperHQ. |
 
 ### Background loops
 
@@ -118,12 +118,12 @@ uid, or `wb-<slug>` for company `<slug>` only.
 
 ## 2. Data on disk
 
-`data_dir` defaults to `/var/lib/guildhq` in production (`ops/guildhq.toml.example`). Helpers for
+`data_dir` defaults to `/var/lib/hyperhq` in production (`ops/hyperhq.toml.example`). Helpers for
 the paths are on `Config` (`src/config.rs:146-177`) and `workspace::Layout`
 (`src/worker/workspace.rs:66`).
 
 ```
-data_dir/                                  0751 guildhq            ── front
+data_dir/                                  0751 hyperhq            ── front
 ├── instance.db (+ -wal, -shm)             0600                     front (admin cmds write too)
 ├── front.secret                           0600  random token (64 hex chars); workers only learn its sha256
 ├── vapid.key                              0600  Web Push key pair (src/notify.rs:141)
@@ -154,11 +154,11 @@ data_dir/                                  0751 guildhq            ── front
 
 Ownership rules:
 
-- The front unit has `InaccessiblePaths=-/var/lib/guildhq/companies`
-  (`ops/systemd/guildhq-front.service`): the front never touches company data; everything goes
+- The front unit has `InaccessiblePaths=-/var/lib/hyperhq/companies`
+  (`ops/systemd/hyperhq-front.service`): the front never touches company data; everything goes
   through the worker socket.
 - A worker unit can write only `companies/<slug>` and `run_dir`, and cannot see `instance.db` or
-  `front.secret` (`ops/systemd/guildhq-worker@.service`).
+  `front.secret` (`ops/systemd/hyperhq-worker@.service`).
 - `run_dir` holds only sockets. Without the `secrets` setup (unit tests) runs use
   `<company>/run-private/` instead of `run-secrets/` (`src/worker/scheduler.rs:129`).
 - `run-secrets/` is wiped on worker start (`src/worker/scheduler.rs:519`), so secret files of runs
@@ -284,7 +284,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/worker/authz.rs` | `Role`, `ProjectRight`, `Permission`, `Actor::can`. |
 | `src/worker/scheduler.rs` | The run queue: tick, limits, start/execute/finish, process setup (secrets, settings, skills), MCP config, sandbox plan, recovery, shutdown/drain, cleanup. |
 | `src/worker/chat.rs` | Live chats: one CLI with open stdin per chat, chat pool, idle close, chat → task. |
-| `src/worker/mcp.rs` | GuildHQ's MCP tools for agents: `RunCaller` (run-token auth), tool schemas, dispatch, permission prompts (`approve`), questions, plans, proposals. |
+| `src/worker/mcp.rs` | HyperHQ's MCP tools for agents: `RunCaller` (run-token auth), tool schemas, dispatch, permission prompts (`approve`), questions, plans, proposals. |
 | `src/worker/workspace.rs` | Task folders, per-task git clone from a bare repo, project folder links, results copy and cleanup, the hardened `git()` helper. |
 | `src/worker/store.rs` | SQL for agents, tasks, comments, runs, inbox (plain functions on a connection). |
 | `src/worker/domain.rs` | Projects, mission, goals, settings, @mentions, reminders, dependencies and the wakes they cause. |
@@ -311,9 +311,9 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `crates/fake-claude/src/main.rs` | Scripted stand-in for the `claude` CLI (§10). |
 | `crates/fake-claude/scenarios/*.jsonl` | Scenario scripts selected by `--model fake:<name>`. |
 | `crates/fake-claude/fixtures/real/*.jsonl` | Recorded output of the real CLI, parsed in `src/stream.rs` tests. |
-| `crates/guildhq/tests/support/mod.rs` | `Stack`: starts real front and worker processes against fake-claude. |
-| `crates/guildhq/tests/e2e.rs` | End-to-end flows, plus the ignored real-CLI smoke test. |
-| `crates/guildhq/tests/paperclip_regressions.rs` | One test per failure mode of the predecessor (spec §18). |
+| `crates/hyperhq/tests/support/mod.rs` | `Stack`: starts real front and worker processes against fake-claude. |
+| `crates/hyperhq/tests/e2e.rs` | End-to-end flows, plus the ignored real-CLI smoke test. |
+| `crates/hyperhq/tests/paperclip_regressions.rs` | One test per failure mode of the predecessor (spec §18). |
 
 ### Web UI (`web/src`, React 19 + Vite, no router or state library)
 
@@ -360,7 +360,7 @@ Browser                      front (src/front.rs:240)                    instanc
   │                             (background: PUT /members/{id}/sync on each mapped company)
   │                           auth::login_record ───────────────────────▶ success: clear failures, purge expired
   │                                                                       sessions, insert sha256(token)
-  │◀── 200 {user} + Set-Cookie guildhq_session=<token>; HttpOnly; SameSite=Lax; Path=/; Max-Age=30d; Secure
+  │◀── 200 {user} + Set-Cookie hyperhq_session=<token>; HttpOnly; SameSite=Lax; Path=/; Max-Age=30d; Secure
 ```
 
 - Throttle: `MAX_FAILURES = 5` in `FAILURE_WINDOW_MS = 15 min` (`src/auth.rs:17`), counted per
@@ -388,14 +388,14 @@ Example: `PATCH /api/companies/home/tasks/<id>`.
 4. **Path filter**: first segment `internal`, `health` or `mcp`, or any `.`/`..` segment → 404.
    The raw (still percent-encoded) path and query are forwarded; body limit 16 MiB.
 5. **Identity headers** (`src/front.rs:219`), built from scratch so nothing the client sent under
-   these names survives: `x-guildhq-front: <front secret>`, `x-guildhq-user-id`,
-   `x-guildhq-user-name`, `x-guildhq-instance-admin: 0|1` — or just the `authorization` header for
+   these names survives: `x-hyperhq-front: <front secret>`, `x-hyperhq-user-id`,
+   `x-hyperhq-user-name`, `x-hyperhq-instance-admin: 0|1` — or just the `authorization` header for
    a service key.
 6. **Worker socket** `run_dir/home.sock` (`uds::Client`).
 7. **Worker middleware** `key_scopes` (`src/worker/api.rs:201`): only for bearer requests; the
    matched route must be in `KEY_ROUTES` with a scope the key has, else 403.
 8. **`Actor` extractor** (`src/worker/api.rs:115`): a bearer token is looked up in `service_keys`;
-   otherwise `x-guildhq-front` must hash to the `front_auth_hash` the worker learned from the front
+   otherwise `x-hyperhq-front` must hash to the `front_auth_hash` the worker learned from the front
    (`learn_account`, `src/worker/mod.rs:196`). The role comes from `members`; instance admins are
    `Admin` everywhere.
 9. **Handler**: runs inside `api::db(...)` on the blocking pool; calls
@@ -410,14 +410,14 @@ Example: `PATCH /api/companies/home/tasks/<id>`.
 caller's identity and lists the ones that answer (instance admins also see unreachable ones).
 
 Routine webhooks (`POST /hooks/{slug}/{routine}`, `src/front.rs:98`) skip the session: the front
-forwards only `x-guildhq-token` to the worker's `/internal/routines/{id}/webhook`, which compares
+forwards only `x-hyperhq-token` to the worker's `/internal/routines/{id}/webhook`, which compares
 its hash with `routines.webhook_hash`, requires `enabled = 1`, and refuses a second firing within
 60 s (`src/worker/api.rs:3263`). Every failure looks like 401 to the caller.
 
 ### 5.3 An agent's tool call (MCP)
 
 ```
-claude CLI ──stdin──▶ guildhq mcp-stdio (src/mcp_stdio.rs:45)
+claude CLI ──stdin──▶ hyperhq mcp-stdio (src/mcp_stdio.rs:45)
    {"method":"tools/call","params":{"name":"comment","arguments":{…}}}
                          │ token from --token-file (<private>/token, 0600)
                          │ POST /mcp/call  Authorization: Run <token>   over run_dir/<slug>.mcp.sock
@@ -435,7 +435,7 @@ claude CLI ──stdin──▶ guildhq mcp-stdio (src/mcp_stdio.rs:45)
 - The token is created per run in `write_mcp_config` (`src/worker/scheduler.rs:367`); only its hash
   is stored, and `finish` sets `token_hash = NULL`, so a token is valid only while its run runs.
 - Tool errors become `isError: true` text the agent can read; `approve` (the CLI's
-  `--permission-prompt-tool mcp__guildhq__approve`) always answers a decision JSON, even on
+  `--permission-prompt-tool mcp__hyperhq__approve`) always answers a decision JSON, even on
   internal errors (`src/worker/mcp.rs:157`).
 
 Tools (`src/worker/mcp.rs:96`): `get_task`, `get_comments`, `comment`, `set_status`,
@@ -540,7 +540,7 @@ subscription pause is not extended. `admin account-unpause` clears the pause eve
 5. **Prompt file** `prompt.md`: the agent prompt + secret-file note + language note (setting
    `agent_language`) + where results go + the git branch note. Passed with
    `--append-system-prompt-file`.
-6. **MCP config** `mcp.json` (`write_mcp_config`, line 367): the `guildhq` server
+6. **MCP config** `mcp.json` (`write_mcp_config`, line 367): the `hyperhq` server
    (`<exe> mcp-stdio --socket <slug>.mcp.sock --token-file <private>/token`) plus the agent's and
    the project's connectors (personal agents get only their own; `connectors::for_run`), with
    `secret:NAME` values resolved. Missing connectors file a `connector_missing` inbox item.
@@ -549,7 +549,7 @@ subscription pause is not extended. `admin account-unpause` clears the pause eve
 8. **Command** (`src/adapter/claude.rs:11`):
    `claude -p --output-format stream-json --verbose --model M --effort E --permission-mode auto
    --setting-sources project --strict-mcp-config --append-system-prompt-file P [--resume S]
-   [--add-dir SKILLS] --settings S --mcp-config C --permission-prompt-tool mcp__guildhq__approve`,
+   [--add-dir SKILLS] --settings S --mcp-config C --permission-prompt-tool mcp__hyperhq__approve`,
    run in the work directory (the clone or the task folder). The binary is the company's pinned CLI
    (`PinnedCli`).
 
@@ -560,14 +560,14 @@ subscription pause is not extended. `admin account-unpause` clears the pause eve
 | `/usr`, `/etc/ssl`, `/etc/resolv.conf`, `/etc/hosts`, `/etc/passwd`, `/etc/group`, `/etc/nsswitch.conf`, `/etc/ca-certificates`, `/opt` | read-only (`--ro-bind-try`) | The system (`SYSTEM_RO`) |
 | `/bin`, `/sbin`, `/lib`, `/lib64` | symlinks into `/usr` | Merged-/usr |
 | `/proc`, `/dev`, `/tmp` | fresh proc, minimal dev, tmpfs | |
-| guildhq binary, `data_dir/cli`, the fallback CLI's install prefix | read-only | Run the CLI and `mcp-stdio` (`src/worker/mod.rs:102`) |
+| hyperhq binary, `data_dir/cli`, the fallback CLI's install prefix | read-only | Run the CLI and `mcp-stdio` (`src/worker/mod.rs:102`) |
 | connector programs (`stdio` commands) | read-only, the file only; refused if inside `data_dir` | `mount_programs`, line 432 |
 | `repos/<project>.git` | read-only | Objects of the task clone (`project_ro_paths`) |
 | `tasks/<task>` | read-write | The task folder |
 | `agents/<agent>/memory` | read-write | The agent's memory |
 | `run-secrets/<run>` | read-write | Prompt, settings, token, secrets, CLI config/home |
 | project folder (folder projects) | read-write | `project_paths`, refused if inside or above `data_dir` |
-| `<slug>.mcp.sock` | bind | The only GuildHQ socket visible |
+| `<slug>.mcp.sock` | bind | The only HyperHQ socket visible |
 | `.claude/` in the task folder and work dir | empty tmpfs, remounted read-only | No planted settings/hooks load |
 
 Flags: `--unshare-all --share-net --die-with-parent`, **no** `--new-session` (the CLI must stay in
@@ -693,7 +693,7 @@ refuses while stopping, for a paused agent or an exhausted agent/company budget,
 | Its agent's memory dir | Other agents' memory |
 | Its run's private dir (token, its own secret files) | `<slug>.sock` (people API), `front.sock`, `instance.db`, `front.secret` |
 | `<slug>.mcp.sock` with its run token | Worker-only secrets (`MAIL_SMTP_URL`, `MAIL_FROM`, `NEXTCLOUD_MIRROR_PASSWORD`, `ANTHROPIC_API_KEY_FALLBACK` by name, gate tokens) |
-| The network (filtered by nftables outside GuildHQ) | The merge-capable `GITHUB_TOKEN` without `may_merge` |
+| The network (filtered by nftables outside HyperHQ) | The merge-capable `GITHUB_TOKEN` without `may_merge` |
 
 Without the sandbox (`sandbox = "off"`) an agent runs as `wb-<slug>` with full access to that
 user's files and sockets; the front secret and service-key checks still keep it out of the people
@@ -705,7 +705,7 @@ API, and `speaks_for`/the member filter keep it from other companies on `front.s
 |---|---|
 | **Merge** | For agents without `may_merge`, `secrets::locked_name` (`src/worker/secrets.rs:175`) hands out `GITHUB_TOKEN_NO_MERGE` under the name `GITHUB_TOKEN` (as a run secret file and as a connector `secret:` value); if the twin is missing they get nothing. Settings also deny `gh pr merge *` and `git merge *` (`agents::permission_rules`). |
 | **Mail** | Agents only call `send_mail`, which stores a draft, comments and files a `mail` inbox item. Sending is a person's `POST /mails/{id}/decide` (humans only, `src/worker/api.rs:2767`): claim `draft→sending`, send over `MAIL_SMTP_URL` (TLS required) from `MAIL_FROM`, then `sent` or back to `draft` with the error. Both secrets are worker-only. |
-| **Approvals** | Tool use that the CLI's permission rules mark `ask` goes to `mcp__guildhq__approve` (`src/worker/mcp.rs:798`): a pending `approvals` row keyed per task by `sha256(agent, tool, input)`, an inbox item, the task blocked, the run ended. A decision wakes the agent (`approval`); an allowance holds 24 h. `AskUserQuestion` becomes `ask_human`. |
+| **Approvals** | Tool use that the CLI's permission rules mark `ask` goes to `mcp__hyperhq__approve` (`src/worker/mcp.rs:798`): a pending `approvals` row keyed per task by `sha256(agent, tool, input)`, an inbox item, the task blocked, the run ended. A decision wakes the agent (`approval`); an allowance holds 24 h. `AskUserQuestion` becomes `ask_human`. |
 | **Approval gates** | `request_approval` submits to an external gate (§8.4); the gate's bearer token is worker-only (`secrets::worker_only` checks `gates.token_secret`); the credential is stored encrypted and readable only through `get_approval` by that agent on that task until it expires. |
 | **Agent self-edit** | `propose_agent_change` applies directly only with `may_edit_agents`, for itself or a direct report, and never when `agents::grants_beyond` finds rights, budget or limits beyond the editor's; otherwise a `proposals` row for a person. |
 | **Delivery to people** | With `review_before_delivery` (default on), a task an agent creates for a person is `held` until their team lead or an admin releases it (`src/worker/api.rs:1183`). |
@@ -720,7 +720,7 @@ Soft rules (CLI permission rules from AGENT.md flags, `src/worker/agents.rs:392`
 - Per company key `companies/<slug>/secret.key` (32 random bytes, 0600, created on first start).
 - XChaCha20-Poly1305 with a random 24-byte nonce; the secret's **name is the associated data**, so
   ciphertexts cannot be swapped between names.
-- Every `put`, `read` and `delete` writes an audit row (`secret.write`/`secret.read`/`secret.delete`), except GuildHQ's own reads as `system` (the Nextcloud mirror and gate polls).
+- Every `put`, `read` and `delete` writes an audit row (`secret.write`/`secret.read`/`secret.delete`), except HyperHQ's own reads as `system` (the Nextcloud mirror and gate polls).
 - API: `GET /secrets` lists names only; `PUT/DELETE /secrets/{name}` need `ManageCompany`.
 - Per run (`materialize`, line 190): names from the agent's `secrets:` plus `CLAUDE_CODE_OAUTH_TOKEN`
   and `ANTHROPIC_API_KEY`; worker-only and invalid names are skipped; the two CLI credentials go
@@ -730,7 +730,7 @@ Soft rules (CLI permission rules from AGENT.md flags, `src/worker/agents.rs:392`
   `ANTHROPIC_API_KEY_FALLBACK` (handed to runs only during a pause, as `ANTHROPIC_API_KEY`), plus
   every gate's token secret.
 - Instance-level channel secrets (Telegram bot token, SMTP password, LDAP bind password) are files
-  named in the config, readable by `guildhq` only; the config itself is group-readable by workers.
+  named in the config, readable by `hyperhq` only; the config itself is group-readable by workers.
 
 ### 7.5 CSRF rule (`src/front.rs:165`)
 
@@ -807,7 +807,7 @@ company (`None` removes membership) and the admin flag; the front pushes them to
 
 Configured per company (`PUT /nextcloud` with URL and user; password in the worker-only secret
 `NEXTCLOUD_MIRROR_PASSWORD`). Every 60 s: each mapped project ↔ a Deck board (tasks ↔ cards,
-compared by content fingerprints; when both changed GuildHQ wins and Deck's version is kept as a
+compared by content fingerprints; when both changed HyperHQ wins and Deck's version is kept as a
 comment plus an inbox item), and each mapped folder ↔ documents over WebDAV (etags +
 document revisions). Agents never wait on it.
 
@@ -857,45 +857,45 @@ CLI flag `--add-dir`. `admin skills-import` reads folders and uploads them throu
 
 ### 9.1 `ops/install.sh`
 
-Idempotent, run as root; never starts services or touches nftables. Creates group `guildhq-sock`,
-user `guildhq` (home `/var/lib/guildhq`, locked), installs the binary to `/usr/local/bin/guildhq`
-(`--binary`), swaps the whole web UI directory `/usr/local/share/guildhq/web` (`--web`), creates
-`/var/lib/guildhq` 0751, `companies/` 0755 root, `/etc/guildhq` 0750 root:guildhq-sock, writes the
+Idempotent, run as root; never starts services or touches nftables. Creates group `hyperhq-sock`,
+user `hyperhq` (home `/var/lib/hyperhq`, locked), installs the binary to `/usr/local/bin/hyperhq`
+(`--binary`), swaps the whole web UI directory `/usr/local/share/hyperhq/web` (`--web`), creates
+`/var/lib/hyperhq` 0751, `companies/` 0755 root, `/etc/hyperhq` 0750 root:hyperhq-sock, writes the
 example config if missing (0640), installs the two units and the tmpfiles rule. Per `--company`:
-user `wb-<slug>`, added to `guildhq-sock`, `guildhq` added to group `wb-<slug>`, directory 0700.
+user `wb-<slug>`, added to `hyperhq-sock`, `hyperhq` added to group `wb-<slug>`, directory 0700.
 The front joins a new worker group only on restart.
 
 ### 9.2 systemd units (`ops/systemd/`)
 
 | Unit | Key settings |
 |---|---|
-| `guildhq-front.service` | `User=guildhq`, `SupplementaryGroups=guildhq-sock`, `UMask=0007`, full hardening (`ProtectSystem=strict`, `ProtectHome`, `RestrictNamespaces`, …), `ReadWritePaths=/var/lib/guildhq /run/guildhq`, `InaccessiblePaths=-/var/lib/guildhq/companies`. |
-| `guildhq-worker@.service` | `User=wb-%i`, `SupplementaryGroups=guildhq-sock`, `UMask=0077`, optional `EnvironmentFile=-/etc/guildhq/worker-%i.env`, `KillMode=mixed`, `TimeoutStopSec=180`, `ReadWritePaths=/var/lib/guildhq/companies/%i /run/guildhq`, `InaccessiblePaths` for `instance.db` and `front.secret`. `RestrictNamespaces`, `PrivateUsers`, `ProtectKernelTunables`, `ProtectControlGroups` are left out on purpose: they break bubblewrap. |
-| `guildhq.tmpfiles.conf` | `d /run/guildhq 1770 root guildhq-sock`. |
+| `hyperhq-front.service` | `User=hyperhq`, `SupplementaryGroups=hyperhq-sock`, `UMask=0007`, full hardening (`ProtectSystem=strict`, `ProtectHome`, `RestrictNamespaces`, …), `ReadWritePaths=/var/lib/hyperhq /run/hyperhq`, `InaccessiblePaths=-/var/lib/hyperhq/companies`. |
+| `hyperhq-worker@.service` | `User=wb-%i`, `SupplementaryGroups=hyperhq-sock`, `UMask=0077`, optional `EnvironmentFile=-/etc/hyperhq/worker-%i.env`, `KillMode=mixed`, `TimeoutStopSec=180`, `ReadWritePaths=/var/lib/hyperhq/companies/%i /run/hyperhq`, `InaccessiblePaths` for `instance.db` and `front.secret`. `RestrictNamespaces`, `PrivateUsers`, `ProtectKernelTunables`, `ProtectControlGroups` are left out on purpose: they break bubblewrap. |
+| `hyperhq.tmpfiles.conf` | `d /run/hyperhq 1770 root hyperhq-sock`. |
 
 ### 9.3 `admin` subcommands (`src/main.rs:39`)
 
 | Command | What it does | Runs as |
 |---|---|---|
-| `account-add <id> --kind subscription\|api_key` | Insert into `accounts`. | `guildhq` |
-| `account-unpause <id>` | Clear `paused_until_ms`, audit, tell each worker (`/internal/account-unpause` with the front key). | `guildhq` |
-| `company-add <slug> --account <id>` | Insert into `companies`. | `guildhq` |
-| `user-add <email> --name … [--instance-admin]` | Password from stdin's first line (≥ 12 chars). | `guildhq` |
-| `cli-install <version>` | Run `cli_installer` (default `npm install -g --prefix {dir} @anthropic-ai/claude-code@{version}`) into `cli/<v>.installing`, rename, probe with `cli_probe_model` (one `-p` run must return a successful `result`), then mark `active` (old one `previous`). Never reinstalls an active/previous version. Workers pick it up within a minute. | `guildhq` (with a token for the probe) |
-| `cli-rollback` | Swap `active` with the newest `previous`. | `guildhq` |
-| `cli-pin <company> [version]` | Pin a company to a probed version, or follow the active one again (`src/cli.rs:47`). | `guildhq` |
-| `skills-import --company <slug> <dir>` | Upload skill folders through the worker with the front key. | `guildhq` |
+| `account-add <id> --kind subscription\|api_key` | Insert into `accounts`. | `hyperhq` |
+| `account-unpause <id>` | Clear `paused_until_ms`, audit, tell each worker (`/internal/account-unpause` with the front key). | `hyperhq` |
+| `company-add <slug> --account <id>` | Insert into `companies`. | `hyperhq` |
+| `user-add <email> --name … [--instance-admin]` | Password from stdin's first line (≥ 12 chars). | `hyperhq` |
+| `cli-install <version>` | Run `cli_installer` (default `npm install -g --prefix {dir} @anthropic-ai/claude-code@{version}`) into `cli/<v>.installing`, rename, probe with `cli_probe_model` (one `-p` run must return a successful `result`), then mark `active` (old one `previous`). Never reinstalls an active/previous version. Workers pick it up within a minute. | `hyperhq` (with a token for the probe) |
+| `cli-rollback` | Swap `active` with the newest `previous`. | `hyperhq` |
+| `cli-pin <company> [version]` | Pin a company to a probed version, or follow the active one again (`src/cli.rs:47`). | `hyperhq` |
+| `skills-import --company <slug> <dir>` | Upload skill folders through the worker with the front key. | `hyperhq` |
 | `snapshot [--label]` | Copy every DB (no migration) into `admin-snapshots/<label>/`. | root |
 | `update <binary> [--target]` | See below. | root |
 | `rollback [--restore <dir>] [--target]` | See below. | root |
 
 **Update** (`src/ops.rs:134`): check the new binary runs `--version` and is not the installed one;
 snapshot everything into `admin-snapshots/before-update-<UTC>/`; copy the installed binary to
-`guildhq.previous`; atomically install the new one; `systemctl restart` the front and every worker;
+`hyperhq.previous`; atomically install the new one; `systemctl restart` the front and every worker;
 poll `http://<front.listen>/health` for up to 60 s. Unhealthy or failed restart → put the previous
 binary back and restart again. On success keep the last 5 `before-update-*` snapshots.
 
-**Rollback** (`src/ops.rs:207`): needs `guildhq.previous`; with `--restore`, stop all units and
+**Rollback** (`src/ops.rs:207`): needs `hyperhq.previous`; with `--restore`, stop all units and
 copy that directory's databases back (all written and synced first, then renamed, owners kept);
 save the current binary as `.failed`, install the previous one, restart, require health.
 
@@ -929,15 +929,15 @@ not reachable through the proxy.
 |---|---|---|
 | Rust unit tests (~250) | `#[cfg(test)]` modules next to the code; worker API and MCP tests drive the axum routers in memory (`api.rs` `app()`/`call()`, `mcp.rs` `Fx`) | `cargo test --workspace` |
 | fake-claude self-tests | `crates/fake-claude/tests/fake.rs` | same |
-| End-to-end | `crates/guildhq/tests/e2e.rs` with `tests/support/mod.rs` | same |
-| Regression suite | `crates/guildhq/tests/paperclip_regressions.rs` | same |
-| Real CLI smoke | `e2e.rs` `smoke_real_claude_success`, `#[ignore]` | `cargo test -p guildhq --test e2e -- --ignored smoke` |
+| End-to-end | `crates/hyperhq/tests/e2e.rs` with `tests/support/mod.rs` | same |
+| Regression suite | `crates/hyperhq/tests/paperclip_regressions.rs` | same |
+| Real CLI smoke | `e2e.rs` `smoke_real_claude_success`, `#[ignore]` | `cargo test -p hyperhq --test e2e -- --ignored smoke` |
 | Web | `web/src/logic.test.ts` (Vitest) + `tsc` | `cd web && pnpm test && pnpm typecheck` |
 
 **fake-claude** (`crates/fake-claude/src/main.rs`) is invoked exactly like the real CLI.
 `--model fake:<name>` selects `scenarios/<name>.jsonl`; steps are `emit`, `emit_raw`,
 `emit_big_line`, `stderr`, `sleep_ms`, `emit_every_ms`, `hang`, `exit`, `crash`,
-`spawn_grandchild`, `mcp_call` (starts the MCP server from `--mcp-config` and calls a GuildHQ tool
+`spawn_grandchild`, `mcp_call` (starts the MCP server from `--mcp-config` and calls a HyperHQ tool
 for real) and `on_sigint`/signal handlers (`exit`, `ignore`, `emit_then_exit`). It reads stdin to
 EOF and records argv, environment and briefing size/hash in `.fake-claude/<pid>.json` in its working
 directory. With `--input-format stream-json` it acts as a chat that echoes. Scenarios: `success`,
@@ -955,7 +955,7 @@ processes, logs in, and offers helpers (`agent`, `task`, `api`, `wait_run_outcom
 built.
 
 **Smoke test**: swaps `claude_bin` for the `claude` on `PATH`, runs one task with
-`claude-haiku-5-5`, and checks the success outcome and that the `init` event lists the GuildHQ
+`claude-haiku-5-5`, and checks the success outcome and that the `init` event lists the HyperHQ
 tools (so the CLI accepted their schemas).
 
 **CI** (`.github/workflows/ci.yml`, Ubuntu 24.04): `cargo fmt --check`, `cargo clippy --workspace
@@ -964,7 +964,7 @@ tools (so the CLI accepted their schemas).
 
 **Local stack**: `scripts/dev-stack.sh` runs front + worker `lab` against fake-claude with the
 built UI on `http://localhost:8470` (`dev@example.org` / `development password`, data in
-`/tmp/guildhq-dev`). `pnpm dev` proxies `/api`, `/auth`, `/health` to it.
+`/tmp/hyperhq-dev`). `pnpm dev` proxies `/api`, `/auth`, `/health` to it.
 
 ---
 
@@ -1047,6 +1047,6 @@ built UI on `http://localhost:8470` (`dev@example.org` / `development password`,
 | A company setting | `domain::SETTINGS` (`src/worker/domain.rs:327`) and `check_setting`; read with `domain::setting`/`is_on`. |
 | An agent permission flag | `agents::PERMISSIONS` (`src/worker/agents.rs:17`) and `permission_rules`. |
 | A secret runs must never see | `secrets::WORKER_ONLY_SECRETS` (`src/worker/secrets.rs:142`). |
-| A config key | `Config` (`src/config.rs:11`, `deny_unknown_fields`) and `ops/guildhq.toml.example` (a test parses it). |
+| A config key | `Config` (`src/config.rs:11`, `deny_unknown_fields`) and `ops/hyperhq.toml.example` (a test parses it). |
 | A new wake trigger | `store::enqueue_run` callers; consider `HUMAN_WAKES`, `not_runnable`, `requeue_trigger` and `consecutive_failures`. |
 | A new run outcome | `run::outcome` (`decide`, `as_str`, `counts_as_failure`) and the `match` in `Scheduler::finish`. |
