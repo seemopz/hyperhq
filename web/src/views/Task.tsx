@@ -1,13 +1,15 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { apiText, co, type Agent, type Comment, type DocSummary, type Goal, type Project, type Run, type Task } from "../api";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { apiText, co, type Agent, type Comment, type DocSummary, type Goal, type Member, type Project, type Run, type Task } from "../api";
 import { label } from "../board";
 import { describe, type Line } from "../events";
-import { href } from "../router";
+import { useHotkeys } from "../hotkeys";
+import { href, parse } from "../router";
 import { usePoll } from "../poll";
-import { splitLabels, STATUSES } from "./Board";
-import { Avatar, Badge, Button, Card, ErrorLine, Page, PageHeader, Row, Rows, Section, useAction, when } from "./common";
-import { Release } from "./Inbox";
 import { Markdown } from "../markdown";
+import { splitLabels, STATUSES } from "./Board";
+import { Avatar, Button, Empty, ErrorLine, Leader, Pane, Spinner, useAction, useDraft, usePhone, useShell, when } from "./common";
+import { Release } from "./Inbox";
+import "./Task.css";
 
 interface TaskDetail {
   task: Task;
@@ -17,202 +19,359 @@ interface TaskDetail {
   documents: DocSummary[];
 }
 
+// Where the last hash change came from: esc on a task goes back to the inbox when it was opened there.
+// Registered at import, so it runs before the router's listener renders the task.
+let cameFrom = "";
+if (typeof window !== "undefined") addEventListener("hashchange", (e) => { cameFrom = new URL(e.oldURL).hash; });
+
+/// The page esc leads back to: the inbox when the task was opened from it, else the board.
+export function backTo(slug: string, from: string): { href: string; label: string } {
+  const r = parse(from);
+  return r.view === "inbox" && r.slug === slug ? { href: href({ view: "inbox", slug }), label: "inbox" } : { href: href({ view: "board", slug }), label: "board" };
+}
+
+/// One line of a thread (task comments, chat messages); events are system lines between the bubbles.
+export interface Msg { id: string; who: string; agent: boolean; me: boolean; ms: number; body: string; event?: boolean }
+
+/// A message right after one of the same sender (within 5 min) drops its avatar and name line.
+export const grouped = (msgs: Msg[]) =>
+  msgs.map((m, i) => {
+    const p = msgs[i - 1];
+    return { ...m, cont: !m.event && !!p && !p.event && p.who === m.who && m.ms - p.ms < 300_000 };
+  });
+
+/// Runs newest first with their number (#1 is the oldest; the API lists them oldest first).
+export const numbered = (runs: Run[]) => runs.map((run, i) => ({ run, n: i + 1 })).reverse();
+
+const failed = (r: Run) => r.status === "finished" && r.outcome !== "success";
+const runState = (r: Run) => (r.status === "finished" ? (r.outcome ?? "finished") : r.status).replace(/_/g, " ");
+const runTone = (r: Run) => (r.status === "running" ? "sky" : failed(r) ? "warn" : "muted");
+const PRIO: Record<string, [string, string]> = { urgent: ["!!", "warn"], high: ["!", "vio"], low: ["↓", "muted"] };
+const TONE: Record<string, string> = { in_progress: "vio", in_review: "vio", blocked: "warn", done: "ok" };
+
+const focusComposer = () => document.querySelector<HTMLTextAreaElement>("[data-composer]")?.focus();
+
+/// The conversation: bubbles (mine on the right), events as rules, the typing line with the spinner while an agent works.
+/// Scrolls to the end only when new lines arrive and the reader was already at the end.
+export function Thread({ msgs, typing, empty }: { msgs: Msg[]; typing?: string | null; empty?: ReactNode }) {
+  const box = useRef<HTMLDivElement>(null);
+  const last = useRef<{ n: number; h: number; doc: number } | null>(null);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const prev = last.current;
+    last.current = { n: msgs.length, h: el.scrollHeight, doc: document.documentElement.scrollHeight };
+    if (prev && msgs.length <= prev.n && !typing) return;
+    if (el.scrollHeight > el.clientHeight + 1) {
+      // Wide screens: the thread is its own scroller.
+      if (!prev || prev.h - el.scrollTop - el.clientHeight < 60) el.scrollTop = el.scrollHeight;
+    } else if (prev && prev.doc - scrollY - innerHeight < 80) {
+      // Phones: the page scrolls; follow only a reader who is at its end.
+      el.lastElementChild?.scrollIntoView({ block: "end" });
+    }
+  }, [msgs.length, typing]);
+  return (
+    <div className="tk-thread" ref={box} role="log" aria-label="Conversation">
+      {msgs.length === 0 && empty}
+      {grouped(msgs).map((m) => m.event ? (
+        <div key={m.id} className="ev"><span aria-hidden="true">▸</span><span className="pre">{m.body}</span><span>{when(m.ms)}</span></div>
+      ) : (
+        <div key={m.id} className={["msg", m.me && "me", m.cont && "cont"].filter(Boolean).join(" ")}>
+          <Avatar name={m.who} agent={m.agent} size={28} />
+          <div className="msg-body">
+            <span className={m.cont ? "sr" : "muted"}><span className={m.me ? "vio" : undefined}>{m.who}</span> · {when(m.ms)}</span>
+            <p className="bubble pre">{m.body}</p>
+          </div>
+        </div>
+      ))}
+      {typing && <div className="row sky typing"><Spinner /><span>{typing}</span></div>}
+    </div>
+  );
+}
+
+/// Message box: Enter sends on a keyboard (Shift+Enter new line), on touch screens Return stays a new line.
+export function Composer(
+  { value, onChange, send, onSent, placeholder, to }:
+  { value: string; onChange: (v: string) => void; send: (body: string) => Promise<unknown>; onSent?: () => unknown; placeholder: string; to?: string | null },
+) {
+  const act = useAction();
+  const submit = (e?: FormEvent) => {
+    e?.preventDefault();
+    const body = value.trim();
+    if (!body || act.busy) return;
+    act.run(() => send(body), () => {
+      onChange("");
+      return onSent?.();
+    });
+  };
+  return (
+    <form className="tk-composer" onSubmit={submit}>
+      {to && <p className="muted">to <span className="vio">{to}</span> (assignee) · @name also wakes another agent</p>}
+      <label className="tk-input"><span className="vio" aria-hidden="true">›</span>
+        <textarea data-composer rows={2} aria-label="Message" placeholder={placeholder} value={value} onChange={(e) => onChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !matchMedia("(pointer: coarse)").matches) submit(e);
+          }} />
+      </label>
+      <ErrorLine error={act.error} />
+      <div className="row wrap">
+        <Button variant="primary" type="submit" disabled={act.busy || !value.trim()}><span className="kbd">[enter] </span>send</Button>
+        <span className="muted kbd">shift+enter new line</span>
+      </div>
+    </form>
+  );
+}
+
+/// Open on wide screens (summary hidden), folded behind one line on phones.
+export function Fold({ summary, className, children }: { summary: string; className?: string; children: ReactNode }) {
+  const phone = usePhone();
+  return (
+    <details className="tk-fold" open={!phone}>
+      <summary>{summary}</summary>
+      <div className={className}>{children}</div>
+    </details>
+  );
+}
+
 export function TaskView({ slug, id }: { slug: string; id: string }) {
   const call = co(slug);
+  const { role } = useShell();
+  const viewer = role === "viewer";
+  const [back] = useState(() => backTo(slug, cameFrom));
   const { data, error, reload } = usePoll(
     async () => {
-      const [detail, runs, agents, members, tasks, projects, goals] = await Promise.all([
+      const [detail, runs, agents, members, tasks, projects, goals, me] = await Promise.all([
         call("GET", `/tasks/${id}`) as Promise<TaskDetail>,
         call("GET", `/tasks/${id}/runs`) as Promise<Run[]>,
         call("GET", "/agents") as Promise<Agent[]>,
-        (call("GET", "/members") as Promise<{ user_id: string; name: string }[]>).catch(() => []),
-        (call("GET", "/tasks") as Promise<Task[]>).catch(() => []),
-        (call("GET", "/projects") as Promise<Project[]>).catch(() => []),
-        (call("GET", "/goals") as Promise<Goal[]>).catch(() => []),
+        (call("GET", "/members") as Promise<Member[]>).catch(() => [] as Member[]),
+        (call("GET", "/tasks") as Promise<Task[]>).catch(() => [] as Task[]),
+        (call("GET", "/projects") as Promise<Project[]>).catch(() => [] as Project[]),
+        (call("GET", "/goals") as Promise<Goal[]>).catch(() => [] as Goal[]),
+        (call("GET", "/me") as Promise<{ user_id: string }>).catch(() => null),
       ]);
-      return { ...detail, runs, agents, members, tasks, projects, goals };
+      return { ...detail, runs, agents, members, tasks, projects, goals, me: me?.user_id ?? null };
     },
     5_000,
     [slug, id],
   );
   const act = useAction();
-  if (!data) return <ErrorLine error={error} />;
+  const key = `${slug}/${id}`;
+  const [comment, setComment] = useDraft(`task-comment:${key}`);
+  // While editing: the text when editing began (JSON), so Save sends only the fields changed here.
+  const [edit, setEdit] = useDraft(`task-edit:${key}`);
+  const [title, setTitle] = useDraft(`task-title:${key}`);
+  const [desc, setDesc] = useDraft(`task-desc:${key}`);
+  const endEdit = () => {
+    setEdit("");
+    setTitle("");
+    setDesc("");
+    requestAnimationFrame(() => document.querySelector<HTMLElement>("[data-edit]")?.focus());
+  };
+  const startEdit = () => {
+    if (!data) return;
+    setEdit(JSON.stringify({ title: data.task.title, description: data.task.description }));
+    setTitle(data.task.title);
+    setDesc(data.task.description);
+  };
+  useHotkeys([
+    ...(viewer ? [] : [
+      { key: "i", text: "write", status: true, run: focusComposer },
+      { key: "e", text: "edit", status: true, run: () => (edit ? endEdit() : startEdit()) },
+    ]),
+    { key: "esc", text: back.label, status: true, run: () => (location.hash = back.href) },
+  ]);
+
+  if (!data) {
+    return error ? (
+      <Pane title="task" h1 className="full">
+        <Empty title={error} action={<a className="btn" href={back.href}>← {back.label}</a>} />
+      </Pane>
+    ) : null;
+  }
   const { task, comments, runs, agents } = data;
   const names = new Map(agents.map((a) => [a.id, a.name]));
   const people = new Map(data.members.map((m) => [m.user_id, m.name]));
   const update = (patch: Record<string, unknown>) => act.run(() => call("PATCH", `/tasks/${id}`, patch), reload);
-  const author = (c: Comment) =>
-    c.author_kind === "agent"
-      ? `@${names.get(c.author_id ?? "") ?? "agent"}`
-      : c.author_kind === "human"
-        ? people.get(c.author_id ?? "") ?? "a person"
-        : "system";
-  const assignee = task.assignee_agent_id ? `@${names.get(task.assignee_agent_id) ?? "agent"}` : task.assignee_user_id ? people.get(task.assignee_user_id) : null;
-  const title = (t: string) => data.tasks.find((x) => x.id === t)?.title ?? t.slice(-6);
-  const link = (t: string) => <a href={href({ view: "task", slug, id: t })}>{title(t)}</a>;
+  const msgs: Msg[] = comments.map((c) => {
+    const me = c.author_kind === "human" && c.author_id === data.me;
+    const who = c.author_kind === "agent" ? `@${names.get(c.author_id ?? "") ?? "agent"}` : me ? "you" : people.get(c.author_id ?? "") ?? "a person";
+    return { id: c.id, who, agent: c.author_kind === "agent", me, ms: c.created_ms, body: c.body, event: c.author_kind === "system" };
+  });
+  const agent = agents.find((a) => a.id === task.assignee_agent_id);
+  const assignee = agent ? `@${agent.name}` : task.assignee_user_id ? people.get(task.assignee_user_id) ?? "a person" : null;
+  const live = runs.find((r) => r.status === "running");
+  const liveName = live && `@${names.get(live.agent_id) ?? "agent"}`;
+  const list = numbered(runs);
+  const liveN = live && list.find((x) => x.run === live)?.n;
+  const prio = PRIO[task.priority];
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    const base = JSON.parse(edit) as { title: string; description: string };
+    const patch = Object.fromEntries(Object.entries({ title: title.trim(), description: desc }).filter(([k, v]) => v !== base[k as keyof typeof base]));
+    if (Object.keys(patch).length === 0 || (await update(patch))) endEdit();
+  };
+
+  const head = (
+    <header className="tk-head">
+      <div className="row wrap tk-title">
+        <h1>{task.title}</h1>
+        <span className={`chip ${live ? "tk-live" : TONE[task.status] ?? ""}`}><span aria-hidden="true">●</span> {label(task.status)}</span>
+        {prio && <span className={`chip ${prio[1]}`}>{prio[0]} {task.priority}</span>}
+        <span className="muted">updated {when(task.updated_ms)}</span>
+        <span className="row push">
+          {!edit && !viewer && <Button data-edit onClick={startEdit}>[e] Edit</Button>}
+          <a className="back" href={back.href}>esc ← {back.label}</a>
+        </span>
+      </div>
+      {edit ? (
+        <form className="stack" onSubmit={save}>
+          <label>Title<input value={title} onChange={(e) => setTitle(e.target.value)} required autoFocus autoComplete="off" /></label>
+          <label>Description<textarea className="prose" rows={4} value={desc} onChange={(e) => setDesc(e.target.value)} /></label>
+          <div className="row">
+            <Button variant="primary" type="submit" disabled={act.busy}>Save</Button>
+            <Button onClick={endEdit}>Cancel</Button>
+          </div>
+        </form>
+      ) : task.description ? <Clamp text={task.description} /> : <p className="prose dim tk-sm">No description yet.</p>}
+      {task.held && (
+        <div className="tk-approve" role="group" aria-label="Approval">
+          <span className="warn">awaiting approval</span>
+          <p>An agent made this task for {assignee ?? "a person"}. It reaches them when the team lead lets it through.</p>
+          {viewer ? <p className="muted">The team lead decides.</p> : <div className="row wrap"><Release slug={slug} task={task.id} done={reload} /></div>}
+        </div>
+      )}
+      <ErrorLine error={error ?? act.error} />
+    </header>
+  );
+
   return (
-    <Page kind="detail">
-      <Editable task={task} save={(patch) => update(patch)} busy={act.busy}
-        back={{ href: href({ view: "board", slug }), label: "Board" }}
-        meta={`updated ${when(task.updated_ms)}`}
-        aside={
-          <Props summary={[label(task.status), assignee].filter(Boolean).join(" · ")}>
-            <label>Status
-              <select value={task.status} onChange={(e) => update({ status: e.target.value })}>
-                {STATUSES.map((s) => <option key={s} value={s}>{label(s)}</option>)}
-              </select>
-            </label>
-            <label>Assignee
-              <select
+    <>
+      <Pane name="chat" title={`thread ${comments.length}`} className="flush grow chatpane taskpane">
+        {head}
+        <Thread msgs={msgs} typing={liveName && `${liveName} is working on it…`}
+          empty={<p className="muted">No comments yet. Write one below; @name wakes that agent.</p>} />
+        {viewer
+          ? <p className="tk-composer muted">You see this company as a viewer: you can read the thread, not write in it.</p>
+          : <Composer value={comment} onChange={setComment} placeholder="Write a comment; @name wakes that agent" to={agent && `@${agent.name}`}
+            send={(body) => call("POST", `/tasks/${id}/comments`, { body })} onSent={reload} />}
+      </Pane>
+      <div className="col side taskside" role="region" aria-label="Task details">
+        <Pane name="details" title="details">
+          <div className="row tk-who">
+            <Avatar name={assignee ?? "?"} agent={!!agent} size={32} />
+            <div>
+              {assignee ?? "nobody"} <span className="muted">assignee</span><br />
+              {live && live.agent_id === task.assignee_agent_id ? <span className="sky"><Spinner /> working on it</span>
+                : agent?.paused ? <span className="warn">paused</span>
+                : <span className="muted">{agent ? "no run right now" : assignee ? "person" : "not assigned"}</span>}
+            </div>
+          </div>
+          <Fold summary="assignee, status, due, project, labels" className="stack gap6">
+            <Leader label="assignee">
+              <select aria-label="Assignee" disabled={viewer}
                 value={task.assignee_agent_id ? `a:${task.assignee_agent_id}` : task.assignee_user_id ? `u:${task.assignee_user_id}` : ""}
                 onChange={(e) => {
                   const v = e.target.value;
                   if (v === "") update({ assignee_agent_id: "" });
                   if (v.startsWith("a:")) update({ assignee_agent_id: v.slice(2) });
                   if (v.startsWith("u:")) update({ assignee_user_id: v.slice(2) });
-                }}
-              >
+                }}>
                 <option value="">nobody</option>
                 <optgroup label="Agents">{agents.map((a) => <option key={a.id} value={`a:${a.id}`}>{a.name}</option>)}</optgroup>
                 <optgroup label="People">{data.members.map((m) => <option key={m.user_id} value={`u:${m.user_id}`}>{m.name}</option>)}</optgroup>
               </select>
-            </label>
-            {task.held && <div className="field"><span>Approval</span><div className="row wrap"><Release slug={slug} task={task.id} done={reload} /></div></div>}
-            <label>Priority
-              <select value={task.priority} onChange={(e) => update({ priority: e.target.value })}>
+            </Leader>
+            <Leader label="status">
+              <select aria-label="Status" disabled={viewer} value={task.status} onChange={(e) => update({ status: e.target.value })}>
+                {STATUSES.map((s) => <option key={s} value={s}>{label(s)}</option>)}
+              </select>
+            </Leader>
+            <Leader label="priority">
+              <select aria-label="Priority" disabled={viewer} value={task.priority} onChange={(e) => update({ priority: e.target.value })}>
                 {["low", "normal", "high", "urgent"].map((p) => <option key={p}>{p}</option>)}
               </select>
-            </label>
-            <Due ms={task.due_ms} save={(due_ms) => update({ due_ms })} />
-            <label>Project
-              <select value={task.project_id ?? ""} onChange={(e) => update({ project_id: e.target.value })}>
+            </Leader>
+            <Leader label="due"><Due ms={task.due_ms} disabled={viewer} save={(due_ms) => update({ due_ms })} /></Leader>
+            <Leader label="project">
+              <select aria-label="Project" disabled={viewer} value={task.project_id ?? ""} onChange={(e) => update({ project_id: e.target.value })}>
                 <option value="">none</option>
                 {data.projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
               </select>
-            </label>
-            <label>Goal
-              <select value={task.goal_id ?? ""} onChange={(e) => update({ goal_id: e.target.value })}>
+            </Leader>
+            <Leader label="goal">
+              <select aria-label="Goal" disabled={viewer} value={task.goal_id ?? ""} onChange={(e) => update({ goal_id: e.target.value })}>
                 <option value="">none</option>
                 {data.goals.filter((g) => g.status === "active" || g.id === task.goal_id).map((g) => <option key={g.id} value={g.id}>{g.title}</option>)}
               </select>
-            </label>
-            {task.parent_task_id && <div className="field wide"><span>Part of</span>{link(task.parent_task_id)}</div>}
-            {data.children.length > 0 && (
-              <div className="field wide"><span>Sub-tasks</span><span>{data.children.map((d, i) => <span key={d}>{i > 0 && ", "}{link(d)}</span>)}</span></div>
-            )}
-            <div className="field wide"><span>Labels</span><Labels labels={task.labels} save={(labels) => update({ labels })} busy={act.busy} /></div>
-            <Waits slug={slug} task={task} dependsOn={data.depends_on} tasks={data.tasks} title={title} done={reload} />
-            <Attached slug={slug} id={id} docs={data.documents} done={reload} />
-          </Props>
-        }>
-        <ErrorLine error={error ?? act.error} />
-        <Section title="Thread">
-          {comments.length === 0 && <p className="hint">No comments yet.</p>}
-          <ol className="thread">
-            {comments.map((c) => (
-              <li key={c.id} className={`comment a-${c.author_kind}`}>
-                {c.author_kind !== "system" && <Avatar name={author(c)} agent={c.author_kind === "agent"} size={28} />}
-                <div className="bubble">
-                  <span className="meta"><span className="author">{author(c)}</span> {when(c.created_ms)}</span>
-                  <div className="pre">{c.body}</div>
-                </div>
-              </li>
-            ))}
-          </ol>
-          <CommentBox slug={slug} id={id} done={reload} />
-        </Section>
+            </Leader>
+            <Labels labels={task.labels} viewer={viewer} busy={act.busy} save={(labels) => update({ labels })} />
+          </Fold>
+        </Pane>
+        <Links slug={slug} task={task} viewer={viewer} dependsOn={data.depends_on} subtasks={data.children} docs={data.documents} tasks={data.tasks} done={reload} />
         <Results slug={slug} id={id} />
-        <Section title="Runs">
-          {runs.length === 0 && <p className="hint">No runs yet.</p>}
-          <ol className="stack plain">
-            {[...runs].reverse().map((r) => <RunItem key={r.id} slug={slug} run={r} agent={names.get(r.agent_id)} done={reload} />)}
-          </ol>
-        </Section>
-      </Editable>
-    </Page>
+        <Pane name="runs" title={<>runs {runs.length}{live && <> · <Spinner className="sky" /> #{liveN} live</>}</>}>
+          {runs.length === 0 ? <Empty title="No runs yet." hint="Runs start when an agent works on the task." /> : (
+            <Fold summary={`${runs.length} runs${live ? ` · #${liveN} live` : ""}`} className="tk-rows">
+              {list.map(({ run, n }) => <RunItem key={run.id} slug={slug} run={run} n={n} agent={names.get(run.agent_id)} viewer={viewer} done={reload} />)}
+            </Fold>
+          )}
+        </Pane>
+      </div>
+    </>
   );
 }
 
-/// The properties rail: beside the content on wide screens, folded behind one line on phones.
-function Props({ summary, children }: { summary: string; children: ReactNode }) {
+/// The description clamped to two lines; "more" shows only when the clamp cuts something.
+// shortcut: measured when the text changes, not on resize.
+function Clamp({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
+  const [cut, setCut] = useState(false);
+  const p = useRef<HTMLParagraphElement>(null);
+  useLayoutEffect(() => {
+    if (p.current && !open) setCut(p.current.scrollHeight > p.current.clientHeight + 1);
+  }, [text, open]);
   return (
-    <aside className={open ? "props open" : "props"} aria-label="Properties">
-      <button className="props-toggle" onClick={() => setOpen(!open)} aria-expanded={open}>
-        <span>Details</span><span className="meta">{summary}</span>
-      </button>
-      <div className="props-body">{children}</div>
-    </aside>
-  );
-}
-
-/// What this task waits for; dependencies can be added and removed here.
-function Waits(
-  { slug, task, dependsOn, tasks, title, done }:
-  { slug: string; task: Task; dependsOn: string[]; tasks: Task[]; title: (id: string) => string; done: () => void },
-) {
-  const [pick, setPick] = useState("");
-  const act = useAction();
-  const call = co(slug);
-  const candidates = tasks.filter((t) => t.id !== task.id && !dependsOn.includes(t.id) && !["done", "cancelled"].includes(t.status));
-  return (
-    <Section title="Waits for">
-      {dependsOn.length > 0 && (
-        <Rows>
-          {dependsOn.map((d) => (
-            <Row key={d} href={href({ view: "task", slug, id: d })} title={title(d)}
-              trailing={<Button variant="ghost" size="sm" aria-label={`Stop waiting for ${title(d)}`} disabled={act.busy}
-                onClick={() => act.run(() => call("DELETE", `/tasks/${task.id}/dependencies/${d}`), done)}>Remove</Button>} />
-          ))}
-        </Rows>
+    <div className="stack gap2">
+      <p ref={p} id="tk-desc" className={open ? "prose dim tk-sm pre" : "prose dim tk-sm pre tk-clamp"}>{text}</p>
+      {(cut || open) && (
+        <button type="button" className="tk-link vio" aria-expanded={open} aria-controls="tk-desc" onClick={() => setOpen(!open)}>{open ? "▾ less" : "▸ more"}</button>
       )}
-      <form className="row wrap" onSubmit={(e) => { e.preventDefault(); act.run(() => call("POST", `/tasks/${task.id}/dependencies`, { depends_on: pick }), () => { setPick(""); done(); }); }}>
-        <label className="sr-only" htmlFor="dep">Wait for</label>
-        <select id="dep" value={pick} onChange={(e) => setPick(e.target.value)}>
-          <option value="">{dependsOn.length ? "and another task…" : "nothing yet; pick a task…"}</option>
-          {candidates.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}
-        </select>
-        <Button type="submit" disabled={act.busy || !pick}>Add</Button>
-      </form>
-      <ErrorLine error={act.error} />
-    </Section>
+    </div>
   );
 }
 
-/// Labels as badges; editing turns them into one comma-separated field.
-function Labels({ labels, save, busy }: { labels: string[]; save: (labels: string[]) => Promise<boolean>; busy: boolean }) {
+/// Labels as chips; editing turns them into one comma-separated field.
+function Labels({ labels, viewer, busy, save }: { labels: string[]; viewer: boolean; busy: boolean; save: (labels: string[]) => Promise<boolean> }) {
   const [text, setText] = useState<string | null>(null);
   if (text === null) {
     return (
-      <span className="row wrap">
-        {labels.map((l) => <span key={l} className="badge label">{l}</span>)}
-        <Button variant="ghost" size="sm" onClick={() => setText(labels.join(", "))}>{labels.length ? "Edit labels" : "Add labels"}</Button>
-      </span>
+      <div className="row wrap">
+        <span className="muted">labels</span>
+        <span className="row wrap gap6 fill">{labels.map((l) => <span key={l} className="chip">#{l}</span>)}</span>
+        {!viewer && <Button size="sm" onClick={() => setText(labels.join(", "))}>{labels.length ? "Edit labels" : "Add labels"}</Button>}
+      </div>
     );
   }
   return (
-    <form className="form" onSubmit={async (e) => { e.preventDefault(); if (await save(splitLabels(text))) setText(null); }}>
-      <input aria-label="Labels" value={text} onChange={(e) => setText(e.target.value)} placeholder="comma separated" autoFocus />
-      <div className="row">
-        <Button variant="primary" size="sm" type="submit" disabled={busy}>Save</Button>
-        <Button size="sm" onClick={() => setText(null)}>Cancel</Button>
-      </div>
+    <form className="row wrap" onSubmit={async (e) => { e.preventDefault(); if (await save(splitLabels(text))) setText(null); }}>
+      <input className="fill" aria-label="Labels" value={text} onChange={(e) => setText(e.target.value)} placeholder="comma separated" autoFocus autoComplete="off" />
+      <Button variant="primary" size="sm" type="submit" disabled={busy}>Save</Button>
+      <Button size="sm" onClick={() => setText(null)}>Cancel</Button>
     </form>
   );
 }
 
 /// Saved when the field loses focus: saving on every change would send half-typed dates.
-function Due({ ms, save }: { ms: number | null; save: (ms: number) => Promise<boolean> }) {
+function Due({ ms, disabled, save }: { ms: number | null; disabled: boolean; save: (ms: number) => Promise<boolean> }) {
   const [draft, setDraft] = useState<string | null>(null);
   const commit = async () => {
     if (draft === null) return;
     if (draft === localInput(ms) || (await save(draft ? new Date(draft).getTime() : 0))) setDraft(null);
   };
   return (
-    <label>Due
-      <input type="datetime-local" value={draft ?? localInput(ms)} onChange={(e) => setDraft(e.target.value)}
-        onBlur={(e) => (e.currentTarget.validity.badInput ? setDraft(null) : commit())} />
-    </label>
+    <input type="datetime-local" aria-label="Due" disabled={disabled} value={draft ?? localInput(ms)} onChange={(e) => setDraft(e.target.value)}
+      onBlur={(e) => (e.currentTarget.validity.badInput ? setDraft(null) : commit())} />
   );
 }
 
@@ -223,84 +382,67 @@ function localInput(ms: number | null): string {
   return new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 }
 
-/// The page around the task: header, then title and description shown as text until someone edits them.
-function Editable(
-  { task, save, busy, back, meta, aside, children }:
-  { task: Task; save: (patch: Record<string, unknown>) => Promise<boolean>; busy: boolean; back: { href: string; label: string }; meta: ReactNode; aside: ReactNode; children: ReactNode },
+/// Parent, sub-tasks, what the task waits for and its documents, each editable in place.
+function Links(
+  { slug, task, viewer, dependsOn, subtasks, docs, tasks, done }:
+  { slug: string; task: Task; viewer: boolean; dependsOn: string[]; subtasks: string[]; docs: DocSummary[]; tasks: Task[]; done: () => void },
 ) {
-  const [edit, setEdit] = useState<{ title: string; description: string } | null>(null);
-  // The text when editing began: compared against it, not the polled task, so someone else's
-  // change meanwhile to the field not touched here survives.
-  const [base, setBase] = useState({ title: "", description: "" });
-  const start = () => {
-    const b = { title: task.title, description: task.description };
-    setBase(b);
-    setEdit(b);
-  };
-  return (
-    <>
-      <PageHeader back={back} title={task.title} meta={meta} actions={!edit && <Button onClick={start}>Edit</Button>} />
-      <div className="detail">
-        <div className="detail-main">
-          {edit ? (
-            <Card title="Edit task" onSubmit={async () => {
-              const patch = Object.fromEntries(Object.entries(edit).filter(([k, v]) => v !== base[k as keyof typeof base]));
-              if (Object.keys(patch).length === 0 || (await save(patch))) setEdit(null);
-            }}>
-              <label>Title <input value={edit.title} onChange={(e) => setEdit({ ...edit, title: e.target.value })} required /></label>
-              <label>Description <textarea rows={6} value={edit.description} onChange={(e) => setEdit({ ...edit, description: e.target.value })} /></label>
-              <div className="row">
-                <Button variant="primary" type="submit" disabled={busy}>Save</Button>
-                <Button onClick={() => setEdit(null)}>Cancel</Button>
-              </div>
-            </Card>
-          ) : task.description && <p className="pre">{task.description}</p>}
-          {children}
-        </div>
-        {aside}
-      </div>
-    </>
-  );
-}
-
-/// Documents attached to the task, and attaching another one.
-function Attached({ slug, id, docs, done }: { slug: string; id: string; docs: DocSummary[]; done: () => void }) {
-  const [all, setAll] = useState<DocSummary[] | null>(null);
-  const [pick, setPick] = useState("");
-  const act = useAction();
   const call = co(slug);
-  const attach = (e: React.FormEvent) => {
-    e.preventDefault();
-    act.run(() => call("POST", `/tasks/${id}/documents`, { document_id: pick }), () => {
-      setPick("");
-      done();
-    });
-  };
-  const attachedIds = new Set(docs.map((d) => d.id));
+  const act = useAction();
+  const [dep, setDep] = useState("");
+  const [all, setAll] = useState<DocSummary[] | null>(null);
+  const [doc, setDoc] = useState("");
+  const title = (t: string) => tasks.find((x) => x.id === t)?.title ?? t.slice(-6);
+  const link = (t: string) => <a className="vio fill" href={href({ view: "task", slug, id: t })}>{title(t)}</a>;
+  const candidates = tasks.filter((t) => t.id !== task.id && !dependsOn.includes(t.id) && !["done", "cancelled"].includes(t.status));
+  const attached = new Set(docs.map((d) => d.id));
   return (
-    <Section title="Documents" actions={all === null && <Button variant="ghost" size="sm" onClick={() => act.run(async () => setAll(await call("GET", "/documents")))}>Attach</Button>}>
-      {docs.length === 0 && all === null && <p className="hint">None attached.</p>}
-      {docs.length > 0 && (
-        <Rows>
-          {docs.map((d) => (
-            <Row key={d.id} href={href({ view: "doc", slug, id: d.id })} title={d.title}
-              trailing={<Button variant="ghost" size="sm" disabled={act.busy} onClick={() => act.run(() => call("DELETE", `/tasks/${id}/documents/${d.id}`), done)}>Detach</Button>} />
+    <Pane name="links" title="links">
+      <Fold summary={`${dependsOn.length} waits · ${docs.length} documents`} className="stack">
+        {task.parent_task_id && <div className="row"><span className="muted">part of</span>{link(task.parent_task_id)}</div>}
+        {subtasks.length > 0 && <div className="stack gap2"><span className="muted">sub-tasks</span>{subtasks.map((c) => <div key={c} className="row">{link(c)}</div>)}</div>}
+        <div className="stack gap4">
+          <h3 className="muted">waits for</h3>
+          {dependsOn.map((d) => (
+            <div key={d} className="row">{link(d)}
+              {!viewer && <Button variant="danger" size="sm" aria-label={`Stop waiting for ${title(d)}`} disabled={act.busy}
+                onClick={() => act.run(() => call("DELETE", `/tasks/${task.id}/dependencies/${d}`), done)}>Remove</Button>}
+            </div>
           ))}
-        </Rows>
-      )}
-      {all !== null && (
-        <form onSubmit={attach} className="row wrap">
-          <label className="sr-only" htmlFor="attach-doc">Document</label>
-          <select id="attach-doc" value={pick} onChange={(e) => setPick(e.target.value)} required>
-            <option value="">choose…</option>
-            {all.filter((d) => !attachedIds.has(d.id)).map((d) => <option key={d.id} value={d.id}>{d.title}</option>)}
-          </select>
-          <Button variant="primary" type="submit" disabled={act.busy || !pick}>Attach</Button>
-          <Button onClick={() => setAll(null)}>Cancel</Button>
-        </form>
-      )}
-      <ErrorLine error={act.error} />
-    </Section>
+          {viewer ? dependsOn.length === 0 && <p className="muted">Waits for nothing.</p> : (
+            <form className="row wrap" onSubmit={(e) => { e.preventDefault(); act.run(() => call("POST", `/tasks/${task.id}/dependencies`, { depends_on: dep }), () => { setDep(""); done(); }); }}>
+              <select className="fill" aria-label="Wait for" value={dep} onChange={(e) => setDep(e.target.value)}>
+                <option value="">{dependsOn.length ? "and another task…" : "nothing yet; pick a task…"}</option>
+                {candidates.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}
+              </select>
+              <Button type="submit" disabled={act.busy || !dep}>Add</Button>
+            </form>
+          )}
+        </div>
+        <div className="stack gap4">
+          <div className="row"><h3 className="muted fill">documents</h3>
+            {!viewer && all === null && <Button size="sm" onClick={() => act.run(async () => setAll(await call("GET", "/documents")))}>Attach</Button>}
+          </div>
+          {docs.map((d) => (
+            <div key={d.id} className="row"><a className="vio fill" href={href({ view: "doc", slug, id: d.id })}>{d.title}</a>
+              {!viewer && <Button variant="danger" size="sm" disabled={act.busy} onClick={() => act.run(() => call("DELETE", `/tasks/${task.id}/documents/${d.id}`), done)}>Detach</Button>}
+            </div>
+          ))}
+          {docs.length === 0 && all === null && <p className="muted">No documents attached.</p>}
+          {all !== null && (
+            <form className="row wrap" onSubmit={(e) => { e.preventDefault(); act.run(() => call("POST", `/tasks/${task.id}/documents`, { document_id: doc }), () => { setDoc(""); setAll(null); done(); }); }}>
+              <select className="fill" aria-label="Document" value={doc} onChange={(e) => setDoc(e.target.value)} required autoFocus>
+                <option value="">choose…</option>
+                {all.filter((d) => !attached.has(d.id)).map((d) => <option key={d.id} value={d.id}>{d.title}</option>)}
+              </select>
+              <Button variant="primary" type="submit" disabled={act.busy || !doc}>Attach</Button>
+              <Button onClick={() => setAll(null)}>Cancel</Button>
+            </form>
+          )}
+        </div>
+        <ErrorLine error={act.error} />
+      </Fold>
+    </Pane>
   );
 }
 
@@ -314,21 +456,15 @@ function size(bytes: number): string {
   return bytes < 1024 ? `${bytes} B` : bytes < 1 << 20 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / (1 << 20)).toFixed(1)} MB`;
 }
 
-/// Files the agent put into `results/` (spec §12): previews for text, images and PDF, else download.
+/// Files the agent put into `results/` (spec §12): text, Markdown and images open inline, others open in a new tab.
 function Results({ slug, id }: { slug: string; id: string }) {
-  const { data, error } = usePoll(() => co(slug)("GET", `/tasks/${id}/artifacts`) as Promise<ResultFile[]>, 15_000, [slug, id]);
+  const { data } = usePoll(() => co(slug)("GET", `/tasks/${id}/artifacts`) as Promise<ResultFile[]>, 15_000, [slug, id]);
   const [open, setOpen] = useState<string | null>(null);
   const [text, setText] = useState<string | null>(null);
   const shown = useRef<string | null>(null);
   const url = (p: string) =>
     `/api/companies/${encodeURIComponent(slug)}/tasks/${encodeURIComponent(id)}/artifacts/${p.split("/").map(encodeURIComponent).join("/")}`;
-  const kind = (p: string) => {
-    const ext = p.split(".").pop()?.toLowerCase() ?? "";
-    if (["png", "jpg", "jpeg", "gif", "webp"].includes(ext)) return "image";
-    if (ext === "pdf") return "pdf";
-    if (["md", "markdown", "txt", "log", "csv", "json", "yaml", "yml", "toml", "diff", "patch"].includes(ext)) return "text";
-    return "file";
-  };
+  const kind = (p: string) => (/\.(png|jpe?g|gif|webp)$/i.test(p) ? "image" : /\.(md|markdown|txt|log|csv|json|ya?ml|toml|diff|patch)$/i.test(p) ? "text" : "file");
   const show = async (p: string) => {
     shown.current = open === p ? null : p;
     if (open === p) return setOpen(null);
@@ -339,72 +475,68 @@ function Results({ slug, id }: { slug: string; id: string }) {
     // Another file may have been opened meanwhile; its text must not be replaced by this one.
     if (shown.current === p) setText(body);
   };
-  if (!data || data.length === 0) return <ErrorLine error={error} />;
-  const previewable = (p: string) => kind(p) === "image" || kind(p) === "text";
+  if (!data || data.length === 0) return null;
   return (
-    <Section title="Results">
-      <Rows>
-        {data.map((f) => (
-          <Row key={f.path} title={f.path} meta={`${size(f.bytes)} · ${when(f.modified_ms)}`}
-            trailing={<>
-              {previewable(f.path)
-                ? <Button variant="ghost" size="sm" onClick={() => show(f.path)} aria-expanded={open === f.path}>{open === f.path ? "Hide" : "Show"}</Button>
-                : <a className="btn ghost sm" href={url(f.path)} target="_blank" rel="noopener">Open</a>}
-              <a className="btn ghost sm" href={url(f.path)} download>Download</a>
-            </>}>
-            {open === f.path && kind(f.path) === "image" && <img src={url(f.path)} alt={f.path} className="preview" />}
-            {open === f.path && kind(f.path) === "text" && (/\.(md|markdown)$/i.test(f.path) && text !== null
-              ? <div className="card"><Markdown text={text} /></div>
-              : <pre className="doc">{text ?? "Loading…"}</pre>)}
-          </Row>
-        ))}
-      </Rows>
-    </Section>
+    <Pane name="results" title={`results ${data.length}`}>
+      <Fold summary={`${data.length} files`} className="tk-rows">
+        {data.map((f) => {
+          const k = kind(f.path);
+          const meta = <><br /><span className="muted">{size(f.bytes)} · {when(f.modified_ms)}</span></>;
+          return (
+            <div key={f.path} className="stack gap6 tk-line">
+              <div className="row">
+                {k === "file" ? (
+                  <a className="tk-link fill" href={url(f.path)} target="_blank" rel="noopener"><span className="vio">{f.path}</span> <span className="muted" aria-hidden="true">↗</span>{meta}</a>
+                ) : (
+                  <button type="button" className="tk-link fill" aria-expanded={open === f.path} onClick={() => show(f.path)}>
+                    <span className="muted" aria-hidden="true">{open === f.path ? "▾" : "▸"}</span> <span className="vio">{f.path}</span>{meta}
+                  </button>
+                )}
+                <a className="btn sm" href={url(f.path)} download aria-label={`Download ${f.path}`} title="Download"><span aria-hidden="true">↓</span></a>
+              </div>
+              {open === f.path && k === "image" && <img src={url(f.path)} alt={f.path} className="preview" />}
+              {open === f.path && k === "text" && (text === null ? <p className="muted">Loading…</p>
+                : /\.(md|markdown)$/i.test(f.path) ? <div className="tk-preview"><Markdown text={text} /></div>
+                : <pre className="code">{text}</pre>)}
+            </div>
+          );
+        })}
+      </Fold>
+    </Pane>
   );
 }
 
-function CommentBox({ slug, id, done }: { slug: string; id: string; done: () => void }) {
-  const [body, setBody] = useState("");
+/// One line per run (glyph, #n, state, trigger, time); details, Stop and the protocol open under it.
+function RunItem({ slug, run, n, agent, viewer, done }: { slug: string; run: Run; n: number; agent?: string; viewer: boolean; done: () => void }) {
+  const running = run.status === "running";
+  const [open, setOpen] = useState(running);
   const act = useAction();
-  const submit = (e: React.FormEvent) => {
-    e.preventDefault();
-    act.run(() => co(slug)("POST", `/tasks/${id}/comments`, { body }), () => {
-      setBody("");
-      done();
-    });
-  };
+  const glyph = running ? <Spinner /> : <span aria-hidden="true">{run.status === "queued" ? "·" : failed(run) ? "■" : "✓"}</span>;
   return (
-    <form onSubmit={submit} className="composer">
-      <label className="sr-only" htmlFor="comment">Comment</label>
-      <textarea id="comment" value={body} onChange={(e) => setBody(e.target.value)} rows={3} placeholder="Write a comment; @name wakes that agent" required />
-      <ErrorLine error={act.error} />
-      <Button variant="primary" type="submit" disabled={act.busy}>Comment</Button>
-    </form>
+    <details className="tk-run" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary className="row">
+        <span className={`tk-glyph ${runTone(run)}`}>{glyph}</span>
+        <span>#{n}</span>
+        <span className={`tk-state ${runTone(run)}`}>{runState(run)}</span>
+        <span className="muted fill">{run.trigger}</span>
+        <span className="muted tk-when">{when(run.started_ms ?? run.created_ms)}</span>
+      </summary>
+      {open && (
+        <div className="stack gap6 tk-runbody">
+          <p className="muted">@{agent ?? "agent"}{run.attempt > 1 ? ` · attempt ${run.attempt}` : ""} · tokens and cost: not available per run</p>
+          {run.outcome_detail && <p className="muted pre">{run.outcome_detail.slice(0, 500)}</p>}
+          {running && !viewer && <div><Button variant="danger" size="sm" disabled={act.busy} onClick={() => act.run(() => co(slug)("POST", `/runs/${run.id}/stop`), done)}>Stop</Button></div>}
+          <ErrorLine error={act.error} />
+          {run.status !== "queued" && <Protocol slug={slug} run={run} />}
+        </div>
+      )}
+    </details>
   );
 }
 
-function RunItem({ slug, run, agent, done }: { slug: string; run: Run; agent?: string; done: () => void }) {
-  const [open, setOpen] = useState(run.status === "running");
-  const act = useAction();
-  const stop = () => act.run(() => co(slug)("POST", `/runs/${run.id}/stop`), done);
-  return (
-    <li className="card run">
-      <div className="row wrap">
-        <strong>@{agent ?? "agent"}</strong>
-        <Badge value={run.status === "finished" ? run.outcome : run.status} />
-        <span className="meta">{run.trigger} · {when(run.started_ms ?? run.created_ms)}</span>
-        <span className="spacer" />
-        {run.status === "running" && <Button variant="danger" size="sm" onClick={stop} disabled={act.busy}>Stop</Button>}
-        {run.status !== "queued" && <Button variant="ghost" size="sm" onClick={() => setOpen(!open)} aria-expanded={open}>{open ? "Hide" : "Show"} protocol</Button>}
-      </div>
-      {run.outcome_detail && <p className="hint pre">{run.outcome_detail.slice(0, 500)}</p>}
-      <ErrorLine error={act.error} />
-      {open && <Protocol slug={slug} run={run} />}
-    </li>
-  );
-}
+const MARK: Record<Line["kind"], [string, string]> = { tool: ["▸", "muted"], result: ["✓", "ok"], error: ["!", "danger"], info: [" ", "muted"], text: [" ", ""] };
 
-/// The run's stream, polled every second while it runs (spec §15: live view).
+/// The run's stream, polled every second while it runs (spec §15: live view; no streaming yet).
 function Protocol({ slug, run }: { slug: string; run: Run }) {
   const [lines, setLines] = useState<Line[]>([]);
   const after = useRef(-1);
@@ -434,15 +566,19 @@ function Protocol({ slug, run }: { slug: string; run: Run }) {
       if (t) clearInterval(t);
     };
   }, [slug, run.id, run.status]);
-  useEffect(() => {
-    box.current?.scrollTo({ top: box.current.scrollHeight });
+  const h = useRef(0);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    // Follow the end only when the reader is there.
+    if (h.current - el.scrollTop - el.clientHeight < 40) el.scrollTop = el.scrollHeight;
+    h.current = el.scrollHeight;
   }, [lines]);
   return (
-    <div className="protocol" ref={box} aria-live="polite">
-      {lines.length === 0 && (
-        <span className="hint">{run.status === "finished" ? "No protocol (older protocols are removed after a while)." : "No output yet."}</span>
-      )}
-      {lines.map((l, i) => <div key={i} className={`l-${l.kind}`}>{l.text}</div>)}
+    <div className="tk-log code" ref={box} role="log" aria-label={`Protocol of run ${run.id}`}>
+      {lines.length === 0 && <span className="muted">{run.status === "finished" ? "No protocol (older protocols are removed after a while)." : "No output yet."}</span>}
+      {lines.map((l, i) => <div key={i} className={MARK[l.kind][1]}><span aria-hidden="true">{MARK[l.kind][0]}</span><span className="pre">{l.text}</span></div>)}
+      {run.status === "running" && <div className="sky"><Spinner /><span>working…</span></div>}
     </div>
   );
 }
