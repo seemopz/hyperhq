@@ -1,0 +1,68 @@
+import { describe as suite, expect, it } from "vitest";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import type { Agent, Task } from "../api";
+import { blocks, orgOrder, OrgRows, shortModel, spend, tokens } from "./Agents";
+import { summaries, type Front } from "./AgentEditor";
+
+const agent = (name: string, reports_to: string | null = null, extra: Partial<Agent> = {}): Agent => ({
+  id: `id-${name}`, name, model: "claude-sonnet-5-5", effort: "medium", title: null, role: null, reports_to,
+  description: "", paused: false, owner_user_id: null, template: null, ...extra,
+});
+
+suite("org chart", () => {
+  it("orders agents as a tree with branches", () => {
+    const order = orgOrder([agent("scout", "ceo"), agent("ceo"), agent("writer", "scout"), agent("coder", "ceo")]);
+    expect(order.map((o) => `${o.branch}${o.agent.name}`)).toEqual(["ceo", "├─ scout", "│  └─ writer", "└─ coder"]);
+  });
+
+  it("lists agents in a cycle or under a missing manager once, as roots", () => {
+    const order = orgOrder([agent("a", "b"), agent("b", "a"), agent("c", "gone")]);
+    expect(order.map((o) => o.agent.name).sort()).toEqual(["a", "b", "c"]);
+    expect(order.find((o) => o.agent.name === "c")?.branch).toBe("");
+  });
+
+  it("renders the rows: cursor, paused, task in progress, no fake live status", () => {
+    const tasks = [{ id: "t1", title: "Fix login", status: "in_progress", assignee_agent_id: "id-ceo", updated_ms: 1 } as Task];
+    const report = { agents: [], budgets: [{ scope: "agent", id: "id-ceo", monthly_tokens: 1000, used: 850 }] };
+    const html = renderToStaticMarkup(createElement(OrgRows, {
+      slug: "lab", agents: [agent("ceo"), agent("coder", "ceo", { paused: true })], tasks, report, cursor: "id-coder",
+    }));
+    expect(html).toContain('data-row="id-coder" aria-current="true"');
+    expect(html).toContain("‖ paused");
+    expect(html).toContain("Fix login");
+    expect(html).toContain("85%");
+    expect(html).toContain("Live status is not available yet.");
+    expect(html).not.toMatch(/working|thinking|idle/);
+  });
+});
+
+suite("agent helpers", () => {
+  it("shortens models, draws bars, formats tokens", () => {
+    expect(shortModel("claude-opus-5-5")).toBe("opus");
+    expect(shortModel("sonnet")).toBe("sonnet");
+    expect(blocks(50, 10)).toBe("█████░░░░░");
+    expect(blocks(140, 4)).toBe("████");
+    expect(tokens(1_250_000)).toBe("1.3M");
+    expect(tokens(12_400)).toBe("12k");
+  });
+
+  it("reads this month's spend; no budget means no percent", () => {
+    const report = { agents: [{ key: "a", name: "a", tokens: 500, cost_usd: 1.5, runs: 3 }], budgets: [] };
+    expect(spend("a", report)).toEqual({ tokens: 500, cost: 1.5, runs: 3, limit: null, pct: null });
+    expect(spend("x", null).runs).toBe(0);
+  });
+
+  it("summarises the folded editor panes", () => {
+    const f: Front = {
+      name: "a", model: "sonnet", skills: ["x"], permissions: { may_push: true, may_merge: false },
+      limits: { silence_timeout_min: 5, max_run_min: 0, chat_idle_min: 0 }, retry: { mode: "fixed", attempts: 2 }, ask_human: "assume",
+    };
+    expect(summaries(f)).toEqual({
+      access: "1 skill · 0 connectors · 0 secrets",
+      allowed: "1 of 7 allowed",
+      limits: "no run limit · no budget",
+      wrong: "retry 2 times · assumes and goes on",
+    });
+  });
+});
