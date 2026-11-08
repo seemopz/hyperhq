@@ -855,6 +855,9 @@ CLI flag `--add-dir`. `admin skills-import` reads folders and uploads them throu
 
 ## 9. Operations internals
 
+How HyperHQ is distributed and run per OS (native on Linux, WSL2 on Windows, an OCI image later
+for macOS) and why only Linux runs sandboxed: `docs/release-plan.md`.
+
 ### 9.1 `ops/install.sh`
 
 Idempotent, run as root; never starts services or touches nftables. Creates group `hyperhq-sock`,
