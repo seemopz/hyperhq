@@ -1,6 +1,6 @@
 import { describe as suite, expect, it } from "vitest";
 import { href, parse } from "./router";
-import { groupByStatus } from "./board";
+import { clampCursor, dueState, groupByStatus, matches, moveCursor } from "./board";
 import { splitLabels } from "./views/Board";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createElement } from "react";
@@ -43,6 +43,40 @@ suite("board", () => {
     expect(Object.keys(cols)).toEqual(["open", "in_progress", "in_review", "blocked", "done"]);
     expect(cols.open.map((t) => t.id)).toEqual(["b", "a"]);
     expect(groupByStatus([task("c", "cancelled")], true).cancelled).toHaveLength(1);
+  });
+
+  it("filters by title, @assignee and #label; every word must match", () => {
+    const t = { ...task("Fix login redirect", "open"), labels: ["auth", "web"] };
+    expect(matches(t, "coder", "")).toBe(true);
+    expect(matches(t, "coder", "LOGIN")).toBe(true);
+    expect(matches(t, "coder", "@cod #auth")).toBe(true);
+    expect(matches(t, "coder", "#cod")).toBe(false);
+    expect(matches(t, "coder", "login @scout")).toBe(false);
+    expect(matches(t, "coder", "web")).toBe(true);
+  });
+
+  it("keeps the cursor on a card and skips empty columns", () => {
+    const sizes = [2, 0, 3, 0, 1];
+    expect(clampCursor(sizes, { c: 1, r: 4 })).toEqual({ c: 0, r: 0 });
+    expect(clampCursor(sizes, { c: 2, r: 9 })).toEqual({ c: 2, r: 2 });
+    expect(clampCursor([0, 0], { c: 1, r: 1 })).toEqual({ c: 0, r: 0 });
+    expect(moveCursor(sizes, { c: 0, r: 1 }, 1, 0)).toEqual({ c: 2, r: 1 });
+    expect(moveCursor(sizes, { c: 2, r: 2 }, 1, 0)).toEqual({ c: 4, r: 0 });
+    expect(moveCursor(sizes, { c: 4, r: 0 }, 1, 0)).toEqual({ c: 4, r: 0 });
+    expect(moveCursor(sizes, { c: 0, r: 0 }, -1, 0)).toEqual({ c: 0, r: 0 });
+    expect(moveCursor(sizes, { c: 2, r: 2 }, 0, 1)).toEqual({ c: 2, r: 2 });
+    expect(moveCursor(sizes, { c: 2, r: 0 }, 0, -1)).toEqual({ c: 2, r: 0 });
+    expect(moveCursor([0, 0], { c: 0, r: 0 }, 1, 1)).toEqual({ c: 0, r: 0 });
+  });
+
+  it("marks due dates that have come, except on finished tasks", () => {
+    const now = new Date(2026, 10, 8, 12).getTime();
+    const due = (d: Date, status = "open") => dueState({ ...task("t", status), due_ms: d.getTime() }, now);
+    expect(due(new Date(2026, 10, 7, 23))).toBe("overdue");
+    expect(due(new Date(2026, 10, 8, 23, 59))).toBe("today");
+    expect(due(new Date(2026, 10, 9, 0, 1))).toBe(null);
+    expect(due(new Date(2026, 10, 7), "done")).toBe(null);
+    expect(dueState(task("t", "open"), now)).toBe(null);
   });
 });
 

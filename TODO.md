@@ -11,7 +11,7 @@
 ## New
 
 1. [ ] **Decide: subscription or API key for agent runs.** Own subscription login in the unmodified CLI is allowed; one login shared by several people is not; automated runs under a subscription are a grey area. Compliant route: API key from the Console for agent runs, Team seats with `forceLoginOrgUUID` for people. Source: https://code.claude.com/docs/en/legal-and-compliance
-2. [ ] **Terminal look for the web UI** (branch `feat/tty-design`). Shared parts and app frame done (panes, hotkey registry, status line, ? help, popups, New task, one route per company section). Inbox ported (list + detail, `toEntries` model, a/x with undo). Next: port the views one by one (Board → Task → Chat → Agents → Docs → Costs → Connectors/Secrets → Company → Notifications), then the terminal login. Each port removes its block from the "not yet ported" part of `web/src/styles.css`.
+2. [ ] **Terminal look for the web UI** (branch `feat/tty-design`). Shared parts and app frame done (panes, hotkey registry, status line, ? help, popups, New task, one route per company section). Inbox ported (list + detail, `toEntries` model, a/x with undo). Board ported (card cursor h/j/k/l, H/L or drag to move with undo, filter on /, phone column strip). Next: port the views one by one (Task → Chat → Agents → Docs → Costs → Connectors/Secrets → Company → Notifications), then the terminal login. Each port removes its block from the "not yet ported" part of `web/src/styles.css`.
    Backend gaps the design waits for (also listed in the ? help under "Not yet available"):
    - Live status: no route for running runs or agent status (`store::running_runs` is not routed).
    - Run logs only by 1 s polling, no streaming.
