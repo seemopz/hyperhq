@@ -187,6 +187,26 @@ table { border-collapse: collapse; width: 100%; }
 th { font-weight: 400; color: var(--fg3); text-align: left; padding: 4px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 td { padding: 7px 10px; border-bottom: 1px dashed var(--line); vertical-align: top; }
 
+/* Lists of items inside a flush pane: one row per item, the selected one filled. */
+.col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.fill { flex: 1 1 16ch; min-width: 0; overflow-wrap: anywhere; }
+.gap2 { gap: 2px; }
+.list .item { display: flex; gap: 10px; align-items: flex-start; width: 100%; text-align: left; border-bottom: 1px dashed var(--line); padding: 10px 12px; text-decoration: none; }
+.list .item:hover:not([aria-current="true"]) { background: var(--vio-bg); }
+.list .item[aria-current="true"] { background: var(--vio); color: var(--on-vio); }
+.list .item[aria-current="true"] * { color: var(--on-vio); }
+.av-none { flex: none; width: 21px; }
+
+/* Inbox: group headers in the list, the linked task as a row in the detail, the detail stays in view on wide screens. */
+.ibx-side { flex: 1 1 380px; }
+.ibx-grp { display: flex; align-items: center; gap: 10px; padding: 6px 12px; border-bottom: 1px dashed var(--line); }
+.ibx-grp .btn { margin-left: auto; }
+.ibx-task { display: flex; gap: 10px; align-items: center; padding: 8px 10px; border: 1px dashed var(--line2); text-decoration: none; }
+.ibx-task:hover { background: var(--vio-bg); }
+.ibx-body { gap: 14px; }
+.ibx-body h3 { color: var(--fg); }
+@media (min-width: 721px) { .ibx-detail { position: sticky; top: 10px; align-self: flex-start; max-height: calc(100dvh - var(--shell-h, 44px) - var(--status-h, 32px) - 22px); overflow-y: auto; } }
+
 /* Pane grid inside .main: full width, a wide column, a side column, halves. */
 .full { flex: 1 1 100%; }
 .grow { flex: 999 1 460px; }
@@ -248,14 +268,6 @@ blockquote { margin: 0; padding: 2px 12px; border-left: 2px solid var(--line2); 
 .preview { max-width: 100%; max-height: 480px; border: 1px solid var(--line); }
 .avatar { display: inline-grid; place-items: center; flex: none; border-radius: 50%; background: var(--panel); border: 1px solid var(--line2); color: var(--fg); line-height: 1; }
 .avatar.agent { border-radius: 0; border-color: var(--vio); color: var(--vio); }
-.inbox .kind { color: var(--fg2); }
-.inbox .kind::before { content: "● "; color: var(--fg3); }
-.inbox.k-question .kind::before, .inbox.k-approval .kind::before, .inbox.k-plan .kind::before, .inbox.k-mail .kind::before, .inbox.k-gate .kind::before, .inbox.k-agent_change .kind::before, .inbox.k-delivery_review .kind::before { color: var(--warn); }
-.inbox.k-run_failed .kind::before, .inbox.k-run_failing .kind::before, .inbox.k-auth_failure .kind::before { color: var(--danger); }
-.inbox .message { font-family: var(--sans); font-size: 15px; }
-.inbox.linked { cursor: pointer; }
-.inbox .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.inbox .actions input { flex: 1 1 12rem; max-width: 20rem; }
 .steps { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 4px; }
 .board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(180px, 1fr); align-items: start; overflow-x: auto; }
 .column { display: flex; flex-direction: column; min-height: 8rem; border-left: 1px solid var(--line); }
@@ -344,6 +356,6 @@ textarea.prompt { min-height: 16rem; font-family: var(--sans); font-size: 15px; 
   .detail { grid-template-columns: 1fr; }
   .props { position: static; order: -1; }
   .comment.a-agent, .comment.a-human { max-width: 92%; }
-  .row-item { min-height: 44px; }
+  .row-item, .list .item, .ibx-task { min-height: 44px; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }

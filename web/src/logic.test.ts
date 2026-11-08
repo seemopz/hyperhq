@@ -10,6 +10,7 @@ import { annotate, type DocComment, type Task } from "./api";
 import { findKey, keyList } from "./hotkeys";
 import { draftTitle } from "./views/NewTask";
 import { Pane } from "./views/common";
+import { fyi, toEntries } from "./views/Inbox";
 
 suite("router", () => {
   it("parses and builds routes", () => {
@@ -151,5 +152,26 @@ suite("pane", () => {
       .toBe('<fieldset class="pane" data-pane="list" tabindex="-1"><legend><h1>inbox</h1></legend>x</fieldset>');
     expect(renderToStaticMarkup(createElement(Pane, { title: "new", onSubmit: () => undefined, children: "x" })))
       .toBe('<form class="pane-form"><fieldset class="pane" tabindex="-1"><legend><h2>new</h2></legend>x</fieldset></form>');
+  });
+});
+
+suite("inbox entries", () => {
+  const calls: unknown[][] = [];
+  const call = (async (...a: unknown[]) => { calls.push(a); }) as never;
+  const none = { items: [], approvals: [], plans: [], mails: [], gates: [], proposals: [] };
+  it("turns each source into an entry with its verbs", async () => {
+    const [a] = toEntries({ ...none, approvals: [{ id: "a1", task_id: "t", agent: "coder", tool_name: "Bash", input: { command: "ls" }, status: "pending", created_ms: 1 }] }, call);
+    expect(a).toMatchObject({ id: "approval:a1", from: "coder", code: "ls", yes: "Allow", no: "Deny", reason: true });
+    await a.decide!(false, "no");
+    expect(calls.pop()).toEqual(["POST", "/approvals/a1/decide", { allow: false, reason: "no" }]);
+  });
+  it("sorts gates, questions and notices by what they let you do", () => {
+    const gate = (decidable: boolean) => ({ id: "g", gate: "deploy", task_id: "t", action: "x", detail: "", state: "pending", decidable, created_ms: 1 });
+    const item = (kind: string) => ({ id: kind, kind, task_id: "t", message: "m", count: 1, updated_ms: 1 });
+    const [open, closed] = toEntries({ ...none, gates: [gate(true), gate(false)] }, call);
+    expect([open.yes, closed.yes, closed.note]).toEqual(["Approve", undefined, "Decided at the gate itself."]);
+    const [q, review, notice] = toEntries({ ...none, items: [item("question"), item("delivery_review"), item("run_failed")] }, call);
+    expect([fyi(q), fyi(review), fyi(notice)]).toEqual([false, false, true]);
+    expect([q.decide, review.yes, notice.no]).toEqual([undefined, "Let through", "Dismiss"]);
   });
 });

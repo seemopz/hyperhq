@@ -82,7 +82,9 @@ export function useHotkeyHandler() {
       if (el.closest?.("dialog")) return;
       if ((e.key === "Enter" || e.key === " ") && el.closest?.("a[href], button, summary, label, [role=button], [role=tab], [role=radio]")) return;
       const pane = document.activeElement?.closest<HTMLElement>("[data-pane]")?.dataset.pane;
-      const k = findKey([snap.page, snap.global], e.key, pane);
+      // The live entries, not the snapshot: their run functions see the latest render (the snapshot only changes with the key texts).
+      const live = (s: Scope) => [...layers[s].values()].flatMap((l) => l.keys);
+      const k = findKey([live("page"), live("global")], e.key, pane);
       if (k) {
         e.preventDefault();
         k.run(e.key, e);

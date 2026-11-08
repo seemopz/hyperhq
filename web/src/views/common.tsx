@@ -157,6 +157,20 @@ export function ToastHost({ children }: { children: ReactNode }) {
   );
 }
 
+const PHONE = "(max-width: 720px)";
+/// True on phone widths (the CSS breakpoint), for views that switch layout there, not only style.
+export function usePhone() {
+  return useSyncExternalStore(
+    (f) => {
+      const m = matchMedia(PHONE);
+      m.addEventListener("change", f);
+      return () => m.removeEventListener("change", f);
+    },
+    () => matchMedia(PHONE).matches,
+    () => false,
+  );
+}
+
 // Drafts live outside React, so a remount (poll, route change, a popup closed and opened) keeps what was typed. Until reload.
 const drafts = new Map<string, string>();
 /// useState for typed text under a stable key; setting "" forgets the draft.

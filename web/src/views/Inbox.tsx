@@ -1,72 +1,110 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
 import { co, type InboxItem, type Task } from "../api";
 import { href } from "../router";
 import { usePoll } from "../poll";
-import { Button, Empty, ErrorLine, openOnClick, Page, PageHeader, Row, Rows, Section, useAction, when } from "./common";
+import { useHotkeys } from "../hotkeys";
+import { Avatar, Button, Empty, ErrorLine, Pane, useAction, useDraft, usePhone, useShell, useToast, when } from "./common";
 
-interface Approval {
+interface Approval { id: string; task_id: string; agent: string; tool_name: string; input: Record<string, unknown>; status: string; created_ms: number }
+interface PlanStep { title: string; description: string; assignee_agent_id: string | null; assignee_user_id: string | null; after: number[] }
+interface Plan { id: string; task_id: string; task_title: string; agent: string; summary: string; steps: PlanStep[]; status: string; created_ms: number }
+interface GateRequest { id: string; gate: string; task_id: string; action: string; detail: string; state: string; decidable: boolean; created_ms: number }
+interface Mail { id: string; task_id: string; to: string[]; subject: string; body: string; status: string; error: string | null; created_ms: number }
+interface Proposal { id: string; from: string; target: string | null; agent_md: string; reason: string; status: string }
+
+/// One thing waiting for a person, whatever its source: the list and the detail only know this shape.
+export interface Entry {
   id: string;
-  task_id: string;
-  agent: string;
-  tool_name: string;
-  input: Record<string, unknown>;
-  status: string;
-  created_ms: number;
-}
-
-interface PlanStep {
+  kind: string;
+  label: string;
+  /// The agent it comes from; null where the API does not say (mail drafts, gates, notices).
+  from: string | null;
+  ms: number;
   title: string;
-  description: string;
-  assignee_agent_id: string | null;
-  assignee_user_id: string | null;
-  after: number[];
+  task: string | null;
+  body?: string;
+  code?: string;
+  steps?: PlanStep[];
+  error?: string | null;
+  md?: string;
+  /// An optional reason goes with the decision.
+  reason?: boolean;
+  yes?: string;
+  no?: string;
+  /// Why there is nothing to decide here.
+  note?: string;
+  /// Sends the decision; `yes` picks the yes or the no verb.
+  decide?: (yes: boolean, reason: string) => Promise<unknown>;
 }
 
-interface Plan {
-  id: string;
-  task_id: string;
-  task_title: string;
-  agent: string;
-  summary: string;
-  steps: PlanStep[];
-  status: string;
-  created_ms: number;
+type Call = ReturnType<typeof co>;
+interface Sources { items: InboxItem[]; approvals: Approval[]; plans: Plan[]; mails: Mail[]; gates: GateRequest[]; proposals: Proposal[] }
+
+/// The seven sources as one list of entries.
+export function toEntries(s: Sources, call: Call): Entry[] {
+  const reason = (r: string) => r || undefined;
+  return [
+    ...s.approvals.map((a): Entry => ({
+      id: `approval:${a.id}`, kind: "approval", label: "Approval", from: a.agent, ms: a.created_ms, task: a.task_id,
+      title: `${a.agent} wants to use ${a.tool_name}`,
+      code: typeof a.input.command === "string" ? a.input.command : JSON.stringify(a.input),
+      reason: true, yes: "Allow", no: "Deny",
+      decide: (allow, r) => call("POST", `/approvals/${a.id}/decide`, { allow, reason: reason(r) }),
+    })),
+    ...s.plans.map((p): Entry => ({
+      id: `plan:${p.id}`, kind: "plan", label: "Plan", from: p.agent, ms: p.created_ms, task: p.task_id,
+      title: `${p.agent} proposes a plan for ${p.task_title}`, body: p.summary, steps: p.steps,
+      reason: true, yes: "Approve", no: "Reject",
+      decide: (approve, r) => call("POST", `/plans/${p.id}/decide`, { approve, reason: reason(r) }),
+    })),
+    ...s.mails.map((m): Entry => ({
+      id: `mail:${m.id}`, kind: "mail", label: "Mail draft", from: null, ms: m.created_ms, task: m.task_id,
+      title: `To ${m.to.join(", ")}: ${m.subject}`, body: m.body, error: m.error, yes: "Send", no: "Discard",
+      decide: (send) => call("POST", `/mails/${m.id}/decide`, { send }),
+    })),
+    ...s.gates.map((g): Entry => ({
+      id: `gate:${g.id}`, kind: "gate", label: `Gate ${g.gate}`, from: null, ms: g.created_ms, task: g.task_id,
+      title: g.action, body: g.detail || undefined,
+      ...(g.decidable
+        ? { yes: "Approve", no: "Deny", decide: (approve: boolean) => call("POST", `/gate-requests/${g.id}/decide`, { approve }) }
+        : { note: "Decided at the gate itself." }),
+    })),
+    ...s.proposals.map((p): Entry => ({
+      id: `proposal:${p.id}`, kind: "agent_change", label: "Agent change", from: p.from, ms: 0, task: null,
+      title: `${p.from} proposes a change to ${p.target ?? "an agent"}`, body: p.reason, md: p.agent_md, yes: "Apply", no: "Reject",
+      decide: (apply) => call("POST", `/proposals/${p.id}/decide`, { apply }),
+    })),
+    ...s.items.map((i): Entry => {
+      const base = {
+        id: `item:${i.id}`, kind: i.kind, from: null, ms: i.updated_ms, task: i.task_id, title: i.message,
+        label: i.kind.split(":")[0].replace(/_/g, " ") + (i.count > 1 ? ` ×${i.count}` : ""),
+      };
+      if (i.kind === "question") return { ...base, label: "Question", note: "Answer in the task thread." };
+      if (i.kind === "delivery_review" && i.task_id) {
+        const task = i.task_id;
+        return { ...base, label: "Delivery review", yes: "Let through", no: "Reject", decide: (approve) => call("POST", `/tasks/${task}/release`, { approve }) };
+      }
+      return { ...base, no: "Dismiss", decide: () => call("POST", `/inbox/${i.id}/dismiss`) };
+    }),
+  ];
 }
 
-interface GateRequest {
-  id: string;
-  gate: string;
-  task_id: string;
-  action: string;
-  detail: string;
-  state: string;
-  decidable: boolean;
-  created_ms: number;
-}
+/// For information only: nothing to decide but dismissing.
+export const fyi = (e: Entry) => !e.yes && e.kind !== "question";
 
-interface Mail {
-  id: string;
-  task_id: string;
-  to: string[];
-  subject: string;
-  body: string;
-  status: string;
-  error: string | null;
-  created_ms: number;
-}
+const kindColor = (e: Entry) =>
+  e.kind === "mail" ? "muted" : e.kind === "gate" || /^(run_|auth_)/.test(e.kind) ? "warn" : fyi(e) ? "muted" : "vio";
 
-interface Proposal {
-  id: string;
-  from: string;
-  target: string | null;
-  agent_md: string;
-  reason: string;
-  status: string;
-}
+// shortcut: a decision waits 6 s for [u] Undo before it is sent; closing the tab in that time drops it (the item stays open). Send on pagehide if that bites.
+const UNDO_MS = 6000;
 
-/// Everything waiting for a person: questions, approvals, failing runs, agent proposals.
+/// Everything waiting for a person: a list (needs you, for info) and the selected entry's detail with its decision.
 export function Inbox({ slug }: { slug: string }) {
   const call = co(slug);
+  const { role } = useShell();
+  const toast = useToast();
+  const phone = usePhone();
+  const viewer = role === "viewer";
   const { data, error, reload } = usePoll(
     async () => {
       const [items, approvals, proposals, plans, mails, gateRequests, me, tasks] = await Promise.all([
@@ -79,112 +117,227 @@ export function Inbox({ slug }: { slug: string }) {
         call("GET", "/me") as Promise<{ user_id: string }>,
         call("GET", "/tasks") as Promise<Task[]>,
       ]);
-      return {
-        mine: tasks.filter((t) => t.assignee_user_id === me.user_id && !t.held && !["done", "cancelled"].includes(t.status)),
+      const entries = toEntries({
         items: items.filter((i) => !["approval", "agent_change", "plan", "mail", "gate"].includes(i.kind)),
         gates: gateRequests.filter((g) => g.state === "pending"),
         mails: mails.filter((m) => m.status === "draft"),
         approvals: approvals.filter((a) => a.status === "pending"),
         plans: plans.filter((p) => p.status === "pending"),
         proposals: proposals.filter((p) => p.status === "pending"),
-      };
+      }, call);
+      const mine = tasks.filter((t) => t.assignee_user_id === me.user_id && !t.held && !["done", "cancelled"].includes(t.status));
+      return { entries, mine, tasks: new Map(tasks.map((t) => [t.id, t])) };
     },
     10_000,
     [slug],
   );
-  const empty = data && data.mine.length + data.items.length + data.approvals.length + data.proposals.length + data.plans.length + data.mails.length + data.gates.length === 0;
-  const decisions = data && (
-    <div className="stack">
-      {data.approvals.map((a) => <ApprovalCard key={a.id} slug={slug} a={a} done={reload} />)}
-      {data.plans.map((p) => <PlanCard key={p.id} slug={slug} p={p} done={reload} />)}
-      {data.mails.map((m) => <MailCard key={m.id} slug={slug} m={m} done={reload} />)}
-      {data.gates.map((g) => <GateCard key={g.id} slug={slug} g={g} done={reload} />)}
-      {data.proposals.map((p) => <ProposalCard key={p.id} slug={slug} p={p} done={reload} />)}
-      {data.items.map((i) => <NoticeCard key={i.id} slug={slug} i={i} done={reload} />)}
-    </div>
+  const reloadRef = useRef(reload);
+  reloadRef.current = reload;
+  // Entries with a decision on its way (inside the undo window or being sent) stay out of the list.
+  const [pending, setPending] = useState<Set<string>>(new Set());
+  const hide = (ids: string[], on: boolean) => setPending((s) => {
+    const n = new Set(s);
+    ids.forEach((id) => (on ? n.add(id) : n.delete(id)));
+    return n;
+  });
+  const shown = (data?.entries ?? []).filter((e) => !pending.has(e.id));
+  const need = shown.filter((e) => !fyi(e));
+  const info = shown.filter(fyi);
+  const ordered = [...need, ...info];
+  // The selection follows the entry; when it is gone, the one now at its place is selected.
+  const [sel, setSel] = useState<{ id: string | null; i: number }>({ id: null, i: 0 });
+  const at = Math.max(0, ordered.findIndex((e) => e.id === sel.id));
+  const index = sel.id && ordered.some((e) => e.id === sel.id) ? at : Math.min(sel.i, ordered.length - 1);
+  const cur = ordered[index] ?? null;
+  const [reason, setReason] = useDraft(`inbox-reason:${cur?.id ?? ""}`);
+  // Phone: list and detail are two views.
+  const [open, setOpen] = useState(false);
+  const focusItem = useRef(false);
+  useEffect(() => {
+    if (!focusItem.current) return;
+    focusItem.current = false;
+    if (cur) document.querySelector<HTMLElement>(`[data-entry="${CSS.escape(cur.id)}"]`)?.focus();
+  });
+  const pick = (i: number, focus: boolean) => {
+    const e = ordered[i];
+    if (!e) return;
+    setSel({ id: e.id, i });
+    focusItem.current = focus;
+  };
+
+  /// Decides at once in the list; the call goes out when the undo window has passed.
+  const send = (list: Entry[], yes: boolean, text: string, r = "") => {
+    const ids = list.map((e) => e.id);
+    hide(ids, true);
+    setOpen(false);
+    focusItem.current = !!document.activeElement?.closest("[data-pane='list'], [data-pane='detail']");
+    const t = setTimeout(async () => {
+      const failed: string[] = [];
+      for (const e of list) await e.decide!(yes, r).catch((err) => failed.push(`${e.title}: ${err.message ?? err}`));
+      await reloadRef.current();
+      hide(ids, false);
+      if (failed.length) toast(`Not sent: ${failed.join("; ")}`);
+    }, UNDO_MS);
+    toast(text, () => {
+      clearTimeout(t);
+      hide(ids, false);
+    });
+  };
+  const decide = (e: Entry, yes: boolean) => {
+    const verb = yes ? e.yes : e.no;
+    if (!verb || !e.decide) {
+      if (e.kind === "question") return toast("Answer in the task thread: press enter to open it.");
+      return toast(e.note ?? `Nothing to ${yes ? "approve" : "reject"} here.${e.no ? ` [x] ${e.no}.` : ""}`);
+    }
+    const r = e.reason ? reason.trim() : "";
+    setReason("");
+    send([e], yes, `${verb}: ${e.title}${r ? ` · reason: ${r}` : ""}`, r);
+  };
+  const dismissAll = () => {
+    const list = info.filter((e) => e.decide);
+    if (list.length) send(list, false, `Dismissed ${list.length} notices.`);
+  };
+  const inList = () => {
+    const p = document.activeElement?.closest<HTMLElement>("[data-pane]")?.dataset.pane;
+    if (p && p !== "list" && p !== "detail") {
+      toast("a, x and enter work in the inbox list. Press [ or ] to get there.");
+      return false;
+    }
+    return true;
+  };
+  useHotkeys([
+    { key: "j/k", text: "move", status: true, run: (k) => pick(Math.max(0, Math.min(ordered.length - 1, index + (k === "j" ? 1 : -1))), !!document.activeElement?.closest("[data-entry]")) },
+    ...(viewer ? [] : [
+      { key: "a", text: "yes", status: true, run: () => cur && inList() && decide(cur, true) },
+      { key: "x", text: "no", status: true, run: () => cur && inList() && decide(cur, false) },
+    ]),
+    { key: "enter", text: "open task", status: true, run: () => {
+      if (!cur || !inList()) return;
+      if (cur.task) location.hash = href({ view: "task", slug, id: cur.task });
+      else toast("No task is linked to this item.");
+    } },
+  ]);
+
+  const item = (e: Entry, i: number) => (
+    <button key={e.id} type="button" className="item" data-entry={e.id} aria-current={e === cur}
+      onClick={() => { pick(i, false); if (phone) setOpen(true); }}>
+      {e.from ? <Avatar name={e.from} agent size={21} /> : <span className="av-none" aria-hidden="true" />}
+      <span className="fill">
+        <span className={kindColor(e)}>{e.label}</span>{e.from && <> · {e.from}</>}<br />{e.title}
+      </span>
+      <span className="muted">{e.ms ? when(e.ms) : ""}</span>
+    </button>
   );
-  return (
-    <Page kind="list">
-      <PageHeader title="Inbox" meta={data && !empty ? "Questions, decisions and failing runs that wait for you" : undefined} />
+  const listPane = (
+    <Pane name="list" title={`inbox ${shown.length}`} className="flush">
       <ErrorLine error={error} />
-      {empty && <Empty title="Nothing is waiting." hint="Questions, approvals and failing runs show up here." />}
-      {data && data.mine.length > 0 ? (
-        <>
-          <Section title="My tasks">
-            <Rows>
-              {data.mine.map((t) => (
-                <Row key={t.id} href={href({ view: "task", slug, id: t.id })} title={t.title}
-                  meta={<>{t.status.replace(/_/g, " ")}{t.due_ms ? ` · due ${when(t.due_ms)}` : ""}</>} />
-              ))}
-            </Rows>
-          </Section>
-          <Section title="Notices">{decisions}</Section>
-        </>
-      ) : decisions}
-    </Page>
+      {data && !shown.length ? <Empty title="Nothing is waiting." /> : (
+        <div className="list">
+          {need.length > 0 && <div className="ibx-grp"><h3>needs you {need.length}</h3></div>}
+          {need.map((e, i) => item(e, i))}
+          {info.length > 0 && (
+            <div className="ibx-grp">
+              <h3>for info {info.length}</h3>
+              {!viewer && info.some((e) => e.decide) && <Button size="sm" onClick={dismissAll}>Dismiss all</Button>}
+            </div>
+          )}
+          {info.map((e, i) => item(e, need.length + i))}
+        </div>
+      )}
+    </Pane>
   );
-}
-
-/// One inbox item: kind and time on top, what it is about, then the decision.
-function Item(
-  { kind, label, ms, title, slug, task, actions, error, children }:
-  { kind: string; label: string; ms: number; title: ReactNode; slug: string; task?: string | null; actions?: ReactNode; error?: string | null; children?: ReactNode },
-) {
-  const url = task ? href({ view: "task", slug, id: task }) : null;
-  return (
-    <article className={`card inbox k-${kind}${url ? " linked" : ""}`} onClick={openOnClick(url)}>
-      <div className="row">
-        <span className="kind">{label}</span>
-        <span className="spacer" />
-        <span className="meta">{when(ms)}</span>
+  const minePane = data && data.mine.length > 0 && (
+    <Pane name="mine" title={`my tasks ${data.mine.length}`} className="flush">
+      <div className="list">
+        {data.mine.map((t) => (
+          <a key={t.id} className="item" href={href({ view: "task", slug, id: t.id })}>
+            <span className="fill">{t.title}<br /><span className="muted">{t.status.replace(/_/g, " ")} · {t.due_ms ? `due ${when(t.due_ms)}` : "no due date"}</span></span>
+          </a>
+        ))}
       </div>
-      <p className="message">{title}</p>
-      {children}
-      <div className="actions">
-        {actions}
-        <span className="spacer" />
-        {url && <a href={url}>Open task →</a>}
-      </div>
-      <ErrorLine error={error ?? null} />
-    </article>
+    </Pane>
   );
-}
-
-function NoticeCard({ slug, i, done }: { slug: string; i: InboxItem; done: () => void }) {
-  return (
-    <Item slug={slug} kind={i.kind} label={i.kind.split(":")[0].replace(/_/g, " ") + (i.count > 1 ? ` ×${i.count}` : "")} ms={i.updated_ms} title={i.message} task={i.task_id}
-      actions={<>
-        {i.kind === "delivery_review" && i.task_id && <Release slug={slug} task={i.task_id} done={done} />}
-        {!["question", "delivery_review"].includes(i.kind) && <Dismiss slug={slug} id={i.id} done={done} />}
-      </>} />
-  );
-}
-
-function ApprovalCard({ slug, a, done }: { slug: string; a: Approval; done: () => void }) {
-  const [reason, setReason] = useState("");
-  const act = useAction();
-  const decide = (allow: boolean) =>
-    act.run(() => co(slug)("POST", `/approvals/${a.id}/decide`, { allow, reason: reason || undefined }), done);
-  const command = typeof a.input.command === "string" ? a.input.command : JSON.stringify(a.input);
-  return (
-    <Item slug={slug} kind="approval" label="Approval" ms={a.created_ms} title={`${a.agent} wants to use ${a.tool_name}`} task={a.task_id} error={act.error}
-      actions={<>
-        <input aria-label="Reason (optional)" placeholder="Reason (optional)" value={reason} onChange={(e) => setReason(e.target.value)} />
-        <Button variant="primary" size="sm" onClick={() => decide(true)} disabled={act.busy}>Allow</Button>
-        <Button variant="danger" size="sm" onClick={() => decide(false)} disabled={act.busy}>Deny</Button>
-      </>}>
-      <pre className="cmd">{command}</pre>
-    </Item>
-  );
-}
-
-function Dismiss({ slug, id, done }: { slug: string; id: string; done: () => void }) {
-  const act = useAction();
+  const detailPane = cur ? (
+    <Pane name="detail" title={`${cur.label}${cur.from ? ` · ${cur.from}` : ""}`} className="grow ibx-detail">
+      <Detail key={cur.id} slug={slug} e={cur} task={cur.task ? data?.tasks.get(cur.task) : undefined} viewer={viewer}
+        reason={reason} setReason={setReason} decide={(yes) => decide(cur, yes)} back={phone ? () => setOpen(false) : undefined} />
+    </Pane>
+  ) : !phone && data ? (
+    <Pane name="detail" title="detail" className="grow"><Empty title="Nothing is waiting." hint="Questions, approvals and failing runs show up here." /></Pane>
+  ) : null;
   return (
     <>
-      <Button variant="ghost" size="sm" disabled={act.busy} onClick={() => act.run(() => co(slug)("POST", `/inbox/${id}/dismiss`), done)}>Dismiss</Button>
-      <ErrorLine error={act.error} />
+      <h1 className="sr">Inbox</h1>
+      {phone && open && cur ? detailPane : (
+        <>
+          <div className="col side ibx-side">{listPane}{minePane}</div>
+          {!phone && detailPane}
+        </>
+      )}
     </>
+  );
+}
+
+function Detail(
+  { slug, e, task, viewer, reason, setReason, decide, back }:
+  { slug: string; e: Entry; task?: Task; viewer: boolean; reason: string; setReason: (v: string) => void; decide: (yes: boolean) => void; back?: () => void },
+) {
+  const taskUrl = e.task ? href({ view: "task", slug, id: e.task }) : null;
+  const head = useRef<HTMLHeadingElement>(null);
+  // Phone: the detail replaces the list, so its heading takes the focus.
+  useEffect(() => {
+    if (back) head.current?.focus();
+  }, [back]);
+  return (
+    <div className="stack ibx-body">
+      {back && <div><Button onClick={back}>← inbox</Button></div>}
+      <div className="row">
+        {e.from && <Avatar name={e.from} agent size={48} />}
+        <div className="stack gap2">
+          <h3 ref={head} tabIndex={-1}>{e.title}</h3>
+          {e.ms > 0 && <p className="muted">{when(e.ms)}</p>}
+        </div>
+      </div>
+      {taskUrl && (
+        <a className="ibx-task" href={taskUrl}>
+          <span className="fill">{task?.title ?? "Task"}{task && <><br /><span className="muted">{task.status.replace(/_/g, " ")}{task.due_ms ? ` · due ${when(task.due_ms)}` : ""}</span></>}</span>
+          <span className="vio" aria-hidden="true">→</span>
+        </a>
+      )}
+      {e.body && <p className="prose pre">{e.body}</p>}
+      {e.code && <pre className="code">$ {e.code}</pre>}
+      {e.steps && (
+        <ol className="steps">
+          {e.steps.map((s, i) => (
+            <li key={i}>
+              {s.title}
+              {s.after.length > 0 && <span className="muted"> after {s.after.map((a) => a + 1).join(", ")}</span>}
+              {s.description && <span className="hint pre">{s.description}</span>}
+            </li>
+          ))}
+        </ol>
+      )}
+      {e.error && <p className="alert" role="alert">Last attempt failed: {e.error}</p>}
+      {e.md && <details className="more"><summary>Show AGENT.md</summary><pre className="code">{e.md}</pre></details>}
+      {viewer ? (
+        <p className="muted">Viewers can read only: an admin or member decides.</p>
+      ) : (
+        <form className="stack" onSubmit={(ev) => { ev.preventDefault(); decide(true); }}>
+          {e.reason && e.yes && (
+            <label>Reason (optional)
+              <input value={reason} onChange={(ev) => setReason(ev.target.value)} autoComplete="off" />
+              <span className="hint">enter = {e.yes}</span>
+            </label>
+          )}
+          <div className="row wrap">
+            {e.yes && <Button variant="primary" type="submit">[a] {e.yes}</Button>}
+            {e.no && <Button onClick={() => decide(false)}>[x] {e.no}</Button>}
+            {e.kind === "question" && taskUrl && <a className="btn primary" href={taskUrl}>Answer in the task thread</a>}
+            {e.note && e.kind !== "question" && <p className="muted">{e.note}</p>}
+          </div>
+        </form>
+      )}
+    </div>
   );
 }
 
@@ -198,79 +351,5 @@ export function Release({ slug, task, done }: { slug: string; task: string; done
       <Button variant="danger" size="sm" onClick={() => release(false)} disabled={act.busy}>Reject</Button>
       <ErrorLine error={act.error} />
     </>
-  );
-}
-
-function GateCard({ slug, g, done }: { slug: string; g: GateRequest; done: () => void }) {
-  const act = useAction();
-  const decide = (approve: boolean) => act.run(() => co(slug)("POST", `/gate-requests/${g.id}/decide`, { approve }), done);
-  return (
-    <Item slug={slug} kind="gate" label={`Gate ${g.gate}`} ms={g.created_ms} title={g.action} task={g.task_id} error={act.error}
-      actions={g.decidable ? (
-        <>
-          <Button variant="primary" size="sm" onClick={() => decide(true)} disabled={act.busy}>Approve</Button>
-          <Button variant="danger" size="sm" onClick={() => decide(false)} disabled={act.busy}>Deny</Button>
-        </>
-      ) : <span className="hint">Decided at the gate itself.</span>}>
-      {g.detail && <p className="pre">{g.detail}</p>}
-    </Item>
-  );
-}
-
-function MailCard({ slug, m, done }: { slug: string; m: Mail; done: () => void }) {
-  const act = useAction();
-  const decide = (send: boolean) => act.run(() => co(slug)("POST", `/mails/${m.id}/decide`, { send }), done);
-  return (
-    <Item slug={slug} kind="mail" label="Mail draft" ms={m.created_ms} title={`To ${m.to.join(", ")}: ${m.subject}`} task={m.task_id} error={act.error}
-      actions={<>
-        <Button variant="primary" size="sm" onClick={() => decide(true)} disabled={act.busy}>Send</Button>
-        <Button variant="danger" size="sm" onClick={() => decide(false)} disabled={act.busy}>Discard</Button>
-      </>}>
-      <pre className="doc">{m.body}</pre>
-      {m.error && <p className="error">Last attempt failed: {m.error}</p>}
-    </Item>
-  );
-}
-
-function PlanCard({ slug, p, done }: { slug: string; p: Plan; done: () => void }) {
-  const [reason, setReason] = useState("");
-  const act = useAction();
-  const decide = (approve: boolean) =>
-    act.run(() => co(slug)("POST", `/plans/${p.id}/decide`, { approve, reason: reason || undefined }), done);
-  return (
-    <Item slug={slug} kind="plan" label="Plan" ms={p.created_ms} title={`${p.agent} proposes a plan for ${p.task_title}`} task={p.task_id} error={act.error}
-      actions={<>
-        <input aria-label="Reason (optional)" placeholder="Reason (optional)" value={reason} onChange={(e) => setReason(e.target.value)} />
-        <Button variant="primary" size="sm" onClick={() => decide(true)} disabled={act.busy}>Approve</Button>
-        <Button variant="danger" size="sm" onClick={() => decide(false)} disabled={act.busy}>Reject</Button>
-      </>}>
-      <p className="pre">{p.summary}</p>
-      <ol className="steps">
-        {p.steps.map((s, i) => (
-          <li key={i}>
-            {s.title}
-            {s.after.length > 0 && <span className="hint">after {s.after.map((a) => a + 1).join(", ")}</span>}
-            {s.description && <span className="hint pre">{s.description}</span>}
-          </li>
-        ))}
-      </ol>
-    </Item>
-  );
-}
-
-function ProposalCard({ slug, p, done }: { slug: string; p: Proposal; done: () => void }) {
-  const act = useAction();
-  const [open, setOpen] = useState(false);
-  const decide = (apply: boolean) => act.run(() => co(slug)("POST", `/proposals/${p.id}/decide`, { apply }), done);
-  return (
-    <Item slug={slug} kind="agent_change" label="Agent change" ms={0} title={`${p.from} proposes a change to ${p.target ?? "an agent"}`} error={act.error}
-      actions={<>
-        <Button variant="primary" size="sm" onClick={() => decide(true)} disabled={act.busy}>Apply</Button>
-        <Button variant="danger" size="sm" onClick={() => decide(false)} disabled={act.busy}>Reject</Button>
-        <Button variant="ghost" size="sm" onClick={() => setOpen(!open)} aria-expanded={open}>{open ? "Hide" : "Show"} AGENT.md</Button>
-      </>}>
-      <p>{p.reason}</p>
-      {open && <pre className="doc">{p.agent_md}</pre>}
-    </Item>
   );
 }
