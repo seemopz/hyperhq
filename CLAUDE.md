@@ -2,7 +2,7 @@
 Self-hosted workplace where people and Claude agents work as a company. Rust binary (front + one worker per company, SQLite) and a React UI in `web/`; agents run through the `claude` CLI in a sandbox.
 
 ## Commands
-- Tests: `cargo test --workspace` (~30 s; `--workspace` builds `fake-claude`, which most tests run against)
+- Tests: `cargo test --workspace` (~75 s incl. build)
 - Format / lint: `cargo fmt --all` · `cargo clippy --workspace --all-targets -- -D warnings`
 - Web (in `web/`): `pnpm test` · `pnpm typecheck` · `pnpm build`
 - Run locally: `cargo build --workspace && (cd web && pnpm build) && sh scripts/dev-stack.sh` → http://localhost:8470
@@ -12,6 +12,7 @@ Self-hosted workplace where people and Claude agents work as a company. Rust bin
 - Colours, fonts, radii: CSS variables in `web/src/styles.css` (`:root`) – no hard-coded values.
 
 ## Pitfalls
+- Always `--workspace`: it builds `fake-claude`, which most tests run against.
 - CI fails on `cargo fmt --all --check` and on any clippy warning (`-D warnings`) – run both before committing.
 - `cargo test -p hyperhq --test e2e -- --ignored smoke` runs the real `claude` CLI on the user's Claude subscription – fine when a change touches the CLI integration, not on every change.
 
@@ -21,4 +22,4 @@ Self-hosted workplace where people and Claude agents work as a company. Rust bin
 
 ## More
 - Architecture: `docs/architecture.md` · Operations: `ops/README.md`
-- Open items → `TODO.md` · state for the next session → `docs/HANDOFF.md`
+- New TODOs → `TODO.md` · state for the next session → `docs/HANDOFF.md`
