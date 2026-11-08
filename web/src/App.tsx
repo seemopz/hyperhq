@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, ApiError, co, SESSION_ENDED, type Agent, type Company, type User } from "./api";
+import { api, co, SESSION_ENDED, type Agent, type Company, type User } from "./api";
 import { COMPANY_SECTIONS, href, OPEN_SECTIONS, useRoute, type Route } from "./router";
 import { keyText, movePane, useHotkeyHandler, useHotkeyList, useHotkeys, type Hotkey } from "./hotkeys";
 import { Inbox } from "./views/Inbox";
@@ -12,7 +12,8 @@ import { ChatView } from "./views/Chat";
 import { Docs, DocView } from "./views/Docs";
 import { Notifications, PasswordForm } from "./views/Notifications";
 import { NewTask } from "./views/NewTask";
-import { Avatar, Button, ErrorLine, Modal, Pane, ShellContext, ToastHost, useToast } from "./views/common";
+import { Login } from "./views/Login";
+import { Avatar, Button, Modal, Pane, ShellContext, ToastHost, useToast } from "./views/common";
 import { usePoll } from "./poll";
 
 export function App() {
@@ -44,42 +45,6 @@ export function App() {
         </div>
       )}
     </ToastHost>
-  );
-}
-
-// shortcut: a plain framed form; the animated terminal login is its own round.
-function Login({ onLogin, note }: { onLogin: (u: User) => void; note?: string }) {
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const submit = async () => {
-    setBusy(true);
-    try {
-      const r = await api<{ user: User }>("POST", "/auth/login", { email, password });
-      onLogin(r.user);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : "login failed");
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <main className="login">
-      <Pane title={note ? "tty1 · session ended" : "tty1 · hyperhq"} h1 onSubmit={submit}>
-        {note && <p className="muted">{note}</p>}
-        <label>
-          hyperhq login:
-          <input type="text" autoComplete="username" autoCapitalize="none" spellCheck={false} value={email} onChange={(e) => setEmail(e.target.value)} required autoFocus />
-        </label>
-        <label>
-          Password:
-          <input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
-        </label>
-        <ErrorLine error={error} />
-        <Button variant="primary" type="submit" disabled={busy}>Log in</Button>
-      </Pane>
-    </main>
   );
 }
 
