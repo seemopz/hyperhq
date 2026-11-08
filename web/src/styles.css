@@ -256,7 +256,7 @@ td { padding: 7px 10px; border-bottom: 1px dashed var(--line); vertical-align: t
 .login form { width: min(420px, 100%); }
 .overlay { position: fixed; inset: 0; z-index: 25; display: flex; background: var(--backdrop); }
 
-/* ---------- Views not yet ported to panes: their old classes in the new tokens. Remove each block with its port. ---------- */
+/* ---------- Older shared classes still used by several views (page header, rows, markdown, avatars, threads, editor). ---------- */
 .page-stack { flex: 1 1 100%; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
 .page-head { display: flex; flex-direction: column; gap: 4px; padding-bottom: 4px; }
 .page-head-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; }
@@ -280,11 +280,6 @@ form.row > select, form.row > input { flex: 1 1 10rem; min-width: 0; max-width: 
 .mark { display: none; }
 pre.cmd, pre.doc, .markdown pre, .code { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; background: var(--sunk); border: 1px solid var(--line); padding: 8px 10px; }
 .protocol { max-height: 380px; overflow: auto; background: var(--sunk); border: 1px solid var(--line); padding: 8px 10px; display: flex; flex-direction: column; gap: 2px; }
-.l-tool { color: var(--fg3); }
-.l-tool::before { content: "▸ "; }
-.l-error { color: var(--danger); }
-.l-info { color: var(--fg3); font-style: italic; }
-.table-wrap { overflow-x: auto; }
 .table { font-variant-numeric: tabular-nums; }
 .table td:not(:first-child), .table th:not(:first-child) { text-align: right; }
 .table th, .table td { white-space: nowrap; }
@@ -293,7 +288,7 @@ pre.cmd, pre.doc, .markdown pre, .code { white-space: pre-wrap; overflow-wrap: a
 .bar > div.warn { background: var(--warn); }
 .bar > div.full { background: var(--danger); }
 blockquote { margin: 0; padding: 2px 12px; border-left: 2px solid var(--line2); color: var(--fg2); }
-.markdown, .doc-body { font-family: var(--sans); font-size: 15px; line-height: 1.6; overflow-wrap: anywhere; }
+.markdown { font-family: var(--sans); font-size: 15px; line-height: 1.6; overflow-wrap: anywhere; }
 .markdown > :first-child { margin-top: 0; }
 .markdown code { font-size: .9em; background: var(--sunk); padding: 1px 4px; }
 .markdown pre code { background: none; padding: 0; }
@@ -302,51 +297,24 @@ blockquote { margin: 0; padding: 2px 12px; border-left: 2px solid var(--line2); 
 .avatar.agent { border-radius: 0; border-color: var(--vio); color: var(--vio); }
 .steps { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 4px; }
 .detail { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 12px; align-items: start; }
-.detail-main { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-.props { position: sticky; top: 10px; display: flex; flex-direction: column; gap: 4px; }
-.props-toggle { display: none; }
-.props-body { display: flex; flex-direction: column; gap: 4px; }
-.props-body > label, .props-body > .field { display: grid; grid-template-columns: 9ch minmax(0, 1fr); align-items: center; gap: 8px; }
-.props select, .props input:not([type="checkbox"]) { width: 100%; padding: 2px 6px; }
 .thread { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 14px; }
 .comment { display: flex; gap: 10px; align-items: flex-start; }
 .comment .bubble { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; padding: 9px 13px; background: var(--panel); border: 1px solid var(--line); font-family: var(--sans); font-size: 15px; }
 .comment .bubble .meta { font-family: var(--mono); font-size: 13px; }
 .comment.resolved .bubble { opacity: .6; }
-.comment.a-system .bubble { background: none; border: none; padding: 2px 0; color: var(--fg3); font-family: var(--mono); font-size: 13px; }
 .comment .author { color: var(--fg2); }
-.comment.a-agent, .comment.a-human { max-width: 85%; }
-.comment.a-human { align-self: flex-end; flex-direction: row-reverse; }
-.comment.a-human .bubble { background: var(--vio-bg); border-color: var(--vio); }
-.comment.a-human .meta { justify-content: flex-end; }
-.composer { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; background: var(--panel); border: 1px solid var(--line); }
-.composer:focus-within { border-color: var(--vio); }
-.composer textarea { border: none; background: transparent; padding: 4px 0; font-family: var(--sans); font-size: 15px; }
-.composer .btn { align-self: flex-end; }
-.composer.sticky { position: sticky; bottom: calc(var(--status-h, 32px) + 8px); }
 .tree { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
 .tree ul { list-style: none; margin: 0 0 0 2ch; padding: 0 0 0 2ch; border-left: 1px solid var(--line); }
 .editor { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; align-items: start; }
 .editor .pane.wide { grid-column: 1 / -1; }
 .editor input, .editor select { width: 100%; }
 textarea.prompt { min-height: 16rem; font-family: var(--sans); font-size: 15px; line-height: 1.6; }
-.unit { flex-direction: row; display: flex; align-items: center; gap: 8px; color: var(--fg3); }
-.unit input { flex: 1; min-width: 0; }
-.chipbox { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px; background: var(--sunk); border: 1px solid var(--line2); }
-.chipbox:focus-within { border-color: var(--vio); }
-.chipbox input:not([type]) , .chipbox input[type="text"] { flex: 1; min-width: 8rem; width: auto; border: none; background: none; padding: 0 6px; }
 .tag { display: inline-flex; align-items: center; gap: 2px; padding: 0 2px 0 8px; border: 1px solid var(--line2); }
 .tag button { color: var(--fg3); padding: 0 6px; }
 .tag button:hover { color: var(--fg); }
-.toggles { display: flex; flex-direction: column; }
 .toggle { flex-direction: row; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px dashed var(--line); color: var(--fg); cursor: pointer; }
 .toggle:last-child { border-bottom: none; }
 .toggle input { position: absolute; opacity: 0; width: 1px; height: 1px; }
-.track { flex: none; color: var(--fg3); }
-.track::before { content: "[ ]"; }
-.toggle input:checked + .track { color: var(--vio); }
-.toggle input:checked + .track::before { content: "[x]"; }
-.toggle input:focus-visible + .track { outline: 2px solid var(--sky); outline-offset: 1px; }
 
 /* Phones: one column, the nav as rows of links, 44px touch targets, the status line keeps only ? and live. */
 @media (max-width: 720px) {
