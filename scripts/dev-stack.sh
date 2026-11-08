@@ -1,10 +1,10 @@
 #!/bin/sh
 # Runs a local HyperHQ (front + one worker) against the fake claude CLI, with the built web UI.
 #   cargo build --workspace && (cd web && pnpm build) && sh scripts/dev-stack.sh
-# Log in as dev@example.org / "development password". Data lives in /tmp/hyperhq-dev.
+# Log in as dev@example.org / "development password". Data lives in $HYPERHQ_DEV_DIR (default /tmp/hyperhq-dev), port $HYPERHQ_DEV_PORT (default 8470).
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
-dir=/tmp/hyperhq-dev
+dir=${HYPERHQ_DEV_DIR:-/tmp/hyperhq-dev}
 bin="$root/target/debug/hyperhq"
 mkdir -p "$dir"
 cat > "$dir/hyperhq.toml" <<TOML
@@ -14,7 +14,7 @@ claude_bin = "$root/target/debug/fake-claude"
 web_dir = "$root/web/dist"
 tick_ms = 500
 [front]
-listen = "127.0.0.1:8470"
+listen = "127.0.0.1:${HYPERHQ_DEV_PORT:-8470}"
 # Plain HTTP on localhost.
 secure_cookies = false
 TOML
