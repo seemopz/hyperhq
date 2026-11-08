@@ -7,6 +7,9 @@ import { createElement } from "react";
 import { Markdown } from "./markdown";
 import { describe } from "./events";
 import { annotate, type DocComment, type Task } from "./api";
+import { findKey, keyList } from "./hotkeys";
+import { draftTitle } from "./views/NewTask";
+import { Pane } from "./views/common";
 
 suite("router", () => {
   it("parses and builds routes", () => {
@@ -99,5 +102,54 @@ suite("markdown", () => {
       '<div class="markdown"><p>&lt;script&gt;alert(1)&lt;/script&gt; [x](javascript:alert(1)) '
         + '<a href="https://example.org" target="_blank" rel="noopener noreferrer">ok</a></p></div>',
     );
+  });
+});
+
+suite("company sections", () => {
+  it("routes each section and falls back to the mission", () => {
+    expect(parse("#/c/lab/company")).toEqual({ view: "company", slug: "lab", section: "mission" });
+    expect(parse("#/c/lab/company/audit")).toEqual({ view: "company", slug: "lab", section: "audit" });
+    expect(parse("#/c/lab/company/nope")).toEqual({ view: "company", slug: "lab", section: "mission" });
+    expect(href({ view: "company", slug: "lab", section: "mission" })).toBe("#/c/lab/company");
+    expect(parse(href({ view: "company", slug: "lab", section: "gates" }))).toEqual({ view: "company", slug: "lab", section: "gates" });
+  });
+});
+
+suite("hotkeys", () => {
+  const run = () => undefined;
+  it("expands labels into keys", () => {
+    expect(keyList("1-3")).toEqual(["1", "2", "3"]);
+    expect(keyList("j/k")).toEqual(["j", "k"]);
+    expect(keyList("[/]")).toEqual(["[", "]"]);
+    expect(keyList("esc")).toEqual(["Escape"]);
+    expect(keyList("/")).toEqual(["/"]);
+  });
+  it("lets page keys win and binds pane keys to their pane", () => {
+    const page = [{ key: "a", text: "allow", run, pane: "detail" }, { key: "n", text: "new", run }];
+    const global = [{ key: "n", text: "global new", run }, { key: "a", text: "global a", run }];
+    expect(findKey([page, global], "n", undefined)?.text).toBe("new");
+    expect(findKey([page, global], "a", "detail")?.text).toBe("allow");
+    expect(findKey([page, global], "a", "list")?.text).toBe("global a");
+    expect(findKey([page, global], "x", undefined)).toBeUndefined();
+  });
+});
+
+suite("new task", () => {
+  it("takes a provisional title from the first line", () => {
+    expect(draftTitle("  Fix the login\nmore text")).toBe("Fix the login");
+    const long = "After a fresh login the app always opens the inbox instead of the page you came from";
+    const t = draftTitle(long);
+    expect(t.endsWith("…")).toBe(true);
+    expect(t.length).toBeLessThanOrEqual(61);
+    expect(long.startsWith(t.slice(0, -1))).toBe(true);
+  });
+});
+
+suite("pane", () => {
+  it("is a fieldset with its title as legend heading, a form with onSubmit", () => {
+    expect(renderToStaticMarkup(createElement(Pane, { title: "inbox", h1: true, name: "list", children: "x" })))
+      .toBe('<fieldset class="pane" data-pane="list" tabindex="-1"><legend><h1>inbox</h1></legend>x</fieldset>');
+    expect(renderToStaticMarkup(createElement(Pane, { title: "new", onSubmit: () => undefined, children: "x" })))
+      .toBe('<form class="pane-form"><fieldset class="pane" tabindex="-1"><legend><h2>new</h2></legend>x</fieldset></form>');
   });
 });

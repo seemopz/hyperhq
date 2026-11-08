@@ -1,0 +1,130 @@
+import { useState } from "react";
+import { co, type Agent, type Goal, type Member, type Project, type Task } from "../api";
+import { href } from "../router";
+import { usePoll } from "../poll";
+import { splitLabels } from "./Board";
+import { Button, ErrorLine, Modal, useAction, useDraft, useToast } from "./common";
+
+/// A provisional title from the description's first line.
+// shortcut: the agent that takes the task should give it its title (backend gap); until then the first words stand in.
+export function draftTitle(description: string): string {
+  const line = description.trim().split("\n")[0].trim();
+  if (line.length <= 60) return line;
+  const cut = line.slice(0, 60);
+  const sp = cut.lastIndexOf(" ");
+  return `${sp > 20 ? cut.slice(0, sp) : cut}…`;
+}
+
+/// The New task popup: no title field, the description has the focus; assignee and project small below, the rest folded.
+export function NewTask({ slug, project: initial, close }: { slug: string; project?: string; close: () => void }) {
+  const call = co(slug);
+  const { data } = usePoll(
+    async () => {
+      const [agents, members, projects, goals] = await Promise.all([
+        call("GET", "/agents") as Promise<Agent[]>,
+        (call("GET", "/members") as Promise<Member[]>).catch(() => [] as Member[]),
+        (call("GET", "/projects") as Promise<Project[]>).catch(() => [] as Project[]),
+        (call("GET", "/goals") as Promise<Goal[]>).catch(() => [] as Goal[]),
+      ]);
+      return { agents, members, projects, goals };
+    },
+    0,
+    [slug],
+  );
+  const [description, setDescription] = useDraft(`newtask:${slug}`);
+  const [assignee, setAssignee] = useState("");
+  const [project, setProject] = useState(initial ?? "");
+  const [goal, setGoal] = useState("");
+  const [labels, setLabels] = useState("");
+  const [priority, setPriority] = useState("normal");
+  const [due, setDue] = useState("");
+  const act = useAction();
+  const toast = useToast();
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    let created: Task | null = null;
+    act.run(
+      async () => {
+        // "a:<id>" is an agent, "u:<id>" a person.
+        const [kind, id] = assignee ? [assignee.slice(0, 1), assignee.slice(2)] : ["", ""];
+        created = await call("POST", "/tasks", {
+          title: draftTitle(description),
+          description,
+          assignee_agent_id: kind === "a" ? id : undefined,
+          assignee_user_id: kind === "u" ? id : undefined,
+          priority,
+          due_ms: due ? new Date(due).getTime() : undefined,
+          project_id: project || undefined,
+          goal_id: goal || undefined,
+          labels: splitLabels(labels),
+        });
+      },
+      () => {
+        setDescription("");
+        close();
+        toast("Task created");
+        if (created) location.hash = href({ view: "task", slug, id: created.id });
+      },
+    );
+  };
+  const projects = data?.projects ?? [];
+  const goals = (data?.goals ?? []).filter((g) => g.status === "active");
+  return (
+    <Modal title="new task" onClose={close}>
+      <form className="stack" onSubmit={submit}>
+        <label>What should be done?
+          <textarea className="prose" rows={6} value={description} onChange={(e) => setDescription(e.target.value)} required autoFocus
+            placeholder="Describe the task. The agent that takes it gives it a title."
+            onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) e.currentTarget.form?.requestSubmit(); }} />
+        </label>
+        <div className="ntmeta">
+          <label className="mini">Assignee
+            <select value={assignee} onChange={(e) => setAssignee(e.target.value)}>
+              <option value="">nobody yet</option>
+              <optgroup label="Agents">
+                {data?.agents.map((a) => <option key={a.id} value={`a:${a.id}`}>{a.name}</option>)}
+              </optgroup>
+              <optgroup label="People">
+                {data?.members.map((m) => <option key={m.user_id} value={`u:${m.user_id}`}>{m.name}</option>)}
+              </optgroup>
+            </select>
+          </label>
+          {projects.length > 0 && (
+            <label className="mini">Project
+              <select value={project} onChange={(e) => setProject(e.target.value)}>
+                <option value="">none</option>
+                {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+              </select>
+            </label>
+          )}
+        </div>
+        <details className="more">
+          <summary>More details</summary>
+          <div className="grid3">
+            <label>Priority
+              <select value={priority} onChange={(e) => setPriority(e.target.value)}>
+                {["low", "normal", "high", "urgent"].map((p) => <option key={p}>{p}</option>)}
+              </select>
+            </label>
+            <label>Due<input type="datetime-local" value={due} onChange={(e) => setDue(e.target.value)} /></label>
+            {goals.length > 0 && (
+              <label>Goal
+                <select value={goal} onChange={(e) => setGoal(e.target.value)}>
+                  <option value="">none</option>
+                  {goals.map((g) => <option key={g.id} value={g.id}>{g.title}</option>)}
+                </select>
+              </label>
+            )}
+            <label>Labels<input value={labels} onChange={(e) => setLabels(e.target.value)} placeholder="comma separated" /></label>
+          </div>
+        </details>
+        <ErrorLine error={act.error} />
+        <div className="row wrap">
+          <Button variant="primary" type="submit" disabled={act.busy || !description.trim()}>Create</Button>
+          <Button onClick={close}>Cancel</Button>
+          <span className="hint push">ctrl+enter creates</span>
+        </div>
+      </form>
+    </Modal>
+  );
+}

@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { api, co, type Goal, type Project } from "../api";
 import { usePoll } from "../poll";
+import { COMPANY_SECTIONS, type CompanySection } from "../router";
 import { Button, Card, Empty, ErrorLine, Page, PageHeader, Row, Rows, SaveBar, Section, useAction, when } from "./common";
 
 interface CompanySettings { company: Record<string, string>; projects: { key: string; project_id: string; value: string }[] }
@@ -12,8 +13,8 @@ interface Key { id: string; name: string; scopes: string[]; created_ms: number; 
 /// A request's value or its error: sections the caller may not see show the API's "not allowed" instead of disappearing.
 const settle = <T,>(p: Promise<T>) => p.then((v) => ({ ok: v as T, err: null as string | null })).catch((e) => ({ ok: null as T | null, err: String(e.message ?? e) }));
 
-/// Mission, goals, projects, members, settings and the company's automation.
-export function CompanyView({ slug }: { slug: string }) {
+/// One section of the company per route: mission, goals, projects, members, settings and the company's automation.
+export function CompanyView({ slug, section }: { slug: string; section: CompanySection }) {
   const call = co(slug);
   const { data, reload } = usePoll(
     async () => {
@@ -33,22 +34,20 @@ export function CompanyView({ slug }: { slug: string }) {
     [slug],
   );
   if (!data) return null;
+  const title = COMPANY_SECTIONS.find(([id]) => id === section)![1];
   return (
     <Page kind="settings">
-      <PageHeader title="Company" />
-      <nav className="chips" aria-label="Company sections">
-        {SECTIONS.map((name) => <button key={name} onClick={() => jump(name)}>{name}</button>)}
-      </nav>
-      <Mission slug={slug} text={data.mission.ok?.text ?? ""} error={data.mission.err} done={reload} />
-      <Section title="Goals">
-        <Card>
+      <PageHeader title={title} />
+      {section === "mission" && <Mission slug={slug} text={data.mission.ok?.text ?? ""} error={data.mission.err} done={reload} />}
+      {section === "goals" && (
+        <Section title="Goals">
           <ErrorLine error={data.goals.err} />
           <Rows>{data.goals.ok?.map((g) => <GoalItem key={g.id} slug={slug} goal={g} goals={data.goals.ok ?? []} done={reload} />)}</Rows>
           <SimpleCreate label="New goal" field="title" onCreate={(title) => call("POST", "/goals", { title })} done={reload} />
-        </Card>
-      </Section>
-      <Section title="Projects">
-        <Card>
+        </Section>
+      )}
+      {section === "projects" && (
+        <Section title="Projects">
           <ErrorLine error={data.projects.err} />
           <Rows>
             {data.projects.ok?.map((p) => (
@@ -56,35 +55,30 @@ export function CompanyView({ slug }: { slug: string }) {
             ))}
           </Rows>
           <SimpleCreate label="New project" field="name" onCreate={(name) => call("POST", "/projects", { name })} done={reload} />
-        </Card>
-      </Section>
-      <Section title="Members">
-        <Card>
+        </Section>
+      )}
+      {section === "members" && (
+        <Section title="Members">
           <ErrorLine error={data.members.err} />
           <Members slug={slug} members={data.members.ok ?? []} users={data.users} me={data.me} done={reload} />
-        </Card>
-      </Section>
-      <Settings
-        slug={slug}
-        values={data.settings.ok?.company ?? null}
-        error={data.settings.err}
-        agents={(data.agents.ok ?? []).filter((a) => !a.owner_user_id)}
-        done={reload}
-      />
-      <Routines slug={slug} projects={data.projects.ok ?? []} />
-      <Templates slug={slug} done={reload} />
-      <Gates slug={slug} />
-      <NextcloudMirror slug={slug} projects={data.projects.ok ?? []} />
-      <AuditLog slug={slug} members={data.members.ok ?? []} />
+        </Section>
+      )}
+      {section === "settings" && (
+        <Settings
+          slug={slug}
+          values={data.settings.ok?.company ?? null}
+          error={data.settings.err}
+          agents={(data.agents.ok ?? []).filter((a) => !a.owner_user_id)}
+          done={reload}
+        />
+      )}
+      {section === "routines" && <Routines slug={slug} projects={data.projects.ok ?? []} />}
+      {section === "templates" && <Templates slug={slug} done={reload} />}
+      {section === "gates" && <Gates slug={slug} />}
+      {section === "deck" && <NextcloudMirror slug={slug} projects={data.projects.ok ?? []} />}
+      {section === "audit" && <AuditLog slug={slug} members={data.members.ok ?? []} />}
     </Page>
   );
-}
-
-// The page's section titles in order; several sections load on their own, so they are found by text on click.
-const SECTIONS = ["Mission", "Goals", "Projects", "Members", "Settings", "Routines", "Agent templates", "Approval gates", "Nextcloud Deck mirror", "Audit log"];
-
-function jump(name: string) {
-  [...document.querySelectorAll(".section-head > h2")].find((h) => h.textContent === name)?.closest(".section")?.scrollIntoView({ behavior: "smooth" });
 }
 
 const ROLES = ["viewer", "member", "admin"];

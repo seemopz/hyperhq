@@ -44,13 +44,12 @@ export function Notifications() {
           <ChannelForm key={k} kind={k} current={data.channels.find((c) => c.kind === k)} done={reload} />
         ),
       )}
-      <PasswordForm />
     </Page>
   );
 }
 
 /// Changes the local password; people who sign in through LDAP change it there.
-function PasswordForm() {
+export function PasswordForm() {
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
   const [saved, setSaved] = useState(false);

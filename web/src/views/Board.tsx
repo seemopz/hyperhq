@@ -1,27 +1,27 @@
 import { useState } from "react";
-import { co, type Agent, type Goal, type Member, type Project, type Task } from "../api";
+import { co, type Agent, type Member, type Project, type Task } from "../api";
+import { useHotkeys } from "../hotkeys";
 import { COLUMNS, groupByStatus, label } from "../board";
 import { href } from "../router";
 import { usePoll } from "../poll";
-import { Avatar, Button, Card, ErrorLine, openOnClick, Page, PageHeader, useAction } from "./common";
+import { Avatar, Button, ErrorLine, openOnClick, Page, PageHeader, useAction, useShell } from "./common";
 
 export const STATUSES = ["open", "in_progress", "in_review", "blocked", "done", "cancelled"];
 
 export function Board({ slug }: { slug: string }) {
   const call = co(slug);
   const [showCancelled, setShowCancelled] = useState(false);
-  const [creating, setCreating] = useState(false);
+  const { newTask } = useShell();
   const [project, setProject] = useState("");
   const { data, error, reload } = usePoll(
     async () => {
-      const [tasks, agents, members, projects, goals] = await Promise.all([
+      const [tasks, agents, members, projects] = await Promise.all([
         call("GET", project ? `/tasks?project_id=${encodeURIComponent(project)}` : "/tasks") as Promise<Task[]>,
         call("GET", "/agents") as Promise<Agent[]>,
         (call("GET", "/members") as Promise<Member[]>).catch(() => [] as Member[]),
         (call("GET", "/projects") as Promise<Project[]>).catch(() => [] as Project[]),
-        (call("GET", "/goals") as Promise<Goal[]>).catch(() => [] as Goal[]),
       ]);
-      return { tasks, agents, members, projects, goals };
+      return { tasks, agents, members, projects };
     },
     10_000,
     [slug, project],
@@ -39,6 +39,7 @@ export function Board({ slug }: { slug: string }) {
     const t = data?.tasks.find((x) => x.id === e.dataTransfer.getData("text/plain"));
     if (t && t.status !== status) move(t, status);
   };
+  useHotkeys([{ key: "n", text: "new task", run: () => newTask(project), status: true }]);
   const columns = [...COLUMNS, ...(showCancelled ? ["cancelled"] : [])];
   return (
     <Page kind="list">
@@ -52,20 +53,8 @@ export function Board({ slug }: { slug: string }) {
         <label className="inline">
           <input type="checkbox" checked={showCancelled} onChange={(e) => setShowCancelled(e.target.checked)} /> Show cancelled
         </label>
-        {!creating && <Button variant="primary" onClick={() => setCreating(true)}>New task</Button>}
+        <Button variant="primary" onClick={() => newTask(project)}>[n] New task</Button>
       </>} />
-      {creating && (
-        <NewTask
-          slug={slug}
-          agents={data?.agents ?? []}
-          members={data?.members ?? []}
-          projects={data?.projects ?? []}
-          goals={data?.goals ?? []}
-          project={project}
-          close={() => setCreating(false)}
-          done={reload}
-        />
-      )}
       <ErrorLine error={error ?? act.error} />
       <div className="board">
         {columns.map((c) => (
@@ -96,106 +85,6 @@ export function Board({ slug }: { slug: string }) {
         ))}
       </div>
     </Page>
-  );
-}
-
-function NewTask(
-  { slug, agents, members, projects, goals, project: filtered, close, done }:
-  { slug: string; agents: Agent[]; members: Member[]; projects: Project[]; goals: Goal[]; project: string; close: () => void; done: () => void },
-) {
-  const [project, setProject] = useState(filtered);
-  const [goal, setGoal] = useState("");
-  const [labels, setLabels] = useState("");
-  const [title, setTitle] = useState("");
-  const [description, setDescription] = useState("");
-  const [assignee, setAssignee] = useState("");
-  const [priority, setPriority] = useState("normal");
-  const [due, setDue] = useState("");
-  const act = useAction();
-  const submit = () => {
-    act.run(
-      () => {
-        // "a:<id>" is an agent, "u:<id>" a person.
-        const [kind, id] = assignee ? [assignee.slice(0, 1), assignee.slice(2)] : ["", ""];
-        return co(slug)("POST", "/tasks", {
-          title,
-          description,
-          assignee_agent_id: kind === "a" ? id : undefined,
-          assignee_user_id: kind === "u" ? id : undefined,
-          priority,
-          due_ms: due ? new Date(due).getTime() : undefined,
-          project_id: project || undefined,
-          goal_id: goal || undefined,
-          labels: splitLabels(labels),
-        });
-      },
-      () => {
-        setTitle("");
-        setDescription("");
-        setLabels("");
-        close();
-        done();
-      },
-    );
-  };
-  return (
-    <Card title="New task" onSubmit={submit}>
-      <label>Title<input value={title} onChange={(e) => setTitle(e.target.value)} required autoFocus /></label>
-      <label>Description<textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={4} /></label>
-      <div className="grid3">
-        <label>Assignee
-          <select value={assignee} onChange={(e) => setAssignee(e.target.value)}>
-            <option value="">nobody yet</option>
-            <optgroup label="Agents">
-              {agents.map((a) => (
-                <option key={a.id} value={`a:${a.id}`}>{a.name}</option>
-              ))}
-            </optgroup>
-            <optgroup label="People">
-              {members.map((m) => (
-                <option key={m.user_id} value={`u:${m.user_id}`}>{m.name}</option>
-              ))}
-            </optgroup>
-          </select>
-        </label>
-        <label>Due
-          <input type="datetime-local" value={due} onChange={(e) => setDue(e.target.value)} />
-        </label>
-        <label>Priority
-          <select value={priority} onChange={(e) => setPriority(e.target.value)}>
-            {["low", "normal", "high", "urgent"].map((p) => (
-              <option key={p}>{p}</option>
-            ))}
-          </select>
-        </label>
-      </div>
-      <div className="grid3">
-        {projects.length > 0 && (
-          <label>Project
-            <select value={project} onChange={(e) => setProject(e.target.value)}>
-              <option value="">none</option>
-              {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-            </select>
-          </label>
-        )}
-        {goals.length > 0 && (
-          <label>Goal
-            <select value={goal} onChange={(e) => setGoal(e.target.value)}>
-              <option value="">none</option>
-              {goals.filter((g) => g.status === "active").map((g) => <option key={g.id} value={g.id}>{g.title}</option>)}
-            </select>
-          </label>
-        )}
-        <label>Labels
-          <input value={labels} onChange={(e) => setLabels(e.target.value)} placeholder="comma separated" />
-        </label>
-      </div>
-      <ErrorLine error={act.error} />
-      <div className="row">
-        <Button variant="primary" type="submit" disabled={act.busy}>Create</Button>
-        <Button onClick={close}>Cancel</Button>
-      </div>
-    </Card>
   );
 }
 
