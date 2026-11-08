@@ -1,0 +1,86 @@
+import { describe as suite, expect, it } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createElement } from "react";
+import type { Goal } from "../api";
+import { auditKind, connectorSecrets, cronText, descendants, filterAudit, goalTree, missingSecrets, secretUsers, step, type AuditEntry } from "./company/model";
+import { Goals } from "./company/Basics";
+import { connectorTarget } from "./company/Connectors";
+
+const goal = (id: string, parent: string | null = null, status = "active"): Goal => ({ id, title: id, description: "", parent_goal_id: parent, status });
+
+suite("company goals", () => {
+  it("draws sub-goals under their parent and roots a goal whose parent is filtered out", () => {
+    const goals = [goal("ship"), goal("tty", "ship"), goal("login", "ship"), goal("cost"), goal("old", "cost", "dropped"), goal("deep", "old")];
+    expect(goalTree(goals, "active").map((r) => r.prefix + r.goal.id)).toEqual(["ship", "├─ tty", "└─ login", "cost", "deep"]);
+    expect(goalTree(goals, "all").map((r) => r.prefix + r.goal.id)).toEqual(["ship", "├─ tty", "└─ login", "cost", "└─ old", "   └─ deep"]);
+  });
+
+  it("never loops on a cycle and never offers a goal's own descendants as its parent", () => {
+    expect(goalTree([goal("a", "b"), goal("b", "a")], "all").map((r) => r.prefix + r.goal.id)).toEqual(["a", "└─ b"]);
+    expect([...descendants([goal("a"), goal("b", "a"), goal("c", "b"), goal("d")], "a")].sort()).toEqual(["b", "c"]);
+  });
+
+  it("shows status chips, not controls, to people who are not admins", () => {
+    const html = renderToStaticMarkup(createElement(Goals, { slug: "lab", goals: [goal("ship"), goal("tty", "ship")], error: null, done: () => undefined }));
+    expect(html).toContain("└─ ");
+    expect(html).toContain('class="chip vio"');
+    expect(html).not.toContain("<select");
+    expect(html).toContain("you are member");
+  });
+});
+
+suite("company routines", () => {
+  it("reads simple cron patterns as words and leaves the rest alone", () => {
+    expect(cronText("0 7 * * 1-5")).toBe("weekdays at 07:00");
+    expect(cronText("30 18 * * *")).toBe("every day at 18:30");
+    expect(cronText("5 9 * * 1,3")).toBe("Mondays, Wednesdays at 09:05");
+    expect(cronText("0 6 1 * *")).toBe("monthly on day 1 at 06:00");
+    expect(cronText("*/5 * * * *")).toBe("");
+    expect(cronText("0 7 1 * 1")).toBe("");
+    expect(cronText(null)).toBe("");
+  });
+});
+
+suite("connectors and secrets", () => {
+  const github = { name: "github", kind: "stdio", command: "/bin/gh", args: ["stdio"], env: { TOKEN: "secret:github:token", MODE: "ro" } };
+  const docs = { name: "docs", kind: "http", url: "https://mcp.example.org", headers: { Authorization: "secret:docs" } };
+  const gates = [{ name: "deploy", url: "https://gate", token_secret: "gate:deploy" }];
+
+  it("finds the secrets a connector needs and who uses a secret", () => {
+    expect(connectorSecrets(github)).toEqual(["github:token"]);
+    expect(connectorSecrets({ name: "x", kind: "http" })).toEqual([]);
+    expect(secretUsers("docs", [github, docs], gates)).toEqual(["connector docs"]);
+    expect(secretUsers("gate:deploy", [github, docs], gates)).toEqual(["gate deploy"]);
+    expect(secretUsers("CLAUDE_CODE_OAUTH_TOKEN", [], [])).toEqual(["every run"]);
+  });
+
+  it("lists referenced secrets that nobody has set", () => {
+    expect(missingSecrets([{ name: "docs", updated_ms: 0, updated_by: "" }], [github, docs, { ...github, name: "gh2" }], gates)).toEqual(["github:token", "gate:deploy"]);
+  });
+
+  it("shows a connector's command or URL", () => {
+    expect(connectorTarget(github)).toBe("/bin/gh stdio");
+    expect(connectorTarget(docs)).toBe("https://mcp.example.org");
+    expect(connectorTarget({ name: "x", kind: "stdio" })).toBe("");
+  });
+});
+
+suite("audit log", () => {
+  const e = (seq: number, actor_kind: string, action: string, target = ""): AuditEntry => ({ seq, ts_ms: 0, actor_kind, actor_id: `id${seq}`, action, target, detail: { seq } });
+  const list = [e(1, "human", "member.remove", "u1"), e(2, "agent", "task.update", "t1"), e(3, "human", "secret.write", "github:token")];
+
+  it("filters by who, kind and words, with names for ids", () => {
+    const names = new Map([["id1", "Mira Koch"]]);
+    expect(auditKind("service_key.create")).toBe("service_key");
+    expect(filterAudit(list, "agents", "", "", names).map((x) => x.seq)).toEqual([2]);
+    expect(filterAudit(list, "everyone", "secret", "", names).map((x) => x.seq)).toEqual([3]);
+    expect(filterAudit(list, "people", "", "mira remove", names).map((x) => x.seq)).toEqual([1]);
+    expect(filterAudit(list, "everyone", "", "nothing like this", names)).toEqual([]);
+  });
+
+  it("clamps the j/k cursor at both ends", () => {
+    expect(step(3, 2, 1)).toBe(2);
+    expect(step(3, 0, -1)).toBe(0);
+    expect(step(0, 0, 1)).toBe(0);
+  });
+});

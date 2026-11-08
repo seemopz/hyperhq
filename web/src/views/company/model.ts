@@ -1,0 +1,120 @@
+import type { Goal } from "../../api";
+
+// Shapes of the company API the views read, and the pure helpers behind them (tested in Company.test.ts).
+
+export interface CompanySettings { company: Record<string, string>; projects: { key: string; project_id: string; value: string }[] }
+export interface Member { user_id: string; name: string; role: string; reports_to: string | null }
+export interface InstanceUser { id: string; email: string; name: string; instance_admin: boolean; disabled: boolean; directory: boolean }
+export interface Secret { name: string; updated_ms: number; updated_by: string }
+export interface Key { id: string; name: string; scopes: string[]; created_ms: number; last_used_ms: number | null; revoked_ms: number | null }
+export interface Gate { name: string; url: string; token_secret: string }
+/// Admins get the whole connector; others only name and kind.
+export interface Connector { name: string; kind: string; command?: string | null; args?: string[]; env?: Record<string, string>; url?: string | null; headers?: Record<string, string> }
+export interface Routine {
+  id: string;
+  name: string;
+  cron: string | null;
+  task_title: string;
+  task_description: string;
+  assignee_agent_id: string | null;
+  project_id: string | null;
+  overlap: string;
+  webhook: boolean;
+  enabled: boolean;
+  next_fire_ms: number | null;
+  last_fired_ms: number | null;
+}
+export interface AuditEntry { seq: number; ts_ms: number; actor_kind: string; actor_id: string; action: string; target: string; detail: unknown }
+
+export type Settled<T> = { ok: T | null; err: string | null };
+/// A request's value or its error: sections the caller may not see show the API's "not allowed" instead of disappearing.
+export const settle = <T,>(p: Promise<T>): Promise<Settled<T>> =>
+  p.then((v) => ({ ok: v, err: null })).catch((e) => ({ ok: null, err: String(e?.message ?? e) }));
+
+export const GOAL_STATES = ["active", "achieved", "dropped"] as const;
+
+/// Goals as a tree in text: sub-goals under their parent with ├─ └─. A goal whose parent is filtered out is a root.
+export function goalTree(goals: Goal[], filter: string): { goal: Goal; prefix: string }[] {
+  const shown = goals.filter((g) => filter === "all" || g.status === filter);
+  const ids = new Set(shown.map((g) => g.id));
+  const out: { goal: Goal; prefix: string }[] = [];
+  const seen = new Set<string>();
+  const walk = (list: Goal[], prefix: string, top: boolean) =>
+    list.forEach((g, i) => {
+      if (seen.has(g.id)) return; // a cycle in stored data must not loop
+      seen.add(g.id);
+      const last = i === list.length - 1;
+      out.push({ goal: g, prefix: top ? "" : prefix + (last ? "└─ " : "├─ ") });
+      walk(shown.filter((k) => k.parent_goal_id === g.id), top ? "" : prefix + (last ? "   " : "│  "), false);
+    });
+  walk(shown.filter((g) => !g.parent_goal_id || !ids.has(g.parent_goal_id)), "", true);
+  // Goals in a parent cycle have no root: they still show, each unreached one as a root.
+  shown.forEach((g) => { if (!seen.has(g.id)) walk([g], "", true); });
+  return out;
+}
+
+/// Ids of all goals below `id`: never offered as its parent, so no cycle can be made.
+export function descendants(goals: Goal[], id: string): Set<string> {
+  const out = new Set<string>();
+  const add = (p: string) => goals.forEach((g) => {
+    if (g.parent_goal_id === p && !out.has(g.id)) {
+      out.add(g.id);
+      add(g.id);
+    }
+  });
+  add(id);
+  return out;
+}
+
+const DAYS = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"];
+// shortcut: reads only cron with a fixed minute and hour and month "*" (day of month, or a weekday list); others stay raw cron.
+/// A schedule in words ("weekdays at 07:00"), or "" when the pattern is not one of the simple ones.
+export function cronText(cron: string | null | undefined): string {
+  const f = (cron ?? "").trim().split(/\s+/);
+  if (f.length !== 5 || !/^\d+$/.test(f[0]) || !/^\d+$/.test(f[1]) || f[3] !== "*" || +f[0] > 59 || +f[1] > 23) return "";
+  const [mi, h, dom, , dow] = f;
+  const at = `at ${h.padStart(2, "0")}:${mi.padStart(2, "0")}`;
+  if (dom !== "*") return dow === "*" && /^\d+$/.test(dom) && +dom >= 1 && +dom <= 31 ? `monthly on day ${+dom} ${at}` : "";
+  if (dow === "*") return `every day ${at}`;
+  if (dow === "1-5") return `weekdays ${at}`;
+  if (!/^[0-7](,[0-7])*$/.test(dow)) return "";
+  return `${dow.split(",").map((d) => DAYS[+d % 7]).join(", ")} ${at}`;
+}
+
+/// The secrets a connector needs: "secret:NAME" values in its env or headers.
+export const connectorSecrets = (k: Connector) =>
+  Object.values({ ...k.env, ...k.headers }).filter((v) => typeof v === "string" && v.startsWith("secret:")).map((v) => v.slice(7));
+
+/// Who points to a secret by name: connectors (secret:NAME) and gates (token secret). Agents' AGENT.md lists are not in the API.
+export function secretUsers(name: string, connectors: Connector[], gates: Gate[]): string[] {
+  if (name === "CLAUDE_CODE_OAUTH_TOKEN") return ["every run"];
+  return [
+    ...connectors.filter((k) => connectorSecrets(k).includes(name)).map((k) => `connector ${k.name}`),
+    ...gates.filter((g) => g.token_secret === name).map((g) => `gate ${g.name}`),
+  ];
+}
+
+/// Secret names that connectors or gates refer to but nobody has set: they block something, so they are listed first.
+export function missingSecrets(secrets: Secret[], connectors: Connector[], gates: Gate[]): string[] {
+  const set = new Set(secrets.map((s) => s.name));
+  const refs = [...connectors.flatMap(connectorSecrets), ...gates.map((g) => g.token_secret)];
+  return [...new Set(refs)].filter((n) => !set.has(n));
+}
+
+/// The audit kind of an action: "member.remove" → "member".
+export const auditKind = (action: string) => action.split(".")[0];
+
+/// Audit entries matching who (everyone, people, agents), kind and words in action, target or detail.
+export function filterAudit(list: AuditEntry[], who: string, kind: string, q: string, names: Map<string, string>): AuditEntry[] {
+  const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+  return list.filter((e) => {
+    if (who === "people" && e.actor_kind !== "human") return false;
+    if (who === "agents" && e.actor_kind !== "agent") return false;
+    if (kind && auditKind(e.action) !== kind) return false;
+    const hay = `${names.get(e.actor_id) ?? e.actor_id} ${e.action} ${e.target} ${JSON.stringify(e.detail)}`.toLowerCase();
+    return words.every((w) => hay.includes(w));
+  });
+}
+
+/// The next index for j/k in a list of `n` rows, clamped at the ends.
+export const step = (n: number, at: number, dir: number) => (n ? Math.max(0, Math.min(n - 1, at + dir)) : 0);
