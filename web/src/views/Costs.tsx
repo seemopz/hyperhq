@@ -1,113 +1,226 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { co, type Project } from "../api";
+import { useHotkeys } from "../hotkeys";
+import { href } from "../router";
 import { usePoll } from "../poll";
-import { Button, ErrorLine, Page, PageHeader, Row, Rows, Section, useAction } from "./common";
+import { Button, Empty, ErrorLine, Field, Leader, Modal, Pane, useAction, useDraft, usePhone, useShell, useToast } from "./common";
+import "./Costs.css";
 
-interface Usage { key: string | null; name: string | null; tokens: number; cost_usd: number; runs: number }
-interface Budget { scope: string; id: string; name?: string; monthly_tokens: number; used: number }
-interface Report { month: string; total: Usage | null; agents: Usage[]; projects: Usage[]; models: Usage[]; budgets: Budget[] }
+export interface Usage { key: string | null; name: string | null; tokens: number; cost_usd: number; runs: number }
+export interface Budget { scope: string; id: string; name?: string | null; monthly_tokens: number; used: number }
+export interface Report { month: string; total: Usage | null; agents: Usage[]; projects: Usage[]; models: Usage[]; budgets: Budget[] }
 
-const fmt = (n: number) => n.toLocaleString();
-const usd = (n: number) => `$${n.toFixed(2)}`;
-
-function thisMonth(): string {
-  const d = new Date();
-  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+/// 950 → "950", 12_345 → "12.3k", 5_000_000 → "5.0M": short enough for a phone row; the exact count is in the title.
+export const tok = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
+export const usd = (n: number) => `$${n.toFixed(2)}`;
+export const percent = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 100) : 0);
+/// Block bar; decoration only, the percentage always stands next to it as text.
+export function blocks(pct: number, n: number): string {
+  const f = Math.max(0, Math.min(n, Math.round((pct / 100) * n)));
+  return "█".repeat(f) + "░".repeat(n - f);
 }
 
-/// Usage is always visible (anti-goal 3): tokens and the CLI's API-equivalent cost estimate.
+export function thisMonth(now = new Date()): string {
+  return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+/// `start` ("YYYY-MM") and the `n - 1` months before it, newest first.
+export function months(start: string, n: number): string[] {
+  const [y, m] = start.split("-").map(Number);
+  return Array.from({ length: n }, (_, i) => thisMonth(new Date(Date.UTC(y, m - 1 - i, 1))));
+}
+export const monthName = (m: string, style: "long" | "short" = "long") =>
+  new Date(`${m}-01T00:00:00Z`).toLocaleDateString("en-US", style === "long" ? { month: "long", year: "numeric", timeZone: "UTC" } : { month: "short", timeZone: "UTC" });
+
+/// Usage is always visible (anti-goal 3): key figures, budgets, and tokens and cost by agent, project and model.
 export function Costs({ slug }: { slug: string }) {
-  const [month, setMonth] = useState(thisMonth);
-  const { data, error, reload } = usePoll(() => co(slug)("GET", `/usage?month=${month}`) as Promise<Report>, 30_000, [slug, month]);
+  const call = co(slug);
+  const { role } = useShell();
+  const viewer = role === "viewer";
+  const toast = useToast();
+  const phone = usePhone();
+  const [month, setMonth] = useState(() => thisMonth());
+  const [current, before] = months(month, 2);
+  const now = month === thisMonth();
+  const { data, error, reload } = usePoll(async () => {
+    const [cur, prev] = await Promise.all([
+      call("GET", `/usage?month=${current}`) as Promise<Report>,
+      (call("GET", `/usage?month=${before}`) as Promise<Report>).catch(() => null),
+    ]);
+    return { cur, prev };
+  }, 30_000, [slug, month]);
   const [budgeting, setBudgeting] = useState(false);
+  const monthRef = useRef<HTMLSelectElement>(null);
+  useHotkeys([
+    { key: "m", text: "month", status: true, run: () => monthRef.current?.focus() },
+    ...(viewer ? [] : [{ key: "b", text: "set budget", status: true, run: () => setBudgeting(true) }]),
+  ]);
+
   const act = useAction();
-  const table = (title: string, rows: Usage[]) => (
-    <Section title={title}>
-      {rows.length === 0 ? <p className="hint">No runs.</p> : (
-        <div className="table-wrap">
-          <table className="table">
-            <thead><tr><th scope="col">Name</th><th scope="col">Tokens</th><th scope="col">Cost (API equivalent)</th><th scope="col">Runs</th></tr></thead>
-            <tbody>
-              {rows.map((r, i) => (
-                <tr key={i}><td>{r.name ?? r.key ?? "no project"}</td><td>{fmt(r.tokens)}</td><td>{usd(r.cost_usd)}</td><td>{r.runs}</td></tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </Section>
+  const remove = (b: Budget, label: string) =>
+    act.run(() => call("DELETE", `/budgets/${b.scope}/${b.id}`), reload).then((ok) => {
+      if (ok) toast(`Budget for ${label} removed.`, () => act.run(() => call("PUT", `/budgets/${b.scope}/${b.id}`, { monthly_tokens: b.monthly_tokens }), reload));
+    });
+
+  const r = data?.cur;
+  const total = r?.total ?? { key: null, name: null, tokens: 0, cost_usd: 0, runs: 0 };
+  const was = data?.prev?.total ?? null;
+  const per = (u: Usage) => (u.runs ? u.cost_usd / u.runs : 0);
+  // The running month against a whole one would mislead (there are no daily figures): it shows last month's figure instead.
+  const delta = (a: number, b: number | undefined, show: string) => {
+    if (!was || !b) return <span className="muted">no figures for {monthName(before, "short")}</span>;
+    if (now) return <span className="muted">{monthName(before, "short")}: {show}</span>;
+    const d = Math.round((a / b - 1) * 100);
+    return <span className="muted"><span aria-hidden="true">{d > 0 ? "▲" : d < 0 ? "▼" : "="}</span> {d > 0 ? "+" : ""}{d} % vs {monthName(before, "short")}</span>;
+  };
+  const kpi = (name: string, value: string, d: React.ReactNode, cls = "") => (
+    <div className="kpi"><span className="muted">{name}</span><span className={`kv ${cls}`}>{value}</span>{d}</div>
   );
+  const agentLink = (u: { key: string | null; name?: string | null }) =>
+    u.key ? <a className="vio" href={href({ view: "agent", slug, id: u.key })}>{u.name ?? u.key}</a> : <span>{u.name ?? "agent"}</span>;
+
   return (
-    <Page kind="list">
-      <PageHeader title="Costs"
-        actions={<label className="inline">Month <input type="month" value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} /></label>} />
-      <ErrorLine error={error} />
-      {data && (
-        <>
-          <div className="stack">
-            <p className="stat">
-              {fmt(data.total?.tokens ?? 0)} tokens · {usd(data.total?.cost_usd ?? 0)} · {data.total?.runs ?? 0} runs
-            </p>
-            <p className="hint">Tokens count input, output and cache writes of every model, subagents included. Cost is the CLI's API-equivalent estimate, not a bill.</p>
+    <>
+      <Pane name="total" h1 title={`costs · ${now ? "this month" : monthName(month)}`} className="full">
+        <div className="tools">
+          <select ref={monthRef} aria-label="Month" value={month} onChange={(e) => setMonth(e.target.value)}>
+            {months(thisMonth(), 12).map((m) => <option key={m} value={m}>{monthName(m)}</option>)}
+          </select>
+          <span className="hint fill chint">Tokens count input, output and cache writes of every model, subagents included. Cost is the CLI's API-equivalent estimate, not a bill.</span>
+        </div>
+        <ErrorLine error={error} />
+        {r && (
+          <div className="kpis">
+            {kpi("tokens", tok(total.tokens), delta(total.tokens, was?.tokens, tok(was?.tokens ?? 0)), "vio")}
+            {kpi("cost", usd(total.cost_usd), delta(total.cost_usd, was?.cost_usd, usd(was?.cost_usd ?? 0)))}
+            {kpi("runs", String(total.runs), delta(total.runs, was?.runs, String(was?.runs ?? 0)))}
+            {kpi("avg per run", usd(per(total)), delta(per(total), was ? per(was) : undefined, usd(was ? per(was) : 0)))}
           </div>
-          <Section title="Budgets" actions={!budgeting && <Button size="sm" onClick={() => setBudgeting(true)}>Set a budget</Button>}>
-            {budgeting && <BudgetForm slug={slug} close={() => setBudgeting(false)} done={reload} />}
-            {data.budgets.length === 0 && <p className="hint">No budgets set.</p>}
-            {data.budgets.length > 0 && (
-              <Rows>
-                {data.budgets.map((b) => {
-                  const pct = Math.min(100, Math.round((b.used / b.monthly_tokens) * 100));
-                  return (
-                    <Row key={`${b.scope}/${b.id}`} title={b.scope === "company" ? "Company" : `${b.scope} ${b.name ?? b.id.slice(-6)}`}
-                      meta={`${fmt(b.used)} / ${fmt(b.monthly_tokens)} (${pct} %)`}
-                      trailing={b.scope !== "agent" && (
-                        <Button variant="danger" size="sm" disabled={act.busy} onClick={() => act.run(() => co(slug)("DELETE", `/budgets/${b.scope}/${b.id}`), reload)}>Remove</Button>
-                      )}>
-                      <div className="bar" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}>
-                        <div className={pct >= 100 ? "full" : pct >= 80 ? "warn" : ""} style={{ width: `${pct}%` }} />
-                      </div>
-                    </Row>
-                  );
-                })}
-              </Rows>
-            )}
-            <ErrorLine error={act.error} />
-          </Section>
-          {table("By agent", data.agents)}
-          {table("By project", data.projects)}
-          {table("By model", data.models)}
+        )}
+        <p className="hint">Tokens and cost of a single run: not available yet (the run API does not return them).</p>
+      </Pane>
+      <Pane name="budgets" title="budgets" className="half">
+        <div className="tools">
+          <span className="hint fill chint">Runs stop when a budget reaches 100 %. Agent budgets are set on the agent's page.</span>
+          {viewer ? <span className="muted">Viewers can read only.</span> : <Button onClick={() => setBudgeting(true)}>[b] Set a budget</Button>}
+        </div>
+        {!now && <p className="dim">Today's limits against what {monthName(month)} used.</p>}
+        {r && (r.budgets.length ? (
+          <ul className="plain cbudgets">
+            {r.budgets.map((b) => {
+              const label = b.scope === "company" ? "the company" : b.name ?? b.id.slice(-6);
+              const pct = percent(b.used, b.monthly_tokens);
+              return (
+                <li key={`${b.scope}/${b.id}`} className="stack">
+                  <Leader label={b.scope === "company" ? "Company" : <>{b.scope} {b.scope === "agent" ? agentLink({ key: b.id, name: b.name }) : <span className="vio">{label}</span>}</>}>
+                    <span title={`${b.used.toLocaleString()} of ${b.monthly_tokens.toLocaleString()} tokens`}>{tok(b.used)} / {tok(b.monthly_tokens)} tokens ({pct} %)</span>
+                  </Leader>
+                  <div className="row">
+                    <span className={`cbar ${!now ? "past" : pct >= 80 ? "warn" : ""}`} role="progressbar" aria-label={`Budget used: ${label}`}
+                      aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100, pct)}>
+                      <span aria-hidden="true">{blocks(pct, phone ? 22 : 40)}</span>
+                    </span>
+                    {pct >= 100 && <span className="danger">full</span>}
+                    {b.scope !== "agent" && !viewer && (
+                      <Button variant="danger" size="sm" className="push" disabled={act.busy} onClick={() => remove(b, label)}>Remove</Button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        ) : <Empty title="No budgets set." />)}
+        <ErrorLine error={act.error} />
+      </Pane>
+      {r && (
+        <>
+          <Pane name="agents" title="by agent" className="half">
+            <CostTable title="Name" what="agent" rows={r.agents} name={agentLink} />
+          </Pane>
+          <Pane name="projects" title="by project" className="half">
+            <CostTable title="Name" what="project" rows={r.projects} name={(u) => u.name ?? (u.key ? u.key.slice(-6) : "no project")} />
+          </Pane>
+          <Pane name="models" title="by model" className="half">
+            <CostTable title="Model" what="model" rows={r.models} name={(u) => u.name ?? u.key ?? "unknown"} />
+          </Pane>
         </>
       )}
-    </Page>
+      {budgeting && <BudgetForm slug={slug} close={() => setBudgeting(false)} done={reload} />}
+    </>
+  );
+}
+
+/// One usage group as a table with a share bar and a sum line; on phones each row is a compact card (Costs.css).
+export function CostTable({ title, what, rows, name }: { title: string; what: string; rows: Usage[]; name: (u: Usage) => React.ReactNode }) {
+  if (!rows.length) return <Empty title="No runs in this month." />;
+  const sum = rows.reduce((a, u) => ({ tokens: a.tokens + u.tokens, cost_usd: a.cost_usd + u.cost_usd, runs: a.runs + u.runs }), { tokens: 0, cost_usd: 0, runs: 0 });
+  const cells = (u: Omit<Usage, "key" | "name">, share: React.ReactNode) => (
+    <>
+      <td className="num" data-th="tokens" title={`${u.tokens.toLocaleString()} tokens`}>{tok(u.tokens)}</td>
+      <td data-th="share">{share}</td>
+      <td className="num" data-th="cost">{usd(u.cost_usd)}</td>
+      <td className="num" data-th="runs">{u.runs}</td>
+    </>
+  );
+  return (
+    <div className="cscroll" tabIndex={0} role="region" aria-label={`Costs by ${what}`}>
+      <table className="costtab">
+        <thead><tr><th scope="col">{title}</th><th scope="col" className="num">Tokens</th><th scope="col">Share</th><th scope="col" className="num">Cost</th><th scope="col" className="num">Runs</th></tr></thead>
+        <tbody>
+          {rows.map((u, i) => {
+            const s = percent(u.tokens, sum.tokens);
+            return <tr key={u.key ?? `none-${i}`}><td>{name(u)}</td>{cells(u, <><span className="cbar" aria-hidden="true">{blocks(s, 10)}</span> {s} %</>)}</tr>;
+          })}
+        </tbody>
+        <tfoot><tr><td>Total</td>{cells(sum, "100 %")}</tr></tfoot>
+      </table>
+    </div>
   );
 }
 
 /// Monthly token limits for the company or a project (spec §13); agents' limits live in their AGENT.md.
 function BudgetForm({ slug, close, done }: { slug: string; close: () => void; done: () => void }) {
   const [projects, setProjects] = useState<Project[]>([]);
-  const [scope, setScope] = useState("company/company");
-  const [tokens, setTokens] = useState("");
+  const [scope, setScope] = useDraft(`budget-scope:${slug}`, "company/company");
+  const [tokens, setTokens] = useDraft(`budget-tokens:${slug}`);
+  const [bad, setBad] = useState(false);
   const act = useAction();
+  const toast = useToast();
   // Projects load only once the form opens.
   useEffect(() => {
     (co(slug)("GET", "/projects") as Promise<Project[]>).then(setProjects).catch(() => {});
   }, [slug]);
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
-    act.run(() => co(slug)("PUT", `/budgets/${scope}`, { monthly_tokens: Number(tokens) }), () => { close(); done(); });
+    const n = tokens.trim();
+    if (!/^[1-9][0-9]*$/.test(n)) return setBad(true);
+    act.run(() => co(slug)("PUT", `/budgets/${scope}`, { monthly_tokens: Number(n) }), () => {
+      setTokens("");
+      setScope("");
+      close();
+      toast(`Budget set: ${tok(Number(n))} tokens a month.`);
+      return done();
+    });
   };
   return (
-    <form className="row wrap" onSubmit={submit}>
-      <select aria-label="Budget for" value={scope} onChange={(e) => setScope(e.target.value)}>
-        <option value="company/company">the company</option>
-        {projects.map((p) => <option key={p.id} value={`project/${p.id}`}>project {p.name}</option>)}
-      </select>
-      <label className="inline">tokens a month
-        <input inputMode="numeric" pattern="[0-9]+" value={tokens} onChange={(e) => setTokens(e.target.value)} required size={12} />
-      </label>
-      <Button variant="primary" type="submit" disabled={act.busy}>Save</Button>
-      <Button onClick={close}>Cancel</Button>
-      <ErrorLine error={act.error} />
-    </form>
+    <Modal title="set a budget" onClose={close} narrow>
+      <form className="grid2" onSubmit={submit} noValidate>
+        <Field label="For">
+          <select value={scope} onChange={(e) => setScope(e.target.value)}>
+            <option value="company/company">the company</option>
+            {projects.map((p) => <option key={p.id} value={`project/${p.id}`}>project {p.name}</option>)}
+          </select>
+        </Field>
+        <Field label="Tokens a month" hint={bad ? undefined : "A whole number, e.g. 5000000."}>
+          <input inputMode="numeric" autoComplete="off" value={tokens} aria-invalid={bad} aria-describedby={bad ? "bf-bad" : undefined}
+            onChange={(e) => { setTokens(e.target.value); setBad(false); }} />
+          {bad && <span className="hint error" id="bf-bad">Enter a whole number above 0, e.g. 5000000.</span>}
+        </Field>
+        <ErrorLine error={act.error} />
+        <div className="row wrap full">
+          <Button variant="primary" type="submit" disabled={act.busy}>Save</Button>
+          <Button onClick={close}>Cancel</Button>
+        </div>
+      </form>
+    </Modal>
   );
 }
