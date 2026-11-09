@@ -474,7 +474,7 @@ fn prepare_company_user(cfg: &Config, slug: &str) -> anyhow::Result<()> {
 fn cleanup_hint(cfg: &Config, slug: &str) -> String {
     format!(
         "To start over: sudo systemctl disable --now hyperhq-front hyperhq-worker@{slug}; \
-         sudo rm -rf {company}; sudo userdel hq-{slug}; sudo rm -f {db}*  \
+         sudo rm -rf {company}; sudo userdel hq-{slug}; sudo groupdel hq-{slug}; sudo rm -f {db}*  \
          (removes the instance database too; reinstall the CLI afterwards), then run `sudo hyperhq setup` again.",
         company = cfg.company_dir(slug).display(),
         db = cfg.instance_db().display(),
