@@ -1,10 +1,28 @@
 import { useEffect, useState } from "react";
 
-// Hash routes: #/c/<slug>/<view>[/<id>]
+// Hash routes: #/c/<slug>/<view>[/<id>]; the company page has one route per section: #/c/<slug>/company/<section>.
+export const COMPANY_SECTIONS = [
+  ["mission", "Mission"],
+  ["goals", "Goals"],
+  ["projects", "Projects"],
+  ["members", "Members"],
+  ["settings", "Settings"],
+  ["routines", "Routines"],
+  ["templates", "Agent templates"],
+  ["gates", "Approval gates"],
+  ["deck", "Deck mirror"],
+  ["audit", "Audit log"],
+] as const;
+export type CompanySection = (typeof COMPANY_SECTIONS)[number][0];
+/// Sections members and viewers may read; the rest is for admins.
+export const OPEN_SECTIONS: CompanySection[] = ["mission", "goals", "projects", "members"];
+const isSection = (s: string | undefined): s is CompanySection => COMPANY_SECTIONS.some(([id]) => id === s);
+
 export type Route =
   | { view: "home" }
   | { view: "me" }
-  | { view: "inbox" | "board" | "agents" | "company" | "costs" | "docs" | "connectors" | "secrets"; slug: string }
+  | { view: "inbox" | "board" | "agents" | "costs" | "docs" | "connectors" | "secrets"; slug: string }
+  | { view: "company"; slug: string; section: CompanySection }
   | { view: "task" | "agent" | "chat" | "doc"; slug: string; id: string };
 
 export function parse(hash: string): Route {
@@ -21,8 +39,9 @@ export function parse(hash: string): Route {
       return parts[3] ? { view: "chat", slug, id: parts[3] } : { view: "agents", slug };
     case "docs":
       return parts[3] ? { view: "doc", slug, id: parts[3] } : { view: "docs", slug };
-    case "board":
     case "company":
+      return { view: "company", slug, section: isSection(parts[3]) ? parts[3] : "mission" };
+    case "board":
     case "costs":
     case "inbox":
     case "connectors":
@@ -46,6 +65,8 @@ export function href(route: Route): string {
       return `${base}/chats/${encodeURIComponent(route.id)}`;
     case "doc":
       return `${base}/docs/${encodeURIComponent(route.id)}`;
+    case "company":
+      return route.section === "mission" ? `${base}/company` : `${base}/company/${route.section}`;
     default:
       return `${base}/${route.view}`;
   }

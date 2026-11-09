@@ -1,0 +1,51 @@
+/* Company sections, Connectors and Secrets: one pane per page, rows split by dashed lines, the cursor row tinted. */
+.co .co-sub { color: var(--fg3); }
+.co-line { padding: 8px 12px; border-bottom: 1px dashed var(--line); min-width: 0; }
+.co-line:last-child { border-bottom: none; }
+.pane:not(.flush) > .co-line { padding-inline: 0; }
+.co-sub-line { padding: 6px 0 2px; border-top: 1px dashed var(--line); }
+.co-row:focus { outline: none; }
+.co-row[aria-current="true"] { background: var(--vio-bg); box-shadow: inset 2px 0 var(--vio); }
+.co-row:focus-visible { outline: 2px solid var(--sky); outline-offset: -2px; }
+.co .co-top { align-items: flex-start; }
+.co .co-acts { flex: none; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.co .co-meta { gap: 2px 14px; }
+.co-meta .chip { margin-left: 6px; }
+.co-small { font-size: 14px; }
+.co-block { display: block; }
+.co-tree { white-space: pre; }
+.co .mini > select { min-width: 0; }
+.co .field > select { align-self: flex-start; }
+.co-grow { flex: 1 1 16ch; min-width: 0; }
+.co-search { flex: 0 1 260px; min-width: 0; }
+.co-list { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 4px; }
+.co-sethint { padding-left: 24px; }
+.co-rights { margin-top: 14px; padding-top: 10px; border-top: 1px dashed var(--line); }
+.co-diff { max-height: 50dvh; overflow: auto; }
+.co-seg button[aria-pressed="true"], .co-seg button[aria-pressed="true"] .muted { background: var(--vio); color: var(--on-vio); }
+.co .co-audit > summary { color: var(--fg); overflow-wrap: anywhere; }
+.co .co-audit > summary::before { color: var(--vio); }
+.co-audit > pre { margin-top: 6px; }
+/* Connectors: name, command, Edit/Remove on the right; on phones name and buttons share the first line, the command goes below. */
+.co-cname { min-width: 10ch; }
+.co-ccmd { order: 1; }
+.co-conn .co-acts { order: 2; }
+.co .co-conn .co-meta { padding-left: calc(10ch + 10px); }
+@media (max-width: 720px) {
+  .co-sethint { padding-left: 28px; }
+  .co-conn .co-acts { order: 0; margin-left: auto; }
+  .co-conn .co-ccmd { flex-basis: 100%; }
+  .co .co-conn .co-meta { padding-left: 0; }
+  .co-meta a { display: inline-flex; align-items: center; min-height: 44px; }
+  .co-search { flex-basis: 100%; }
+  .co-line { min-height: 44px; }
+  .co-line > .fill { flex-basis: 100%; }
+  .co .tools > .fill { flex-basis: 100%; }
+  /* No keyboard cursor on phones: the first row must not look selected. */
+  .co-row[aria-current="true"] { background: none; box-shadow: none; }
+  .co .co-acts { justify-content: flex-start; }
+}
+/* Members: name, role, team lead, actions in aligned columns on wide screens. */
+@media (min-width: 721px) {
+  .co-line.co-member { display: grid; grid-template-columns: minmax(0, 1fr) 24ch 26ch minmax(0, max-content); }
+}

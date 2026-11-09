@@ -17,3 +17,44 @@ export function groupByStatus(tasks: Task[], showCancelled: boolean): Record<str
 }
 
 export const label = (s: string) => s.replace(/_/g, " ");
+
+/// Board filter: every word must match; "@name" the assignee, "#label" a label, other words the title, assignee or labels.
+export function matches(t: Task, who: string, q: string): boolean {
+  const name = who.toLowerCase();
+  const labs = t.labels.map((l) => l.toLowerCase());
+  return q.toLowerCase().split(/\s+/).filter(Boolean).every((w) =>
+    w[0] === "@" ? name.includes(w.slice(1))
+    : w[0] === "#" ? labs.some((l) => l.includes(w.slice(1)))
+    : [t.title.toLowerCase(), name, ...labs].some((x) => x.includes(w)));
+}
+
+/// Card cursor: column and row on the board.
+export interface Cursor { c: number; r: number }
+
+/// The cursor on a card that exists; from an empty or missing column it goes to the first column with cards.
+export function clampCursor(sizes: number[], cur: Cursor): Cursor {
+  if (!(sizes[cur.c] > 0)) return { c: Math.max(0, sizes.findIndex((n) => n > 0)), r: 0 };
+  return { c: cur.c, r: Math.max(0, Math.min(sizes[cur.c] - 1, cur.r)) };
+}
+
+/// h/l skip empty columns and stop at the edge; j/k stay inside the column.
+export function moveCursor(sizes: number[], cur: Cursor, dc: number, dr: number): Cursor {
+  let { c, r } = clampCursor(sizes, cur);
+  if (dc) {
+    let n = c + dc;
+    while (n >= 0 && n < sizes.length && !sizes[n]) n += dc;
+    if (n < 0 || n >= sizes.length) return { c, r };
+    c = n;
+  }
+  return { c, r: Math.max(0, Math.min((sizes[c] ?? 0) - 1, r + dr)) };
+}
+
+/// "overdue" or "today" for an open task whose due date has come; null otherwise (finished tasks keep the plain date).
+export function dueState(t: Task, now = Date.now()): "overdue" | "today" | null {
+  if (!t.due_ms || t.status === "done" || t.status === "cancelled") return null;
+  const today = new Date(now);
+  today.setHours(0, 0, 0, 0);
+  if (t.due_ms < +today) return "overdue";
+  today.setDate(today.getDate() + 1);
+  return t.due_ms < +today ? "today" : null;
+}

@@ -1,4 +1,6 @@
-import { useState, type ButtonHTMLAttributes, type FormEvent, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, useSyncExternalStore, type ButtonHTMLAttributes, type FormEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { useHotkeys } from "../hotkeys";
 
 /// Links go somewhere, buttons do something: every action is one of these four.
 export function Button(
@@ -8,19 +10,20 @@ export function Button(
   return <button type={type} className={["btn", variant, size, className].filter(Boolean).join(" ")} {...rest} />;
 }
 
-/// Sets the content width for one of the three page types.
-export function Page({ kind, children }: { kind: "list" | "detail" | "settings"; children: ReactNode }) {
-  return <div className={`pg pg-${kind}`}>{children}</div>;
+/// The page's column of panes (views not yet laid out on the pane grid stack their panes).
+export function Page({ children }: { kind?: "list" | "detail" | "settings"; children: ReactNode }) {
+  return <div className="page-stack">{children}</div>;
 }
 
-/// The one header every page shares: back link, title, one meta line, actions on the right.
+/// The one header every page shares: back link (also on esc), title, one meta line, actions on the right.
 export function PageHeader(
   { title, back, meta, actions, leading }:
   { title: ReactNode; back?: { href: string; label: string }; meta?: ReactNode; actions?: ReactNode; leading?: ReactNode },
 ) {
+  useHotkeys(back ? [{ key: "esc", text: back.label, run: () => (location.hash = back.href), status: true }] : []);
   return (
     <header className="page-head">
-      {back && <a className="back" href={back.href}>← {back.label}</a>}
+      {back && <a className="back" href={back.href}>esc ← {back.label}</a>}
       <div className="page-head-row">
         {leading}
         <div className="page-head-text">
@@ -33,23 +36,153 @@ export function PageHeader(
   );
 }
 
+/// A framed pane: fieldset + legend. The legend is the pane's heading (h1 for the page's main pane).
+/// With `onSubmit` it is a form. `name` lets hotkeys bind to it (Hotkey.pane). Focus lights the frame (CSS :focus-within);
+/// tabIndex -1 makes a click on its text focus it, so the pane stays lit without a focusable child.
+export function Pane(
+  { title, h1, name, className, onSubmit, children }:
+  { title?: ReactNode; h1?: boolean; name?: string; className?: string; onSubmit?: (e: FormEvent) => unknown; children: ReactNode },
+) {
+  const set = (
+    <fieldset className={className ? `pane ${className}` : "pane"} data-pane={name} tabIndex={-1}>
+      {title != null && <legend>{h1 ? <h1>{title}</h1> : <h2>{title}</h2>}</legend>}
+      {children}
+    </fieldset>
+  );
+  return onSubmit ? <form className="pane-form" onSubmit={(e) => { e.preventDefault(); onSubmit(e); }}>{set}</form> : set;
+}
+
 export function Section({ title, actions, children }: { title: ReactNode; actions?: ReactNode; children: ReactNode }) {
   return (
-    <section className="section">
-      <div className="section-head">
-        <h2>{title}</h2>
-        {actions}
-      </div>
+    <Pane title={title} className="full">
+      {actions && <div className="tools"><span className="spacer" />{actions}</div>}
       {children}
-    </section>
+    </Pane>
   );
 }
 
 /// A panel; with `onSubmit` it is the form itself.
 export function Card({ title, onSubmit, className, children }: { title?: ReactNode; onSubmit?: (e: FormEvent) => unknown; className?: string; children: ReactNode }) {
-  const cls = className ? `card ${className}` : "card";
-  const body = <>{title && <h3>{title}</h3>}{children}</>;
-  return onSubmit ? <form className={cls} onSubmit={(e) => { e.preventDefault(); onSubmit(e); }}>{body}</form> : <div className={cls}>{body}</div>;
+  return <Pane title={title} onSubmit={onSubmit} className={className}>{children}</Pane>;
+}
+
+/// key ····· value; the value may be a control.
+export function Leader({ label, children }: { label: ReactNode; children: ReactNode }) {
+  return (
+    <div className="leader">
+      <span className="muted">{label}</span>
+      <span className="dots" aria-hidden="true" />
+      <span className="lv">{children}</span>
+    </div>
+  );
+}
+
+// The one animation: a shared ticker that runs only while a spinner is mounted, the tab is visible and motion is allowed.
+const FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
+let frame = 0;
+let ticker: ReturnType<typeof setInterval> | undefined;
+const spinSubs = new Set<() => void>();
+function spinSubscribe(f: () => void) {
+  spinSubs.add(f);
+  ticker ??= setInterval(() => {
+    if (document.hidden || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    frame = (frame + 1) % FRAMES.length;
+    spinSubs.forEach((s) => s());
+  }, 110);
+  return () => {
+    spinSubs.delete(f);
+    if (!spinSubs.size) {
+      clearInterval(ticker);
+      ticker = undefined;
+    }
+  };
+}
+
+export function Spinner({ className }: { className?: string }) {
+  const f = useSyncExternalStore(spinSubscribe, () => frame, () => 0);
+  return <span className={className} aria-hidden="true">{FRAMES[f]}</span>;
+}
+
+/// A popup in a modal <dialog>: Esc and Cancel call onClose, the focus goes back to where it came from.
+export function Modal({ title, onClose, narrow, children }: { title: ReactNode; onClose: () => void; narrow?: boolean; children: ReactNode }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const id = useId();
+  useEffect(() => {
+    const d = ref.current!;
+    const opener = document.activeElement as HTMLElement | null;
+    d.showModal();
+    return () => {
+      d.close();
+      opener?.focus?.();
+    };
+  }, []);
+  return createPortal(
+    <dialog ref={ref} className={narrow ? "modal narrow" : "modal"} aria-labelledby={id} onCancel={(e) => { e.preventDefault(); onClose(); }}>
+      <fieldset className="pane">
+        <legend><h2 id={id}>{title}</h2></legend>
+        {children}
+      </fieldset>
+    </dialog>,
+    document.body,
+  );
+}
+
+/// What the app frame offers every page: the New task popup (optionally with a project chosen) and the company role.
+export const ShellContext = createContext<{ newTask: (project?: string) => void; role: string }>({ newTask: () => undefined, role: "member" });
+export const useShell = () => useContext(ShellContext);
+
+type Toast = (text: string, undo?: () => void) => void;
+const ToastContext = createContext<Toast>(() => undefined);
+/// toast(text) after an action; with `undo` the notice offers [u] Undo for six seconds.
+export const useToast = () => useContext(ToastContext);
+
+export function ToastHost({ children }: { children: ReactNode }) {
+  const [t, setT] = useState<{ text: string; undo?: () => void } | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const toast = useCallback<Toast>((text, undo) => {
+    setT({ text, undo });
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => setT(null), undo ? 6000 : 2600);
+  }, []);
+  const undo = t?.undo && (() => {
+    setT(null);
+    t.undo!();
+  });
+  useHotkeys(undo ? [{ key: "u", text: "undo", run: undo }] : [], "global");
+  return (
+    <ToastContext.Provider value={toast}>
+      {children}
+      <div className="toast" role="status">{t && <><span>{t.text}</span>{undo && <Button onClick={undo}>[u] Undo</Button>}</>}</div>
+    </ToastContext.Provider>
+  );
+}
+
+const PHONE = "(max-width: 720px)";
+/// True on phone widths (the CSS breakpoint), for views that switch layout there, not only style.
+export function usePhone() {
+  return useSyncExternalStore(
+    (f) => {
+      const m = matchMedia(PHONE);
+      m.addEventListener("change", f);
+      return () => m.removeEventListener("change", f);
+    },
+    () => matchMedia(PHONE).matches,
+    () => false,
+  );
+}
+
+// Drafts live outside React, so a remount (poll, route change, a popup closed and opened) keeps what was typed. Until reload.
+const drafts = new Map<string, string>();
+/// useState for typed text under a stable key; setting "" forgets the draft.
+export function useDraft(key: string, initial = "") {
+  const [state, setState] = useState(() => ({ key, v: drafts.get(key) ?? initial }));
+  const value = state.key === key ? state.v : drafts.get(key) ?? initial;
+  const set = useCallback((v: string) => {
+    if (v) drafts.set(key, v);
+    else drafts.delete(key);
+    setState({ key, v });
+  }, [key]);
+  return [value, set] as const;
 }
 
 export function Rows({ children }: { children: ReactNode }) {
@@ -159,10 +292,11 @@ export function when(ms: number | null | undefined): string {
 
 export function Badge({ value }: { value: string | null | undefined }) {
   if (!value) return null;
-  return <span className={`badge b-${value}`}>{value.replace(/_/g, " ")}</span>;
+  // Sky and the spinner mean live: only a running run gets them.
+  return <span className={`badge b-${value}`}>{value === "running" && <Spinner />}{value.replace(/_/g, " ")}</span>;
 }
 
-/// Initial in a tile: agents a rounded square, people a circle.
+/// Initial in a tile: agents a square, people a circle (until the pixel avatars).
 export function Avatar({ name, agent, size = 24 }: { name: string; agent?: boolean; size?: number }) {
   const initial = name.replace(/^@/, "").charAt(0).toUpperCase() || "?";
   return (

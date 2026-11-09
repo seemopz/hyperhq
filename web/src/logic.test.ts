@@ -1,12 +1,16 @@
 import { describe as suite, expect, it } from "vitest";
 import { href, parse } from "./router";
-import { groupByStatus } from "./board";
+import { clampCursor, dueState, groupByStatus, matches, moveCursor } from "./board";
 import { splitLabels } from "./views/Board";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createElement } from "react";
 import { Markdown } from "./markdown";
 import { describe } from "./events";
 import { annotate, type DocComment, type Task } from "./api";
+import { findKey, keyList } from "./hotkeys";
+import { draftTitle } from "./views/NewTask";
+import { Pane } from "./views/common";
+import { fyi, toEntries } from "./views/Inbox";
 
 suite("router", () => {
   it("parses and builds routes", () => {
@@ -39,6 +43,40 @@ suite("board", () => {
     expect(Object.keys(cols)).toEqual(["open", "in_progress", "in_review", "blocked", "done"]);
     expect(cols.open.map((t) => t.id)).toEqual(["b", "a"]);
     expect(groupByStatus([task("c", "cancelled")], true).cancelled).toHaveLength(1);
+  });
+
+  it("filters by title, @assignee and #label; every word must match", () => {
+    const t = { ...task("Fix login redirect", "open"), labels: ["auth", "web"] };
+    expect(matches(t, "coder", "")).toBe(true);
+    expect(matches(t, "coder", "LOGIN")).toBe(true);
+    expect(matches(t, "coder", "@cod #auth")).toBe(true);
+    expect(matches(t, "coder", "#cod")).toBe(false);
+    expect(matches(t, "coder", "login @scout")).toBe(false);
+    expect(matches(t, "coder", "web")).toBe(true);
+  });
+
+  it("keeps the cursor on a card and skips empty columns", () => {
+    const sizes = [2, 0, 3, 0, 1];
+    expect(clampCursor(sizes, { c: 1, r: 4 })).toEqual({ c: 0, r: 0 });
+    expect(clampCursor(sizes, { c: 2, r: 9 })).toEqual({ c: 2, r: 2 });
+    expect(clampCursor([0, 0], { c: 1, r: 1 })).toEqual({ c: 0, r: 0 });
+    expect(moveCursor(sizes, { c: 0, r: 1 }, 1, 0)).toEqual({ c: 2, r: 1 });
+    expect(moveCursor(sizes, { c: 2, r: 2 }, 1, 0)).toEqual({ c: 4, r: 0 });
+    expect(moveCursor(sizes, { c: 4, r: 0 }, 1, 0)).toEqual({ c: 4, r: 0 });
+    expect(moveCursor(sizes, { c: 0, r: 0 }, -1, 0)).toEqual({ c: 0, r: 0 });
+    expect(moveCursor(sizes, { c: 2, r: 2 }, 0, 1)).toEqual({ c: 2, r: 2 });
+    expect(moveCursor(sizes, { c: 2, r: 0 }, 0, -1)).toEqual({ c: 2, r: 0 });
+    expect(moveCursor([0, 0], { c: 0, r: 0 }, 1, 1)).toEqual({ c: 0, r: 0 });
+  });
+
+  it("marks due dates that have come, except on finished tasks", () => {
+    const now = new Date(2026, 10, 8, 12).getTime();
+    const due = (d: Date, status = "open") => dueState({ ...task("t", status), due_ms: d.getTime() }, now);
+    expect(due(new Date(2026, 10, 7, 23))).toBe("overdue");
+    expect(due(new Date(2026, 10, 8, 23, 59))).toBe("today");
+    expect(due(new Date(2026, 10, 9, 0, 1))).toBe(null);
+    expect(due(new Date(2026, 10, 7), "done")).toBe(null);
+    expect(dueState(task("t", "open"), now)).toBe(null);
   });
 });
 
@@ -99,5 +137,75 @@ suite("markdown", () => {
       '<div class="markdown"><p>&lt;script&gt;alert(1)&lt;/script&gt; [x](javascript:alert(1)) '
         + '<a href="https://example.org" target="_blank" rel="noopener noreferrer">ok</a></p></div>',
     );
+  });
+});
+
+suite("company sections", () => {
+  it("routes each section and falls back to the mission", () => {
+    expect(parse("#/c/lab/company")).toEqual({ view: "company", slug: "lab", section: "mission" });
+    expect(parse("#/c/lab/company/audit")).toEqual({ view: "company", slug: "lab", section: "audit" });
+    expect(parse("#/c/lab/company/nope")).toEqual({ view: "company", slug: "lab", section: "mission" });
+    expect(href({ view: "company", slug: "lab", section: "mission" })).toBe("#/c/lab/company");
+    expect(parse(href({ view: "company", slug: "lab", section: "gates" }))).toEqual({ view: "company", slug: "lab", section: "gates" });
+  });
+});
+
+suite("hotkeys", () => {
+  const run = () => undefined;
+  it("expands labels into keys", () => {
+    expect(keyList("1-3")).toEqual(["1", "2", "3"]);
+    expect(keyList("j/k")).toEqual(["j", "k"]);
+    expect(keyList("[/]")).toEqual(["[", "]"]);
+    expect(keyList("esc")).toEqual(["Escape"]);
+    expect(keyList("/")).toEqual(["/"]);
+  });
+  it("lets page keys win and binds pane keys to their pane", () => {
+    const page = [{ key: "a", text: "allow", run, pane: "detail" }, { key: "n", text: "new", run }];
+    const global = [{ key: "n", text: "global new", run }, { key: "a", text: "global a", run }];
+    expect(findKey([page, global], "n", undefined)?.text).toBe("new");
+    expect(findKey([page, global], "a", "detail")?.text).toBe("allow");
+    expect(findKey([page, global], "a", "list")?.text).toBe("global a");
+    expect(findKey([page, global], "x", undefined)).toBeUndefined();
+  });
+});
+
+suite("new task", () => {
+  it("takes a provisional title from the first line", () => {
+    expect(draftTitle("  Fix the login\nmore text")).toBe("Fix the login");
+    const long = "After a fresh login the app always opens the inbox instead of the page you came from";
+    const t = draftTitle(long);
+    expect(t.endsWith("…")).toBe(true);
+    expect(t.length).toBeLessThanOrEqual(61);
+    expect(long.startsWith(t.slice(0, -1))).toBe(true);
+  });
+});
+
+suite("pane", () => {
+  it("is a fieldset with its title as legend heading, a form with onSubmit", () => {
+    expect(renderToStaticMarkup(createElement(Pane, { title: "inbox", h1: true, name: "list", children: "x" })))
+      .toBe('<fieldset class="pane" data-pane="list" tabindex="-1"><legend><h1>inbox</h1></legend>x</fieldset>');
+    expect(renderToStaticMarkup(createElement(Pane, { title: "new", onSubmit: () => undefined, children: "x" })))
+      .toBe('<form class="pane-form"><fieldset class="pane" tabindex="-1"><legend><h2>new</h2></legend>x</fieldset></form>');
+  });
+});
+
+suite("inbox entries", () => {
+  const calls: unknown[][] = [];
+  const call = (async (...a: unknown[]) => { calls.push(a); }) as never;
+  const none = { items: [], approvals: [], plans: [], mails: [], gates: [], proposals: [] };
+  it("turns each source into an entry with its verbs", async () => {
+    const [a] = toEntries({ ...none, approvals: [{ id: "a1", task_id: "t", agent: "coder", tool_name: "Bash", input: { command: "ls" }, status: "pending", created_ms: 1 }] }, call);
+    expect(a).toMatchObject({ id: "approval:a1", from: "coder", code: "ls", yes: "Allow", no: "Deny", reason: true });
+    await a.decide!(false, "no");
+    expect(calls.pop()).toEqual(["POST", "/approvals/a1/decide", { allow: false, reason: "no" }]);
+  });
+  it("sorts gates, questions and notices by what they let you do", () => {
+    const gate = (decidable: boolean) => ({ id: "g", gate: "deploy", task_id: "t", action: "x", detail: "", state: "pending", decidable, created_ms: 1 });
+    const item = (kind: string) => ({ id: kind, kind, task_id: "t", message: "m", count: 1, updated_ms: 1 });
+    const [open, closed] = toEntries({ ...none, gates: [gate(true), gate(false)] }, call);
+    expect([open.yes, closed.yes, closed.note]).toEqual(["Approve", undefined, "Decided at the gate itself."]);
+    const [q, review, notice] = toEntries({ ...none, items: [item("question"), item("delivery_review"), item("run_failed")] }, call);
+    expect([fyi(q), fyi(review), fyi(notice)]).toEqual([false, false, true]);
+    expect([q.decide, review.yes, notice.no]).toEqual([undefined, "Let through", "Dismiss"]);
   });
 });
