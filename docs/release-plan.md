@@ -74,7 +74,7 @@ content.
 
 Nothing of this is built yet. What it has to be, and what changes in the code:
 
-**Contents.** `debian:trixie-slim` with `bubblewrap`, `git`, `nodejs`, `npm`, `ca-certificates`,
+**Contents.** `debian:trixie-slim` with `bubblewrap`, `git`, Node 22 (NodeSource, as in `ops/README.md`), `ca-certificates`,
 `sqlite3`; the `hyperhq` binary and the built web UI at the native paths
 (`/usr/local/bin/hyperhq`, `/usr/local/share/hyperhq/web`). Images for `linux/amd64` and
 `linux/arm64` (Apple silicon). Two volumes: `/var/lib/hyperhq` (all data, CLI versions included,
