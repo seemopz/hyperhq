@@ -873,7 +873,7 @@ The front joins a new worker group only on restart.
 | Unit | Key settings |
 |---|---|
 | `hyperhq-front.service` | `User=hyperhq`, `SupplementaryGroups=hyperhq-sock`, `UMask=0007`, full hardening (`ProtectSystem=strict`, `ProtectHome`, `RestrictNamespaces`, …), `ReadWritePaths=/var/lib/hyperhq /run/hyperhq`, `InaccessiblePaths=-/var/lib/hyperhq/companies`. |
-| `hyperhq-worker@.service` | `User=wb-%i`, `SupplementaryGroups=hyperhq-sock`, `UMask=0077`, optional `EnvironmentFile=-/etc/hyperhq/worker-%i.env`, `KillMode=mixed`, `TimeoutStopSec=180`, `ReadWritePaths=/var/lib/hyperhq/companies/%i /run/hyperhq`, `InaccessiblePaths` for `instance.db` and `front.secret`. `RestrictNamespaces`, `PrivateUsers`, `ProtectKernelTunables`, `ProtectControlGroups` are left out on purpose: they break bubblewrap. |
+| `hyperhq-worker@.service` | `User=wb-%i`, `SupplementaryGroups=hyperhq-sock`, `UMask=0077`, optional `EnvironmentFile=-/etc/hyperhq/worker-%i.env`, `KillMode=mixed`, `TimeoutStopSec=180`, `ReadWritePaths=/var/lib/hyperhq/companies/%i /run/hyperhq`, `InaccessiblePaths` for `instance.db` and `front.secret`. `RestrictNamespaces`, `PrivateUsers`, `RestrictSUIDSGID`, `ProtectKernelTunables`, `ProtectControlGroups` are left out on purpose: they break bubblewrap. |
 | `hyperhq.tmpfiles.conf` | `d /run/hyperhq 1770 root hyperhq-sock`. |
 
 ### 9.3 `admin` subcommands (`src/main.rs:39`)

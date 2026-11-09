@@ -47,7 +47,7 @@ if ! bwrap --unshare-all --share-net --die-with-parent \
     /bin/sh -c "touch /work/ok; if ls /var/lib >/dev/null 2>&1; then touch /work/leak; fi
       if [ -e /work/.claude/settings.json ]; then touch /work/settings-seen; fi
       if touch /work/.claude/x 2>/dev/null; then touch /work/mask-writable; fi
-      if echo x >>/work/repo.git/config 2>/dev/null; then touch /work/config-writable; fi
+      if echo x 2>/dev/null >>/work/repo.git/config; then touch /work/config-writable; fi
       if touch /work/repo.git/hooks/post-checkout 2>/dev/null; then touch /work/hooks-writable; fi
       if head -c1 /proc/kcore >/dev/null 2>&1; then touch /work/kcore-readable; fi" 2>"$task.err"
 then echo "bwrap: $(head -n1 "$task.err")"; exit 1; fi

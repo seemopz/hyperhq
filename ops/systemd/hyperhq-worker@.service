@@ -23,7 +23,6 @@ TimeoutStopSec=180
 
 NoNewPrivileges=yes
 CapabilityBoundingSet=
-RestrictSUIDSGID=yes
 LockPersonality=yes
 ProtectSystem=strict
 ProtectHome=read-only
@@ -31,7 +30,9 @@ PrivateTmp=yes
 ProtectKernelModules=yes
 ProtectProc=invisible
 SystemCallArchitectures=native
-# Not set on purpose: RestrictNamespaces= and PrivateUsers= break bubblewrap, and
+# Not set on purpose: RestrictNamespaces= and PrivateUsers= break bubblewrap; RestrictSUIDSGID= makes
+# openat2 fail with ENOSYS, which bwrap 0.12 does not fall back from ("Can't open source /usr")
+# (NoNewPrivileges= already makes setuid bits useless here); and
 # ProtectKernelTunables=/ProtectControlGroups= put read-only overmounts on /proc and /sys that make
 # the kernel refuse bwrap's fresh /proc in a user namespace (docs/spikes/sandbox.md).
 ReadWritePaths=/var/lib/hyperhq/companies/%i /run/hyperhq
