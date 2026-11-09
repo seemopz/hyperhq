@@ -19,7 +19,7 @@ show "seccomp profile under test" "$seccomp"
 docker build -q -t "$image" - >/dev/null <<'DOCKERFILE'
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap ca-certificates \
-    && rm -rf /var/lib/apt/lists/* && useradd --uid 10001 --user-group --no-create-home wb-test
+    && rm -rf /var/lib/apt/lists/* && useradd --uid 10001 --user-group --no-create-home hq-test
 DOCKERFILE
 
 # Read inside the container, where the kernel and Docker's /proc overmounts apply.
@@ -30,7 +30,7 @@ docker run --rm "$image" sh -c '
   done
   printf "%-48s %s\n" bwrap "$(bwrap --version)"'
 
-# Runs in the container as wb-test: the bwrap call of sandbox-check.sh (HyperHQ's flags, a planted
+# Runs in the container as hq-test: the bwrap call of sandbox-check.sh (HyperHQ's flags, a planted
 # settings dir, repo config and hooks), then the same checks. Prints PASS or what failed.
 inner='set -u
 task=$(mktemp -d /tmp/ghq-sbx.XXXXXX)

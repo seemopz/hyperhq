@@ -855,7 +855,7 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, toki
 }
 
 /// Companies a caller may speak for: all of them for root or the front's own user (single-user
-/// setups, admin tools), else only the one whose worker user it is (`wb-<slug>`).
+/// setups, admin tools), else only the one whose worker user it is (`hq-<slug>`).
 pub(crate) fn speaks_for(peer: Peer, slug: &str) -> bool {
     let me = nix::unistd::getuid().as_raw();
     if peer.uid == 0 || peer.uid == me {
@@ -864,7 +864,7 @@ pub(crate) fn speaks_for(peer: Peer, slug: &str) -> bool {
     nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(peer.uid))
         .ok()
         .flatten()
-        .is_some_and(|u| u.name == format!("wb-{slug}"))
+        .is_some_and(|u| u.name == format!("hq-{slug}"))
 }
 
 async fn company_account(
@@ -1185,7 +1185,7 @@ mod tests {
     async fn other_os_users_cannot_speak_for_other_companies() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path()).await;
-        // uid 1 is `daemon` on macOS and Debian: neither root, nor us, nor a wb-* user.
+        // uid 1 is `daemon` on macOS and Debian: neither root, nor us, nor an hq-* user.
         let stranger = internal_router(st).layer(axum::extract::connect_info::MockConnectInfo(Peer { uid: 1 }));
         let (s, _) = send(stranger.clone(), "GET", "/internal/companies/one/account", "").await;
         assert_eq!(s, StatusCode::FORBIDDEN);

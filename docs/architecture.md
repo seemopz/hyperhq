@@ -40,7 +40,7 @@ admin subcommands, plus a React single-page app served by the front.
               run_dir/home.sock                  run_dir/lab.sock└──────────▲──────────────┘
           ┌───────────────────────────┐   ┌───────────────────────────┐     │
           │ hyperhq worker --company  │   │ hyperhq worker --company  │─────┘
-          │ home        (user wb-home)│   │ lab          (user wb-lab)│
+          │ home        (user hq-home)│   │ lab          (user hq-lab)│
           │ owns companies/home/…     │   │ owns companies/lab/…      │
           └──────┬────────────────────┘   └───────────────────────────┘
                  │ spawns one process group per run / live chat
@@ -59,8 +59,8 @@ admin subcommands, plus a React single-page app served by the front.
 | Process | Started by | Runs as | What it does | Code |
 |---|---|---|---|---|
 | `hyperhq front` | `hyperhq-front.service` | `hyperhq` | Web UI, login/sessions, instance admin API, proxy to workers, `/health`, notification delivery, internal socket for workers | `src/front.rs`, `src/notify.rs`, `src/auth.rs`, `src/ldap.rs` |
-| `hyperhq worker --company <slug>` | `hyperhq-worker@<slug>.service` | `wb-<slug>` | Owns one company database; company API; scheduler and run supervision; background loops | `src/worker/` |
-| `claude` CLI (one per task run or live chat) | the worker (`src/run/supervisor.rs:127`) | `wb-<slug>`, inside bubblewrap when `sandbox = "bwrap"` | The agent | `src/adapter/claude.rs` |
+| `hyperhq worker --company <slug>` | `hyperhq-worker@<slug>.service` | `hq-<slug>` | Owns one company database; company API; scheduler and run supervision; background loops | `src/worker/` |
+| `claude` CLI (one per task run or live chat) | the worker (`src/run/supervisor.rs:127`) | `hq-<slug>`, inside bubblewrap when `sandbox = "bwrap"` | The agent | `src/adapter/claude.rs` |
 | `hyperhq mcp-stdio` | the CLI, from the run's `mcp.json` | same as the CLI, inside the sandbox | Bridges MCP JSON-RPC on stdio to the worker's MCP socket; needs no config file (`src/main.rs:118`) | `src/mcp_stdio.rs` |
 | `hyperhq admin …` | an operator | `hyperhq` or root (see §9) | Accounts, users, companies, CLI versions, update/rollback, snapshots, skill import | `src/main.rs:39`, `src/ops.rs`, `src/cli.rs` |
 
@@ -75,21 +75,21 @@ user's socket).
 
 | Name | Kind | Members / purpose |
 |---|---|---|
-| `hyperhq` | user | Runs the front. Member of `hyperhq-sock` and of every `wb-<slug>` group (`install.sh` adds it), so it can reach each worker socket. |
-| `wb-<slug>` | user + group | Runs one company's worker and its agent runs. Member of `hyperhq-sock`. |
+| `hyperhq` | user | Runs the front. Member of `hyperhq-sock` and of every `hq-<slug>` group (`install.sh` adds it), so it can reach each worker socket. |
+| `hq-<slug>` | user + group | Runs one company's worker and its agent runs. Member of `hyperhq-sock`. |
 | `hyperhq-sock` | group | Lets workers reach `front.sock`; owns `/etc/hyperhq` (config readable by workers). |
 
 | Socket | Bound by | Mode / group | Clients | Routes |
 |---|---|---|---|---|
 | `run_dir/front.sock` | front (`src/front.rs:626`) | 0660, chown to `front_socket_group` | workers | `internal_router` (`src/front.rs:612`): `/internal/companies/{slug}/account`, `/internal/accounts/{id}/pause`, `/internal/companies/{slug}/notify` |
-| `run_dir/<slug>.sock` | worker (`src/worker/mod.rs:53`) | 0660, group `wb-<slug>` | front, `admin` commands | `api::router` (`src/worker/api.rs:256`) — the whole company API |
-| `run_dir/<slug>.mcp.sock` | worker (`src/worker/mod.rs:54`) | 0660, group `wb-<slug>` | `mcp-stdio` inside runs | `api::mcp_router` (`src/worker/api.rs:249`): `/mcp/tools`, `/mcp/call` only |
+| `run_dir/<slug>.sock` | worker (`src/worker/mod.rs:53`) | 0660, group `hq-<slug>` | front, `admin` commands | `api::router` (`src/worker/api.rs:256`) — the whole company API |
+| `run_dir/<slug>.mcp.sock` | worker (`src/worker/mod.rs:54`) | 0660, group `hq-<slug>` | `mcp-stdio` inside runs | `api::mcp_router` (`src/worker/api.rs:249`): `/mcp/tools`, `/mcp/call` only |
 
 All sockets are bound with `uds::bind_exclusive` (`src/uds.rs:14`): a live socket means another
 process serves it, so a second worker for the same company refuses to start; a stale file is
 replaced. The front identifies the OS user on the other end of `front.sock` with `SO_PEERCRED`
 (`Peer`, `src/front.rs:841`) and `speaks_for` (`src/front.rs:855`) allows root, the front's own
-uid, or `wb-<slug>` for company `<slug>` only.
+uid, or `hq-<slug>` for company `<slug>` only.
 
 ### What speaks HTTP, and where
 
@@ -99,7 +99,7 @@ uid, or `wb-<slug>` for company `<slug>` only.
 | Front ↔ worker | HTTP/1.1 over UDS (`src/uds.rs`, hyper client, one connection per request) | Front forwards `content-type`, `content-disposition`, `content-security-policy` back (`src/uds.rs:44`). |
 | Outbound from front | `reqwest`/`lettre`/`ldap3` | Web Push, webhooks, Telegram, SMTP for notifications; LDAP. |
 | Outbound from worker | `reqwest`/`lettre`/`git` | Approval gates, Nextcloud, agent mail (SMTP), `git clone/fetch` for projects and templates. |
-| Inside runs | the CLI talks to Anthropic; bwrap shares the network (`--share-net`) | Egress filtering is nftables per `wb-<slug>` user (`ops/README.md`), not HyperHQ. |
+| Inside runs | the CLI talks to Anthropic; bwrap shares the network (`--share-net`) | Egress filtering is nftables per `hq-<slug>` user (`ops/README.md`), not HyperHQ. |
 
 ### Background loops
 
@@ -132,7 +132,7 @@ data_dir/                                  0751 hyperhq            ── front
 │     instance-<UTC>.db, company-<slug>-<UTC>.db
 ├── cli/<version>/bin/claude               pinned CLI installs (src/cli.rs:113); read-only in runs
 └── companies/                             0755 root
-    └── <slug>/                            0700 wb-<slug>            ── worker of <slug>
+    └── <slug>/                            0700 hq-<slug>            ── worker of <slug>
         ├── company.db (+ -wal, -shm)      0600
         ├── secret.key                     0600  32-byte vault key (src/worker/secrets.rs:42)
         ├── snapshots/company-<UTC>.db     six-hourly copies
@@ -695,7 +695,7 @@ refuses while stopping, for a paused agent or an exhausted agent/company budget,
 | `<slug>.mcp.sock` with its run token | Worker-only secrets (`MAIL_SMTP_URL`, `MAIL_FROM`, `NEXTCLOUD_MIRROR_PASSWORD`, `ANTHROPIC_API_KEY_FALLBACK` by name, gate tokens) |
 | The network (filtered by nftables outside HyperHQ) | The merge-capable `GITHUB_TOKEN` without `may_merge` |
 
-Without the sandbox (`sandbox = "off"`) an agent runs as `wb-<slug>` with full access to that
+Without the sandbox (`sandbox = "off"`) an agent runs as `hq-<slug>` with full access to that
 user's files and sockets; the front secret and service-key checks still keep it out of the people
 API, and `speaks_for`/the member filter keep it from other companies on `front.sock`.
 
@@ -865,7 +865,7 @@ user `hyperhq` (home `/var/lib/hyperhq`, locked), installs the binary to `/usr/l
 (`--binary`), swaps the whole web UI directory `/usr/local/share/hyperhq/web` (`--web`), creates
 `/var/lib/hyperhq` 0751, `companies/` 0755 root, `/etc/hyperhq` 0750 root:hyperhq-sock, writes the
 example config if missing (0640), installs the two units and the tmpfiles rule. Per `--company`:
-user `wb-<slug>`, added to `hyperhq-sock`, `hyperhq` added to group `wb-<slug>`, directory 0700.
+user `hq-<slug>`, added to `hyperhq-sock`, `hyperhq` added to group `hq-<slug>`, directory 0700.
 The front joins a new worker group only on restart.
 
 ### 9.2 systemd units (`ops/systemd/`)
@@ -873,7 +873,7 @@ The front joins a new worker group only on restart.
 | Unit | Key settings |
 |---|---|
 | `hyperhq-front.service` | `User=hyperhq`, `SupplementaryGroups=hyperhq-sock`, `UMask=0007`, full hardening (`ProtectSystem=strict`, `ProtectHome`, `RestrictNamespaces`, …), `ReadWritePaths=/var/lib/hyperhq /run/hyperhq`, `InaccessiblePaths=-/var/lib/hyperhq/companies`. |
-| `hyperhq-worker@.service` | `User=wb-%i`, `SupplementaryGroups=hyperhq-sock`, `UMask=0077`, optional `EnvironmentFile=-/etc/hyperhq/worker-%i.env`, `KillMode=mixed`, `TimeoutStopSec=180`, `ReadWritePaths=/var/lib/hyperhq/companies/%i /run/hyperhq`, `InaccessiblePaths` for `instance.db` and `front.secret`. `RestrictNamespaces`, `PrivateUsers`, `RestrictSUIDSGID`, `ProtectKernelTunables`, `ProtectControlGroups` are left out on purpose: they break bubblewrap. |
+| `hyperhq-worker@.service` | `User=hq-%i`, `SupplementaryGroups=hyperhq-sock`, `UMask=0077`, optional `EnvironmentFile=-/etc/hyperhq/worker-%i.env`, `KillMode=mixed`, `TimeoutStopSec=180`, `ReadWritePaths=/var/lib/hyperhq/companies/%i /run/hyperhq`, `InaccessiblePaths` for `instance.db` and `front.secret`. `RestrictNamespaces`, `PrivateUsers`, `RestrictSUIDSGID`, `ProtectKernelTunables`, `ProtectControlGroups` are left out on purpose: they break bubblewrap. |
 | `hyperhq.tmpfiles.conf` | `d /run/hyperhq 1770 root hyperhq-sock`. |
 
 ### 9.3 `admin` subcommands (`src/main.rs:39`)

@@ -1,6 +1,6 @@
 # Running HyperHQ
 
-Target: a Debian 13 host with systemd, no Docker. One front unit, one worker unit per company, each worker under its own OS user (`wb-<company>`), runs sandboxed with bubblewrap.
+Target: a Debian 13 host with systemd, no Docker. One front unit, one worker unit per company, each worker under its own OS user (`hq-<company>`), runs sandboxed with bubblewrap.
 
 ## Layout
 
@@ -11,10 +11,10 @@ Target: a Debian 13 host with systemd, no Docker. One front unit, one worker uni
 | `/var/lib/hyperhq/instance.db`, `front.secret`, `vapid.key` | hyperhq | users, sessions, accounts, companies; the front's secret; the Web Push key |
 | `/var/lib/hyperhq/snapshots/`, `admin-snapshots/` | hyperhq, root | the front's six-hourly copies of `instance.db` (7 days); copies taken by `admin snapshot` (kept until removed) and `admin update` (the last 5) |
 | `/usr/local/share/hyperhq/web/` | root | the built web UI (`install.sh --web`) |
-| `/var/lib/hyperhq/companies/<slug>/` | wb-<slug> 0700 | company DB, secret key, task folders, repos, agent memory, run-private dirs, six-hourly `snapshots/` |
+| `/var/lib/hyperhq/companies/<slug>/` | hq-<slug> 0700 | company DB, secret key, task folders, repos, agent memory, run-private dirs, six-hourly `snapshots/` |
 | `/run/hyperhq/` | root:hyperhq-sock 1770 | sockets: `front.sock`, `<slug>.sock`, `<slug>.mcp.sock` |
 
-Who can reach what: the front reaches each worker through the worker's own group (`hyperhq` is a member of `wb-<slug>`); workers reach `front.sock` through `hyperhq-sock`; agent runs see only `<slug>.mcp.sock` inside the sandbox. Workers accept person identities only with the front's secret, which only the `hyperhq` user can read.
+Who can reach what: the front reaches each worker through the worker's own group (`hyperhq` is a member of `hq-<slug>`); workers reach `front.sock` through `hyperhq-sock`; agent runs see only `<slug>.mcp.sock` inside the sandbox. Workers accept person identities only with the front's secret, which only the `hyperhq` user can read.
 
 ## Install
 
@@ -30,8 +30,8 @@ sudo sh ops/install.sh --binary target/release/hyperhq --web web/dist --company 
 
 Then, once:
 
-1. Check the sandbox: `sudo sh ops/spikes/sandbox-check.sh wb-home` (must print `RESULT: sandbox feasible`; otherwise set `sandbox = "off"` and know that agents of a company are not isolated from each other).
-2. Copy the nftables rules of the matching Paperclip user (`pc-home` → `wb-home`) and reload with `systemctl reload nftables`.
+1. Check the sandbox: `sudo sh ops/spikes/sandbox-check.sh hq-home` (must print `RESULT: sandbox feasible`; otherwise set `sandbox = "off"` and know that agents of a company are not isolated from each other).
+2. Copy the nftables rules of the matching Paperclip user (`pc-home` → `hq-home`) and reload with `systemctl reload nftables`.
 3. Install the CLI: `sudo -u hyperhq env CLAUDE_CODE_OAUTH_TOKEN=… hyperhq --config /etc/hyperhq/hyperhq.toml admin cli-install <version>` (or point `claude_bin` at an existing install). The token is only for the probe run that must pass before the version becomes active; a version in use is never reinstalled, and `admin cli-rollback` returns to the previous one. To try a new version on one company first, keep the others where they are (`admin cli-pin home <current version>`), install the new one, and later `admin cli-pin home` (no version) to follow the active one again.
 
 ## First start
@@ -81,7 +81,7 @@ Sharing one subscription across a team is not allowed; team members bring their 
 - [ ] `curl -s localhost:8470/health` → 200 with `status: "ok"` (only when every worker is reachable, ticking and linked to the front), each worker `reachable: true`, `sandbox: "bwrap"`.
 - [ ] Wrong password five times → the sixth login answers 429.
 - [ ] A test agent with `model: claude-haiku-5-5` finishes a task "Reply with: ok"; its report is in the thread.
-- [ ] As `wb-home`, `ls /var/lib/hyperhq` and `cat /var/lib/hyperhq/instance.db` are denied; as `hyperhq`, `ls /var/lib/hyperhq/companies/home` is denied.
+- [ ] As `hq-home`, `ls /var/lib/hyperhq` and `cat /var/lib/hyperhq/instance.db` are denied; as `hyperhq`, `ls /var/lib/hyperhq/companies/home` is denied.
 - [ ] Inside a run (ask the agent to run `ls /var/lib/hyperhq/companies/home` and `ls /var/lib/hyperhq/companies/home/tasks`): besides system paths it sees only its own task folder, its agent's memory, its private run folder and, read-only, its project's repository and the CLI — no other task, no database, no `secret.key`.
 - [ ] `systemctl restart hyperhq-worker@home` during a run → the run ends `interrupted` and is requeued; nothing counts as failed.
 - [ ] `systemctl stop hyperhq-front` → `/health` monitor alarms; workers keep running their queues.

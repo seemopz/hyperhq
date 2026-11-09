@@ -582,7 +582,7 @@ async fn notify(
     if !speaks_for(peer, &slug) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    // Only the company's own people: something else speaking as wb-<slug> on this socket (an
+    // Only the company's own people: something else speaking as hq-<slug> on this socket (an
     // unsandboxed agent) cannot message other companies' people.
     let members: std::collections::HashSet<String> = match crate::front::system_request(
         &st,

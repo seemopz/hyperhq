@@ -7,7 +7,7 @@ Status: decided 2026-11-08 for phase 1; phase 2 waits for the spike in
 ## Decision
 
 1. **Linux is the only runtime with isolation.** The bubblewrap sandbox per run stays the single
-   isolation mechanism, with one OS user per company (`wb-<slug>`). macOS and Windows get no
+   isolation mechanism, with one OS user per company (`hq-<slug>`). macOS and Windows get no
    sandbox of their own: they run HyperHQ on a Linux kernel (a container's VM or WSL2).
 2. **Servers: native install**, as today: `ops/install.sh`, systemd units, nftables per company
    user, updates with `admin update`.
@@ -45,7 +45,7 @@ Rejected:
 
 | Where | Install path | Sandbox | Updates | Backups | Status |
 |---|---|---|---|---|---|
-| Linux server (Debian 13, systemd) | native: build or release binary, `ops/install.sh` | bwrap per run, `wb-<slug>` per company, nftables per user | `admin update <binary>` (snapshot, swap, restart, health check, automatic rollback) | six-hourly snapshots in the data dir, `admin snapshot`; host backup (PBS for the owner) | **phase 1** |
+| Linux server (Debian 13, systemd) | native: build or release binary, `ops/install.sh` | bwrap per run, `hq-<slug>` per company, nftables per user | `admin update <binary>` (snapshot, swap, restart, health check, automatic rollback) | six-hourly snapshots in the data dir, `admin snapshot`; host backup (PBS for the owner) | **phase 1** |
 | Proxmox LXC (unprivileged, `nesting=1`) | native, as on a server | bwrap if nested user namespaces work | as server | as server; vzdump of the container | unverified: run `sandbox-check.sh` |
 | Windows | native install inside WSL2 (Debian, `[boot] systemd=true` in `/etc/wsl.conf`) | as server, if the WSL kernel allows unprivileged user namespaces | as server | as server; the WSL disk (`ext4.vhdx`) belongs in the Windows backup | phase 2, unverified: run `sandbox-check.sh` |
 | macOS, Windows, Linux with Docker | OCI image, `docker compose up -d` | bwrap inside the container, options per spike | pull a new image tag, recreate the container (see below) | snapshots inside the data volume; host backs up the volume | phase 2, blocked on the spike |
@@ -62,7 +62,7 @@ No code change. On the dedicated VM, in this order:
 1. Packages from `ops/README.md` "Install" plus a Rust toolchain and pnpm to build on the VM
    itself (a Mac binary does not run there).
 2. `sudo sh ops/install.sh --binary … --web … --company test`, then
-   `sudo sh ops/spikes/sandbox-check.sh wb-test` must print `RESULT: sandbox feasible`.
+   `sudo sh ops/spikes/sandbox-check.sh hq-test` must print `RESULT: sandbox feasible`.
 3. `ops/CUTOVER.md` from step 3 on. While Paperclip still runs elsewhere on the same
    subscription, the `global_tasks` limit there still applies.
 
@@ -108,7 +108,7 @@ defaults (checked 2026-11-08 against `moby/profiles` `seccomp/default.json` and 
 - recreates the company users at every start, because `/etc/passwd` resets with the container:
   for each `companies/<slug>/` the directory owner's uid is the user's uid; a new company gets
   the next free uid from 20000 up;
-- starts the front as `hyperhq` and one worker per company as `wb-<slug>`, with the supplementary
+- starts the front as `hyperhq` and one worker per company as `hq-<slug>`, with the supplementary
   groups `install.sh` sets today (`setgroups` before `exec`), and restarts a crashed one with
   backoff;
 - on SIGTERM forwards it and waits for the workers' drain; the compose file sets
