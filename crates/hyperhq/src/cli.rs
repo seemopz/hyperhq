@@ -109,6 +109,16 @@ pub async fn probe(bin: &std::path::Path, model: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Probes the active CLI with the credentials in this process's environment.
+pub async fn probe_active(cfg: &Config) -> anyhow::Result<String> {
+    let c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
+    let Some(path) = active(&c)? else {
+        bail!("no claude CLI is active yet (admin cli-install <version>)");
+    };
+    probe(std::path::Path::new(&path), &cfg.cli_probe_model).await?;
+    Ok(path)
+}
+
 /// Installs `version` with the configured installer, probes it, and activates it on success.
 pub async fn install(cfg: &Config, version: &str) -> anyhow::Result<String> {
     if !valid_version(version) {

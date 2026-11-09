@@ -36,16 +36,26 @@ unattended-upgrades only follows Debian's archives by default, so Node updates f
 ```bash
 cargo build --release -p hyperhq
 (cd web && pnpm install && pnpm build)
-sudo sh ops/install.sh --binary target/release/hyperhq --web web/dist --company home
+sudo sh ops/install.sh --binary target/release/hyperhq --web web/dist
 ```
 
-Then, once:
+Then go on with **First start**; afterwards copy the nftables rules of the matching Paperclip user (`pc-home` → `hq-home`) and reload with `systemctl reload nftables`.
+
+What the wizard does by hand (and how to add a further company later: `install.sh --company <slug>`, then the commands below):
 
 1. Check the sandbox: `sudo sh ops/spikes/sandbox-check.sh hq-home` (must print `RESULT: sandbox feasible`; otherwise set `sandbox = "off"` and know that agents of a company are not isolated from each other).
 2. Copy the nftables rules of the matching Paperclip user (`pc-home` → `hq-home`) and reload with `systemctl reload nftables`.
 3. Install the CLI: `sudo -u hyperhq env CLAUDE_CODE_OAUTH_TOKEN=… hyperhq --config /etc/hyperhq/hyperhq.toml admin cli-install <version>` (or point `claude_bin` at an existing install). The token is only for the probe run that must pass before the version becomes active; a version in use is never reinstalled, and `admin cli-rollback` returns to the previous one. To try a new version on one company first, keep the others where they are (`admin cli-pin home <current version>`), install the new one, and later `admin cli-pin home` (no version) to follow the active one again.
 
 ## First start
+
+```bash
+sudo hyperhq setup
+```
+
+The wizard asks for the first company, the Claude account, your admin login, the agent token (from `claude setup-token`) and a first agent (name, title, role). Nothing is written before you confirm; then it creates the company's OS user, runs the sandbox check, tests the claude CLI with your token (installing a version if none is active), writes everything, and starts front and worker. It refuses an instance that already has people or companies. Afterwards: `sudo tailscale serve --bg --https=443 http://127.0.0.1:8470`.
+
+By hand, the same:
 
 ```bash
 sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin account-add main --kind subscription

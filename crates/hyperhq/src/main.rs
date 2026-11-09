@@ -29,6 +29,8 @@ enum Cmd {
         #[arg(long)]
         token_file: PathBuf,
     },
+    /// First-run wizard on a fresh host (as root): company, account, admin, agent token, first agent.
+    Setup,
     /// Administrative commands (accounts, companies, users, CLI versions, updates, snapshots).
     Admin {
         #[command(subcommand)]
@@ -49,11 +51,14 @@ enum AdminCmd {
     AccountUnpause { id: String },
     /// Install a claude CLI version, probe it, and activate it if the probe passes.
     CliInstall { version: String },
+    /// Run a short test against the active claude CLI with the token in the environment
+    /// (CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY).
+    CliProbe,
     /// Re-activate the previous claude CLI version.
     CliRollback,
     /// Keep one company on an installed claude CLI version; without a version it follows the active one again.
     CliPin { company: String, version: Option<String> },
-    /// Add a local user. The password is read from the first line of stdin.
+    /// Add a local user and print its id. The password is read from the first line of stdin.
     UserAdd {
         email: String,
         #[arg(long)]
@@ -68,6 +73,20 @@ enum AdminCmd {
         #[arg(long)]
         account: String,
     },
+    /// Make a person a member of a company (run as the company's user, hq-<slug>).
+    MemberAdd {
+        company: String,
+        /// The id `user-add` printed.
+        user_id: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, value_parser = ["viewer", "member", "admin"])]
+        role: String,
+    },
+    /// Store a company secret; the value is read from the first line of stdin (run as hq-<slug>).
+    SecretSet { company: String, name: String },
+    /// Create an agent from an AGENT.md read from stdin (run as hq-<slug>).
+    AgentAdd { company: String },
     /// Install a new hyperhq binary: snapshot, swap, restart, and roll back if /health fails.
     Update {
         binary: PathBuf,
@@ -106,6 +125,13 @@ async fn shutdown_signal() {
     }
 }
 
+/// The first line of stdin, without its line ending (passwords and secrets never go on argv).
+fn stdin_line() -> anyhow::Result<String> {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Logs go to stderr: stdout is the JSON-RPC channel of `mcp-stdio`.
@@ -126,6 +152,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Worker { company } => hyperhq::worker::run(cfg, company, shutdown_signal()).await,
         Cmd::McpStdio { .. } => unreachable!("handled above"),
+        Cmd::Setup => hyperhq::setup::run(&cfg, &cli.config).await,
         Cmd::Admin {
             cmd: AdminCmd::AccountAdd { id, kind },
         } => hyperhq::front::add_account(&cfg, &id, &kind),
@@ -147,6 +174,13 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Admin {
+            cmd: AdminCmd::CliProbe,
+        } => {
+            let path = hyperhq::cli::probe_active(&cfg).await?;
+            println!("probe passed: {path}");
+            Ok(())
+        }
+        Cmd::Admin {
             cmd: AdminCmd::CliRollback,
         } => {
             let v = hyperhq::cli::rollback(&cfg)?;
@@ -164,10 +198,33 @@ async fn main() -> anyhow::Result<()> {
                     instance_admin,
                 },
         } => {
-            let mut password = String::new();
-            std::io::stdin().read_line(&mut password)?;
-            let password = password.trim_end_matches(['\r', '\n']);
-            hyperhq::front::add_user(&cfg, &email, &name, password, instance_admin)
+            let password = stdin_line()?;
+            println!(
+                "{}",
+                hyperhq::front::add_user(&cfg, &email, &name, &password, instance_admin)?
+            );
+            Ok(())
+        }
+        Cmd::Admin {
+            cmd:
+                AdminCmd::MemberAdd {
+                    company,
+                    user_id,
+                    name,
+                    role,
+                },
+        } => hyperhq::setup::member_add(&cfg, &company, &user_id, &name, &role),
+        Cmd::Admin {
+            cmd: AdminCmd::SecretSet { company, name },
+        } => hyperhq::setup::secret_set(&cfg, &company, &name, &stdin_line()?),
+        Cmd::Admin {
+            cmd: AdminCmd::AgentAdd { company },
+        } => {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+            let name = hyperhq::setup::agent_add(&cfg, &company, &text)?;
+            println!("agent {name} added to {company}");
+            Ok(())
         }
         Cmd::Admin {
             cmd: AdminCmd::CompanyAdd { slug, account },
