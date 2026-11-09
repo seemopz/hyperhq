@@ -6,8 +6,8 @@ Wants=network-online.target
 
 [Service]
 Type=exec
-User=wb-%i
-Group=wb-%i
+User=hq-%i
+Group=hq-%i
 SupplementaryGroups=hyperhq-sock
 ExecStart=/usr/local/bin/hyperhq --config /etc/hyperhq/hyperhq.toml worker --company %i
 # Optional: CLAUDE_CODE_OAUTH_TOKEN etc. are better stored as company secrets (ops/README.md).

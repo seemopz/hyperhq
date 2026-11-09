@@ -70,7 +70,7 @@ for slug in $companies; do
         [!a-z]*|*[!a-z0-9-]*|"") echo "invalid company slug: $slug" >&2; exit 2 ;;
     esac
     [ "${#slug}" -le 32 ] || { echo "invalid company slug: $slug (at most 32 characters)" >&2; exit 2; }
-    user="wb-$slug"
+    user="hq-$slug"
     ensure_user "$user" "/var/lib/hyperhq/companies/$slug"
     usermod --append --groups hyperhq-sock "$user"
     # The front reaches this worker's socket through the worker's own group.
