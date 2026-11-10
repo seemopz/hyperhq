@@ -374,6 +374,10 @@ async fn directory_login(
     else {
         return Ok(None);
     };
+    // Without group mappings LDAP decides only the login and instance admin, never membership.
+    if cfg.groups.is_empty() {
+        return Ok(Some(user));
+    }
     let (st, u) = (st.clone(), user.clone());
     let (seq, turn) = role_sync_turn(&u.id);
     tokio::spawn(async move {
@@ -383,8 +387,13 @@ async fn directory_login(
         if !role_sync_is_latest(&u.id, seq) {
             return;
         }
-        // No company yet: nothing to sync; the login itself works.
-        if let Ok(Some(company)) = the_company(&st.db).await {
+        let company = match the_company(&st.db).await {
+            Ok(Some(c)) => c,
+            // No company yet: nothing to sync; the login itself works.
+            Ok(None) => return,
+            Err(e) => return tracing::warn!("LDAP role sync skipped: {e:#}"),
+        };
+        {
             let body = serde_json::to_vec(&json!({"name": u.name, "role": role})).unwrap_or_default();
             let uri = format!("/members/{}/sync", u.id);
             match system_request(&st, &company, "ldap", Method::PUT, &uri, body.into()).await {
@@ -1307,6 +1316,62 @@ mod tests {
             send(internal(st), "POST", "/internal/companies/one/notify", &body).await,
             (StatusCode::OK, json!({"retry": ["n1"]}))
         );
+    }
+
+    #[tokio::test]
+    async fn ldap_sign_in_syncs_membership_only_when_groups_are_mapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let synced = Arc::new(Mutex::new(Vec::<String>::new()));
+        let s = synced.clone();
+        let app = Router::new().route(
+            "/members/{id}/sync",
+            axum::routing::put(move |body: String| {
+                let s = s.clone();
+                async move {
+                    s.lock().unwrap().push(body);
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let listener = uds::bind_exclusive(&st.cfg.worker_socket("one")).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        st.db
+            .call(|c| Ok(c.execute("UPDATE users SET directory=1", [])?))
+            .await
+            .unwrap();
+        let ldap = |groups: Vec<crate::ldap::GroupRole>| crate::ldap::LdapConfig {
+            url: "ldap://x".into(),
+            starttls: false,
+            bind_dn: "uid=hyperhq".into(),
+            bind_password_file: "/dev/null".into(),
+            base_dn: "ou=people".into(),
+            mail_attribute: "mail".into(),
+            name_attribute: "displayName".into(),
+            admin_group: Some("cn=admins".into()),
+            groups,
+        };
+        let du = || crate::ldap::DirUser {
+            email: "ada@example.org".into(),
+            name: "Ada".into(),
+            groups: vec!["cn=staff".into()],
+        };
+        // Only an admin group: the member must stay untouched (no `role: null` push).
+        directory_login(&st, &ldap(vec![]), du()).await.unwrap().unwrap();
+        let mapped = vec![crate::ldap::GroupRole {
+            group: "cn=staff".into(),
+            role: "member".into(),
+        }];
+        directory_login(&st, &ldap(mapped), du()).await.unwrap().unwrap();
+        for _ in 0..100 {
+            if !synced.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let seen = synced.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].contains("\"member\""), "{seen:?}");
     }
 
     #[tokio::test]
