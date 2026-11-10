@@ -52,4 +52,4 @@ Then open http://localhost:8470 and log in as `dev` with the password `developme
 sh scripts/try-local.sh
 ```
 
-Builds HyperHQ, asks once for your e-mail, name and a password, and runs one company `home` at http://localhost:8471 with the real `claude` CLI and your Claude login on this machine. Data stays in `~/.hyperhq-local` between runs; Ctrl-C stops it. There is no sandbox here (bubblewrap is Linux-only), so agents are not isolated from each other or from your files: give them harmless tasks. Running HyperHQ for real is the Linux install in [ops/README.md](ops/README.md).
+Builds HyperHQ, asks once for a username, e-mail, full name and a password, and runs one company `home` at http://localhost:8471 with the real `claude` CLI and your Claude login on this machine. Data stays in `~/.hyperhq-local` between runs; Ctrl-C stops it. There is no sandbox here (bubblewrap is Linux-only), so agents are not isolated from each other or from your files: give them harmless tasks. Running HyperHQ for real is the Linux install in [ops/README.md](ops/README.md).

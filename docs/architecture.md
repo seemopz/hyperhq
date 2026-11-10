@@ -192,7 +192,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 |---|---|---|
 | `accounts` | 001 | Billing accounts (`subscription` or `api_key`) and their rate-limit `paused_until_ms`. |
 | `companies` | 001, 006 | Slug → account; optional pinned `cli_version`. |
-| `users` | 002, 005 | People: e-mail (NOCASE, unique), argon2 hash, `instance_admin`, `disabled`, `directory` (LDAP vouches). |
+| `users` | 002, 005 | People: `username` (lowercase, unique), `email` (contact only, not unique), `name`, `directory_id` (stable LDAP id), argon2 hash, `instance_admin`, `disabled`, `directory` (LDAP vouches). |
 | `sessions` | 002 | `sha256(token)` → user, expiry, last seen. |
 | `login_failures` | 002 | One row per failed (or in-flight) login, keyed by the throttle key. |
 | `instance_audit` | 002 | Append-only (triggers abort UPDATE/DELETE) log of instance actions. |
@@ -354,13 +354,14 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 
 ```
 Browser                      front (src/front.rs:240)                    instance.db
-  │ POST /auth/login {email,password}  (JSON)
+  │ POST /auth/login {username,password}  (JSON)
   │──────────────────────────▶ csrf_ok?  ──no──▶ 403
-  │                           email := trim+lowercase
+  │                           username := trim+lowercase
   │                           auth::login_lookup ───────────────────────▶ count failures (15 min) for throttle_key
   │                             ≥5 ──▶ 429                                insert a failure row now
   │                           spawn_blocking: login_check (argon2;        user row (or none)
-  │                             unknown e-mail verifies a dummy hash)
+  │                             unknown username verifies a dummy hash;
+  │                             every failure takes ≥ 1 s)
   │                           no local match and [ldap] set?
   │                             ldap::authenticate → directory_login → auth::directory_user
   │                             (background: PUT /members/{id}/sync on each mapped company)
@@ -378,8 +379,11 @@ Browser                      front (src/front.rs:240)                    instanc
   `Secure` is on unless `front.secure_cookies = false` (dev only).
 - Password change (`POST /auth/password`) goes through the same throttle and ends every other
   session (`src/auth.rs` `set_password_hash`); admin reset via `PATCH /api/users/{id}` ends all.
-- LDAP vouches only for directory users or new people; a local account with the same e-mail must be
-  linked first (`PATCH /api/users/<id> {"directory": true}`, `src/auth.rs:122`).
+- LDAP vouches only for directory users or new people. A local account is linked by an instance
+  admin (`PATCH /api/users/<id> {"directory": true}`); the next directory sign-in whose uid equals
+  its username binds it and keeps the user id. A local username shadows the same uid, so while a
+  local `admin` exists the directory's `admin` cannot sign in (the local admin is the break-glass
+  login). Directory accounts never accept a local password.
 
 ### 5.2 A browser API call through the front to a worker
 
@@ -803,11 +807,18 @@ worker: mark sent / back off 10 s·2^n up to 1 h; give up after 20 attempts (inb
 ### 8.2 LDAP (`src/ldap.rs`)
 
 Config `[ldap]`: URL (`ldaps://` or `ldap://` + `starttls`), service `bind_dn` with
-`bind_password_file`, `base_dn`, mail/name attributes, optional `admin_group`, and
-`[[ldap.groups]]` group → company → role. Sign-in: service bind, search `(|(uid=…)(mail=…))`,
+`bind_password_file`, `base_dn`, `uid_attribute` (default `uid`), `id_attribute` (default `entryUUID`), mail/name attributes, optional `admin_group`, and
+`[[ldap.groups]]` group → company → role. Sign-in: service bind, search `(<uid_attribute>=<login>)`,
 exactly one entry, bind as that DN with the password. `roles()` takes the highest role per mapped
 company (`None` removes membership) and the admin flag; the front pushes them to workers via
 `PUT /members/{id}/sync` in the background, newest sign-in wins (`src/front.rs:358`).
+Accounts are linked by the entry's `id_attribute` in `users.directory_id`, so a renamed uid keeps the
+account. Username, e-mail and full name are refreshed at each sign-in; an unusable or taken uid gets
+a fallback username (`-2`, …). An hourly job in the front (`src/directory.rs`, only with `[ldap]`)
+pages through the directory (500 per page) and marks directory accounts whose id is gone as missing
+and ends their sessions; they return when the entry reappears (job or sign-in). Admin-disabled
+accounts stay disabled. On an LDAP error, or when none of the linked accounts is found, nothing
+changes and a warning is logged.
 
 ### 8.3 Nextcloud mirror (`src/worker/nextcloud.rs`)
 
@@ -889,7 +900,8 @@ The front joins a new worker group only on restart.
 | `account-add <id> --kind subscription\|api_key` | Insert into `accounts`. | `hyperhq` |
 | `account-unpause <id>` | Clear `paused_until_ms`, audit, tell each worker (`/internal/account-unpause` with the front key). | `hyperhq` |
 | `company-add <slug> --account <id>` | Insert into `companies`. | `hyperhq` |
-| `user-add <email> --name … [--instance-admin]` | Password from stdin's first line (≥ 12 chars); prints the new id. | `hyperhq` |
+| `user-add <username> --email … --name … [--instance-admin]` | Password from stdin's first line (≥ 12 chars); prints the new id. | `hyperhq` |
+| `user-rename <old> <new>` | Change a username (directory accounts refused). | `hyperhq` |
 | `member-add <company> <user-id> --name … --role viewer\|member\|admin` | Upsert into the company's `members` (`src/setup.rs`). | `hq-<slug>` |
 | `secret-set <company> <name>` | Value from stdin's first line, encrypted with the company's `secret.key`. | `hq-<slug>` |
 | `agent-add <company>` | AGENT.md from stdin, saved with `agents::save`. | `hq-<slug>` |
