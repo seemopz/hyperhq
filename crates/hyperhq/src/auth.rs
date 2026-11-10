@@ -150,6 +150,22 @@ pub fn add_user(
     Ok(u)
 }
 
+/// Gives the user a new username (sessions stay); returns the stored form.
+pub fn rename_user(c: &Connection, user_id: &str, raw: &str) -> anyhow::Result<String> {
+    let name = valid_username(raw)?;
+    let directory: bool = c
+        .query_row("SELECT directory FROM users WHERE id=?1", [user_id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("no such user"))?;
+    anyhow::ensure!(!directory, "this person's username follows the directory");
+    let other: Option<String> = c
+        .query_row("SELECT id FROM users WHERE username=?1", [&name], |r| r.get(0))
+        .optional()?;
+    anyhow::ensure!(other.is_none_or(|id| id == user_id), "username \"{name}\" is taken");
+    c.execute("UPDATE users SET username=?2 WHERE id=?1", params![user_id, name])?;
+    Ok(name)
+}
+
 pub fn check_new_password(password: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         password.chars().count() >= 12,
@@ -418,6 +434,27 @@ mod tests {
         assert_eq!(session_user(&c, &token).unwrap(), Some(u));
         logout(&c, &token).unwrap();
         assert_eq!(session_user(&c, &token).unwrap(), None);
+    }
+
+    #[test]
+    fn renaming_keeps_sessions_and_moves_the_login() {
+        let c = db();
+        let pw = "correct horse battery";
+        let u = add_user(&c, "ada", "ada@example.org", "Ada", pw, false).unwrap();
+        add_user(&c, "bea", "bea@example.org", "Bea", pw, false).unwrap();
+        let Login::Ok { token, .. } = login(&c, "ada", pw).unwrap() else {
+            panic!()
+        };
+        assert_eq!(rename_user(&c, &u.id, "Lovelace").unwrap(), "lovelace");
+        assert_eq!(session_user(&c, &token).unwrap().unwrap().username, "lovelace");
+        assert!(matches!(login(&c, "ada", pw).unwrap(), Login::Invalid));
+        assert!(matches!(login(&c, "lovelace", pw).unwrap(), Login::Ok { .. }));
+        let e = rename_user(&c, &u.id, "bea").unwrap_err().to_string();
+        assert_eq!(e, "username \"bea\" is taken");
+        assert!(rename_user(&c, &u.id, "1bad").is_err());
+        c.execute("UPDATE users SET directory=1 WHERE id=?1", [&u.id]).unwrap();
+        let e = rename_user(&c, &u.id, "other").unwrap_err().to_string();
+        assert_eq!(e, "this person's username follows the directory");
     }
 
     #[test]

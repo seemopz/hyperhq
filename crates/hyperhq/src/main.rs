@@ -73,6 +73,8 @@ enum AdminCmd {
         #[arg(long)]
         instance_admin: bool,
     },
+    /// Give a user a new username; their sessions stay.
+    UserRename { old: String, new: String },
     /// Add a company that uses an existing billing account.
     CompanyAdd {
         slug: String,
@@ -230,6 +232,9 @@ async fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
+        Cmd::Admin {
+            cmd: AdminCmd::UserRename { old, new },
+        } => hyperhq::front::rename_user(&cfg, &old, &new),
         Cmd::Admin {
             cmd:
                 AdminCmd::MemberAdd {

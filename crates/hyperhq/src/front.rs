@@ -517,6 +517,8 @@ struct UserPatch {
     password: Option<String>,
     /// Lets LDAP vouch for this (local) user from now on, keeping its id (spec §14).
     directory: Option<bool>,
+    /// A new username; the person's sessions stay.
+    username: Option<String>,
 }
 
 async fn update_user(State(st): S, headers: HeaderMap, Path(id): Path<String>, Json(p): Json<UserPatch>) -> Response {
@@ -558,6 +560,13 @@ async fn update_user(State(st): S, headers: HeaderMap, Path(id): Path<String>, J
                 c.execute(
                     "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.password', ?3, '{}')",
                     params![now_ms(), format!("human:{}", admin.id), id],
+                )?;
+            }
+            if let Some(raw) = &p.username {
+                let new = auth::rename_user(&c, &id, raw)?;
+                c.execute(
+                    "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.update', ?3, ?4)",
+                    params![now_ms(), format!("human:{}", admin.id), id, json!({"username": new}).to_string()],
                 )?;
             }
             if let Some(d) = p.directory {
@@ -1019,6 +1028,26 @@ pub fn add_user(
         params![now_ms(), u.id, json!({"username": u.username, "email": u.email, "instance_admin": instance_admin}).to_string()],
     )?;
     Ok(u.id)
+}
+
+pub fn rename_user(cfg: &Config, old: &str, new: &str) -> anyhow::Result<()> {
+    let mut c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
+    let tx = c.transaction()?;
+    let id: String = tx
+        .query_row(
+            "SELECT id FROM users WHERE username=?1",
+            [old.trim().to_lowercase()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .with_context(|| format!("no user {old:?}"))?;
+    let new = auth::rename_user(&tx, &id, new)?;
+    tx.execute(
+        "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, 'system:admin-cli', 'user.update', ?2, ?3)",
+        params![now_ms(), id, json!({"username": new}).to_string()],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Ends a rate-limit pause now, in the instance DB and in every running worker on the account.
@@ -1575,6 +1604,11 @@ mod tests {
             StatusCode::BAD_REQUEST,
             "an admin's own password needs the current one"
         );
+        let own_rename = r#"{"username":"Rootie"}"#;
+        let ((s, _), _) = send_with(public_router(st.clone()), "PATCH", &own, own_rename, &hdrs).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let ((_, me), _) = send_with(public_router(st.clone()), "GET", "/auth/me", "", &hdrs).await;
+        assert_eq!(me["user"]["username"], "rootie");
         let ada_id = users
             .as_array()
             .unwrap()
