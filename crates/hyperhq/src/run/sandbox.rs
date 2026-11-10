@@ -35,7 +35,7 @@ pub struct SandboxPlan {
 }
 
 /// System paths every run may read.
-const SYSTEM_RO: &[&str] = &[
+pub(crate) const SYSTEM_RO: &[&str] = &[
     "/usr",
     "/etc/ssl",
     "/etc/resolv.conf",
@@ -93,6 +93,28 @@ pub fn bwrap_args(plan: &SandboxPlan, program: &Path, program_args: &[OsString])
     a.push(program.as_os_str().to_owned());
     a.extend(program_args.iter().cloned());
     a
+}
+
+/// A program outside every read-only mount cannot start, and bwrap would only report a failed
+/// `execvp`. The worker leaves a CLI directory out when it holds the company's data.
+pub fn check_program(plan: &SandboxPlan, program: &Path) -> anyhow::Result<()> {
+    // shortcut: a relative path (a name found through PATH) is not checked, resolve it here when a host needs it
+    let visible = !program.is_absolute()
+        || SYSTEM_RO
+            .iter()
+            .chain(&["/bin", "/sbin", "/lib", "/lib64"])
+            .map(Path::new)
+            .chain(plan.ro_paths.iter().map(PathBuf::as_path))
+            .any(|m| program.starts_with(m));
+    anyhow::ensure!(
+        visible,
+        "the Claude CLI {} cannot start in the sandbox: its directory {} is not mounted into runs \
+         (a directory that contains the company's data never is). Point claude_bin at a CLI \
+         installed elsewhere, e.g. under /usr/local, or install one with `hyperhq admin cli-install`",
+        program.display(),
+        program.parent().and_then(Path::parent).unwrap_or(program).display()
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -157,5 +179,24 @@ mod tests {
         assert!(pos("/t/.claude") > args.iter().rposition(|a| a == "--bind").unwrap());
         assert_eq!(pairs(&args, "--remount-ro"), ["/t/.claude"]);
         assert!(pos("--tmpfs") < pos("--remount-ro"));
+    }
+
+    #[test]
+    fn a_program_outside_the_mounts_is_refused_by_name() {
+        let mut plan = plan();
+        plan.ro_paths = vec!["/srv/claude".into()];
+        for ok in [
+            "/srv/claude/bin/claude",
+            "/usr/local/bin/claude",
+            "/bin/claude",
+            "claude",
+        ] {
+            assert!(check_program(&plan, Path::new(ok)).is_ok(), "{ok}");
+        }
+        let e = check_program(&plan, Path::new("/var/lib/gh/bin/claude")).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("directory /var/lib/gh is not mounted"),
+            "{e:#}"
+        );
     }
 }

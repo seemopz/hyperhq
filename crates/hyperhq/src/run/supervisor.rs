@@ -137,6 +137,7 @@ pub async fn supervise_with_input(
     if let Some(plan) = &spec.sandbox {
         let std_cmd = cmd.as_std();
         let program = std::path::PathBuf::from(std_cmd.get_program());
+        crate::run::sandbox::check_program(plan, &program)?;
         let args: Vec<std::ffi::OsString> = std_cmd.get_args().map(|a| a.to_owned()).collect();
         let mut wrapped = tokio::process::Command::new(&plan.bwrap);
         wrapped
