@@ -98,6 +98,33 @@ With `[ldap]` in the config, people sign in with their LLDAP uid (the username);
 
 Sharing one subscription across a team is not allowed; team members bring their own seat or the company uses an API key.
 
+## Moving a local try-out to the server
+
+The data of `scripts/try-local.sh` (`~/.hyperhq-local/data`, macOS or Linux) moves over as it is: people, agents, tasks, threads, secrets (the company's `secret.key` comes along) and history. Paths inside `data_dir` are derived from the config, not stored, so a new `data_dir` is fine. This replaces "First start": the account, the company and your login are already in the copied databases.
+
+1. Install as in "Install" with `--company home` (the slug `try-local.sh` uses), run the sandbox check and the nftables step, but **do not** install the CLI or enable the units yet: both write into the databases that the copy replaces.
+2. On the Mac, stop `try-local.sh` (Ctrl-C) so the databases are at rest, then copy everything except the CLI installs (macOS binaries) and leftovers of runs:
+
+   ```bash
+   rsync -a --exclude /cli/ --exclude run-secrets/ --exclude staging/ ~/.hyperhq-local/data/ <server>:hyperhq-import/
+   ```
+
+3. On the server, put the files in place with the owners and modes from "Layout":
+
+   ```bash
+   sudo rsync -a --chown=hyperhq:hyperhq --exclude /companies/ ~/hyperhq-import/ /var/lib/hyperhq/
+   sudo rsync -a --chown=wb-home:wb-home ~/hyperhq-import/companies/home/ /var/lib/hyperhq/companies/home/
+   sudo chmod 0751 /var/lib/hyperhq && sudo chmod 0700 /var/lib/hyperhq/companies/home
+   ```
+
+4. Fix the paths that point outside `data_dir`, i.e. at the Mac:
+   - Task clones of repository projects borrow objects through an absolute path: `sudo find /var/lib/hyperhq/companies/home/tasks -path '*/.git/objects/info/alternates' -exec sed -i 's|/Users/<you>/.hyperhq-local/data|/var/lib/hyperhq|' {} +`.
+   - Folder projects: once the units run (step 6), set each project's folder to its server path in the UI, then `sudo find /var/lib/hyperhq/companies/home/tasks -mindepth 2 -maxdepth 2 -name project -type l -delete`; the next run of each task links the new folder.
+   - Stdio connectors: their `command` is a program path on the Mac; edit each one in the UI.
+   - Check: `sudo sh -c 'for d in /var/lib/hyperhq/instance.db /var/lib/hyperhq/companies/*/company.db; do sqlite3 "$d" .dump | grep -c /Users/; done'` lists what still mentions a Mac path (a project folder, a connector, or just text in a task).
+5. Only if you ran `admin cli-install` on the Mac: `sudo -u hyperhq sqlite3 /var/lib/hyperhq/instance.db "UPDATE companies SET cli_version=NULL; DELETE FROM cli_versions"` (those rows point at macOS binaries, and an install refuses a version already listed). Then install the CLI as in "Install", step 3.
+6. `sudo systemctl enable --now hyperhq-front hyperhq-worker@home`, `curl -s localhost:8470/health`, then the acceptance checklist. Everyone signs in again at the new address. A run that was going when you stopped the Mac is requeued, not failed.
+
 ## Acceptance checklist
 
 - [ ] `curl -s localhost:8470/health` → 200 with `status: "ok"` and `problems: []` (only when the worker is reachable, ticking, linked to the front and sandboxed; otherwise 503 and `problems` says why, e.g. `["no_company"]` before `company-add`), `worker.reachable: true`, `worker.sandbox: "bwrap"`.
