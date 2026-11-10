@@ -5,7 +5,8 @@ After=network-online.target hyperhq-front.service
 Wants=network-online.target
 
 [Service]
-Type=exec
+# Started = READY=1 from the worker, sent once the runs of the last stop are recovered.
+Type=notify
 User=hq-%i
 Group=hq-%i
 SupplementaryGroups=hyperhq-sock
@@ -16,8 +17,11 @@ Restart=on-failure
 RestartSec=5
 # The scheduler pings systemd after every successful tick (tick_ms, default 1 s). A worker whose
 # tick hangs or keeps failing for 60 s is killed and restarted (Restart=on-failure).
+# A tick_ms above half of WatchdogSec would get a healthy worker killed: it exits with 78 at start
+# and stays down until the config is fixed.
 WatchdogSec=60
 NotifyAccess=main
+RestartPreventExitStatus=78
 UMask=0077
 # SIGTERM goes to the worker only: it starts no new runs, lets running ones finish for drain_secs
 # (120), then interrupts the rest with SIGINT and requeues them.

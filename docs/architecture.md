@@ -253,7 +253,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/db/mod.rs` | Open/migrate SQLite, `Db` async wrapper, snapshots (`VACUUM INTO`) and their retention. |
 | `src/db/migrations/{instance,company}/*.sql` | Schema, one file per change. |
 | `src/uds.rs` | HTTP/1.1 over Unix sockets: `bind_exclusive`, a minimal `Client`. |
-| `src/sdnotify.rs` | systemd watchdog ping (`WATCHDOG=1` to `$NOTIFY_SOCKET`, path or abstract), sent by the scheduler tick. |
+| `src/sdnotify.rs` | systemd notify (`$NOTIFY_SOCKET`, path or abstract): `READY=1` after start recovery, `WATCHDOG=1` from the scheduler tick; the check of `tick_ms` against `$WATCHDOG_USEC`. |
 | `src/stream.rs` | Parses `claude --output-format stream-json` lines into `StreamEvent`s; reads structured fields only. |
 
 ### Front
@@ -949,7 +949,7 @@ reports `"sandbox": "bwrap"` (anything else counts as unsandboxed, also with `de
 otherwise 503 `degraded`. `problems` lists why, in this order: `no_company` (before `company-add`,
 with `worker: null`), `worker_unreachable`, `scheduler_stale`, `worker_unlinked`, `sandbox_off`;
 it is `[]` when healthy. Besides this check, systemd restarts a worker whose ticks stop for 60 s:
-each successful tick sends `WATCHDOG=1` to `$NOTIFY_SOCKET` (`WatchdogSec=60`, `NotifyAccess=main`). The `worker` object: `reachable`, `tick_age_ms`, `queued`, `running`,
+each successful tick sends `WATCHDOG=1` to `$NOTIFY_SOCKET` (`WatchdogSec=60`, `NotifyAccess=main`). The unit is `Type=notify`: the worker sends `READY=1` once `recover_on_start` has finished. At start it exits with 78 (`RestartPreventExitStatus=78`, no restart) when `2 × tick_ms` exceeds `$WATCHDOG_USEC`. The `worker` object: `reachable`, `tick_age_ms`, `queued`, `running`,
 `paused_until_ms`, `sandbox`, `snapshot_age_ms`; plus `instance_snapshot_age_ms`. The company name is never shown. The worker's own `/health` (`src/worker/api.rs:374`) is
 not reachable through the proxy.
 
