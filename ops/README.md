@@ -90,6 +90,7 @@ Sharing one subscription across a team is not allowed; team members bring their 
 ## Acceptance checklist
 
 - [ ] `curl -s localhost:8470/health` → 200 with `status: "ok"` and `problems: []` (only when the worker is reachable, ticking, linked to the front and sandboxed; otherwise 503 and `problems` says why, e.g. `["no_company"]` before `company-add`), `worker.reachable: true`, `worker.sandbox: "bwrap"`.
+- [ ] `systemctl show hyperhq-worker@home -p WatchdogUSec` → `WatchdogUSec=1min` (the scheduler tick pings it; a worker stuck for 60 s is restarted, the journal says `Watchdog timeout`).
 - [ ] Wrong password five times → the sixth login answers 429.
 - [ ] A test agent with `model: claude-haiku-5-5` finishes a task "Reply with: ok"; its report is in the thread.
 - [ ] As `hq-home`, `ls /var/lib/hyperhq` and `cat /var/lib/hyperhq/instance.db` are denied; as `hyperhq`, `ls /var/lib/hyperhq/companies/home` is denied.

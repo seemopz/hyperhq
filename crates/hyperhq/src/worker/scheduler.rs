@@ -1176,8 +1176,17 @@ impl Scheduler {
                 .await
                 .map(|_| ())
                 .map_err(|e| anyhow::anyhow!("scheduler tick failed: {e:#}"));
+            // Only a successful tick pings systemd, like `last_tick_ms`: a worker whose ticks hang
+            // or keep failing is restarted by the unit's WatchdogSec=.
+            let watchdog = match &ticked {
+                Ok(()) => crate::sdnotify::watchdog().map_err(|e| anyhow::anyhow!("watchdog notify failed: {e}")),
+                Err(_) => Ok(()),
+            };
             // A broken database fails every second; one line a minute says so.
-            for e in [reminders, routines, ticked].into_iter().filter_map(Result::err) {
+            for e in [reminders, routines, ticked, watchdog]
+                .into_iter()
+                .filter_map(Result::err)
+            {
                 if last_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
                     tracing::error!(suppressed, "{e:#}");
                     last_log = Some(tokio::time::Instant::now());

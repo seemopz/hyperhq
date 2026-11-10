@@ -483,3 +483,29 @@ fn worker_refuses_to_run_unsandboxed_without_dev() {
     assert!(!out.status.success(), "{stderr}");
     assert!(stderr.contains("dev = true"), "{stderr}");
 }
+
+/// Spec §11: the one worker is a single point of failure, so its scheduler tick pings systemd's
+/// watchdog (`WatchdogSec=` in the unit restarts a worker whose ticks stop).
+#[tokio::test]
+async fn worker_pings_the_systemd_watchdog() {
+    let mut s = Stack::start("").await;
+    s.stop_worker();
+    let path = s.dir.path().join("notify.sock");
+    let sock = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let w = std::process::Command::new(support::hyperhq_bin())
+        .arg("--config")
+        .arg(&s.config)
+        .args(["worker", "--company", support::COMPANY])
+        .env("PATH", "/usr/bin:/bin")
+        .env("RUST_LOG", "warn")
+        .env("NOTIFY_SOCKET", &path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    s.workers.push((support::COMPANY.to_owned(), w));
+    let mut buf = [0u8; 64];
+    let n = sock.recv(&mut buf).expect("a watchdog ping within 10 s");
+    assert_eq!(&buf[..n], b"WATCHDOG=1");
+}
