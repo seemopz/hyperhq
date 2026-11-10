@@ -283,6 +283,11 @@ impl Notifier {
         v
     }
 
+    /// The System inbox of instance admins.
+    pub fn system_link(&self) -> Option<String> {
+        Some(format!("{}/#/system", self.public_url.as_deref()?))
+    }
+
     pub fn link(&self, company: &str, task: Option<&str>) -> Option<String> {
         let base = self.public_url.as_deref()?;
         Some(match task {
@@ -611,8 +616,6 @@ async fn notify(
     // person's channels, so one broken channel never repeats messages on the others.
     let mut retry = Vec::new();
     for o in b.items {
-        let uid = o.user_id.clone();
-        let channels = st.db.call(move |c| channels_of(c, &uid)).await.unwrap_or_default();
         let m = Message {
             link: st.notifier.link(&slug, o.task_id.as_deref()),
             company: slug.clone(),
@@ -620,34 +623,42 @@ async fn notify(
             text: o.message,
             task_id: o.task_id,
         };
-        let (mut tried, mut delivered) = (false, false);
-        for (slot, ch, _) in channels.iter().filter(|(_, _, on)| *on) {
-            tried = true;
-            match st.notifier.send(ch, &m).await {
-                Ok(()) => delivered = true,
-                Err(e) if e.is::<Gone>() => {
-                    // A dropped push subscription never comes back; switch it off for good.
-                    let (uid, slot) = (o.user_id.clone(), slot.clone());
-                    let _ = st
-                        .db
-                        .call(move |c| {
-                            c.execute(
-                                "UPDATE user_channels SET enabled=0 WHERE user_id=?1 AND kind=?2",
-                                rusqlite::params![uid, slot],
-                            )?;
-                            Ok(())
-                        })
-                        .await;
-                    tracing::info!(user = %o.user_id, "push subscription gone; channel switched off");
-                }
-                Err(e) => tracing::warn!(user = %o.user_id, channel = ch.kind(), "notification failed: {e:#}"),
-            }
-        }
+        let (tried, delivered) = deliver(&st, &o.user_id, &m).await;
         if tried && !delivered {
             retry.push(o.id);
         }
     }
     Json(json!({ "retry": retry })).into_response()
+}
+
+/// Sends `m` on each enabled channel of a person; returns (tried any, reached any).
+pub(crate) async fn deliver(st: &FrontState, user_id: &str, m: &Message) -> (bool, bool) {
+    let uid = user_id.to_owned();
+    let channels = st.db.call(move |c| channels_of(c, &uid)).await.unwrap_or_default();
+    let (mut tried, mut delivered) = (false, false);
+    for (slot, ch, _) in channels.iter().filter(|(_, _, on)| *on) {
+        tried = true;
+        match st.notifier.send(ch, m).await {
+            Ok(()) => delivered = true,
+            Err(e) if e.is::<Gone>() => {
+                // A dropped push subscription never comes back; switch it off for good.
+                let (uid, slot) = (user_id.to_owned(), slot.clone());
+                let _ = st
+                    .db
+                    .call(move |c| {
+                        c.execute(
+                            "UPDATE user_channels SET enabled=0 WHERE user_id=?1 AND kind=?2",
+                            rusqlite::params![uid, slot],
+                        )?;
+                        Ok(())
+                    })
+                    .await;
+                tracing::info!(user = %user_id, "push subscription gone; channel switched off");
+            }
+            Err(e) => tracing::warn!(user = %user_id, channel = ch.kind(), "notification failed: {e:#}"),
+        }
+    }
+    (tried, delivered)
 }
 
 /// A push service said the subscription no longer exists (404/410).

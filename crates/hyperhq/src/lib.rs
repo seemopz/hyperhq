@@ -10,5 +10,6 @@ pub mod notify;
 pub mod ops;
 pub mod run;
 pub mod stream;
+pub mod system;
 pub mod uds;
 pub mod worker;
