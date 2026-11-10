@@ -63,8 +63,11 @@ LLDAP must not break or orphan the HyperHQ account.
   user id and renders the full name.
 - Redirects from old usernames.
 - People renaming themselves (only instance admins rename).
-- Linking an existing local account to a directory entry (no instance exists yet; local and
-  directory accounts stay separate). Today's link-by-e-mail path goes away.
+- Linking by e-mail goes away. Linking itself stays (it guards a past regression: switching the
+  auth mode must not leave people with an empty inbox): an instance admin marks a local account
+  as directory (`PATCH /api/users/{id}` `{"directory": true}`, as today); from then on its local
+  password no longer works, and the first directory sign-in whose uid equals its username binds
+  the entry's id to it, keeping the user id (my call).
 
 ## Anti-goals
 
