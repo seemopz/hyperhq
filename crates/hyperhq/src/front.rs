@@ -365,7 +365,7 @@ async fn directory_login(
     cfg: &crate::ldap::LdapConfig,
     du: crate::ldap::DirUser,
 ) -> anyhow::Result<Option<User>> {
-    let (admin, roles) = crate::ldap::roles(cfg, &du.groups);
+    let (admin, role) = crate::ldap::roles(cfg, &du.groups);
     let (email, name) = (du.email.clone(), du.name.clone());
     let Some(user) = st
         .db
@@ -383,7 +383,8 @@ async fn directory_login(
         if !role_sync_is_latest(&u.id, seq) {
             return;
         }
-        for (company, role) in roles {
+        // No company yet: nothing to sync; the login itself works.
+        if let Ok(Some(company)) = the_company(&st.db).await {
             let body = serde_json::to_vec(&json!({"name": u.name, "role": role})).unwrap_or_default();
             let uri = format!("/members/{}/sync", u.id);
             match system_request(&st, &company, "ldap", Method::PUT, &uri, body.into()).await {

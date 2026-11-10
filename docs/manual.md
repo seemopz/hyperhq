@@ -49,8 +49,7 @@ Every person has one role per company.
 
 | Role | Can do |
 |---|---|
-| **viewer** | Read tasks, runs, agents, documents and costs. Cannot change anything. |
-| **member** | Everything a viewer can, plus: create and edit tasks, comment, assign work, decide approvals, plans and mail drafts, stop runs, write documents, chat with agents, run routines by hand, create personal agents (when allowed). |
+| **member** | Read tasks, runs, agents, documents and costs, plus: create and edit tasks, comment, assign work, decide approvals, plans and mail drafts, stop runs, write documents, chat with agents, run routines by hand, create personal agents (when allowed). |
 | **admin** | Everything. Also: agents, skills, settings, members, projects, goals, mission, routines, connectors, gates, secrets, service keys, budgets, Nextcloud mirror, audit log. |
 
 An **instance admin** (the owner) is an admin in every company. In the UI, only instance admins create logins, add people to companies and reset passwords.
@@ -88,7 +87,7 @@ Five wrong passwords within 15 minutes block further tries for that account for 
 If the owner configured LDAP, enter your LDAP uid or e-mail and your LDAP password.
 
 - Your account is created at your first sign-in.
-- Your LDAP groups set your role in each company the configuration names. They are applied at every sign-in, so a role change made in the UI is overwritten at your next sign-in.
+- Your LDAP groups set your role in the company. They are applied at every sign-in, so a role change made in the UI is overwritten at your next sign-in.
 - An LDAP session lasts 12 hours and is not extended. Change your LDAP password in LDAP, not in HyperHQ.
 - An existing local account keeps its history only after an instance admin links it to the directory. There is no button for this; see [ops/README.md](../ops/README.md#ldap).
 
@@ -237,7 +236,7 @@ What a comment does:
 - It answers the agent's open questions on the task.
 - `@name` wakes the named agent on this task. It can read the task and reply in the thread, but not change the task. Names are matched without regard to case. Mentions inside code blocks or `inline code` are ignored. Someone else's personal agent is not woken.
 
-Comments on `done` or `cancelled` tasks wake nobody. Viewers cannot comment.
+Comments on `done` or `cancelled` tasks wake nobody.
 
 ### Results and previews
 
@@ -502,7 +501,7 @@ Click **Turn into task**. HyperHQ creates a task for the chat's agent. The title
 - Each page shows its project (or **company**), revision and last change.
 - To create a page: under **New page**, enter a **Title**, pick **Belongs to** (**the company** or a project), click **Create**.
 
-Members can create and edit pages. Viewers can read.
+Members can create and edit pages.
 
 ### Edit a page
 
@@ -607,7 +606,7 @@ Click **settings** next to a project to override company settings for it. Pick *
 
 Admins see all members with:
 
-- A **Role** list: viewer, member, admin.
+- A **Role** list: member, admin.
 - **team lead**: the person who approves agents' tasks for this member.
 - **remove**: ends the membership. Their personal agents are paused, their notices are closed, and admins get a notice about their open tasks.
 
@@ -617,7 +616,7 @@ Instance admins also see:
 - **Create a login for someone new**: enter **E-mail**, **Name** and a **First password (at least 12 characters)**, then click **Create login**. Then add the person as a member. Tell them to change their password.
 - **reset password**: see [Signing in](#reset-someones-password-instance-admins).
 
-With LDAP, the directory decides membership in the companies it maps.
+With LDAP, the directory decides membership in the company.
 
 ### Settings
 

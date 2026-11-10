@@ -2,7 +2,6 @@
 //! a bind with their password proves who they are, and their groups decide company roles. A local
 //! user with the same e-mail keeps its user id (and with it inbox, tasks and history).
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -29,7 +28,7 @@ pub struct LdapConfig {
     /// Members of this group are instance admins.
     #[serde(default)]
     pub admin_group: Option<String>,
-    /// Group DN → company role. LDAP decides membership in every company named here.
+    /// Group DN → company role. LDAP decides membership in the company.
     #[serde(default)]
     pub groups: Vec<GroupRole>,
 }
@@ -38,8 +37,7 @@ pub struct LdapConfig {
 #[serde(deny_unknown_fields)]
 pub struct GroupRole {
     pub group: String,
-    pub company: String,
-    /// `viewer`, `member` or `admin`.
+    /// `member` or `admin`.
     pub role: String,
 }
 
@@ -58,25 +56,19 @@ pub struct DirUser {
     pub groups: Vec<String>,
 }
 
-const RANK: &[&str] = &["viewer", "member", "admin"];
+const RANK: &[&str] = &["member", "admin"];
 
-/// What the groups mean: instance admin (if an admin group is set) and, for every company the
-/// mapping names, the highest role or `None` (not a member).
-pub fn roles(cfg: &LdapConfig, groups: &[String]) -> (Option<bool>, BTreeMap<String, Option<String>>) {
+/// What the groups mean: instance admin (if an admin group is set) and the highest company role,
+/// or `None` (not a member).
+pub fn roles(cfg: &LdapConfig, groups: &[String]) -> (Option<bool>, Option<String>) {
     let has = |g: &str| groups.iter().any(|x| x.eq_ignore_ascii_case(g));
-    let mut out: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for m in &cfg.groups {
-        let entry = out.entry(m.company.clone()).or_default();
-        if has(&m.group) {
-            let better = entry
-                .as_deref()
-                .is_none_or(|cur| RANK.iter().position(|r| *r == m.role) > RANK.iter().position(|r| *r == cur));
-            if better {
-                *entry = Some(m.role.clone());
-            }
-        }
-    }
-    (cfg.admin_group.as_deref().map(has), out)
+    let role = cfg
+        .groups
+        .iter()
+        .filter(|m| has(&m.group))
+        .max_by_key(|m| RANK.iter().position(|r| *r == m.role))
+        .map(|m| m.role.clone());
+    (cfg.admin_group.as_deref().map(has), role)
 }
 
 /// Checks `login` (uid or e-mail) and `password`. `Ok(None)` means wrong credentials or no such
@@ -157,18 +149,11 @@ mod tests {
             groups: vec![
                 GroupRole {
                     group: "cn=home,ou=groups".into(),
-                    company: "home".into(),
                     role: "member".into(),
                 },
                 GroupRole {
                     group: "cn=home_admins,ou=groups".into(),
-                    company: "home".into(),
                     role: "admin".into(),
-                },
-                GroupRole {
-                    group: "cn=vakium,ou=groups".into(),
-                    company: "vakium".into(),
-                    role: "viewer".into(),
                 },
             ],
         }
@@ -176,10 +161,12 @@ mod tests {
 
     #[test]
     fn groups_map_to_the_highest_role_and_unlisted_means_not_a_member() {
-        let (admin, map) = roles(&cfg(), &["CN=home_admins,ou=groups".into(), "cn=home,ou=groups".into()]);
-        assert_eq!(admin, Some(false));
-        assert_eq!(map["home"].as_deref(), Some("admin"));
-        assert_eq!(map["vakium"], None, "LDAP removes them from vakium");
+        let (admin, role) = roles(&cfg(), &["CN=home_admins,ou=groups".into(), "cn=home,ou=groups".into()]);
+        assert_eq!((admin, role.as_deref()), (Some(false), Some("admin")));
+        let (_, role) = roles(&cfg(), &["cn=home,ou=groups".into()]);
+        assert_eq!(role.as_deref(), Some("member"));
+        let (_, role) = roles(&cfg(), &["cn=other,ou=groups".into()]);
+        assert_eq!(role, None, "unlisted groups: LDAP removes them from the company");
         let (admin, _) = roles(&cfg(), &["cn=hq_admins,ou=groups".into()]);
         assert_eq!(admin, Some(true));
     }
@@ -343,7 +330,7 @@ mod tests {
                 groups: vec!["cn=home_admins,ou=groups".into()]
             }
         );
-        assert_eq!(roles(&c, &by_uid.groups).1["home"].as_deref(), Some("admin"));
+        assert_eq!(roles(&c, &by_uid.groups).1.as_deref(), Some("admin"));
         assert_eq!(
             authenticate(&c, "ada@example.org", "right one").await.unwrap(),
             Some(by_uid)

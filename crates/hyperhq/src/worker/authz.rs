@@ -9,7 +9,6 @@ use super::audit::Who;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
-    Viewer,
     Member,
     Admin,
 }
@@ -65,7 +64,6 @@ fn role_allows(role: Role, p: Permission) -> bool {
     match role {
         Role::Admin => true,
         Role::Member => matches!(p, Permission::Read | Permission::WriteTasks),
-        Role::Viewer => p == Permission::Read,
     }
 }
 
@@ -138,9 +136,6 @@ mod tests {
 
     #[test]
     fn roles() {
-        let viewer = human(Some(Role::Viewer));
-        assert!(viewer.can(Permission::Read, None));
-        assert!(!viewer.can(Permission::WriteTasks, None));
         let member = human(Some(Role::Member));
         assert!(member.can(Permission::WriteTasks, None));
         assert!(!member.can(Permission::ManageAgents, None));
@@ -150,8 +145,6 @@ mod tests {
 
     #[test]
     fn project_right_overrides_company_role() {
-        let viewer = human(Some(Role::Viewer));
-        assert!(viewer.can(Permission::WriteTasks, Some(ProjectRight::Write)));
         let member = human(Some(Role::Member));
         assert!(!member.can(Permission::WriteTasks, Some(ProjectRight::Read)));
         assert!(member.can(Permission::ManageProject, Some(ProjectRight::Manage)));

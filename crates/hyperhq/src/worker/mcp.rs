@@ -1957,7 +1957,6 @@ mod tests {
         )
         .await;
         assert_eq!(v["isError"], true, "a step cannot wait for itself");
-        human(&fx, "PUT", "/members/vic", json!({"name": "Vic", "role": "viewer"})).await;
         let (_, v) = call(
             &fx,
             &fx.token,
@@ -1965,10 +1964,7 @@ mod tests {
             json!({"summary": "s", "steps": [{"title": "a", "person": "Vic"}]}),
         )
         .await;
-        assert!(
-            text(&v).contains("may not work on tasks"),
-            "a viewer takes no step: {v}"
-        );
+        assert!(text(&v).contains("no member named"), "a non-member takes no step: {v}");
         let plan = json!({"summary": "Split the migration", "steps": [
             {"title": "Export", "assignee": "helper"},
             {"title": "Import", "assignee": "helper", "after": [0]}]});

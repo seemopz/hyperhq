@@ -4281,22 +4281,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn viewer_cannot_create_task() {
-        let (app, _st, _d) = app();
-        member(&app, "v", "viewer").await;
-        assert_eq!(
-            call_as(&app, Some(("v", false)), "GET", "/tasks", json!(null)).await.0,
-            StatusCode::OK
-        );
-        assert_eq!(
-            call_as(&app, Some(("v", false)), "POST", "/tasks", json!({"title": "t"}))
-                .await
-                .0,
-            StatusCode::FORBIDDEN
-        );
-    }
-
-    #[tokio::test]
     async fn member_can_create_task_but_not_agent() {
         let (app, _st, _d) = app();
         member(&app, "m", "member").await;
@@ -4327,7 +4311,7 @@ mod tests {
     #[tokio::test]
     async fn project_right_overrides_company_role() {
         let (app, _st, _d) = app();
-        member(&app, "v", "viewer").await;
+        member(&app, "v", "member").await;
         member(&app, "m", "member").await;
         let (_, p) = call(&app, "POST", "/projects", json!({"name": "infra"})).await;
         let pid = p["id"].as_str().unwrap().to_owned();
@@ -4425,7 +4409,7 @@ mod tests {
     #[tokio::test]
     async fn a_person_assignee_needs_write_access_to_the_project() {
         let (app, _st, _d) = app();
-        member(&app, "v", "viewer").await;
+        member(&app, "v", "member").await;
         member(&app, "m", "member").await;
         let (_, p) = call(&app, "POST", "/projects", json!({"name": "infra"})).await;
         let pid = p["id"].as_str().unwrap().to_owned();
@@ -4436,8 +4420,6 @@ mod tests {
             json!({"right": "read"}),
         )
         .await;
-        let (s, _) = call(&app, "POST", "/tasks", json!({"title": "t", "assignee_user_id": "v"})).await;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "a viewer cannot work on tasks");
         let (s, t) = call(&app, "POST", "/tasks", json!({"title": "t", "assignee_user_id": "m"})).await;
         assert_eq!(s, StatusCode::CREATED);
         let tid = t["id"].as_str().unwrap().to_owned();
@@ -4477,7 +4459,7 @@ mod tests {
             json!({"title": "t", "project_id": pid, "assignee_user_id": "v"}),
         )
         .await;
-        assert_eq!(s, StatusCode::CREATED, "a project right lifts a viewer");
+        assert_eq!(s, StatusCode::CREATED, "a write right lets v work in the project");
         let (_, rights) = call(&app, "GET", &format!("/projects/{pid}/rights"), json!(null)).await;
         assert_eq!(
             rights,
@@ -4507,9 +4489,6 @@ mod tests {
         .await;
         let (_, inbox) = call(&app, "GET", "/inbox", json!(null)).await;
         assert_eq!(open_flags(&inbox), 1, "the stranded task is flagged once: {inbox}");
-        call(&app, "PUT", "/members/m", json!({"name": "m", "role": "viewer"})).await;
-        let (_, inbox) = call(&app, "GET", "/inbox", json!(null)).await;
-        assert_eq!(open_flags(&inbox), 2, "a lowered role strands m's task too: {inbox}");
         member(&app, "a", "admin").await;
         let (s, _) = call(
             &app,
@@ -4954,7 +4933,7 @@ mod tests {
     async fn member_patch_changes_only_what_it_names() {
         let (app, _st, _d) = app();
         member(&app, "lead", "admin").await;
-        call(&app, "PUT", "/members/ada", json!({"name": "Ada", "role": "viewer"})).await;
+        call(&app, "PUT", "/members/ada", json!({"name": "Ada", "role": "admin"})).await;
         let patch = |b| call(&app, "PATCH", "/members/ada", b);
         assert_eq!(patch(json!({"reports_to": "lead"})).await.0, StatusCode::NO_CONTENT);
         assert_eq!(patch(json!({"role": "member"})).await.0, StatusCode::NO_CONTENT);
@@ -4996,7 +4975,7 @@ mod tests {
             &app,
             "PUT",
             "/members/ada",
-            json!({"name": "Ada", "role": "viewer", "reports_to": "lead"}),
+            json!({"name": "Ada", "role": "member", "reports_to": "lead"}),
         )
         .await;
         let m = Some(("m", false));
