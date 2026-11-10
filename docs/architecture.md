@@ -263,6 +263,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/ldap.rs` | LDAP (LLDAP) sign-in: service bind, search, user bind; group → role mapping. |
 | `src/notify.rs` | Notification channels (webhook, Telegram, e-mail, Web Push), per-person channel API, SSRF-safe resolver, delivery endpoint for workers. |
 | `src/cli.rs` | Pinned CLI versions: install into `data_dir/cli/<v>`, probe, activate, roll back, per-company pin; latest-version check; probe token. |
+| `src/setup.rs` | `hyperhq setup`, the first-run wizard (root): asks everything, prepares and checks (OS user, sandbox, CLI probe), then writes through `admin …` children run as each file's owner (`runuser`); the company-side admin commands. |
 | `src/system.rs` | System inbox of instance admins (`/api/system*`): notices, daily CLI version check, one-click install job, rollback, probe token. Never installs on its own. |
 | `src/ops.rs` | `admin snapshot`, `admin update` (snapshot, swap, restart, health check, auto-rollback), `admin rollback [--restore]`, skill import. |
 | `src/mcp_stdio.rs` | The MCP stdio server inside runs; forwards `tools/list` and `tools/call` to the worker. |
@@ -888,7 +889,12 @@ The front joins a new worker group only on restart.
 | `account-add <id> --kind subscription\|api_key` | Insert into `accounts`. | `hyperhq` |
 | `account-unpause <id>` | Clear `paused_until_ms`, audit, tell each worker (`/internal/account-unpause` with the front key). | `hyperhq` |
 | `company-add <slug> --account <id>` | Insert into `companies`. | `hyperhq` |
-| `user-add <email> --name … [--instance-admin]` | Password from stdin's first line (≥ 12 chars). | `hyperhq` |
+| `user-add <email> --name … [--instance-admin]` | Password from stdin's first line (≥ 12 chars); prints the new id. | `hyperhq` |
+| `member-add <company> <user-id> --name … --role viewer\|member\|admin` | Upsert into the company's `members` (`src/setup.rs`). | `hq-<slug>` |
+| `secret-set <company> <name>` | Value from stdin's first line, encrypted with the company's `secret.key`. | `hq-<slug>` |
+| `agent-add <company>` | AGENT.md from stdin, saved with `agents::save`. | `hq-<slug>` |
+| `cli-probe` | Probe the active CLI with the token in the environment. | `hyperhq` |
+| `cli-latest` | Print the newest published version (`cli_latest`); the wizard's suggestion. | `hyperhq` |
 | `cli-install <version>` | Run `cli_installer` (default `npm install -g --prefix {dir} @anthropic-ai/claude-code@{version}`) into `cli/<v>.installing`, rename, probe with `cli_probe_model` (one `-p` run must return a successful `result`), then mark `active` (old one `previous`). Never reinstalls an active/previous version. Workers pick it up within a minute. | `hyperhq` (with a token for the probe) |
 | `cli-rollback` | Swap `active` with the newest `previous`. | `hyperhq` |
 | `cli-token-set` | Store the probe credential (stdin's first line) in `cli-probe.token`; probes use it when the environment has none. | `hyperhq` |

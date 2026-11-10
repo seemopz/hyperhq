@@ -995,14 +995,15 @@ pub fn add_account(cfg: &Config, id: &str, kind: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn add_user(cfg: &Config, email: &str, name: &str, password: &str, instance_admin: bool) -> anyhow::Result<()> {
+/// Returns the new user's id.
+pub fn add_user(cfg: &Config, email: &str, name: &str, password: &str, instance_admin: bool) -> anyhow::Result<String> {
     let c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
     let u = auth::add_user(&c, email, name, password, instance_admin).context("adding user")?;
     c.execute(
         "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, 'system:admin-cli', 'user.add', ?2, ?3)",
         params![now_ms(), u.id, json!({"email": u.email, "instance_admin": instance_admin}).to_string()],
     )?;
-    Ok(())
+    Ok(u.id)
 }
 
 /// Ends a rate-limit pause now, in the instance DB and in every running worker on the account.
