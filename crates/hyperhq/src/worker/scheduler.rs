@@ -1222,6 +1222,9 @@ fn not_runnable(task: &store::Task, agent_id: &str, trigger: &str, waiting_on_de
     if matches!(task.status.as_str(), "done" | "cancelled") && trigger != "review" {
         return Some("task is done or cancelled");
     }
+    if trigger == "triage" && !task.triage {
+        return Some("someone already took the task from the inbox");
+    }
     // A mentioned agent, a reviewer or a department lead triaging its inbox works on a task it is
     // not assigned to; everyone else must be the assignee.
     if task.assignee_agent_id.as_deref() != Some(agent_id)
@@ -1301,6 +1304,8 @@ mod tests {
     fn a_lead_triages_a_task_it_is_not_assigned_to() {
         let c = crate::db::open_memory(crate::db::COMPANY_MIGRATIONS).unwrap();
         let t = store::insert_simple_task(&c, "t", "", None).unwrap();
+        assert!(not_runnable(&t, "lead", "triage", true).is_some(), "not in the inbox");
+        let t = store::Task { triage: true, ..t };
         assert_eq!(not_runnable(&t, "lead", "triage", true), None);
         assert!(not_runnable(&t, "lead", "assignment", false).is_some());
         assert_eq!(requeue_trigger("triage", "retry"), "triage");

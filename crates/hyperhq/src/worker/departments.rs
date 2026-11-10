@@ -117,6 +117,13 @@ pub fn save(c: &Connection, id: Option<&str>, f: &DepartmentFields) -> anyhow::R
     {
         let known: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1)", [a], |r| r.get(0))?;
         anyhow::ensure!(a.is_empty() || known, "unknown lead agent");
+        // An agent's inbox tools work on the one department it leads.
+        let other: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM departments WHERE lead_agent_id=?1 AND id!=?2)",
+            params![a, id],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(!other, "that agent already leads another department");
         c.execute(
             "UPDATE departments SET lead_agent_id=NULLIF(?2, ''), lead_user_id=NULL WHERE id=?1",
             params![id, a],

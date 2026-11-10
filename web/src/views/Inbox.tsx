@@ -34,6 +34,8 @@ export interface Entry {
   no?: string;
   /// Why there is nothing to decide here.
   note?: string;
+  /// Addressed to this person: shown whatever department its task is in.
+  personal?: boolean;
   /// Sends the decision; `yes` picks the yes or the no verb.
   decide?: (yes: boolean, reason: string) => Promise<unknown>;
 }
@@ -77,7 +79,7 @@ export function toEntries(s: Sources, call: Call): Entry[] {
     })),
     ...s.items.map((i): Entry => {
       const base = {
-        id: `item:${i.id}`, kind: i.kind, from: null, ms: i.updated_ms, task: i.task_id, title: i.message,
+        id: `item:${i.id}`, kind: i.kind, personal: !!i.user_id, from: null, ms: i.updated_ms, task: i.task_id, title: i.message,
         label: i.kind.split(":")[0].replace(/_/g, " ") + (i.count > 1 ? ` ×${i.count}` : ""),
       };
       if (i.kind === "question") return { ...base, label: "Question", note: "Answer in the task thread." };
@@ -149,7 +151,7 @@ export function Inbox() {
   });
   const { own } = useShell();
   const [all, setAll] = useState(false);
-  const shown = (data?.entries ?? []).filter((e) => !pending.has(e.id) && inMine(e.task ? data?.tasks.get(e.task)?.department_id : null, own, all));
+  const shown = (data?.entries ?? []).filter((e) => !pending.has(e.id) && (e.personal || inMine(e.task ? data?.tasks.get(e.task)?.department_id : null, own, all)));
   const need = shown.filter((e) => !fyi(e));
   const info = shown.filter(fyi);
   const ordered = [...need, ...info];

@@ -146,7 +146,7 @@ export function TaskView({ id }: { id: string }) {
         (call("GET", "/projects") as Promise<Project[]>).catch(() => [] as Project[]),
         (call("GET", "/goals") as Promise<Goal[]>).catch(() => [] as Goal[]),
         (call("GET", "/me") as Promise<{ user_id: string }>).catch(() => null),
-        (call("GET", "/departments") as Promise<Department[]>).catch(() => [] as Department[]),
+        call("GET", "/departments") as Promise<Department[]>,
       ]);
       return { ...detail, runs, agents, members, tasks, projects, goals, departments, me: me?.user_id ?? null };
     },

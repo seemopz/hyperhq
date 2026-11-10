@@ -25,7 +25,7 @@ export function NewTask({ project: initial, close }: { project?: string; close: 
         (call("GET", "/members") as Promise<Member[]>).catch(() => [] as Member[]),
         (call("GET", "/projects") as Promise<Project[]>).catch(() => [] as Project[]),
         (call("GET", "/goals") as Promise<Goal[]>).catch(() => [] as Goal[]),
-        (call("GET", "/departments") as Promise<Department[]>).catch(() => [] as Department[]),
+        call("GET", "/departments") as Promise<Department[]>,
       ]);
       return { agents, members, projects, goals, departments };
     },

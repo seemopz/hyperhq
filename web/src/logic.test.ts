@@ -197,7 +197,7 @@ suite("inbox entries", () => {
   });
   it("sorts gates, questions and notices by what they let you do", () => {
     const gate = (decidable: boolean) => ({ id: "g", gate: "deploy", task_id: "t", action: "x", detail: "", state: "pending", decidable, created_ms: 1 });
-    const item = (kind: string) => ({ id: kind, kind, task_id: "t", message: "m", count: 1, updated_ms: 1 });
+    const item = (kind: string) => ({ id: kind, kind, user_id: null, task_id: "t", message: "m", count: 1, updated_ms: 1 });
     const [open, closed] = toEntries({ ...none, gates: [gate(true), gate(false)] }, call);
     expect([open.yes, closed.yes, closed.note]).toEqual(["Approve", undefined, "Decided at the gate itself."]);
     const [q, review, notice] = toEntries({ ...none, items: [item("question"), item("delivery_review"), item("run_failed")] }, call);

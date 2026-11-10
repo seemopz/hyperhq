@@ -119,7 +119,16 @@ pub fn save(c: &Connection, id: Option<&str>, f: &RoutineFields) -> anyhow::Resu
             // New routines start switched off, however they are created; `enabled` turns one on.
             c.execute(
                 "INSERT INTO routines(id, name, task_title, enabled, created_ms, department_id) VALUES(?1, ?2, ?3, 0, ?4, ?5)",
-                params![id, name, title, now_ms(), super::departments::first(c)?],
+                params![
+                    id,
+                    name,
+                    title,
+                    now_ms(),
+                    match &f.department_id {
+                        Some(d) => d.clone(),
+                        None => super::departments::first(c)?,
+                    }
+                ],
             )?;
             id
         }

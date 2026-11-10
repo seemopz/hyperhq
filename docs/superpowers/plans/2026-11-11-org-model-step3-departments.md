@@ -35,6 +35,9 @@
 14. **Project move** takes the project's open tasks along; `done` and `cancelled` tasks keep their department (spec §4).
 15. **Views:** Inbox and Board show the person's departments (member or lead) by default, with an "all departments" toggle; a person in no department sees all. Keys: Inbox 1, Board 2, Projects 3, Docs 4, Departments 5, Agents 6, People 7, Mission & goals 8, Costs 9; Admin items lose their number.
 
+16. **Found in review, built:** a routine's project and agent need the rights of whoever sets them (a lead is an ordinary member elsewhere); handover is one transaction inside `update_task_as` (`TaskUpdate.handover`, not settable over HTTP); `PATCH /tasks/{id}` refuses a project of another department; an agent leads at most one department; a finished task leaves the inbox; merging re-announces the moved inbox cards to the new lead; a `triage` run does not start once the task was taken; personal inbox items are never hidden by the department filter. `GET /departments/{id}` was dropped (the UI uses the list).
+17. **Known limit:** changing a department's lead does not re-announce the cards already in its inbox; they stay visible on the department page and in the Inbox of its people.
+
 ## Review Focus
 1. **Deleting or merging a department that still holds something.** Delete with agents, projects, routines or tasks → 400 naming what is left; delete of the last department → 400; merge into itself or into an unknown department → 400. No row may point at a missing department afterwards. Task 1.
 2. **Handover edge cases.** To the task's own or an unknown department → 400; of a `done`/`cancelled` task → 400; a running run of the old assignee is stopped (reuses the reassign path). Task 2.

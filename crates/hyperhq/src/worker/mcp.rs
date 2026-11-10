@@ -663,7 +663,6 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
     }
 }
 
-/// Managers propose plans instead of creating sub-tasks where the project wants plan approval.
 fn department_named(c: &Connection, name: &str) -> ApiResult<String> {
     c.query_row("SELECT id FROM departments WHERE name=?1", [name], |r| r.get(0))
         .optional()?
@@ -679,6 +678,7 @@ fn led_department(c: &Connection, agent: &str) -> ApiResult<String> {
     .ok_or(ApiError::Forbidden)
 }
 
+/// Managers propose plans instead of creating sub-tasks where the project wants plan approval.
 async fn plan_required(st: &WorkerState, caller: &RunCaller) -> ApiResult<bool> {
     let caller = caller.clone();
     db(st, move |c| {

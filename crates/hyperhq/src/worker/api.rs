@@ -267,7 +267,7 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/departments", get(list_departments).post(create_department))
         .route(
             "/departments/{id}",
-            get(get_department).patch(update_department).delete(delete_department),
+            axum::routing::patch(update_department).delete(delete_department),
         )
         .route(
             "/departments/{id}/members/{user_id}",
@@ -666,18 +666,6 @@ async fn list_departments(State(st): S, actor: Actor) -> ApiResult<Json<Vec<depa
     .await
 }
 
-async fn get_department(
-    State(st): S,
-    actor: Actor,
-    Path(id): Path<String>,
-) -> ApiResult<Json<departments::Department>> {
-    db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
-        Ok(Json(department_or_404(c, &id)?))
-    })
-    .await
-}
-
 async fn create_department(
     State(st): S,
     actor: Actor,
@@ -747,16 +735,37 @@ async fn merge_department(
     Path(id): Path<String>,
     Json(m): Json<MergeInto>,
 ) -> ApiResult<StatusCode> {
-    db(&st, move |c| {
+    let wakes = db(&st, move |c| {
         check(c, &actor, Permission::ManageCompany, None)?;
         department_or_404(c, &id)?;
         let tx = c.transaction()?;
+        let waiting: Vec<String> = tx
+            .prepare(
+                "SELECT id FROM tasks WHERE department_id=?1 AND triage=1 AND status NOT IN ('done', 'cancelled')",
+            )?
+            .query_map([&id], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
         departments::merge(&tx, &id, &m.into).map_err(|e| bad(format!("{e:#}")))?;
+        // What waited in the old inbox now waits in the new one: its lead hears of it.
+        let mut wakes = Vec::new();
+        for t in waiting {
+            tx.execute(
+                "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='handover' AND resolved_ms IS NULL",
+                params![t, now_ms()],
+            )?;
+            if let Some(lead) = announce_triage(&tx, &task_or_404(&tx, &t)?)? {
+                wakes.push((lead, t));
+            }
+        }
         audit::record(&tx, actor.who(), "department.merge", &id, &json!({"into": m.into}))?;
         tx.commit()?;
-        Ok(StatusCode::NO_CONTENT)
+        Ok(wakes)
     })
-    .await
+    .await?;
+    for (lead, task) in wakes {
+        st.sched.enqueue(&lead, &task, "triage").await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn add_department_member(
@@ -857,11 +866,14 @@ fn check_folder(company_dir: &std::path::Path, folder: Option<&str>) -> ApiResul
 async fn create_project(
     State(st): S,
     actor: Actor,
-    Json(f): Json<ProjectFields>,
+    Json(mut f): Json<ProjectFields>,
 ) -> ApiResult<(StatusCode, Json<domain::Project>)> {
     let company_dir = st.sched.layout().company_dir;
     db(&st, move |c| {
         check(c, &actor, Permission::ManageCompany, None)?;
+        if f.department_id.is_none() {
+            f.department_id = Some(departments::default_for(c, None, actor.who())?);
+        }
         check_folder(&company_dir, f.folder.as_deref())?;
         let tx = c.transaction()?;
         let p = domain::insert_project(&tx, &f).map_err(|e| bad(format!("{e:#}")))?;
@@ -1520,7 +1532,7 @@ pub(crate) async fn handover_as(
     department: String,
 ) -> ApiResult<store::Task> {
     let (a, i, d) = (actor.clone(), id.clone(), department.clone());
-    let (from, foreign_project) = db(st, move |c| {
+    let foreign_project = db(st, move |c| {
         let t = task_or_404(c, &i)?;
         check(c, &a, Permission::WriteTasks, t.project_id.as_deref())?;
         departments::get(c, &d)?.ok_or_else(|| bad("unknown department"))?;
@@ -1538,47 +1550,18 @@ pub(crate) async fn handover_as(
             Some(p) => p?.department_id != d,
             None => false,
         };
-        Ok((department_or_404(c, &t.department_id)?.name, foreign))
+        Ok(foreign)
     })
     .await?;
-    // The assignee is cleared the usual way, so whoever works on the task stops.
+    // One update: the assignee is cleared the usual way (whoever works on the task stops), and
+    // the move happens in the same transaction.
     let u = TaskUpdate {
         assignee_agent_id: Some(String::new()),
         project_id: foreign_project.then(String::new),
+        handover: Some(department),
         ..Default::default()
     };
-    update_task_as(st, actor.clone(), id.clone(), u).await?;
-    let (task, lead) = db(st, move |c| {
-        let tx = c.transaction()?;
-        tx.execute(
-            "UPDATE tasks SET department_id=?2, triage=1, updated_ms=?3 WHERE id=?1",
-            params![id, department, now_ms()],
-        )?;
-        let t = task_or_404(&tx, &id)?;
-        let to = department_or_404(&tx, &department)?.name;
-        let note = format!("Handed over from {from} to {to} by {}.", actor.name);
-        store::insert_comment(&tx, &id, "system", Some(&actor.id), &note)?;
-        audit::record(
-            &tx,
-            actor.who(),
-            "task.handover",
-            &id,
-            &json!({"department": department}),
-        )?;
-        // Handed onward before anyone took it: the previous inbox's card goes.
-        tx.execute(
-            "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='handover' AND resolved_ms IS NULL",
-            params![id, now_ms()],
-        )?;
-        let lead = announce_triage(&tx, &t)?;
-        tx.commit()?;
-        Ok((t, lead))
-    })
-    .await?;
-    if let Some(a) = lead {
-        st.sched.enqueue(&a, &task.id, "triage").await?;
-    }
-    Ok(task)
+    update_task_as(st, actor, id, u).await
 }
 
 async fn get_task(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
@@ -1819,6 +1802,9 @@ pub(crate) struct TaskUpdate {
     pub labels: Option<Vec<String>>,
     pub priority: Option<String>,
     pub due_ms: Option<i64>,
+    /// Set by `handover_as` only: the department whose inbox the task moves to.
+    #[serde(skip)]
+    pub handover: Option<String>,
 }
 
 pub(crate) const STATUSES: &[&str] = &["open", "in_progress", "in_review", "done", "blocked", "cancelled"];
@@ -1935,6 +1921,14 @@ pub(crate) async fn update_task_as(
             (None, None) if u.project_id.is_some() => before.assignee_user_id.clone(),
             _ => None,
         };
+        // A task changes its department by handover only (org model spec §4), so it cannot take
+        // a project of another department.
+        if u.handover.is_none()
+            && let Some(p) = u.project_id.as_deref().filter(|p| !p.is_empty())
+            && domain::get_project(c, p)?.is_some_and(|p| p.department_id != before.department_id)
+        {
+            return Err(bad("that project belongs to another department: hand the task over first"));
+        }
         let refs = NewTask {
             assignee_agent_id: u.assignee_agent_id.clone(),
             assignee_user_id: person,
@@ -2023,6 +2017,25 @@ pub(crate) async fn update_task_as(
             )?;
         }
         let mut wakes = Vec::new();
+        if let Some(d) = &u.handover {
+            let from = department_or_404(&tx, &before.department_id)?.name;
+            let to = department_or_404(&tx, d)?.name;
+            tx.execute(
+                "UPDATE tasks SET department_id=?2, triage=1, updated_ms=?3 WHERE id=?1",
+                params![id, d, now],
+            )?;
+            let note = format!("Handed over from {from} to {to} by {}.", actor.name);
+            store::insert_comment(&tx, &id, "system", Some(&actor.id), &note)?;
+            audit::record(&tx, actor.who(), "task.handover", &id, &json!({"department": d}))?;
+            // Handed onward before anyone took it: the previous inbox's card goes.
+            tx.execute(
+                "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='handover' AND resolved_ms IS NULL",
+                params![id, now],
+            )?;
+            if let Some(lead) = announce_triage(&tx, &task_or_404(&tx, &id)?)? {
+                wakes.push(domain::Wake { agent_id: lead, task_id: id.clone(), trigger: "triage" });
+            }
+        }
         let (status, gate_wake) = review_gate(&tx, &actor, &before, u.status.clone())?;
         if let Some(s) = status.as_deref().filter(|s| *s != before.status) {
             store::set_task_status(&tx, actor.who(), &id, s)?;
@@ -2054,9 +2067,10 @@ pub(crate) async fn update_task_as(
             if matches!(s, "done" | "cancelled") {
                 tx.execute(
                     "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND resolved_ms IS NULL
-                       AND kind IN ('task_assigned', 'reminder', 'delivery_review', 'review')",
+                       AND kind IN ('task_assigned', 'reminder', 'delivery_review', 'review', 'handover')",
                     params![id, now],
                 )?;
+                tx.execute("UPDATE tasks SET triage=0 WHERE id=?1", [&id])?;
             }
         }
         let detail = json!({
@@ -3584,6 +3598,7 @@ async fn create_routine(
             None => departments::default_for(c, None, actor.who())?,
         };
         check_leads(c, &actor, &department)?;
+        check_routine_refs(c, &actor, &f)?;
         f.department_id = Some(department);
         let tx = c.transaction()?;
         let r = routines::save(&tx, None, &f).map_err(|e| bad(format!("{e:#}")))?;
@@ -3612,6 +3627,7 @@ async fn update_routine(
         if let Some(d) = &f.department_id {
             check_leads(c, &actor, d)?;
         }
+        check_routine_refs(c, &actor, &f)?;
         let tx = c.transaction()?;
         let r = routines::save(&tx, Some(&id), &f).map_err(|e| bad(format!("{e:#}")))?;
         audit::record(
@@ -3625,6 +3641,20 @@ async fn update_routine(
         Ok(Json(r))
     })
     .await
+}
+
+/// A routine creates tasks without a person at hand, so whoever sets its project and agent needs
+/// the rights to create that task themselves.
+fn check_routine_refs(c: &Connection, actor: &Actor, f: &RoutineFields) -> ApiResult<()> {
+    if let Some(p) = f.project_id.as_deref().filter(|p| !p.is_empty()) {
+        check(c, actor, Permission::WriteTasks, Some(p))?;
+    }
+    if let Some(a) = f.assignee_agent_id.as_deref().filter(|a| !a.is_empty())
+        && store::get_agent(c, a)?.is_some()
+    {
+        may_use_agent(c, actor, a)?;
+    }
+    Ok(())
 }
 
 /// Routines belong to a department: its lead and the admins manage them.
@@ -6513,6 +6543,11 @@ mod tests {
         d["id"].as_str().unwrap().to_owned()
     }
 
+    async fn one_department(app: &Router, id: &str) -> serde_json::Value {
+        let (_, all) = call(app, "GET", "/departments", json!(null)).await;
+        all.as_array().unwrap().iter().find(|d| d["id"] == id).unwrap().clone()
+    }
+
     #[tokio::test]
     async fn departments_crud_members_and_me() {
         let (app, _st, _d) = app();
@@ -6579,7 +6614,7 @@ mod tests {
             .0,
             StatusCode::FORBIDDEN
         );
-        let (_, d) = call(&app, "GET", &uri, json!(null)).await;
+        let d = one_department(&app, &ops).await;
         assert_eq!(d["members"], json!(["max"]));
         let (_, me) = call_as(&app, lea, "GET", "/me", json!(null)).await;
         assert_eq!(me["leads"], json!([ops]));
@@ -6597,10 +6632,10 @@ mod tests {
             call(&app, "DELETE", "/members/lea", json!(null)).await.0,
             StatusCode::NO_CONTENT
         );
-        let (_, d) = call(&app, "GET", &uri, json!(null)).await;
+        let d = one_department(&app, &ops).await;
         assert_eq!(d["lead_user_id"], json!(null));
         assert_eq!(
-            call(&app, "GET", "/departments/nope", json!(null)).await.0,
+            call(&app, "PATCH", "/departments/nope", json!({"name": "x"})).await.0,
             StatusCode::NOT_FOUND
         );
     }
@@ -7073,5 +7108,137 @@ mod tests {
         };
         assert_eq!(dept(open).await, json!(ops));
         assert_eq!(dept(done).await, json!("general"), "cost history stays put");
+    }
+
+    #[tokio::test]
+    async fn a_leads_routine_needs_the_rights_to_create_its_task() {
+        let (app, st, _d) = app();
+        member(&app, "lea", "member").await;
+        member(&app, "max", "member").await;
+        let lea = Some(("lea", false));
+        let ops = department(&app, "Ops").await;
+        call(
+            &app,
+            "PATCH",
+            &format!("/departments/{ops}"),
+            json!({"lead_user_id": "lea"}),
+        )
+        .await;
+        // A project where Lea may only read, and Max's personal agent.
+        let (_, p) = call(&app, "POST", "/projects", json!({"name": "site"})).await;
+        let pid = p["id"].as_str().unwrap();
+        call(
+            &app,
+            "PUT",
+            &format!("/projects/{pid}/rights/lea"),
+            json!({"right": "read"}),
+        )
+        .await;
+        let a = agent_id(&app, "a").await;
+        let a2 = a.clone();
+        st.sched
+            .db()
+            .call(move |c| Ok(c.execute("UPDATE agents SET owner_user_id='max' WHERE id=?1", [a2])?))
+            .await
+            .unwrap();
+        let routine = |extra: serde_json::Value| {
+            let mut r = json!({"name": "r", "task_title": "t", "department_id": ops});
+            r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            r
+        };
+        assert_eq!(
+            call_as(&app, lea, "POST", "/routines", routine(json!({"project_id": pid})))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call_as(&app, lea, "POST", "/routines", routine(json!({"assignee_agent_id": a})))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let (s, r) = call_as(&app, lea, "POST", "/routines", routine(json!({}))).await;
+        assert_eq!(s, StatusCode::CREATED);
+        let uri = format!("/routines/{}", r["id"].as_str().unwrap());
+        assert_eq!(
+            call_as(&app, lea, "PATCH", &uri, json!({"project_id": pid})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call_as(&app, lea, "PATCH", &uri, json!({"assignee_agent_id": a}))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn inbox_tasks_stay_consistent_when_things_change_around_them() {
+        let (app, st, _d) = app();
+        member(&app, "lea", "member").await;
+        let ops = department(&app, "Ops").await;
+        let dev = department(&app, "Dev").await;
+        call(
+            &app,
+            "PATCH",
+            &format!("/departments/{ops}"),
+            json!({"lead_user_id": "lea"}),
+        )
+        .await;
+        let (_, p) = call(&app, "POST", "/projects", json!({"name": "site"})).await;
+        let task = |d: String| {
+            let app = app.clone();
+            async move {
+                call(&app, "POST", "/tasks", json!({"title": "t", "department_id": d}))
+                    .await
+                    .1["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            }
+        };
+        // A project of another department is not a way around handover.
+        let t = task(ops.clone()).await;
+        let (s, e) = call(&app, "PATCH", &format!("/tasks/{t}"), json!({"project_id": p["id"]})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+        // A cancelled inbox task leaves the inbox, and the lead's card with it.
+        assert_eq!(inbox_kinds(&app, "lea").await, ["handover"]);
+        let (_, done) = call(&app, "PATCH", &format!("/tasks/{t}"), json!({"status": "cancelled"})).await;
+        assert_eq!(done["triage"], false);
+        assert_eq!(inbox_kinds(&app, "lea").await, Vec::<String>::new());
+        // Merging a department hands its inbox to the other one's lead: here an agent, woken on the task.
+        let a = agent_id(&app, "a").await;
+        call(
+            &app,
+            "PATCH",
+            &format!("/departments/{dev}"),
+            json!({"lead_agent_id": a}),
+        )
+        .await;
+        let (s, e) = call(
+            &app,
+            "PATCH",
+            &format!("/departments/{ops}"),
+            json!({"lead_agent_id": a}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "one department per lead agent: {e}");
+        let t = task(ops.clone()).await;
+        assert_eq!(inbox_kinds(&app, "lea").await, ["handover"]);
+        assert_eq!(
+            call(&app, "POST", &format!("/departments/{ops}/merge"), json!({"into": dev}))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(inbox_kinds(&app, "lea").await, Vec::<String>::new());
+        let triggers: Vec<String> = st
+            .sched
+            .db()
+            .call(move |c| Ok(store::runs_for_task(c, &t)?.into_iter().map(|r| r.trigger).collect()))
+            .await
+            .unwrap();
+        assert_eq!(triggers, ["triage"]);
     }
 }

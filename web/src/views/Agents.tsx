@@ -3,7 +3,7 @@ import { api, apiText, co, type Agent, type Department, type Task, type Template
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { useHotkeys } from "../hotkeys";
-import { Avatar, Button, Empty, ErrorLine, Leader, Modal, Pane, useAction, useDraft, useToast, when } from "./common";
+import { Avatar, Button, Empty, ErrorLine, Leader, Modal, Pane, useAction, useDraft, useToast, when, useShell } from "./common";
 import { AgentEditor, NAME, useJsonDraft, type Doc } from "./AgentEditor";
 import "./Agents.css";
 
@@ -371,6 +371,7 @@ type Tab = (typeof TABS)[number][0];
 
 /// One agent: head with chat and pause, the activity of this month, and the tabs (settings, AGENT.md, revisions, memory).
 export function AgentView({ id }: { id: string }) {
+  const { role } = useShell();
   const call = co;
   const toast = useToast();
   const { data, error, reload } = usePoll(
@@ -385,7 +386,7 @@ export function AgentView({ id }: { id: string }) {
         call("GET", "/agents") as Promise<Agent[]>,
         call("GET", `/agents/${id}/memory`) as Promise<{ name: string; bytes: number }[]>,
         usage(call),
-        (call("GET", "/departments") as Promise<Department[]>).catch(() => [] as Department[]),
+        call("GET", "/departments") as Promise<Department[]>,
       ]);
       return { agent, md, doc, agents, revisions, memory, report, departments };
     },
@@ -436,7 +437,7 @@ export function AgentView({ id }: { id: string }) {
               <span className="chip vio">{a.model}</span>
               <span className="chip">effort {a.effort}</span>
               {a.owner_user_id && <span className="chip">personal</span>}
-              <select aria-label="Department" value={a.department_id} disabled={act.busy}
+              <select aria-label="Department" value={a.department_id} disabled={act.busy || (role !== "admin" && !a.owner_user_id)}
                 onChange={(e) => act.run(() => call("PATCH", `/agents/${id}`, { department_id: e.target.value }), reload)}>
                 {data.departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
               </select>

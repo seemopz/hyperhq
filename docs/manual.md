@@ -140,7 +140,7 @@ The person is logged out everywhere.
 - **My tasks** lists open tasks assigned to you. Tasks still waiting for a release are not shown.
 - Below come the cards and notices.
 
-You see your own items and the shared items of your departments (those you are in or lead). Tick **All departments** to see every department's. Items without a task, and everything if you are in no department, always show.
+You see the items addressed to you, whatever department their task is in, and the shared items of your departments (those you are in or lead). Tick **All departments** to see every department's. Items without a task, and everything if you are in no department, always show.
 
 Tasks handed to one of your departments and not yet given to anyone show as **Department inbox** cards under "needs you". Open the task and pick an assignee; see [Departments](#departments).
 
@@ -258,7 +258,7 @@ There is no button for people to create a sub-task.
 
 ### Hand a task over
 
-On the task page, pick another **department**. The task moves there, loses its assignee, loses its project unless that project belongs to the new department, and waits in the new department's inbox. The thread notes who handed it over. Finished tasks cannot be handed over.
+A task changes its department only by handover (or when its whole project moves): you cannot put it into a project of another department. On the task page, pick another **department**. The task moves there, loses its assignee, loses its project unless that project belongs to the new department, and waits in the new department's inbox. The thread notes who handed it over. Finished tasks cannot be handed over.
 
 Working together means sub-tasks: the task stays with its department, and an agent hands a sub-task to the other one (`create_subtask` or a plan step with `department`). When the sub-task is done, the parent's agent is woken as usual.
 
@@ -682,7 +682,7 @@ Every agent, project, routine and task belongs to exactly one department. A pers
 
 A department's page has:
 
-- **lead**: one person or one agent. The lead triages the inbox, has manage right on the department's projects, and edits its routines and people. A person who leads is also asked first about the department's approvals. An agent lead is woken for each new inbox card and assigns it with its `triage` tool; it never decides approvals.
+- **lead**: one person or one agent (an agent leads at most one department). The lead triages the inbox, has manage right on the department's projects, and edits its routines and people. A person who leads is also asked first about the department's approvals. An agent lead is woken for each new inbox card and assigns it with its `triage` tool; it never decides approvals.
 - **inbox**: tasks handed to the department that nobody has been given yet. Pick a project and **give to…** an agent or person of the department. Anyone with write right can do this, not only the lead.
 - **people**, **agents**, **projects**: who and what belongs to it.
 - **routines**: see below.
@@ -697,7 +697,7 @@ What admins do:
 
 ### Routines
 
-A routine creates a task on a schedule, by hand, or by webhook. Routines live on their department's page; its lead and the admins create and change them. The task belongs to the routine's department, or to its project's if it has one.
+A routine creates a task on a schedule, by hand, or by webhook. Routines live on their department's page; its lead and the admins create and change them. Whoever sets a routine's project or agent needs the right to create that task themselves (write right in the project; a personal agent only by its owner or an admin). The task belongs to the routine's department, or to its project's if it has one.
 
 1. On the department's page, click **New routine**.
 2. Fill in **Name**, **Cron**, **Task title**, **Task description**, **Agent** and **Project**.

@@ -144,6 +144,8 @@ export interface Agent {
 export interface InboxItem {
   id: string;
   kind: string;
+  /// Null: shared with everyone who may act on it.
+  user_id: string | null;
   task_id: string | null;
   message: string;
   count: number;
