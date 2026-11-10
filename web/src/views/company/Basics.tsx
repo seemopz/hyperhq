@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { co, type Goal, type Project } from "../../api";
+import { co, type Department, type Goal, type Project } from "../../api";
 import { useHotkeys } from "../../hotkeys";
 import { Button, Empty, ErrorLine, Field, Modal, useAction, useDraft, useShell } from "../common";
 import { descendants, GOAL_STATES, goalTree, type CompanySettings, type Member } from "./model";
@@ -187,6 +187,8 @@ function ProjectEdit({ project, members, close, done }: { project: Project; memb
   const [f, setF] = useState(project);
   const [rights, setRights] = useState<{ user_id: string; right: string }[] | null>(null);
   const [library, setLibrary] = useState<string[]>([]);
+  const [departments, setDepartments] = useState<Department[]>([]);
+  const admin = useShell().role === "admin";
   const act = useAction();
   const call = co;
   const loadRights = () => (call("GET", `/projects/${project.id}/rights`) as Promise<{ user_id: string; right: string }[]>).then(setRights);
@@ -194,12 +196,13 @@ function ProjectEdit({ project, members, close, done }: { project: Project; memb
   useEffect(() => {
     act.run(loadRights);
     (call("GET", "/connectors") as Promise<{ name: string }[]>).then((l) => setLibrary(l.map((x) => x.name))).catch(() => setLibrary([]));
+    (call("GET", "/departments") as Promise<Department[]>).then(setDepartments).catch(() => setDepartments([]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const changed = (k: keyof Project) => (f[k] ?? "") !== (project[k] ?? "");
   const save = () => {
     const patch: Record<string, unknown> = {};
-    for (const k of ["name", "description", "repo_url", "folder"] as const) if (changed(k)) patch[k] = f[k] ?? "";
+    for (const k of ["name", "description", "repo_url", "folder", "department_id"] as const) if (changed(k)) patch[k] = f[k] ?? "";
     if (f.connectors.join() !== project.connectors.join()) patch.connectors = f.connectors;
     act.run(() => call("PATCH", `/projects/${project.id}`, patch), async () => { await done(); close(); });
   };
@@ -216,6 +219,13 @@ function ProjectEdit({ project, members, close, done }: { project: Project; memb
         <Field label="Description"><textarea className="prose" rows={2} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} /></Field>
         <Field label="Repository" hint="git URL; each task gets its own clone"><input value={f.repo_url ?? ""} onChange={(e) => setF({ ...f, repo_url: e.target.value })} autoComplete="off" /></Field>
         <Field label="Folder on the server" hint="linked into each task"><input value={f.folder ?? ""} onChange={(e) => setF({ ...f, folder: e.target.value })} autoComplete="off" /></Field>
+        {admin && departments.length > 1 && (
+          <Field label="Department" hint="moving the project takes its open tasks along">
+            <select value={f.department_id} onChange={(e) => setF({ ...f, department_id: e.target.value })}>
+              {departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+            </select>
+          </Field>
+        )}
         <div className="full stack gap2" role="group" aria-labelledby="pe-conns">
           <span id="pe-conns" className="muted">Connectors for every run in this project (besides the agent's own)</span>
           {library.length ? (

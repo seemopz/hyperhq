@@ -2,14 +2,14 @@ import { useState } from "react";
 import { co, type Project } from "../../api";
 import { useHotkeys } from "../../hotkeys";
 import { usePoll } from "../../poll";
-import { Button, Empty, ErrorLine, Field, Modal, useAction, useToast, when } from "../common";
+import { Button, Empty, ErrorLine, Field, Modal, Pane, useAction, useToast, when } from "../common";
 import { cronText, type Routine } from "./model";
-import { Confirm, FormActions, NotAllowed, SectionPane, useCursor } from "./parts";
+import { Confirm, FormActions, useCursor } from "./parts";
 
 type Hook = { name: string; url: string; token: string; header: string };
 
-/// Recurring work (spec §6.6): each firing creates a task; by cron, by hand or by webhook. Company admins.
-export function Routines({ projects }: { projects: Project[] }) {
+/// A department's recurring work (spec §6.6): each firing creates a task; by cron, by hand or by webhook. `edit`: its lead and admins.
+export function Routines({ projects, department, edit }: { projects: Project[]; department: string; edit: boolean }) {
   const call = co;
   const toast = useToast();
   const { data, error, reload } = usePoll(
@@ -18,10 +18,10 @@ export function Routines({ projects }: { projects: Project[] }) {
         call("GET", "/routines") as Promise<Routine[]>,
         call("GET", "/agents") as Promise<{ id: string; name: string }[]>,
       ]);
-      return { routines, agents };
+      return { routines: routines.filter((r) => r.department_id === department), agents };
     },
     0,
-    [],
+    [department],
   );
   const routines = data?.routines ?? [];
   const cursor = useCursor(routines.map((r) => r.id), "routine");
@@ -31,12 +31,11 @@ export function Routines({ projects }: { projects: Project[] }) {
   const act = useAction();
   const names = new Map(data?.agents.map((a) => [a.id, a.name]));
   const cur = routines.find((r) => r.id === cursor.cur);
-  useHotkeys(error === "not allowed" ? [] : [
+  useHotkeys(!edit ? [] : [
     { key: "j/k", text: "select", status: true, run: (k) => cursor.move(k === "j" ? 1 : -1) },
     { key: "e", text: "edit", status: true, run: () => cur && setEditing(cur) },
     { key: "n", text: "new routine", status: true, run: () => setEditing("new") },
   ]);
-  if (error === "not allowed") return <SectionPane title="routines"><NotAllowed what="Routines" /></SectionPane>;
   const webhook = (r: Routine, on: boolean) =>
     act.run(async () => {
       const v = (await call(on ? "POST" : "DELETE", `/routines/${r.id}/webhook`)) as { url_path: string; token: string; header: string } | null;
@@ -45,14 +44,14 @@ export function Routines({ projects }: { projects: Project[] }) {
       else toast(`Webhook of ${r.name} removed.`);
     }, reload);
   return (
-    <SectionPane title={`routines ${routines.length}`} className="flush">
+    <Pane name="routines" title={`routines ${routines.length}`} className="full co flush">
       <div className="tools">
-        <Button variant="primary" onClick={() => setEditing("new")}>[n] New routine</Button>
-        <span className="muted fill">Each firing creates a task, for an agent if one is set.</span>
-        <span className="fhint">j/k select · e edit</span>
+        {edit && <Button variant="primary" onClick={() => setEditing("new")}>[n] New routine</Button>}
+        <span className="muted fill">Each firing creates a task in this department, for an agent if one is set.</span>
+        {edit && <span className="fhint">j/k select · e edit</span>}
       </div>
       <ErrorLine error={error ?? act.error} />
-      {data && routines.length === 0 && <Empty title="No routines yet." hint="Press n to add one." />}
+      {data && routines.length === 0 && <Empty title="No routines yet." hint={edit ? "Press n to add one." : "The department's lead adds them."} />}
       {routines.map((r) => {
         const words = cronText(r.cron);
         return (
@@ -69,19 +68,19 @@ export function Routines({ projects }: { projects: Project[] }) {
               </span>
               {r.last_fired_ms ? <span className="muted">last fired {when(r.last_fired_ms)}</span> : null}
             </span>
-            <span className="row wrap co-acts">
+            {edit && <span className="row wrap co-acts">
               <label className="inline">
                 <input type="checkbox" checked={r.enabled} disabled={act.busy}
                   onChange={(e) => act.run(() => call("PATCH", `/routines/${r.id}`, { enabled: e.target.checked }), reload)} /> Enabled
               </label>
               <Button size="sm" disabled={act.busy} onClick={() => act.run(() => call("POST", `/routines/${r.id}/fire`), async () => { await reload(); toast(`${r.name} fired: a task was created.`); })}>Run now</Button>
               <Button size="sm" onClick={() => setEditing(r)} aria-label={`Edit ${r.name}`}>Edit</Button>
-            </span>
+            </span>}
           </div>
         );
       })}
       {editing && (
-        <RoutineForm routine={editing === "new" ? undefined : editing} agents={data?.agents ?? []} projects={projects}
+        <RoutineForm routine={editing === "new" ? undefined : editing} agents={data?.agents ?? []} projects={projects} department={department}
           close={() => setEditing(null)} done={reload} outer={act.error}
           webhook={editing !== "new" ? () => webhook(editing, !editing.webhook) : undefined}
           remove={editing !== "new" ? () => { setDeleting(editing); setEditing(null); } : undefined} />
@@ -104,14 +103,14 @@ export function Routines({ projects }: { projects: Project[] }) {
           </div>
         </Modal>
       )}
-    </SectionPane>
+    </Pane>
   );
 }
 
 /// Creates or edits a routine in a popup; new ones start disabled. Edit also switches the webhook and deletes.
 function RoutineForm(
-  { routine, agents, projects, close, done, webhook, remove, outer }:
-  { routine?: Routine; agents: { id: string; name: string }[]; projects: Project[]; close: () => void; done: () => unknown; webhook?: () => void; remove?: () => void; outer?: string | null },
+  { routine, agents, projects, department, close, done, webhook, remove, outer }:
+  { routine?: Routine; agents: { id: string; name: string }[]; projects: Project[]; department: string; close: () => void; done: () => unknown; webhook?: () => void; remove?: () => void; outer?: string | null },
 ) {
   const [f, setF] = useState({
     name: routine?.name ?? "",
@@ -125,7 +124,7 @@ function RoutineForm(
   const act = useAction();
   const call = co;
   const submit = () =>
-    act.run(() => (routine ? call("PATCH", `/routines/${routine.id}`, f) : call("POST", "/routines", { ...f, enabled: false })), async () => { await done(); close(); });
+    act.run(() => (routine ? call("PATCH", `/routines/${routine.id}`, f) : call("POST", "/routines", { ...f, department_id: department, enabled: false })), async () => { await done(); close(); });
   const words = cronText(f.cron);
   return (
     <Modal title={routine ? `edit ${routine.name}` : "new routine"} onClose={close}>

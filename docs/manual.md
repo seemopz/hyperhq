@@ -50,7 +50,9 @@ Every person has one role in the company.
 | Role | Can do |
 |---|---|
 | **member** | Read tasks, runs, agents, documents and costs, plus: create and edit tasks, comment, assign work, decide approvals, plans and mail drafts, stop runs, write documents, chat with agents, run routines by hand, create personal agents (when allowed). |
-| **admin** | Everything. Also: agents, skills, settings, members, projects, goals, mission, routines, connectors, gates, secrets, service keys, budgets, Nextcloud mirror, audit log. |
+| **admin** | Everything. Also: agents, skills, settings, members, departments, projects, goals, mission, routines, connectors, gates, secrets, service keys, budgets, Nextcloud mirror, audit log. |
+
+A **department lead** additionally manages their department's projects, routines and people, and triages its inbox. See [Departments](#departments).
 
 The **Owner** (the login that runs the instance) is an admin of the company. In the UI, only the Owner creates logins, adds people to the company and resets passwords. The member list shows the Owner with the badge **owner**.
 
@@ -73,11 +75,11 @@ The left column has up to four blocks. Admins see all four, members the first th
 | Block | Entries (key) | URL |
 |---|---|---|
 | **work** | **Inbox** (`1`), **Board** (`2`), **Projects** (`3`), **Docs** (`4`) | `#/inbox`, `#/board`, `#/projects`, `#/docs` |
-| **team** | **Agents** (`5`), **People** (`6`) | `#/team/agents`, `#/team/people` |
-| **company** | **Mission & goals** (`7`), **Costs** (`8`) | `#/company/mission`, `#/company/costs` |
-| **admin** | **Settings** (`9`), **Secrets**, **Connectors**, **Agent templates**, **Approval gates**, **Nextcloud mirror**, **Routines**, **Audit log**, and **System** (Owner only) | `#/admin/<section>`, e.g. `#/admin/secrets` |
+| **team** | **Departments** (`5`), **Agents** (`6`), **People** (`7`) | `#/team/departments`, `#/team/agents`, `#/team/people` |
+| **company** | **Mission & goals** (`8`), **Costs** (`9`) | `#/company/mission`, `#/company/costs` |
+| **admin** | **Settings**, **Secrets**, **Connectors**, **Agent templates**, **Approval gates**, **Nextcloud mirror**, **Audit log**, and **System** (Owner only) | `#/admin/<section>`, e.g. `#/admin/secrets` |
 
-Single pages: `#/tasks/<id>`, `#/docs/<id>`, `#/team/agents/<id>`, `#/team/chats/<id>`. Your notifications are under `0` (`#/me`). `q` logs out, `[` and `]` move between panes, `?` lists the keys of the page.
+Single pages: `#/tasks/<id>`, `#/docs/<id>`, `#/team/departments/<id>`, `#/team/agents/<id>`, `#/team/chats/<id>`. Routines are on each department's page. Your notifications are under `0` (`#/me`). `q` logs out, `[` and `]` move between panes, `?` lists the keys of the page.
 
 If the Board or Docs are switched off, their links disappear. Until the Owner has set up the company, the page says so and only your notifications work.
 
@@ -138,7 +140,17 @@ The person is logged out everywhere.
 - **My tasks** lists open tasks assigned to you. Tasks still waiting for a release are not shown.
 - Below come the cards and notices.
 
-You see your own items and items shared with the whole company. Shared items are also sent as notifications to all company admins. Items that ask for a decision on a task (a question, an approval, a plan, a mail draft, an agent change) also reach the person who created that task.
+You see the items addressed to you, whatever department their task is in, and the shared items of your departments (those you are in or lead). Tick **All departments** to see every department's. Items without a task, and everything if you are in no department, always show.
+
+Tasks handed to one of your departments and not yet given to anyone show as **Department inbox** cards under "needs you". Open the task and pick an assignee; see [Departments](#departments).
+
+Who is notified about a shared item:
+
+- **Approvals, plans and mail drafts**: the person who leads the task's department, and the person who created the task. If the department has no lead, or an agent leads it, the company admins are notified instead. If such a card is still open after 24 hours, the admins are notified as well.
+- **Questions and agent changes**: all company admins and the person who created the task.
+- **Everything else** (failed runs, budget, sync conflicts): all company admins.
+
+Who may decide a card does not depend on this: anyone with write right on the task, and admins always.
 
 ### Cards you decide
 
@@ -184,6 +196,7 @@ Notices show a kind, a message, a count if it happened several times, **Open tas
 **Board** shows tasks in columns: open, in progress, in review, blocked, done. Inside a column the most urgent tasks come first, then the newest.
 
 - Pick a project in the list at the top, or **all projects**.
+- The board shows the tasks of your departments. Tick **All departments** for the whole company.
 - Tick **show cancelled** to add a cancelled column.
 - Each card shows the assignee (`@agent` or a person), **awaiting approval** if held, due date, priority and labels.
 - Change a task's status with the list on its card.
@@ -197,7 +210,9 @@ Members and admins (or anyone with write right in the project).
 1. On **Board**, click **New task**.
 2. Fill in **Title** (required) and **Description**.
 3. Pick an **Assignee**: **nobody yet**, an agent under **Agents**, or a person under **People**.
-4. Optionally set **Due**, **Priority** (low, normal, high, urgent), **Project**, **Goal** (active goals only) and **Labels** (comma separated).
+4. Optionally set **Due**, **Priority** (low, normal, high, urgent), **Project**, **Department**, **Goal** (active goals only) and **Labels** (comma separated).
+
+Every task belongs to one department: its project's, otherwise yours (the first one you joined). If you pick another **Department** and no assignee, the task lands in that department's inbox, without a project of your own department.
 5. Click **Create**.
 
 If you assign an agent, it starts at once, unless the task waits for dependencies. A person gets a **task assigned** notice.
@@ -240,6 +255,12 @@ If a dependency is cancelled, the waiting task becomes `blocked` and a **depende
 Agents create sub-tasks (by delegation or an approved plan). The task page shows **Part of** for the parent and **Sub-tasks** for the children. When all sub-tasks are `done` or `cancelled`, the parent's agent is woken.
 
 There is no button for people to create a sub-task.
+
+### Hand a task over
+
+A task changes its department only by handover (or when its whole project moves): you cannot put it into a project of another department. On the task page, pick another **department**. The task moves there, loses its assignee, loses its project unless that project belongs to the new department, and waits in the new department's inbox. The thread notes who handed it over. Finished tasks cannot be handed over.
+
+Working together means sub-tasks: the task stays with its department, and an agent hands a sub-task to the other one (`create_subtask` or a plan step with `department`). When the sub-task is done, the parent's agent is woken as usual.
 
 ### Comments and @mentions
 
@@ -450,11 +471,11 @@ The gate applies only when an agent sets `done`. A person's `done` is final.
 
 ### Review before delivery
 
-Setting **Agents' tasks for people wait for the team lead's approval**. Default on.
+Setting **Agents' tasks for people wait for the department lead's approval**. Default on.
 
 When an agent creates a task for a person, the task is held. It shows **awaiting approval**.
 
-- The person's team lead decides. Without a team lead, the company admins decide.
+- The person who leads the task's department decides. If nobody does, or an agent leads it, the company admins decide. After 24 hours the admins are notified in any case.
 - On the task page or in the inbox, click **Let through** or **Reject**.
 - Anyone with manage right in the project may also decide.
 - Reassigning the task by hand also releases it.
@@ -471,6 +492,8 @@ When a person sets a task to `done` that an agent created, that agent is woken t
 Setting **Manager agents propose plans of sub-tasks for approval**. Default on.
 
 Agents with `role: manager` cannot create sub-tasks one by one. They propose all of them at once. The task becomes `blocked`, and a plan card appears in the inbox. Approve or reject it there.
+
+The same goes for every agent, manager or not, that hands a sub-task to **another department**: with this setting on, it must be a plan step, so a person sees it before another department's time is spent.
 
 ### Permission approvals
 
@@ -625,7 +648,7 @@ Click **settings** next to a project to override company settings for it. Pick *
 Admins see all members with:
 
 - A **Role** list: member, admin.
-- **team lead**: the person who approves agents' tasks for this member.
+- **reports to**: another member, for the org chart only. Who approves what follows the [department lead](#departments).
 - **remove**: ends the membership. Their personal agents are paused, their notices are closed, and admins get a notice about their open tasks.
 
 The Owner also sees:
@@ -651,11 +674,32 @@ With LDAP, the directory decides membership in the company only when `[[ldap.gro
 | **Monthly tokens per personal agent** | 2000000 | Click **Save** after changing. |
 | **Language of agents' texts for people** | `en` | A language code like `de`. Agents then write comments, reports and documents for people in that language. Code and commits stay English. |
 
+### Departments
+
+**Departments** (`5`) lists the company's departments, each with its lead, its people and its agents in reporting order. Everyone sees all of them. A new company has one department, **General**, led by the Owner.
+
+Every agent, project, routine and task belongs to exactly one department. A person can be in several; a new member starts in the oldest department.
+
+A department's page has:
+
+- **lead**: one person or one agent (an agent leads at most one department). The lead triages the inbox, has manage right on the department's projects, and edits its routines and people. A person who leads is also asked first about the department's approvals. An agent lead is woken for each new inbox card and assigns it with its `triage` tool; it never decides approvals.
+- **inbox**: tasks handed to the department that nobody has been given yet. Pick a project and **give to…** an agent or person of the department. Anyone with write right can do this, not only the lead.
+- **people**, **agents**, **projects**: who and what belongs to it.
+- **routines**: see below.
+
+What admins do:
+
+- **New department**, **Edit** (name, description, lead), add and remove people.
+- Move an agent: pick the department on the agent's page. Its `reports_to` must name someone in the new department or that department's lead; a department's lead agent may report to anyone, which links the departments in the org chart. The owner of a personal agent can move it between their own departments.
+- Move a project: **edit** it on **Projects** and pick the department. Its open tasks move along; finished tasks keep their department.
+- **Merge into…**: agents, projects, routines, tasks and people move to the other department, then this one is deleted.
+- **Delete**: only for an empty department, and never the last one.
+
 ### Routines
 
-A routine creates a task on a schedule, by hand, or by webhook. Admins create and change them.
+A routine creates a task on a schedule, by hand, or by webhook. Routines live on their department's page; its lead and the admins create and change them. Whoever sets a routine's project or agent needs the right to create that task themselves (write right in the project; a personal agent only by its owner or an admin). The task belongs to the routine's department, or to its project's if it has one.
 
-1. Click **New routine**.
+1. On the department's page, click **New routine**.
 2. Fill in **Name**, **Cron**, **Task title**, **Task description**, **Agent** and **Project**.
 3. Pick what happens **While the last task is open**:
    - **skip**: no new task.
@@ -811,8 +855,8 @@ Which channels you see depends on the instance:
 
 What you receive:
 
-- Items addressed to you: tasks for you, reminders, reviews of tasks you created, and delivery reviews for your team.
-- Shared items, if you are a company admin. Agents' questions, approvals, plans, mail drafts and failures are shared items.
+- Items addressed to you: tasks for you, reminders, reviews of tasks you created, delivery reviews and handed-over tasks for a department you lead.
+- Shared items, as [Inbox](#3-inbox) lists them: approvals, plans and mail drafts go to the department's lead (to the admins without one, and after 24 hours); questions, agent changes and failures go to the admins.
 - The same item is sent at most once an hour. The inbox count still rises.
 
 Webhook messages are JSON with `company`, `kind`, `text`, `task_id` and `link`. The header `x-hyperhq-signature: sha256=<hex>` is an HMAC-SHA256 of the body with your secret.
@@ -842,6 +886,7 @@ An agent runs when:
 - A person decides its approval, plan or gate request.
 - A dependency of its task is done, or all sub-tasks of its task are finished.
 - It is the reviewer of a task.
+- It leads a department and a task lands in that department's inbox. It then assigns the task instead of doing it.
 - A routine creates a task for it.
 - A failed run is retried.
 
@@ -855,8 +900,10 @@ A `blocked` task only runs again after a person acts (comment, reopen, assignmen
 | `get_comments` | Read a task's comments, newest first, paged by the id of the oldest comment it has (`before`). | Also in chats. Up to 50 per call. |
 | `comment` | Post to a task's thread. | Own task, its sub-tasks or tasks it created. A mentioned agent only in the thread it was mentioned in. |
 | `set_status` | Set `in_progress`, `in_review`, `done` or `blocked`. | Same tasks as `comment`. A reviewer may also set `open`. `done` may become `in_review` by the review gate. Not for mentioned agents. |
-| `create_subtask` | Delegate a sub-task, to an agent or a person, with optional dependencies. The agent is woken when all sub-tasks finish. | Not for mentioned agents. Managers must use `propose_plan` where plan approval is on. Tasks for people may be held for review. |
-| `propose_plan` | Propose 1 to 30 sub-tasks at once for approval. The run ends; the agent is woken with the decision. | Not for mentioned agents. |
+| `create_subtask` | Delegate a sub-task, to an agent, a person or another department, with optional dependencies. The agent is woken when all sub-tasks finish. | Not for mentioned agents. With `department` the sub-task goes to another department's inbox. Managers, and anyone handing work to another department, must use `propose_plan` where plan approval is on. Tasks for people may be held for review. |
+| `propose_plan` | Propose 1 to 30 sub-tasks at once for approval. A step may name a `department` to hand it over. The run ends; the agent is woken with the decision. | Not for mentioned agents. |
+| `list_inbox` | List the tasks waiting in its department's inbox. | Only for the agent that leads a department. |
+| `triage` | Give an inbox task to an agent or a person of its department, optionally in one of its projects. | Only the lead agent, only untriaged tasks of its own department. |
 | `ask_human` | Ask a person. With `block`: the run ends, the task is `blocked`, the answer wakes the agent. With `assume`: recorded as an assumption. | A mentioned agent only posts the question in the thread. |
 | `report` | Set the short report posted to the thread when the run ends. | |
 | `send_mail` | Write an e-mail draft. A person sends or discards it. | Not for mentioned agents. Never sends by itself. |

@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::audit::{self, Who};
+use super::departments;
 use super::store::{self, Agent, AgentConfig, AgentLimits, AskHuman};
 use crate::db::{new_id, now_ms};
 use crate::run::retry::RetryPolicy;
@@ -262,6 +263,20 @@ impl From<anyhow::Error> for SaveError {
 pub fn save(c: &Connection, id: Option<&str>, doc: &AgentDoc, who: Who) -> Result<Agent, SaveError> {
     validate(doc).map_err(SaveError::Invalid)?;
     check_reports_to(c, &doc.front.name, doc.front.reports_to.as_deref()).map_err(SaveError::Invalid)?;
+    // A new agent starts in its creator's department; `move_agent` changes it later.
+    let department = match id {
+        Some(id) => c
+            .query_row("SELECT department_id FROM agents WHERE id=?1", [id], |r| r.get(0))
+            .optional()?,
+        None => None,
+    };
+    let department: String = match department {
+        Some(d) => d,
+        None => departments::default_for(c, None, who)?,
+    };
+    if let Some(boss) = doc.front.reports_to.as_deref() {
+        departments::check_reports_to(c, &department, id, boss).map_err(SaveError::Invalid)?;
+    }
     let taken: Option<String> = c
         .query_row("SELECT id FROM agents WHERE name=?1", [&doc.front.name], |r| r.get(0))
         .optional()?;
@@ -329,8 +344,8 @@ pub fn save(c: &Connection, id: Option<&str>, doc: &AgentDoc, who: Who) -> Resul
             let id = new_id();
             c.execute(
                 "INSERT INTO agents(id, name, model, effort, prompt, config, created_ms, description, title, role,
-                                    reports_to, front)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                    reports_to, front, department_id)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     id,
                     f.name,
@@ -343,7 +358,8 @@ pub fn save(c: &Connection, id: Option<&str>, doc: &AgentDoc, who: Who) -> Resul
                     f.title,
                     f.role,
                     f.reports_to,
-                    front_json
+                    front_json,
+                    department
                 ],
             )?;
             id

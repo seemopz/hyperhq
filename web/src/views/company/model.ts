@@ -23,6 +23,7 @@ export interface Routine {
   enabled: boolean;
   next_fire_ms: number | null;
   last_fired_ms: number | null;
+  department_id: string;
 }
 export interface AuditEntry { seq: number; ts_ms: number; actor_kind: string; actor_id: string; action: string; target: string; detail: unknown }
 

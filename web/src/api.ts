@@ -72,6 +72,18 @@ export interface Task {
   due_ms: number | null;
   created_ms: number;
   updated_ms: number;
+  department_id: string;
+  /// Waits in its department's inbox for someone to assign it.
+  triage: boolean;
+}
+
+export interface Department {
+  id: string;
+  name: string;
+  description: string;
+  lead_user_id: string | null;
+  lead_agent_id: string | null;
+  members: string[];
 }
 
 export interface Project {
@@ -81,6 +93,7 @@ export interface Project {
   repo_url: string | null;
   folder: string | null;
   connectors: string[];
+  department_id: string;
 }
 
 export interface Goal {
@@ -125,11 +138,14 @@ export interface Agent {
   paused: boolean;
   owner_user_id: string | null;
   template: string | null;
+  department_id: string;
 }
 
 export interface InboxItem {
   id: string;
   kind: string;
+  /// Null: shared with everyone who may act on it.
+  user_id: string | null;
   task_id: string | null;
   message: string;
   count: number;

@@ -58,3 +58,14 @@ export function dueState(t: Task, now = Date.now()): "overdue" | "today" | null 
   today.setDate(today.getDate() + 1);
   return t.due_ms < +today ? "today" : null;
 }
+
+/// Whether something of `department` shows in a person's default views: their own departments' things, and
+/// everything that belongs to no department. With `all`, or for a person in no department: everything.
+export const inMine = (department: string | null | undefined, own: string[], all: boolean) =>
+  all || own.length === 0 || !department || own.includes(department);
+
+/// A department's inbox: its open tasks that nobody has been given yet, oldest first.
+export const untriaged = (tasks: Task[], department: string) =>
+  tasks
+    .filter((t) => t.triage && t.department_id === department && !["done", "cancelled"].includes(t.status))
+    .sort((a, b) => a.created_ms - b.created_ms);

@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { apiText, co, type Agent, type Comment, type DocSummary, type Goal, type Member, type Project, type Run, type Task } from "../api";
+import { apiText, co, type Agent, type Comment, type Department, type DocSummary, type Goal, type Member, type Project, type Run, type Task } from "../api";
 import { label } from "../board";
 import { describe, type Line } from "../events";
 import { useHotkeys } from "../hotkeys";
@@ -137,7 +137,7 @@ export function TaskView({ id }: { id: string }) {
   const [back] = useState(() => backTo(cameFrom));
   const { data, error, reload } = usePoll(
     async () => {
-      const [detail, runs, agents, members, tasks, projects, goals, me] = await Promise.all([
+      const [detail, runs, agents, members, tasks, projects, goals, me, departments] = await Promise.all([
         call("GET", `/tasks/${id}`) as Promise<TaskDetail>,
         call("GET", `/tasks/${id}/runs`) as Promise<Run[]>,
         call("GET", "/agents") as Promise<Agent[]>,
@@ -146,8 +146,9 @@ export function TaskView({ id }: { id: string }) {
         (call("GET", "/projects") as Promise<Project[]>).catch(() => [] as Project[]),
         (call("GET", "/goals") as Promise<Goal[]>).catch(() => [] as Goal[]),
         (call("GET", "/me") as Promise<{ user_id: string }>).catch(() => null),
+        call("GET", "/departments") as Promise<Department[]>,
       ]);
-      return { ...detail, runs, agents, members, tasks, projects, goals, me: me?.user_id ?? null };
+      return { ...detail, runs, agents, members, tasks, projects, goals, departments, me: me?.user_id ?? null };
     },
     5_000,
     [id],
@@ -229,10 +230,11 @@ export function TaskView({ id }: { id: string }) {
           </div>
         </form>
       ) : task.description ? <Clamp text={task.description} /> : <p className="prose dim tk-sm">No description yet.</p>}
+      {task.triage && <p className="warn">In its department's inbox: give it an assignee.</p>}
       {task.held && (
         <div className="tk-approve" role="group" aria-label="Approval">
           <span className="warn">awaiting approval</span>
-          <p>An agent made this task for {assignee ?? "a person"}. It reaches them when the team lead lets it through.</p>
+          <p>An agent made this task for {assignee ?? "a person"}. It reaches them when the lead of its department lets it through.</p>
           <div className="row wrap"><Release task={task.id} done={reload} /></div>
         </div>
       )}
@@ -286,6 +288,13 @@ export function TaskView({ id }: { id: string }) {
               </select>
             </Leader>
             <Leader label="due"><Due ms={task.due_ms} save={(due_ms) => update({ due_ms })} /></Leader>
+            <Leader label="department">
+              <select aria-label="Department: choosing another hands the task over to its inbox" value={task.department_id}
+                title="Choosing another department hands the task over: it loses its assignee and waits in that department's inbox."
+                onChange={(e) => act.run(() => call("POST", `/tasks/${id}/handover`, { department_id: e.target.value }), reload)}>
+                {data.departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+              </select>
+            </Leader>
             <Leader label="project">
               <select aria-label="Project" value={task.project_id ?? ""} onChange={(e) => update({ project_id: e.target.value })}>
                 <option value="">none</option>

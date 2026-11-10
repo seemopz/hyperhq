@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { co, type Agent, type Member, type Project, type Task } from "../api";
 import { useHotkeys } from "../hotkeys";
-import { clampCursor, COLUMNS, dueState, groupByStatus, label, matches, moveCursor } from "../board";
+import { clampCursor, COLUMNS, dueState, groupByStatus, inMine, label, matches, moveCursor } from "../board";
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { Avatar, ErrorLine, Pane, useAction, useDraft, useShell, useToast } from "./common";
@@ -14,7 +14,8 @@ const PRIO: Record<string, [string, string]> = { urgent: ["!!", "warn"], high: [
 /// Kanban in one pane: a card cursor (h/j/k/l), H/L or drag to move a card, a filter; one column at a time on phones.
 export function Board() {
   const call = co;
-  const { newTask } = useShell();
+  const { newTask, own } = useShell();
+  const [all, setAll] = useState(false);
   const toast = useToast();
   const [showCancelled, setShowCancelled] = useState(false);
   const [project, setProject] = useState("");
@@ -39,7 +40,7 @@ export function Board() {
 
   // A moved card shows in its new column at once; the entry goes when the reload after the PATCH is in.
   const [moved, setMoved] = useState<Record<string, string>>({});
-  const tasks = (data?.tasks ?? []).map((t) => (moved[t.id] ? { ...t, status: moved[t.id] } : t)).filter((t) => matches(t, who(t), q));
+  const tasks = (data?.tasks ?? []).map((t) => (moved[t.id] ? { ...t, status: moved[t.id] } : t)).filter((t) => inMine(t.department_id, own, all) && matches(t, who(t), q));
   const cols = groupByStatus(tasks, showCancelled);
   const columns = [...COLUMNS, ...(showCancelled ? ["cancelled"] : [])];
   const sizes = columns.map((c) => cols[c].length);
@@ -164,6 +165,11 @@ export function Board() {
             <option value="">all projects</option>
             {data?.projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
+        )}
+        {own.length > 0 && (
+          <label className="inline">
+            <input type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} /> All departments
+          </label>
         )}
         <label className="inline">
           <input type="checkbox" checked={showCancelled} onChange={(e) => setShowCancelled(e.target.checked)} /> Show cancelled

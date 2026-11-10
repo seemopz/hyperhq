@@ -110,6 +110,16 @@ pub fn member_role(c: &Connection, user_id: &str) -> anyhow::Result<Option<Role>
 }
 
 pub fn project_right(c: &Connection, user_id: &str, project_id: &str) -> anyhow::Result<Option<ProjectRight>> {
+    // The lead of the project's department manages it (org model spec §4).
+    let leads: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects p JOIN departments d ON d.id=p.department_id
+                       WHERE p.id=?2 AND d.lead_user_id=?1)",
+        params![user_id, project_id],
+        |r| r.get(0),
+    )?;
+    if leads {
+        return Ok(Some(ProjectRight::Manage));
+    }
     let right: Option<String> = c
         .query_row(
             "SELECT right FROM project_rights WHERE user_id=?1 AND project_id=?2",

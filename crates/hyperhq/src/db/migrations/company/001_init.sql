@@ -1,3 +1,23 @@
+-- Departments (org model §4). Every agent, project, routine and task belongs to one; "General" exists from the start.
+CREATE TABLE departments (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    -- The lead: one person or one agent.
+    lead_user_id TEXT,
+    lead_agent_id TEXT,
+    created_ms INTEGER NOT NULL,
+    CHECK (lead_user_id IS NULL OR lead_agent_id IS NULL)
+);
+INSERT INTO departments(id, name, created_ms) VALUES('general', 'General', 0);
+
+CREATE TABLE department_members (
+    department_id TEXT NOT NULL REFERENCES departments(id),
+    user_id TEXT NOT NULL,
+    joined_ms INTEGER NOT NULL,
+    PRIMARY KEY (department_id, user_id)
+);
+
 CREATE TABLE agents (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
@@ -5,7 +25,8 @@ CREATE TABLE agents (
     effort TEXT NOT NULL,
     prompt TEXT NOT NULL,
     config TEXT NOT NULL,
-    created_ms INTEGER NOT NULL
+    created_ms INTEGER NOT NULL,
+    department_id TEXT NOT NULL REFERENCES departments(id)
 );
 
 CREATE TABLE tasks (
@@ -15,8 +36,12 @@ CREATE TABLE tasks (
     status TEXT NOT NULL CHECK (status IN ('open', 'in_progress', 'in_review', 'done', 'blocked', 'cancelled')),
     assignee_agent_id TEXT REFERENCES agents(id),
     created_ms INTEGER NOT NULL,
-    updated_ms INTEGER NOT NULL
+    updated_ms INTEGER NOT NULL,
+    department_id TEXT NOT NULL REFERENCES departments(id),
+    -- 1: waits in its department's inbox for someone to assign it.
+    triage INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX tasks_department ON tasks(department_id);
 
 CREATE TABLE comments (
     id TEXT PRIMARY KEY,
@@ -69,7 +94,9 @@ CREATE TABLE inbox (
     count INTEGER NOT NULL DEFAULT 1,
     created_ms INTEGER NOT NULL,
     updated_ms INTEGER NOT NULL,
-    resolved_ms INTEGER
+    resolved_ms INTEGER,
+    -- 1: the admins were told that this approval has been open for a day.
+    escalated INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE meta (

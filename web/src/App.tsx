@@ -8,6 +8,7 @@ import { TaskView } from "./views/Task";
 import { Agents, AgentView } from "./views/Agents";
 import { CompanyView, ConnectorsView, SecretsView, type CompanySection } from "./views/Company";
 import { Costs } from "./views/Costs";
+import { Departments, DepartmentView } from "./views/Departments";
 import { ChatView } from "./views/Chat";
 import { Docs, DocView } from "./views/Docs";
 import { Notifications, PasswordForm } from "./views/Notifications";
@@ -63,7 +64,7 @@ type Block = { title: "work" | "team" | "company" | "admin"; items: { key: strin
 export function navBlocks(role: string, owner: boolean): Block[] {
   const blocks: { title: Block["title"]; items: [Route, string][] }[] = [
     { title: "work", items: [[{ view: "inbox" }, "Inbox"], [{ view: "board" }, "Board"], [{ view: "projects" }, "Projects"], [{ view: "docs" }, "Docs"]] },
-    { title: "team", items: [[{ view: "agents" }, "Agents"], [{ view: "people" }, "People"]] },
+    { title: "team", items: [[{ view: "departments" }, "Departments"], [{ view: "agents" }, "Agents"], [{ view: "people" }, "People"]] },
     { title: "company", items: [[{ view: "mission" }, "Mission & goals"], [{ view: "costs" }, "Costs"]] },
   ];
   if (role === "admin") {
@@ -95,12 +96,17 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
   const route = useRoute();
   const toast = useToast();
   const [role, setRole] = useState<string | null>(null);
+  const [depts, setDepts] = useState<{ own: string[]; leads: string[] }>({ own: [], leads: [] });
   const [status, setStatus] = useState<ShellState>("loading");
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     setStatus("loading");
     co("GET", "/me")
-      .then((r: { role: string }) => { setRole(r.role); setStatus("ready"); })
+      .then((r: { role: string; departments: string[]; leads: string[] }) => {
+        setRole(r.role);
+        setDepts({ own: [...new Set([...r.departments, ...r.leads])], leads: r.leads });
+        setStatus("ready");
+      })
       .catch((e) => setStatus(shellState(e instanceof ApiError ? e.status : 0)));
   }, [attempt]);
   const ready = status === "ready" && role !== null;
@@ -169,11 +175,11 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
 
   // The nav item a page belongs to.
   const current: string =
-    route.view === "task" ? "board" : route.view === "agent" || route.view === "chat" ? "agents" : route.view === "doc" ? "docs" : route.view === "admin" ? `admin/${route.section}` : route.view;
+    route.view === "task" ? "board" : route.view === "department" ? "departments" : route.view === "agent" || route.view === "chat" ? "agents" : route.view === "doc" ? "docs" : route.view === "admin" ? `admin/${route.section}` : route.view;
   const itemId = (r: Route) => (r.view === "admin" ? `admin/${r.section}` : r.view);
   const runs = new Map(usage?.agents.map((u) => [u.key, u.runs]));
   return (
-    <ShellContext.Provider value={{ newTask, role: role ?? "member", refreshUser: () => { api<{ user: User }>("GET", "/auth/me").then((r) => onUser(r.user), () => undefined); } }}>
+    <ShellContext.Provider value={{ newTask, role: role ?? "member", ...depts, refreshUser: () => { api<{ user: User }>("GET", "/auth/me").then((r) => onUser(r.user), () => undefined); } }}>
       <div className="app" id="app">
         <a className="skip" href="#main" onClick={(e) => { e.preventDefault(); mainRef.current?.focus(); }}>Skip to content</a>
         <header className="shell" ref={shellRef}>
@@ -240,6 +246,8 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
                   {route.view === "projects" && <CompanyView section="projects" />}
                   {route.view === "docs" && <Docs />}
                   {route.view === "doc" && <DocView key={route.id} id={route.id} />}
+                  {route.view === "departments" && <Departments />}
+                  {route.view === "department" && <DepartmentView key={route.id} id={route.id} />}
                   {route.view === "agents" && <Agents />}
                   {route.view === "agent" && <AgentView key={route.id} id={route.id} />}
                   {route.view === "chat" && <ChatView key={route.id} id={route.id} />}

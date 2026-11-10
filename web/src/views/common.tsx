@@ -127,8 +127,9 @@ export function Modal({ title, onClose, narrow, children }: { title: ReactNode; 
   );
 }
 
-/// What the app frame offers every page: the New task popup (optionally with a project chosen) the company role and a refresh of the signed-in user (after a self-rename).
-export const ShellContext = createContext<{ newTask: (project?: string) => void; role: string; refreshUser: () => void }>({ newTask: () => undefined, role: "member", refreshUser: () => undefined });
+/// What the app frame offers every page: the New task popup (optionally with a project chosen), the company role, the person's departments
+/// (`own`: member or lead; `leads`: lead) and a refresh of the signed-in user (after a self-rename).
+export const ShellContext = createContext<{ newTask: (project?: string) => void; role: string; own: string[]; leads: string[]; refreshUser: () => void }>({ newTask: () => undefined, role: "member", own: [], leads: [], refreshUser: () => undefined });
 export const useShell = () => useContext(ShellContext);
 
 type Toast = (text: string, undo?: () => void) => void;

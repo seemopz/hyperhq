@@ -205,16 +205,17 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 
 | Table | Migration | Purpose |
 |---|---|---|
-| `agents` | 001, 004, 016 | Agent rows: model, effort, prompt, config JSON, `front` (full AGENT.md frontmatter as JSON), `paused`, `owner_user_id` (personal agents), `template`. |
+| `departments`, `department_members` | 001 | The level between company and project: name, description, lead (`lead_user_id` or `lead_agent_id`, at most one), and which people are in it. Seeded with `general` ("General"). `agents`, `projects`, `routines` and `tasks` each carry a required `department_id`; moving and merging are plain updates (`src/worker/departments.rs`). |
+| `agents` | 001, 004, 016 | Agent rows: model, effort, prompt, config JSON, `front` (full AGENT.md frontmatter as JSON), `paused`, `owner_user_id` (personal agents), `template`, `department_id` (a column, not frontmatter). |
 | `agent_revisions` | 004 | Every saved AGENT.md body, with actor; restorable. |
-| `tasks` | 001, 002, 006, 009, 012 | Work items: status (fixed list), assignee agent or person, project, goal, parent, labels, priority, due date, `held` (review before delivery), creator, routine. |
+| `tasks` | 001, 002, 006, 009, 012 | Work items: status (fixed list), assignee agent or person, project, goal, parent, labels, priority, due date, `held` (review before delivery), creator, routine, `department_id`, `triage` (1 = waits in its department's inbox). |
 | `task_deps` | 003 | Task → task dependencies. |
 | `comments` | 001 | Task thread (human, agent or system). |
 | `runs` | 001, 006, 008, 010, 011 | One row per CLI process: kind `task`/`chat`, trigger, `queued`/`running`/`finished`, attempt, `not_before_ms`, pid, outcome, usage, report, `token_hash` (MCP token while running), `agent_report`, tokens/cost/model, `session_id`, `resumed_from`, `chat_id`. |
 | `run_events` | 001 | The run's protocol: every stdout line with sequence number. Pruned after `protocol_keep_days`. |
-| `inbox` | 001, 012 | Items for people: shared (`user_id` NULL) or personal, coalesced with a `count`. |
+| `inbox` | 001, 012 | Items for people: shared (`user_id` NULL) or personal, coalesced with a `count`; `escalated` marks approvals the admins were told about after a day. |
 | `meta` | 001 | Key/value scratch. |
-| `members` | 002, 012 | Company members: role `member`/`admin`, team lead (`reports_to`). |
+| `members` | 002, 012 | Company members: role `member`/`admin`, `reports_to` (org chart only; approvals follow the department lead). |
 | `projects` | 002, 025 | Projects: optional `repo_url` or `folder`, default `connectors`. |
 | `project_rights` | 002 | Per-person right on a project: `read`/`write`/`manage`. |
 | `mission`, `goals` | 002 | The single mission row and the goal tree. |
@@ -287,6 +288,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 
 | File | Responsibility |
 |---|---|
+| `src/worker/departments.rs` | Departments: CRUD, members, merge, the default department of new things (`default_for`), the lead of a task's department, the `reports_to` rule. |
 | `src/worker/mod.rs` | Worker start-up: open DB, bind sockets, build the scheduler (env allow-list, secrets, MCP, sandbox), recover, spawn loops, serve, drain on stop. |
 | `src/worker/api.rs` | The company HTTP API (91 route paths), the `Actor` extractor, `check()`, service-key scopes, task/comment/wake helpers used by MCP too. |
 | `src/worker/authz.rs` | `Role`, `ProjectRight`, `Permission`, `Actor::can`. |
@@ -342,7 +344,8 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `views/Task.tsx` | Task detail: thread, edit, dependencies, documents, runs with live protocol (polls `/runs/{id}/events?after=`), stop, artifacts. |
 | `views/Agents.tsx` | Org chart; agent detail with AGENT.md editor, revisions, memory, skills, templates, start chat. |
 | `views/Chat.tsx` | A live chat: messages, close, turn into task. |
-| `views/Company.tsx` | Mission, goals, projects and rights, members and logins, routines, settings, secrets, service keys, connectors, gates, Nextcloud. |
+| `views/Departments.tsx` | Department list with org chart, and one department's page: lead, inbox (triage), people, agents, projects, routines. |
+| `views/Company.tsx` | Mission, goals, projects and rights, members and logins, settings, secrets, service keys, connectors, gates, Nextcloud. |
 | `views/Costs.tsx` | Monthly usage report and budgets. |
 | `views/Docs.tsx` | Documents: search, list, page with revisions and passage comments. |
 | `views/Notifications.tsx` | The person's profile: notification channels (incl. Web Push via `public/sw.js`), password change. |
@@ -468,17 +471,25 @@ gets only `get_task`, `get_comments`, `read_knowledge`, `approve` (`CHAT_TOOLS`,
   agent_comment, agent_mention,          │                                                     │
   dependency_done, children_done,        └────── requeue: retry / rate_limit_resume / ─────────┘
   review, approval, reopened, routine,           resume_after_shutdown / recovered /
-  …)                                             resume_fallback / mention_retry
+  triage, …)                                     resume_fallback / mention_retry
 ```
 
 - `store::enqueue_run` (`src/worker/store.rs:461`) inserts a `queued` run unless one is already
-  queued for the same agent and task; a queued run is upgraded to `review`/`approval` when such a
-  wake arrives, because those allow more.
+  queued for the same agent and task; a queued run is upgraded to `review`/`approval`/`triage` when
+  such a wake arrives, because those allow more.
 - `not_runnable` (`src/worker/scheduler.rs:1170`) is checked when the run starts: done/cancelled
-  tasks run only for `review`; a non-assignee runs only for mention/review triggers; a blocked task
-  runs only for `HUMAN_WAKES` (assignment, comment, mention, reopened, approval); open dependencies
-  allow only comment/mention. A skipped run is finished as `stopped` with the reason.
-- `requeue_trigger` (line 1194) keeps mention runs as `mention_retry` and reviews as `review`.
+  tasks run only for `review`; a non-assignee runs only for mention/review/triage triggers; a blocked
+  task runs only for `HUMAN_WAKES` (assignment, comment, mention, reopened, approval); open
+  dependencies allow only comment/mention/triage. A skipped run is finished as `stopped` with the reason.
+- `requeue_trigger` (line 1194) keeps mention runs as `mention_retry`, reviews as `review` and triage as `triage`.
+- **Handover and triage** (`handover_as`, `announce_triage` in `src/worker/api.rs`): `POST
+  /tasks/{id}/handover` clears the assignee through `update_task_as` (which stops running runs),
+  clears a project of another department, sets the target `department_id` and `triage = 1`. A task
+  created with an explicit `department_id`, no assignee, by someone outside that department starts
+  with `triage = 1` too. The department's lead then hears of it: a person gets a personal
+  `handover` inbox item, an agent lead is enqueued on the task with trigger `triage` (its briefing
+  says to assign, not to work), and without a lead the item is shared. Any new assignee sets
+  `triage = 0` and resolves the item.
 
 ### 6.2 The scheduler tick and its limits
 
@@ -720,8 +731,9 @@ API, and `speaks_for`/the member filter keep it from other companies on `front.s
 | **Approvals** | Tool use that the CLI's permission rules mark `ask` goes to `mcp__hyperhq__approve` (`src/worker/mcp.rs:798`): a pending `approvals` row keyed per task by `sha256(agent, tool, input)`, an inbox item, the task blocked, the run ended. A decision wakes the agent (`approval`); an allowance holds 24 h. `AskUserQuestion` becomes `ask_human`. |
 | **Approval gates** | `request_approval` submits to an external gate (§8.4); the gate's bearer token is worker-only (`secrets::worker_only` checks `gates.token_secret`); the credential is stored encrypted and readable only through `get_approval` by that agent on that task until it expires. |
 | **Agent self-edit** | `propose_agent_change` applies directly only with `may_edit_agents`, for itself or a direct report, and never when `agents::grants_beyond` finds rights, budget or limits beyond the editor's; otherwise a `proposals` row for a person. |
-| **Delivery to people** | With `review_before_delivery` (default on), a task an agent creates for a person is `held` until their team lead or an admin releases it (`src/worker/api.rs:1183`). |
-| **Plans** | With `plan_approval` (default on), `create_subtask` refuses and managers must use `propose_plan`, decided by a person. |
+| **Delivery to people** | With `review_before_delivery` (default on), a task an agent creates for a person is `held` until the person leading the task's department (else an admin) releases it (`src/worker/api.rs:1183`). |
+| **Plans** | With `plan_approval` (default on), `create_subtask` refuses and managers must use `propose_plan`, decided by a person. The same holds for any agent whose sub-task names another `department`: handing work over needs a plan step. |
+| **Department inbox** | The MCP tools `list_inbox` and `triage` work only for the agent in `departments.lead_agent_id`, and `triage` only on tasks of that department with `triage = 1`, assigning to agents, members and projects of that department. |
 
 Soft rules (CLI permission rules from AGENT.md flags, `src/worker/agents.rs:392`): `may_push`,
 `may_push_protected`, `may_delete_data`, `may_restart_servers`, `may_send_mail` become
@@ -761,6 +773,7 @@ given and calls `Actor::can`:
 |---|---|
 | Human, no membership | nothing |
 | Human `admin` (or the Owner) | everything |
+| Human leading the project's department | `manage` on that project, whatever `project_rights` says (`authz::project_right`). Leads (and admins) also edit the department's routines, name, description and people (`check_leads`, `src/worker/api.rs`). |
 | Human with a project right (inside that project) | `manage` → Read, WriteTasks, ManageProject; `write` → Read, WriteTasks; `read` → Read. Replaces the company role up or down. |
 | Human `member` | Read + WriteTasks |
 | Service key | Read + WriteTasks, further limited per route by `KEY_ROUTES` + scopes (`tasks:read`, `tasks:write`, `comments:write`, `agents:read`, `runs:read`) |
@@ -797,7 +810,11 @@ worker: mark sent / back off 10 s·2^n up to 1 h; give up after 20 attempts (inb
 
 - Recipients: personal items go to that person; shared items go to every company admin and, for
   an item asking for a decision on a task (question, approval, plan, mail, agent change), to the
-  person who created that task (`src/worker/notify.rs:20`).
+  person who created that task (`notify::queue`, `src/worker/notify.rs`). Approvals (`approval`,
+  `plan`, `mail`) go to the person leading the task's department **instead of** the admins; the
+  admins are asked at once only when no person leads it. `notify::escalate` (every tick) notifies
+  the admins once about such an item, or a `delivery_review`, that is still open after 24 hours.
+  Who may decide is unchanged.
 - Channels (`src/notify.rs:55`), one per (person, kind) in `user_channels`: `webhook` (https,
   public host name, HMAC with the person's secret), `telegram` (instance bot token file),
   `email` (instance SMTP), `push` (Web Push with the instance VAPID key `vapid.key`; a 404/410
@@ -845,7 +862,9 @@ A routine has a task template, optional five-field cron (server local time, `cro
 policy (`skip`: comment on the open task instead; `queue`: the new task depends on the open one;
 `parallel`), `enabled`, and an optional webhook token (only its hash is stored). The tick fires due
 routines once per slot (no catch-up after downtime). Firing creates the task, audits
-`routine.fire` and wakes the assignee unless the task waits for a dependency. Manual firing:
+`routine.fire` and wakes the assignee unless the task waits for a dependency. A routine belongs to
+a department (`department_id`); its lead and the admins manage it, and its tasks land in that
+department unless the routine names a project (then the project's). Manual firing:
 `POST /routines/{id}/fire`; webhook: §5.2.
 
 ### 8.6 Templates (`src/worker/templates.rs`)

@@ -7,6 +7,7 @@ pub mod audit;
 pub mod authz;
 pub mod chat;
 pub mod connectors;
+pub mod departments;
 pub mod documents;
 pub mod domain;
 pub mod gates;

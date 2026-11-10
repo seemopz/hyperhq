@@ -1162,7 +1162,10 @@ impl Scheduler {
         while !self.shutting_down.load(Ordering::SeqCst) {
             let reminders = self
                 .db
-                .call(|c| super::domain::send_reminders(c, now_ms()))
+                .call(|c| {
+                    super::notify::escalate(c, now_ms())?;
+                    super::domain::send_reminders(c, now_ms())
+                })
                 .await
                 .map(|_| ())
                 .map_err(|e| anyhow::anyhow!("sending reminders failed: {e:#}"));
@@ -1219,18 +1222,25 @@ fn not_runnable(task: &store::Task, agent_id: &str, trigger: &str, waiting_on_de
     if matches!(task.status.as_str(), "done" | "cancelled") && trigger != "review" {
         return Some("task is done or cancelled");
     }
-    // A mentioned agent or a reviewer works on a task it is not assigned to; everyone else must be
-    // the assignee.
+    if trigger == "triage" && !task.triage {
+        return Some("someone already took the task from the inbox");
+    }
+    // A mentioned agent, a reviewer or a department lead triaging its inbox works on a task it is
+    // not assigned to; everyone else must be the assignee.
     if task.assignee_agent_id.as_deref() != Some(agent_id)
-        && !matches!(trigger, "mention" | "agent_mention" | "mention_retry" | "review")
+        && !matches!(
+            trigger,
+            "mention" | "agent_mention" | "mention_retry" | "review" | "triage"
+        )
     {
         return Some("task is no longer assigned to this agent");
     }
     if task.status == "blocked" && !HUMAN_WAKES.contains(&trigger) {
         return Some("task is blocked; waiting for a person");
     }
-    // While dependencies are open only a direct word from someone (comment, mention) gets an answer.
-    if waiting_on_deps && !matches!(trigger, "comment" | "mention") {
+    // While dependencies are open only a direct word from someone (comment, mention) gets an answer;
+    // a lead may still decide who will do it.
+    if waiting_on_deps && !matches!(trigger, "comment" | "mention" | "triage") {
         return Some("task waits for its dependencies");
     }
     None
@@ -1243,6 +1253,7 @@ fn requeue_trigger<'a>(original: &str, default: &'a str) -> &'a str {
         "mention" | "agent_mention" => "mention_retry",
         // A review stays a review, so the retry may still move the task on.
         "review" => "review",
+        "triage" => "triage",
         _ => default,
     }
 }
@@ -1288,6 +1299,17 @@ fn kill_orphan(pid: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lead_triages_a_task_it_is_not_assigned_to() {
+        let c = crate::db::open_memory(crate::db::COMPANY_MIGRATIONS).unwrap();
+        let t = store::insert_simple_task(&c, "t", "", None).unwrap();
+        assert!(not_runnable(&t, "lead", "triage", true).is_some(), "not in the inbox");
+        let t = store::Task { triage: true, ..t };
+        assert_eq!(not_runnable(&t, "lead", "triage", true), None);
+        assert!(not_runnable(&t, "lead", "assignment", false).is_some());
+        assert_eq!(requeue_trigger("triage", "retry"), "triage");
+    }
 
     #[test]
     fn briefing_names_comment_authors() {

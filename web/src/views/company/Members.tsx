@@ -7,7 +7,7 @@ import { FormActions, SectionPane } from "./parts";
 
 const ROLES = ["member", "admin"];
 
-/// Members with role and team lead. Admins change both in place and remove people (with undo);
+/// Members with role and who they report to (org chart only). Admins change both in place and remove people (with undo);
 /// the Owner also adds people of the instance, create logins and reset local passwords.
 export function Members(
   { members, users, me, error, done }:
@@ -61,13 +61,13 @@ export function Members(
             </label>
           ) : <span>{m.role}{admin && <span className="muted"> · {m.user_id === me ? "your own role" : "last admin"}</span>}</span>}
           {admin ? (
-            <label className="mini"><span className="muted">team lead</span>
-              <select aria-label={`Team lead of ${m.name}`} value={m.reports_to ?? ""} disabled={act.busy} onChange={(e) => set(m, { reports_to: e.target.value })}>
+            <label className="mini"><span className="muted">reports to</span>
+              <select aria-label={`${m.name} reports to`} value={m.reports_to ?? ""} disabled={act.busy} onChange={(e) => set(m, { reports_to: e.target.value })}>
                 <option value="">none</option>
                 {members.filter((o) => o.user_id !== m.user_id).map((o) => <option key={o.user_id} value={o.user_id}>{o.name}</option>)}
               </select>
             </label>
-          ) : <span className="muted">team lead {m.reports_to ? names.get(m.reports_to) ?? "?" : "none"}</span>}
+          ) : <span className="muted">reports to {m.reports_to ? names.get(m.reports_to) ?? "?" : "none"}</span>}
           {admin && (
             <span className="row co-acts">
               {m.user_id !== me && local(m.user_id) && <Button size="sm" onClick={() => setReset(m)}>Reset password</Button>}

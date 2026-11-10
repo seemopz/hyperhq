@@ -3,7 +3,8 @@ import { co, type InboxItem, type Task } from "../api";
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { useHotkeys } from "../hotkeys";
-import { Avatar, Button, Empty, ErrorLine, Pane, useAction, useDraft, usePhone, useToast, when } from "./common";
+import { inMine } from "../board";
+import { Avatar, Button, Empty, ErrorLine, Pane, useAction, useDraft, usePhone, useShell, useToast, when } from "./common";
 
 interface Approval { id: string; task_id: string; agent: string; tool_name: string; input: Record<string, unknown>; status: string; created_ms: number }
 interface PlanStep { title: string; description: string; assignee_agent_id: string | null; assignee_user_id: string | null; after: number[] }
@@ -33,6 +34,8 @@ export interface Entry {
   no?: string;
   /// Why there is nothing to decide here.
   note?: string;
+  /// Addressed to this person: shown whatever department its task is in.
+  personal?: boolean;
   /// Sends the decision; `yes` picks the yes or the no verb.
   decide?: (yes: boolean, reason: string) => Promise<unknown>;
 }
@@ -76,7 +79,7 @@ export function toEntries(s: Sources, call: Call): Entry[] {
     })),
     ...s.items.map((i): Entry => {
       const base = {
-        id: `item:${i.id}`, kind: i.kind, from: null, ms: i.updated_ms, task: i.task_id, title: i.message,
+        id: `item:${i.id}`, kind: i.kind, personal: !!i.user_id, from: null, ms: i.updated_ms, task: i.task_id, title: i.message,
         label: i.kind.split(":")[0].replace(/_/g, " ") + (i.count > 1 ? ` ×${i.count}` : ""),
       };
       if (i.kind === "question") return { ...base, label: "Question", note: "Answer in the task thread." };
@@ -90,7 +93,14 @@ export function toEntries(s: Sources, call: Call): Entry[] {
 }
 
 /// For information only: nothing to decide but dismissing.
-export const fyi = (e: Entry) => !e.yes && e.kind !== "question";
+export const fyi = (e: Entry) => !e.yes && e.kind !== "question" && e.kind !== "handover";
+
+/// Tasks waiting in a department's inbox, as entries: opened and given an assignee in the task.
+export const triageEntries = (tasks: Task[]): Entry[] =>
+  tasks.filter((t) => t.triage && !["done", "cancelled"].includes(t.status)).map((t) => ({
+    id: `triage:${t.id}`, kind: "handover", label: "Department inbox", from: null, ms: t.updated_ms, task: t.id, title: t.title,
+    note: "Handed to the department: open the task (enter) and give it an assignee.",
+  }));
 
 const kindColor = (e: Entry) =>
   e.kind === "mail" ? "muted" : e.kind === "gate" || /^(run_|auth_)/.test(e.kind) ? "warn" : fyi(e) ? "muted" : "vio";
@@ -116,13 +126,14 @@ export function Inbox() {
         call("GET", "/tasks") as Promise<Task[]>,
       ]);
       const entries = toEntries({
-        items: items.filter((i) => !["approval", "agent_change", "plan", "mail", "gate"].includes(i.kind)),
+        // A handover notice is the same card as the task in its department's inbox (`triageEntries`).
+        items: items.filter((i) => !["approval", "agent_change", "plan", "mail", "gate", "handover"].includes(i.kind)),
         gates: gateRequests.filter((g) => g.state === "pending"),
         mails: mails.filter((m) => m.status === "draft"),
         approvals: approvals.filter((a) => a.status === "pending"),
         plans: plans.filter((p) => p.status === "pending"),
         proposals: proposals.filter((p) => p.status === "pending"),
-      }, call);
+      }, call).concat(triageEntries(tasks));
       const mine = tasks.filter((t) => t.assignee_user_id === me.user_id && !t.held && !["done", "cancelled"].includes(t.status));
       return { entries, mine, tasks: new Map(tasks.map((t) => [t.id, t])) };
     },
@@ -138,7 +149,9 @@ export function Inbox() {
     ids.forEach((id) => (on ? n.add(id) : n.delete(id)));
     return n;
   });
-  const shown = (data?.entries ?? []).filter((e) => !pending.has(e.id));
+  const { own } = useShell();
+  const [all, setAll] = useState(false);
+  const shown = (data?.entries ?? []).filter((e) => !pending.has(e.id) && (e.personal || inMine(e.task ? data?.tasks.get(e.task)?.department_id : null, own, all)));
   const need = shown.filter((e) => !fyi(e));
   const info = shown.filter(fyi);
   const ordered = [...need, ...info];
@@ -227,6 +240,11 @@ export function Inbox() {
   const listPane = (
     <Pane name="list" title={`inbox ${shown.length}`} className="flush">
       <ErrorLine error={error} />
+      {own.length > 0 && (
+        <div className="tools">
+          <label className="inline"><input type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} /> All departments</label>
+        </div>
+      )}
       {data && !shown.length ? <Empty title="Nothing is waiting." /> : (
         <div className="list">
           {need.length > 0 && <div className="ibx-grp"><h3>needs you {need.length}</h3></div>}

@@ -67,6 +67,8 @@ curl -s localhost:8470/health
 sudo tailscale serve --bg --https=443 http://127.0.0.1:8470
 ```
 
+The company starts with one department, "General". The first admin added to it (`admin member-add <slug> <user-id> --name … --role admin`; the wizard does this for the Owner) becomes its lead; further departments are made in the UI (Team → Departments).
+
 Further people get their login in the UI (People → "Create a login for someone new"). Everyone changes their own password on their profile page; the Owner resets a forgotten one next to the member ("reset password"), which logs that person out everywhere.
 
 There is no claim URL: the first admin exists before the first start.

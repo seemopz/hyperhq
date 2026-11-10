@@ -6,7 +6,7 @@ import { NotAllowed, SectionPane } from "./parts";
 type Switch = [key: string, text: string, hint: string];
 const GROUPS: [string, Switch[]][] = [
   ["review and approval", [
-    ["review_before_delivery", "Agents' tasks for people wait for the team lead's approval", "The team lead lets each task through, or rejects it, in the inbox."],
+    ["review_before_delivery", "Agents' tasks for people wait for the department lead's approval", "The lead of the task's department lets each task through, or rejects it, in the inbox."],
     ["review_after_completion", "The agent that asked for a task checks it when a person finishes it", "It reviews the result and reopens the task if something is missing."],
     ["plan_approval", "Manager agents propose plans of sub-tasks for approval", "The plan waits in the inbox; its sub-tasks start once it is approved."],
   ]],
