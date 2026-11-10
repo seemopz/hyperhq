@@ -51,6 +51,8 @@ enum AdminCmd {
     CliInstall { version: String },
     /// Re-activate the previous claude CLI version.
     CliRollback,
+    /// Store the credential probe runs use (a `claude setup-token` token or an API key), read from stdin.
+    CliTokenSet,
     /// Keep one company on an installed claude CLI version; without a version it follows the active one again.
     CliPin { company: String, version: Option<String> },
     /// Add a local user. The password is read from the first line of stdin.
@@ -132,7 +134,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Admin {
             cmd: AdminCmd::CliInstall { version },
         } => {
-            let path = hyperhq::cli::install(&cfg, &version).await?;
+            let path = hyperhq::cli::install(&cfg, &version, "system:admin-cli").await?;
             println!("active: {version} ({path}); workers switch within a minute");
             Ok(())
         }
@@ -149,8 +151,20 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Admin {
             cmd: AdminCmd::CliRollback,
         } => {
-            let v = hyperhq::cli::rollback(&cfg)?;
+            let v = hyperhq::cli::rollback(&cfg, "system:admin-cli")?;
             println!("active again: {v}; workers switch within a minute");
+            Ok(())
+        }
+        Cmd::Admin {
+            cmd: AdminCmd::CliTokenSet,
+        } => {
+            let mut token = String::new();
+            std::io::stdin().read_line(&mut token)?;
+            hyperhq::cli::set_probe_token(&cfg, &token, "system:admin-cli")?;
+            println!(
+                "probe token stored in {}",
+                hyperhq::cli::probe_token_file(&cfg).display()
+            );
             Ok(())
         }
         Cmd::Admin {

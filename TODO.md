@@ -22,6 +22,7 @@
 3. [ ] **Agent avatars.** Today only the first letter (`views/common.tsx:166`). Needs an avatar field in `worker/store.rs` and the AGENT.md frontmatter (`worker/agents.rs`, `deny_unknown_fields`). Ideas: pixel sprite from hash, ASCII face showing status, block monogram, role figure, poses like Paperclip, fill-level frame, own image dithered, agent designs its own. ~1 day.
 4. [ ] **Claude login via web terminal.** xterm.js in the browser, PTY on the server, one `CLAUDE_CONFIG_DIR` per person. Depends on 1. ~2–3 days.
 5. [ ] **Remote worker** (variant A): whole worker on another host, sockets forwarded over SSH, one forward user per company. First check whether Tailscale SSH forwards Unix sockets. ~1 day without code, 2–3 days native (TCP + per-company token).
+6. [ ] **Setup wizard stores the probe token.** Once PR #8 (`hyperhq setup`) is on `main`: also write the token it asks for to `cli-probe.token` (`cli::set_probe_token`), so the System view can install CLI updates without a second entry.
 
 ## Ideas (not decided)
 

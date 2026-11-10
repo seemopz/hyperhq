@@ -21,6 +21,7 @@ const isSection = (s: string | undefined): s is CompanySection => COMPANY_SECTIO
 export type Route =
   | { view: "home" }
   | { view: "me" }
+  | { view: "system" }
   | { view: "inbox" | "board" | "agents" | "costs" | "docs" | "connectors" | "secrets"; slug: string }
   | { view: "company"; slug: string; section: CompanySection }
   | { view: "task" | "agent" | "chat" | "doc"; slug: string; id: string };
@@ -28,6 +29,7 @@ export type Route =
 export function parse(hash: string): Route {
   const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
   if (parts[0] === "me") return { view: "me" };
+  if (parts[0] === "system") return { view: "system" };
   if (parts[0] !== "c" || !parts[1]) return { view: "home" };
   const slug = parts[1];
   switch (parts[2]) {
@@ -55,6 +57,7 @@ export function parse(hash: string): Route {
 export function href(route: Route): string {
   if (route.view === "home") return "#/";
   if (route.view === "me") return "#/me";
+  if (route.view === "system") return "#/system";
   const base = `#/c/${encodeURIComponent(route.slug)}`;
   switch (route.view) {
     case "task":
