@@ -11,6 +11,7 @@ import { Costs } from "./views/Costs";
 import { ChatView } from "./views/Chat";
 import { Docs, DocView } from "./views/Docs";
 import { Notifications, PasswordForm } from "./views/Notifications";
+import { openNotices, System } from "./views/System";
 import { NewTask } from "./views/NewTask";
 import { Login } from "./views/Login";
 import { Avatar, Button, Modal, Pane, ShellContext, ToastHost, useToast } from "./views/common";
@@ -72,6 +73,7 @@ function thisMonth(): string {
 /// The path in the prompt: ~/<company>/<section>[/<id>].
 function shellPath(route: Route): string {
   if (route.view === "me") return "~/notifications";
+  if (route.view === "system") return "~/system";
   if (!("slug" in route)) return "~";
   const base = `~/${route.slug}`;
   // shortcut: ids are UUIDs, so the prompt shows their first 8 characters; titles would need one more request per page.
@@ -132,6 +134,8 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
   // Count for the nav: what waits for a person in this company.
   const waiting = usePoll(async () => (slug ? ((await co(slug)("GET", "/inbox")) as unknown[]).length : 0), 15_000, [slug]).data ?? 0;
   const agents = usePoll(async () => (slug ? ((await co(slug)("GET", "/agents")) as Agent[]) : []), 30_000, [slug]).data ?? [];
+  // Open notices of the instance (System inbox), for instance admins only.
+  const notices = usePoll(async () => (user.instance_admin ? openNotices() : 0), 60_000, [user.instance_admin]).data ?? 0;
   const usage = usePoll(async () => (slug ? ((await co(slug)("GET", `/usage?month=${thisMonth()}`)) as Report) : null), 60_000, [slug]).data;
 
   const [popup, setPopup] = useState<null | "help" | "settings" | "logout" | { newTask: string }>(null);
@@ -152,6 +156,7 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
       go({ view, slug });
     } },
     { key: "0", text: "notifications", run: () => go({ view: "me" }) },
+    ...(user.instance_admin ? [{ key: "9", text: "system", run: () => go({ view: "system" }) }] : []),
     { key: "q", text: "log out", run: () => setPopup("logout") },
     { key: "[/]", text: "pane", run: (k) => movePane(k === "]" ? 1 : -1), status: true },
     { key: "?", text: "help", run: () => setPopup("help"), status: true },
@@ -220,6 +225,16 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
                 </nav>
               </Pane>
             )}
+            {user.instance_admin && (
+              <Pane className="nav" title="instance">
+                <nav className="links" aria-label="Instance">
+                  <a href={href({ view: "system" })} aria-current={route.view === "system" ? "page" : undefined} aria-keyshortcuts="9">
+                    <span className="k" aria-hidden="true">9</span>System
+                    {notices > 0 && <span className="n" aria-label={`${notices} open`}>{notices}</span>}
+                  </a>
+                </nav>
+              </Pane>
+            )}
             <Pane className="nav navfoot" title="account">
               <a href={href({ view: "me" })} aria-current={route.view === "me" ? "page" : undefined} aria-keyshortcuts="0">
                 <span className="k" aria-hidden="true">0</span>Notifications
@@ -230,7 +245,7 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
           </div>
           {/* Keyed by company and item: switching never carries a draft over to the next one. */}
           <main className="main" id="main" tabIndex={-1} ref={mainRef}>
-            {companies && companies.length === 0 && route.view !== "me" && (
+            {companies && companies.length === 0 && route.view !== "me" && route.view !== "system" && (
               <Pane title="no company" h1 className="full">
                 <div className="empty"><p>You are not a member of any company yet.</p><p className="muted">An admin can add you. Your notifications stay under 0.</p></div>
               </Pane>
@@ -242,6 +257,7 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
             ) : (
               <>
                 {route.view === "me" && <Notifications />}
+                {route.view === "system" && user.instance_admin && <System />}
                 {route.view === "inbox" && <Inbox key={route.slug} slug={route.slug} />}
                 {route.view === "board" && <Board key={route.slug} slug={route.slug} />}
                 {route.view === "task" && <TaskView key={`${route.slug}/${route.id}`} slug={route.slug} id={route.id} />}

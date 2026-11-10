@@ -1,6 +1,6 @@
 # Claude CLI updates from the UI — design
 
-Status: draft, 2026-11-10. Branch `feat/cli-updates`.
+Status: approved and implemented, 2026-11-10. Branch `feat/cli-updates`.
 
 ## Why
 

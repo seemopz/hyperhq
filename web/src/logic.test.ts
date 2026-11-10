@@ -15,6 +15,7 @@ import { fyi, toEntries } from "./views/Inbox";
 suite("router", () => {
   it("parses and builds routes", () => {
     expect(parse("#/")).toEqual({ view: "home" });
+    expect(parse(href({ view: "system" }))).toEqual({ view: "system" });
     expect(parse("#/c/home")).toEqual({ view: "inbox", slug: "home" });
     expect(parse("#/c/home/board")).toEqual({ view: "board", slug: "home" });
     expect(parse("#/c/home/tasks/t%2F1")).toEqual({ view: "task", slug: "home", id: "t/1" });

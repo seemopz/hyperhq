@@ -174,14 +174,15 @@ async fn overview(State(st): S, headers: HeaderMap) -> Response {
         .db
         .call(|c| {
             let mut q = c.prepare(
-                "SELECT id, kind, title, body, created_ms, resolved_ms, resolved_by FROM system_notices
+                "SELECT id, kind, title, body, created_ms, resolved_ms, resolved_by, key FROM system_notices
                  ORDER BY resolved_ms IS NOT NULL, created_ms DESC LIMIT 50",
             )?;
             let notices: Vec<serde_json::Value> = q
                 .query_map([], |r| {
                     Ok(json!({"id": r.get::<_, i64>(0)?, "kind": r.get::<_, String>(1)?, "title": r.get::<_, String>(2)?,
                               "body": r.get::<_, String>(3)?, "created_ms": r.get::<_, i64>(4)?,
-                              "resolved_ms": r.get::<_, Option<i64>>(5)?, "resolved_by": r.get::<_, Option<String>>(6)?}))
+                              "resolved_ms": r.get::<_, Option<i64>>(5)?, "resolved_by": r.get::<_, Option<String>>(6)?,
+                              "key": r.get::<_, String>(7)?}))
                 })?
                 .collect::<Result<_, _>>()?;
             let mut q = c.prepare(
