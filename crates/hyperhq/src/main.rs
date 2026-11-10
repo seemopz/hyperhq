@@ -53,18 +53,18 @@ enum AdminCmd {
     CliRollback,
     /// Store the credential probe runs use (a `claude setup-token` token or an API key), read from stdin.
     CliTokenSet,
-    /// Keep one company on an installed claude CLI version; without a version it follows the active one again.
-    CliPin { company: String, version: Option<String> },
+    /// Keep the company on an installed claude CLI version; without a version it follows the active one again.
+    CliPin { version: Option<String> },
     /// Add a local user. The password is read from the first line of stdin.
     UserAdd {
         email: String,
         #[arg(long)]
         name: String,
-        /// Instance admins administer every company.
+        /// Instance admins administer the company.
         #[arg(long)]
         instance_admin: bool,
     },
-    /// Add a company that uses an existing billing account.
+    /// Add the company this instance runs (one per instance) on an existing billing account.
     CompanyAdd {
         slug: String,
         #[arg(long)]
@@ -85,12 +85,8 @@ enum AdminCmd {
         #[arg(long)]
         target: Option<PathBuf>,
     },
-    /// Import skill folders (each with a SKILL.md, as in ~/.claude/skills) into a company.
-    SkillsImport {
-        #[arg(long)]
-        company: String,
-        from: PathBuf,
-    },
+    /// Import skill folders (each with a SKILL.md, as in ~/.claude/skills) into the company.
+    SkillsImport { from: PathBuf },
     /// Copy every database into data_dir/admin-snapshots/<label>/ (kept until removed by hand).
     Snapshot {
         #[arg(long, default_value = "manual")]
@@ -139,8 +135,9 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Admin {
-            cmd: AdminCmd::CliPin { company, version },
+            cmd: AdminCmd::CliPin { version },
         } => {
+            let company = only_company(&cfg).await?;
             hyperhq::cli::pin(&cfg, &company, version.as_deref())?;
             match version {
                 Some(v) => println!("{company} stays on {v}; its worker switches within a minute"),
@@ -203,8 +200,9 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Admin {
-            cmd: AdminCmd::SkillsImport { company, from },
+            cmd: AdminCmd::SkillsImport { from },
         } => {
+            let company = only_company(&cfg).await?;
             for line in hyperhq::ops::import_skills(&cfg, &company, &from).await? {
                 println!("{line}");
             }
@@ -218,4 +216,12 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+/// The slug of this instance's one company, for commands that act on it.
+async fn only_company(cfg: &Config) -> anyhow::Result<String> {
+    let db = hyperhq::front::open_instance(cfg)?;
+    hyperhq::front::the_company(&db)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no company yet: run hyperhq admin company-add"))
 }

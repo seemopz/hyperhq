@@ -385,17 +385,11 @@ mod tests {
         let good = cfg(dir.path(), "fake:success");
         crate::front::add_account(&good, "a", "subscription").unwrap();
         crate::front::add_company(&good, "home", "a").unwrap();
-        crate::front::add_company(&good, "test", "a").unwrap();
         let p1 = install(&good, "1.0.0", "test").await.unwrap();
         let p2 = install(&good, "2.0.0", "test").await.unwrap();
         pin(&good, "home", Some("1.0.0")).unwrap();
         let c = open(&good.instance_db(), INSTANCE_MIGRATIONS).unwrap();
         assert_eq!(for_company(&c, "home").unwrap(), Some(p1));
-        assert_eq!(
-            for_company(&c, "test").unwrap(),
-            Some(p2.clone()),
-            "others follow the active one"
-        );
         assert!(pin(&good, "home", Some("9.9.9")).is_err(), "only probed versions");
         assert!(pin(&good, "nope", Some("1.0.0")).is_err());
         pin(&good, "home", None).unwrap();

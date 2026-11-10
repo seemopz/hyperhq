@@ -12,7 +12,7 @@ Spec §19. Nothing is imported from Paperclip; agents are rebuilt by hand. Paper
 
 1. `sudo sh ops/install.sh --binary target/release/hyperhq --web web/dist --company test` (creates `hyperhq`, `hyperhq-sock`, `hq-test`, units, `/etc/hyperhq/hyperhq.toml`).
 2. `sudo sh ops/spikes/sandbox-check.sh hq-test` prints `RESULT: sandbox feasible` (otherwise decide: `sandbox = "off"` with the known risk, or an AppArmor profile for bwrap). It needs the user `hq-test` from step 1.
-3. In `/etc/hyperhq/hyperhq.toml`: `[limits] global_tasks = 2` while both systems share the subscription (the limit holds per company: once `home` runs next to `test`, set it to 1, or pause `test`'s agents); `sandbox = "bwrap"` (the UI is in `/usr/local/share/hyperhq/web`, the default `web_dir`). The config is read at start: change it before step 6, or restart the units afterwards.
+3. In `/etc/hyperhq/hyperhq.toml`: `[limits] global_tasks = 2` while both systems share the subscription (the limit holds per company: set it to 1 once Paperclip no longer runs); `sandbox = "bwrap"` (the UI is in `/usr/local/share/hyperhq/web`, the default `web_dir`). The config is read at start: change it before step 6, or restart the units afterwards.
 4. Copy the nftables rules of `pc-home` for `hq-test` (later `hq-home`), `systemctl reload nftables`.
 5. `admin cli-install <version>` with the token in the environment (the probe must pass).
 6. First admin and account as in `ops/README.md` "First start", but the company is `test`: `sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin company-add test --account main`, then `sudo systemctl enable --now hyperhq-front hyperhq-worker@test` and `sudo tailscale serve --bg --https=443 http://127.0.0.1:8470`.
@@ -26,9 +26,11 @@ Spec §19. Nothing is imported from Paperclip; agents are rebuilt by hand. Paper
 - Exercise once each: a question to a person, an approval, a stop, a worker restart during a run (`systemctl restart hyperhq-worker@test`: the run drains or is requeued, never failed), `sudo hyperhq admin update target/release/hyperhq` with a fresh build, `sudo hyperhq admin snapshot`.
 - Anything odd goes into the HyperHQ repo as an issue before moving on.
 
-## 3. Homelab company
+## 3. Homelab agents
 
-1. `sudo sh ops/install.sh --company home` (creates `hq-home` and adds `hyperhq` to its group), then `sudo systemctl restart hyperhq-front` (the front reaches the new worker's socket only after a restart picks up that group), `sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin company-add home --account main`, `sudo systemctl enable --now hyperhq-worker@home` (until it runs, `/health` answers 503), nftables of `pc-home`. Set `global_tasks = 1` now (see 1.3) and `sudo systemctl restart hyperhq-worker@test hyperhq-worker@home`.
+This instance runs one company, so the homelab agents move into the company from step 2 (`test`); there is no second company to add.
+
+1. Set `global_tasks = 1` now (see 1.3) and `sudo systemctl restart hyperhq-worker@test`.
 2. Rebuild each homelab agent from its Paperclip definition by hand (AGENT.md), with budgets and `may_*` rights no wider than in Paperclip. Secrets go in as company secrets; `GITHUB_TOKEN_NO_MERGE` for agents without `may_merge`.
 3. Projects with their repositories or folders; routines (cron) re-entered and **left disabled**.
 4. People: members, roles, team leads; notification channels per person.

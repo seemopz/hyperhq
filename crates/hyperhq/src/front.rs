@@ -81,11 +81,10 @@ pub fn public_router(st: Arc<FrontState>) -> Router {
         .route("/auth/logout", post(logout))
         .route("/auth/me", get(me))
         .route("/auth/password", post(change_password))
-        .route("/api/companies", get(list_companies))
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/users/{id}", axum::routing::patch(update_user))
-        .route("/api/companies/{slug}/{*rest}", any(proxy))
-        .route("/hooks/{slug}/{routine}", post(routine_hook))
+        .route("/api/company/{*rest}", any(proxy))
+        .route("/hooks/{routine}", post(routine_hook))
         .merge(crate::notify::routes())
         .merge(crate::system::routes())
         .route(
@@ -98,15 +97,18 @@ pub fn public_router(st: Arc<FrontState>) -> Router {
 
 /// A routine's webhook (spec §6.6, off unless enabled). No session: the routine's token, checked by
 /// the worker, is the credential.
-async fn routine_hook(State(st): S, Path((slug, routine)): Path<(String, String)>, headers: HeaderMap) -> Response {
+async fn routine_hook(State(st): S, Path(routine): Path<String>, headers: HeaderMap) -> Response {
     let token = headers
         .get("x-hyperhq-token")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_owned();
-    if validate_slug(&slug).is_err() || token.is_empty() || routine.contains('/') {
+    if token.is_empty() || routine.contains('/') {
         return error(StatusCode::UNAUTHORIZED, "token required");
     }
+    let Ok(Some(slug)) = the_company(&st.db).await else {
+        return error(StatusCode::UNAUTHORIZED, "token required");
+    };
     let hdrs = [("x-hyperhq-token", token.as_str())];
     match worker(&st, &slug)
         .request(
@@ -122,7 +124,7 @@ async fn routine_hook(State(st): S, Path((slug, routine)): Path<(String, String)
             *resp.status_mut() = r.status;
             resp
         }
-        // The same answer as a wrong token: callers learn nothing about which companies exist.
+        // The same answer as a wrong token: callers learn nothing about the instance.
         Err(_) => error(StatusCode::UNAUTHORIZED, "token required"),
     }
 }
@@ -581,41 +583,6 @@ async fn update_user(State(st): S, headers: HeaderMap, Path(id): Path<String>, J
     }
 }
 
-/// Companies the caller belongs to (instance admins see all), with the caller's role.
-async fn list_companies(State(st): S, headers: HeaderMap) -> Response {
-    let Some(user) = current_user(&st, &headers).await else {
-        return error(StatusCode::UNAUTHORIZED, "log in first");
-    };
-    let list = match companies(&st.db).await {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!("companies: {e:#}");
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
-        }
-    };
-    let caller = Caller::User(user);
-    let ident = identity_headers(&st, &caller);
-    let hdrs: Vec<(&str, &str)> = ident.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let mut out = Vec::new();
-    for (slug, _) in list {
-        let r = worker(&st, &slug)
-            .request(Method::GET, "/me", &hdrs, Bytes::new())
-            .await;
-        match r {
-            Ok(r) if r.status.is_success() => {
-                let me: serde_json::Value = r.json().unwrap_or_default();
-                out.push(json!({ "slug": slug, "role": me["role"], "reachable": true }));
-            }
-            Ok(_) => {}
-            Err(_) if matches!(&caller, Caller::User(u) if u.instance_admin) => {
-                out.push(json!({ "slug": slug, "role": "admin", "reachable": false }));
-            }
-            Err(_) => {}
-        }
-    }
-    Json(out).into_response()
-}
-
 pub fn internal_router(st: Arc<FrontState>) -> Router {
     Router::new()
         .route("/internal/companies/{slug}/account", get(company_account))
@@ -692,20 +659,18 @@ fn worker(st: &FrontState, slug: &str) -> Client {
     Client::new(st.cfg.worker_socket(slug))
 }
 
-async fn companies(db: &Db) -> anyhow::Result<Vec<(String, String)>> {
+/// The slug of the instance's one company, once `company-add` has run.
+pub async fn the_company(db: &Db) -> anyhow::Result<Option<String>> {
     db.call(|c| {
-        let mut s = c.prepare("SELECT slug, account_id FROM companies ORDER BY slug")?;
-        Ok(s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<_, _>>()?)
+        Ok(c.query_row("SELECT slug FROM companies LIMIT 1", [], |r| r.get(0))
+            .optional()?)
     })
     .await
 }
 
-/// For an external monitor: overall status and per-worker state. Company names are shown only to a
-/// logged-in instance admin.
-async fn health(State(st): S, headers: HeaderMap) -> Response {
-    let show_names = current_user(&st, &headers).await.is_some_and(|u| u.instance_admin);
-    let list = match companies(&st.db).await {
+/// For an external monitor: overall status and the worker's state. The company name is not shown.
+async fn health(State(st): S) -> Response {
+    let slug = match the_company(&st.db).await {
         Ok(l) => l,
         Err(e) => {
             tracing::error!("health: {e:#}");
@@ -717,11 +682,11 @@ async fn health(State(st): S, headers: HeaderMap) -> Response {
         }
     };
     let stale_after = 3 * st.cfg.tick_ms as i64 + 5_000;
-    let mut workers = Vec::new();
-    let mut ok = true;
-    for (slug, _) in list {
+    let mut ok = slug.is_some();
+    let mut entry = serde_json::Value::Null;
+    if let Some(slug) = slug {
         let h = tokio::time::timeout(Duration::from_secs(2), worker(&st, &slug).get("/health")).await;
-        let entry = match h {
+        entry = match h {
             Ok(Ok(r)) if r.status.is_success() => {
                 let v: serde_json::Value = r.json().unwrap_or_default();
                 let tick_age = now_ms() - v["last_tick_ms"].as_i64().unwrap_or(0);
@@ -731,7 +696,7 @@ async fn health(State(st): S, headers: HeaderMap) -> Response {
                     ok = false;
                 }
                 json!({
-                    "company": slug, "reachable": true, "tick_age_ms": tick_age,
+                    "reachable": true, "tick_age_ms": tick_age,
                     "queued": v["queued"], "running": v["running"], "paused_until_ms": v["paused_until_ms"],
                     "sandbox": v["sandbox"],
                     // Informational: a monitor may alert when it exceeds ~13 h (two missed copies).
@@ -740,14 +705,9 @@ async fn health(State(st): S, headers: HeaderMap) -> Response {
             }
             _ => {
                 ok = false;
-                json!({"company": slug, "reachable": false})
+                json!({"reachable": false})
             }
         };
-        let mut entry = entry;
-        if !show_names && let Some(o) = entry.as_object_mut() {
-            o.remove("company");
-        }
-        workers.push(entry);
     }
     let status = if ok {
         StatusCode::OK
@@ -758,7 +718,7 @@ async fn health(State(st): S, headers: HeaderMap) -> Response {
         status,
         Json(json!({
             "status": if ok { "ok" } else { "degraded" },
-            "workers": workers,
+            "worker": entry,
             "instance_snapshot_age_ms": crate::db::newest_snapshot_ms(&st.cfg.data_dir.join("snapshots"), "instance")
                 .map(|t| now_ms() - t),
         })),
@@ -766,26 +726,25 @@ async fn health(State(st): S, headers: HeaderMap) -> Response {
         .into_response()
 }
 
-async fn proxy(State(st): S, Path((slug, rest)): Path<(String, String)>, req: Request) -> Response {
-    // Authenticate first, so company names cannot be probed without logging in.
-    let caller = match authenticate(&st, req.method(), req.headers(), &slug).await {
+async fn proxy(State(st): S, Path(rest): Path<String>, req: Request) -> Response {
+    let slug = match the_company(&st.db).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!("proxy: {e:#}");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
+    // Authenticate first, so the state of the instance cannot be probed without logging in.
+    let caller = match authenticate(&st, req.method(), req.headers(), slug.as_deref().unwrap_or("")).await {
         Ok(c) => c,
         Err(resp) => return *resp,
     };
-    let s = slug.clone();
-    let known = validate_slug(&slug).is_ok()
-        && matches!(
-            st.db
-                .call(move |c| Ok(c
-                    .query_row("SELECT 1 FROM companies WHERE slug=?1", [s], |_| Ok(()))
-                    .optional()?
-                    .is_some()))
-                .await,
-            Ok(true)
+    let Some(slug) = slug else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no company yet: run hyperhq admin company-add",
         );
-    if !known {
-        return error(StatusCode::NOT_FOUND, "unknown company");
-    }
+    };
     let rest = rest.trim_start_matches('/');
     let first = rest.split('/').next().unwrap_or("");
     // Worker-internal routes, its unauthenticated health and agents' MCP endpoint stay off the API.
@@ -795,11 +754,7 @@ async fn proxy(State(st): S, Path((slug, rest)): Path<(String, String)>, req: Re
     let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
     // Forward the path as the browser encoded it: `rest` is decoded, and a space, a non-ASCII
     // letter or `%3F` in a file name would otherwise break the request or turn into a query.
-    let raw = req
-        .uri()
-        .path()
-        .strip_prefix(&format!("/api/companies/{slug}"))
-        .unwrap_or("/");
+    let raw = req.uri().path().strip_prefix("/api/company").unwrap_or("/");
     let uri = format!("/{}{query}", raw.trim_start_matches('/'));
     let method: Method = req.method().clone();
     let ct = req
@@ -1047,6 +1002,12 @@ pub async fn unpause_account(cfg: &Config, id: &str) -> anyhow::Result<()> {
 pub fn add_company(cfg: &Config, slug: &str, account: &str) -> anyhow::Result<()> {
     validate_slug(slug)?;
     let c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
+    if let Some(existing) = c
+        .query_row("SELECT slug FROM companies LIMIT 1", [], |r| r.get::<_, String>(0))
+        .optional()?
+    {
+        anyhow::bail!("this instance already runs company {existing}; run another company as its own instance");
+    }
     c.execute(
         "INSERT INTO companies(slug, account_id, created_ms) VALUES(?1, ?2, ?3)",
         params![slug, account, now_ms()],
@@ -1092,7 +1053,10 @@ mod tests {
         let ((s, _), _) = send_with(public_router(st.clone()), "GET", "/api/nope", "", &[]).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "unknown API paths are not the app");
         let ((_, v), _) = send_with(public_router(st), "GET", "/health", "", &[]).await;
-        assert_eq!(v["status"], "ok", "health is still the JSON health check");
+        assert_eq!(
+            v["status"], "degraded",
+            "health is still the JSON health check (no company yet)"
+        );
     }
 
     #[tokio::test]
@@ -1154,11 +1118,81 @@ mod tests {
         add_user(&c, "ada@example.org", "Ada", PW, false).unwrap();
         add_account(&c, "a", "subscription").unwrap();
         add_account(&c, "b", "subscription").unwrap();
-        for (slug, acc) in [("one", "a"), ("two", "a"), ("three", "b")] {
-            add_company(&c, slug, acc).unwrap();
-        }
+        add_company(&c, "one", "a").unwrap();
         let db = open_instance(&c).unwrap();
         Arc::new(FrontState::new(c, db).unwrap())
+    }
+
+    /// An instance before `company-add`.
+    async fn state_without_company(dir: &std::path::Path) -> Arc<FrontState> {
+        let c = cfg(dir);
+        add_user(&c, "ada@example.org", "Ada", PW, false).unwrap();
+        let db = open_instance(&c).unwrap();
+        Arc::new(FrontState::new(c, db).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_second_company_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let err = add_company(&st.cfg, "two", "a").unwrap_err();
+        assert!(format!("{err:#}").contains("already runs company one"), "{err:#}");
+        let n: i64 = st
+            .db
+            .call(|c| Ok(c.query_row("SELECT count(*) FROM companies", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[tokio::test]
+    async fn company_api_reaches_the_one_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        fake_worker(st.cfg.worker_socket("one"), true);
+        assert_eq!(authed(&st, "GET", "/api/company/me", "").await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn company_api_before_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_without_company(dir.path()).await;
+        let (s, v) = authed(&st, "GET", "/api/company/tasks", "").await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(v["error"].as_str().unwrap().contains("no company yet"), "{v}");
+        let (s, _) = send(public_router(st), "GET", "/api/company/tasks", "").await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "login comes first");
+    }
+
+    #[tokio::test]
+    async fn old_company_paths_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        fake_worker(st.cfg.worker_socket("one"), true);
+        for path in ["/api/companies", "/api/companies/one/tasks"] {
+            assert_eq!(authed(&st, "GET", path, "").await.0, StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn routine_hooks_need_a_token_and_reach_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let (s, _) = send(public_router(st.clone()), "POST", "/hooks/r1", "").await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "no token");
+        // No worker answers: the same 401 as a wrong token.
+        let h = [("x-hyperhq-token", "t")];
+        let ((s, _), _) = send_with(public_router(st.clone()), "POST", "/hooks/r1", "", &h).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let sock = st.cfg.worker_socket("one");
+        let listener = uds::bind_exclusive(&sock).unwrap();
+        let app = Router::new().route(
+            "/internal/routines/{id}/webhook",
+            post(|Path(id): Path<String>| async move { Json(json!({"fired": id})) }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let ((s, v), _) = send_with(public_router(st), "POST", "/hooks/r1", "", &h).await;
+        assert_eq!((s, v), (StatusCode::OK, json!({"fired": "r1"})));
     }
 
     #[tokio::test]
@@ -1173,7 +1207,7 @@ mod tests {
             })
             .await
             .unwrap();
-        for want in ["account.add:a", "account.add:b", "company.add:one", "company.add:three"] {
+        for want in ["account.add:a", "account.add:b", "company.add:one"] {
             assert!(actions.iter().any(|a| a == want), "{want} missing in {actions:?}");
         }
     }
@@ -1644,13 +1678,17 @@ mod tests {
         let st = state(dir.path()).await;
         fake_worker(st.cfg.worker_socket("one"), true);
         assert_eq!(
-            send(public_router(st.clone()), "GET", "/api/companies/one/tasks/t1", "")
+            send(public_router(st.clone()), "GET", "/api/company/tasks/t1", "")
                 .await
                 .0,
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
-            send(public_router(st), "GET", "/api/companies", "").await.0,
+            send(public_router(st.clone()), "GET", "/api/company/me", "").await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(public_router(st), "GET", "/api/company/tasks/t1", "").await.0,
             StatusCode::UNAUTHORIZED
         );
     }
@@ -1664,7 +1702,7 @@ mod tests {
         let ((s, v), _) = send_with(
             public_router(st),
             "GET",
-            "/api/companies/one/echo",
+            "/api/company/echo",
             "",
             &[
                 ("cookie", &cookie),
@@ -1690,7 +1728,7 @@ mod tests {
             async move {
                 let mut h: Vec<(&str, &str)> = vec![("cookie", cookie.as_str())];
                 h.extend(hdrs.iter().map(|(k, v)| (*k, v.as_str())));
-                send_with(public_router(st), "POST", "/api/companies/one/echo", "{}", &h)
+                send_with(public_router(st), "POST", "/api/company/echo", "{}", &h)
                     .await
                     .0
                     .0
@@ -1728,7 +1766,7 @@ mod tests {
         let ((s, v), _) = send_with(
             public_router(st.clone()),
             "POST",
-            "/api/companies/one/echo",
+            "/api/company/echo",
             "{}",
             &[("authorization", "Bearer ghq_sk_one_abc")],
         )
@@ -1737,7 +1775,7 @@ mod tests {
         let ((s, _), _) = send_with(
             public_router(st),
             "GET",
-            "/api/companies/one/echo",
+            "/api/company/echo",
             "",
             &[("authorization", "Bearer ghq_sk_two_abc")],
         )
@@ -1746,22 +1784,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn companies_list_shows_memberships() {
-        let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path()).await;
-        fake_worker(st.cfg.worker_socket("one"), true);
-        let (s, v) = authed(&st, "GET", "/api/companies", "").await;
-        assert_eq!(s, StatusCode::OK);
-        assert_eq!(v, json!([{"slug": "one", "role": "member", "reachable": true}]));
-    }
-
-    #[tokio::test]
-    async fn pause_fans_out_to_companies_on_same_account() {
+    async fn pause_reaches_the_company_on_the_account() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path()).await;
         let one = fake_worker(st.cfg.worker_socket("one"), true);
-        let two = fake_worker(st.cfg.worker_socket("two"), true);
-        let three = fake_worker(st.cfg.worker_socket("three"), true);
         let (s, _) = send(
             internal(st.clone()),
             "POST",
@@ -1772,9 +1798,7 @@ mod tests {
         assert_eq!(s, StatusCode::NO_CONTENT);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(one.lock().unwrap().len(), 1);
-        assert_eq!(two.lock().unwrap().len(), 1);
-        assert!(three.lock().unwrap().is_empty());
-        let (_, acc) = send(internal(st.clone()), "GET", "/internal/companies/two/account", "").await;
+        let (_, acc) = send(internal(st.clone()), "GET", "/internal/companies/one/account", "").await;
         assert_eq!(
             (acc["account_id"].clone(), acc["paused_until_ms"].clone()),
             (json!("a"), json!(123))
@@ -1800,33 +1824,36 @@ mod tests {
     async fn health_degraded_when_worker_down() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path()).await;
-        fake_worker(st.cfg.worker_socket("one"), true);
-        fake_worker(st.cfg.worker_socket("two"), true);
         let (s, h) = send(public_router(st.clone()), "GET", "/health", "").await;
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{h}");
-        assert_eq!(
-            h["workers"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|w| w["reachable"] == false)
-                .count(),
-            1
-        );
-        fake_worker(st.cfg.worker_socket("three"), true);
+        assert_eq!(h["worker"]["reachable"], false);
+        assert!(h["worker"].get("company").is_none(), "the name is never shown: {h}");
+        fake_worker(st.cfg.worker_socket("one"), true);
         let (s, h) = send(public_router(st), "GET", "/health", "").await;
         assert_eq!(s, StatusCode::OK, "{h}");
+        assert_eq!(h["worker"]["reachable"], true);
+        assert!(h["worker"].get("company").is_none(), "{h}");
     }
 
     #[tokio::test]
     async fn health_degraded_when_scheduler_stalls() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path()).await;
-        fake_worker(st.cfg.worker_socket("one"), true);
-        fake_worker(st.cfg.worker_socket("two"), false);
-        fake_worker(st.cfg.worker_socket("three"), true);
+        fake_worker(st.cfg.worker_socket("one"), false);
         let (s, _) = send(public_router(st), "GET", "/health", "").await;
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn health_without_company() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_without_company(dir.path()).await;
+        let (s, h) = send(public_router(st), "GET", "/health", "").await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            (h["status"].clone(), h["worker"].clone()),
+            (json!("degraded"), json!(null))
+        );
     }
 
     #[tokio::test]
@@ -1834,32 +1861,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path()).await;
         fake_worker(st.cfg.worker_socket("one"), true);
-        let (s, v) = authed(&st, "GET", "/api/companies/one/tasks/t1", "").await;
+        let (s, v) = authed(&st, "GET", "/api/company/tasks/t1", "").await;
         assert_eq!((s, v), (StatusCode::OK, json!({"id": "t1"})));
-        let (s, v) = authed(&st, "GET", "/api/companies/one/tasks/Bericht%20Q3%3F%C3%BC.md", "").await;
+        let (s, v) = authed(&st, "GET", "/api/company/tasks/Bericht%20Q3%3F%C3%BC.md", "").await;
         assert_eq!(
             (s, v),
             (StatusCode::OK, json!({"id": "Bericht Q3?ü.md"})),
             "encoded names reach the worker intact"
         );
         for path in [
-            "/api/companies/one/tasks/%2e%2e/internal/account-pause",
-            "/api/companies/one/%69nternal/account-pause",
+            "/api/company/tasks/%2e%2e/internal/account-pause",
+            "/api/company/%69nternal/account-pause",
         ] {
             assert_eq!(authed(&st, "POST", path, "{}").await.0, StatusCode::NOT_FOUND, "{path}");
         }
-        assert_eq!(
-            authed(&st, "GET", "/api/companies/nope/tasks/t1", "").await.0,
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(
-            authed(&st, "GET", "/api/companies/two/tasks/t1", "").await.0,
-            StatusCode::BAD_GATEWAY
-        );
         for path in [
-            "/api/companies/one/internal/account-pause",
-            "/api/companies/one//internal/account-pause",
-            "/api/companies/one/tasks/../internal/account-pause",
+            "/api/company/internal/account-pause",
+            "/api/company//internal/account-pause",
+            "/api/company/tasks/../internal/account-pause",
         ] {
             assert_eq!(authed(&st, "POST", path, "{}").await.0, StatusCode::NOT_FOUND, "{path}");
         }

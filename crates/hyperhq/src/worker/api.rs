@@ -3351,7 +3351,7 @@ async fn enable_webhook(State(st): S, actor: Actor, Path(id): Path<String>) -> A
         Ok(())
     })
     .await?;
-    let path = format!("/hooks/{}/{id}", st.company);
+    let path = format!("/hooks/{id}");
     Ok(Json(
         json!({"url_path": path, "token": token, "header": "X-HyperHQ-Token"}),
     ))
@@ -3369,7 +3369,7 @@ async fn disable_webhook(State(st): S, actor: Actor, Path(id): Path<String>) -> 
     .await
 }
 
-/// Reached only through the front's `/hooks/<slug>/<id>`; the token proves the caller.
+/// Reached only through the front's `/hooks/<id>`; the token proves the caller.
 async fn webhook_fire(
     State(st): S,
     Path(id): Path<String>,

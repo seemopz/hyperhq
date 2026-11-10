@@ -36,13 +36,13 @@ admin subcommands, plus a React single-page app served by the front.
                          HTTP/1.1 over Unix sockets    │ proxy, system calls   │ account lookup,
                          (identity headers + secret)   │                       │ pause, notify
                          ┌─────────────────────────────┴───┐     ┌────────────┴───────────┐
-                         ▼                                 ▼     │  run_dir/front.sock     │
-              run_dir/home.sock                  run_dir/lab.sock└──────────▲──────────────┘
-          ┌───────────────────────────┐   ┌───────────────────────────┐     │
-          │ hyperhq worker --company  │   │ hyperhq worker --company  │─────┘
-          │ home        (user hq-home)│   │ lab          (user hq-lab)│
-          │ owns companies/home/…     │   │ owns companies/lab/…      │
-          └──────┬────────────────────┘   └───────────────────────────┘
+                         ▼                                       │  run_dir/front.sock     │
+              run_dir/home.sock                                    └──────────▲──────────────┘
+          ┌───────────────────────────┐                                       │
+          │ hyperhq worker --company  │───────────────────────────────────────┘
+          │ home        (user hq-home)│        one company per instance:
+          │ owns companies/home/…     │        another company is another instance
+          └──────┬────────────────────┘
                  │ spawns one process group per run / live chat
                  ▼
           bwrap … -- claude -p --output-format stream-json …   (stdin: briefing, stdout: events)
@@ -95,6 +95,7 @@ uid, or `hq-<slug>` for company `<slug>` only.
 
 | Surface | Listener | Notes |
 |---|---|---|
+| Public routes | (in `src/front.rs`) | `/auth/*`, `/api/users`, `ANY /api/company/{*rest}` (proxied to the one worker's `/{rest}`), `POST /hooks/{routine}` (routine webhooks), `/health`, the UI files. No slug in any public path; `/api/companies…` and `/hooks/{slug}/…` are gone. |
 | Public UI/API | TCP `front.listen`, default `127.0.0.1:8470` (`src/config.rs:73`) | Loopback only; published with `sudo tailscale serve --bg --https=443 http://127.0.0.1:8470`. A busy port is an error, never another port (`src/front.rs:621`). |
 | Front ↔ worker | HTTP/1.1 over UDS (`src/uds.rs`, hyper client, one connection per request) | Front forwards `content-type`, `content-disposition`, `content-security-policy` back (`src/uds.rs:44`). |
 | Outbound from front | `reqwest`/`lettre`/`ldap3` | Web Push, webhooks, Telegram, SMTP for notifications; LDAP. |
@@ -258,7 +259,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 
 | File | Responsibility |
 |---|---|
-| `src/front.rs` | `FrontState`; public router (UI files, `/auth/*`, `/api/users`, `/api/companies`, proxy, routine webhooks, `/health`); internal router for workers; CSRF rule; identity headers; admin functions that write the instance DB (`add_account`, `add_user`, `add_company`, `unpause_account`). |
+| `src/front.rs` | `FrontState`; public router (UI files, `/auth/*`, `/api/users`, `/api/company/…` proxy, routine webhooks, `/health`); internal router for workers; CSRF rule; identity headers; admin functions that write the instance DB (`add_account`, `add_user`, `add_company`, `unpause_account`). |
 | `src/auth.rs` | Argon2 passwords, session tokens (only hashes stored), login throttle, directory users. |
 | `src/ldap.rs` | LDAP (LLDAP) sign-in: service bind, search, user bind; group → role mapping. |
 | `src/notify.rs` | Notification channels (webhook, Telegram, e-mail, Web Push), per-person channel API, SSRF-safe resolver, delivery endpoint for workers. |
@@ -382,14 +383,14 @@ Browser                      front (src/front.rs:240)                    instanc
 
 ### 5.2 A browser API call through the front to a worker
 
-Example: `PATCH /api/companies/home/tasks/<id>`.
+Example: `PATCH /api/company/tasks/<id>`.
 
-1. **Route** — `/api/companies/{slug}/{*rest}` → `proxy` (`src/front.rs:761`).
+1. **Route** — `/api/company/{*rest}` → `proxy` (`src/front.rs:761`).
 2. **Authenticate** (`src/front.rs:184`): a `Bearer ghq_sk_<slug>_…` header is a service key and is
    passed through unchecked (the worker checks it); anything else needs a live session cookie, and
    mutating methods must pass `csrf_ok`.
-3. **Company check**: valid slug and a row in `companies`; otherwise 404 (after auth, so names
-   cannot be probed).
+3. **Company**: the slug comes from `the_company` (the one row in `companies`), never from the path;
+   without a row the answer is 503 `no company yet` (after auth).
 4. **Path filter**: first segment `internal`, `health` or `mcp`, or any `.`/`..` segment → 404.
    The raw (still percent-encoded) path and query are forwarded; body limit 16 MiB.
 5. **Identity headers** (`src/front.rs:219`), built from scratch so nothing the client sent under
@@ -411,10 +412,7 @@ Example: `PATCH /api/companies/home/tasks/<id>`.
     `content-security-policy`, and adds `x-content-type-options: nosniff`. An unreachable worker is
     502.
 
-`GET /api/companies` is handled by the front itself: it asks every worker `GET /me` with the
-caller's identity and lists the ones that answer (instance admins also see unreachable ones).
-
-Routine webhooks (`POST /hooks/{slug}/{routine}`, `src/front.rs:98`) skip the session: the front
+Routine webhooks (`POST /hooks/{routine}`, `src/front.rs:98`) skip the session: the front
 forwards only `x-hyperhq-token` to the worker's `/internal/routines/{id}/webhook`, which compares
 its hash with `routines.webhook_hash`, requires `enabled = 1`, and refuses a second firing within
 60 s (`src/worker/api.rs:3263`). Every failure looks like 401 to the caller.
@@ -887,13 +885,13 @@ The front joins a new worker group only on restart.
 |---|---|---|
 | `account-add <id> --kind subscription\|api_key` | Insert into `accounts`. | `hyperhq` |
 | `account-unpause <id>` | Clear `paused_until_ms`, audit, tell each worker (`/internal/account-unpause` with the front key). | `hyperhq` |
-| `company-add <slug> --account <id>` | Insert into `companies`. | `hyperhq` |
+| `company-add <slug> --account <id>` | Insert into `companies`; refused when the instance already runs a company. | `hyperhq` |
 | `user-add <email> --name … [--instance-admin]` | Password from stdin's first line (≥ 12 chars). | `hyperhq` |
 | `cli-install <version>` | Run `cli_installer` (default `npm install -g --prefix {dir} @anthropic-ai/claude-code@{version}`) into `cli/<v>.installing`, rename, probe with `cli_probe_model` (one `-p` run must return a successful `result`), then mark `active` (old one `previous`). Never reinstalls an active/previous version. Workers pick it up within a minute. | `hyperhq` (with a token for the probe) |
 | `cli-rollback` | Swap `active` with the newest `previous`. | `hyperhq` |
 | `cli-token-set` | Store the probe credential (stdin's first line) in `cli-probe.token`; probes use it when the environment has none. | `hyperhq` |
-| `cli-pin <company> [version]` | Pin a company to a probed version, or follow the active one again (`src/cli.rs:47`). | `hyperhq` |
-| `skills-import --company <slug> <dir>` | Upload skill folders through the worker with the front key. | `hyperhq` |
+| `cli-pin [version]` | Pin the company to a probed version, or follow the active one again (`src/cli.rs:47`). | `hyperhq` |
+| `skills-import <dir>` | Upload skill folders through the worker with the front key. | `hyperhq` |
 | `snapshot [--label]` | Copy every DB (no migration) into `admin-snapshots/<label>/`. | root |
 | `update <binary> [--target]` | See below. | root |
 | `rollback [--restore <dir>] [--target]` | See below. | root |
@@ -922,12 +920,11 @@ are 0600 and fsynced.
 
 ### 9.5 `/health`
 
-Front `GET /health` (`src/front.rs:698`, unauthenticated): asks each worker's `/health` (2 s
-timeout) and returns 200 `{"status":"ok"}` only if every worker is reachable, its last successful
+Front `GET /health` (`src/front.rs:698`, unauthenticated): asks the worker's `/health` (2 s
+timeout) and returns 200 `{"status":"ok"}` only if the worker is reachable, its last successful
 tick is younger than `3 × tick_ms + 5 s`, and it has learned the front's key (`front_linked`);
-otherwise 503 `degraded`. Per worker: `reachable`, `tick_age_ms`, `queued`, `running`,
-`paused_until_ms`, `sandbox`, `snapshot_age_ms`; plus `instance_snapshot_age_ms`. Company names
-appear only for a logged-in instance admin. The worker's own `/health` (`src/worker/api.rs:374`) is
+otherwise 503 `degraded` (also before `company-add`, with `worker: null`). The `worker` object: `reachable`, `tick_age_ms`, `queued`, `running`,
+`paused_until_ms`, `sandbox`, `snapshot_age_ms`; plus `instance_snapshot_age_ms`. The company name is never shown. The worker's own `/health` (`src/worker/api.rs:374`) is
 not reachable through the proxy.
 
 ---

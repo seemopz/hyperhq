@@ -1,6 +1,6 @@
 # Running HyperHQ
 
-Target: a Debian 13 host with systemd, no Docker. One front unit, one worker unit per company, each worker under its own OS user (`hq-<company>`), runs sandboxed with bubblewrap.
+Target: a Debian 13 host with systemd, no Docker. One instance runs exactly one company: one front unit, one worker unit under its own OS user (`hq-<company>`), sandboxed with bubblewrap. Another company is another instance on its own host (VM/LXC) and its own subdomain, never a second worker on this host.
 
 ## Layout
 
@@ -43,7 +43,7 @@ Then, once:
 
 1. Check the sandbox: `sudo sh ops/spikes/sandbox-check.sh hq-home` (must print `RESULT: sandbox feasible`; otherwise set `sandbox = "off"` and know that agents of a company are not isolated from each other).
 2. Copy the nftables rules of the matching Paperclip user (`pc-home` → `hq-home`) and reload with `systemctl reload nftables`.
-3. Install the CLI: store the probe token once (`sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin cli-token-set`, token on stdin, or later in the UI under System), then `sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin cli-install <version>` (or point `claude_bin` at an existing install). Later versions show up in the UI under System (checked daily with `cli_latest`, by default `npm view`; the front needs outbound HTTPS to the npm registry) and are installed there with one click, never automatically. The token is only for the probe run that must pass before the version becomes active; a version in use is never reinstalled, and `admin cli-rollback` returns to the previous one. To try a new version on one company first, keep the others where they are (`admin cli-pin home <current version>`), install the new one, and later `admin cli-pin home` (no version) to follow the active one again.
+3. Install the CLI: store the probe token once (`sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin cli-token-set`, token on stdin, or later in the UI under System), then `sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin cli-install <version>` (or point `claude_bin` at an existing install). Later versions show up in the UI under System (checked daily with `cli_latest`, by default `npm view`; the front needs outbound HTTPS to the npm registry) and are installed there with one click, never automatically. The token is only for the probe run that must pass before the version becomes active; a version in use is never reinstalled, and `admin cli-rollback` returns to the previous one. To try a new version later, keep the company where it is (`admin cli-pin <current version>`), install the new one, and later `admin cli-pin` (no version) to follow the active one again.
 
 ## First start
 
@@ -65,13 +65,13 @@ There is no claim URL: the first admin exists before the first start.
 Runs authenticate with a long-lived token, not with a shared login file (see `docs/spikes/claude-cli.md`):
 
 1. On any machine with a browser: `claude setup-token` (one year, model requests only).
-2. Store it as the company secret `CLAUDE_CODE_OAUTH_TOKEN`: in the UI under Company → Secrets (or `PUT /api/companies/home/secrets/CLAUDE_CODE_OAUTH_TOKEN` with `{"value": "…"}` in a logged-in session). Every run of the company receives it in its environment; nothing else does.
+2. Store it as the company secret `CLAUDE_CODE_OAUTH_TOKEN`: in the UI under Company → Secrets (or `PUT /api/company/secrets/CLAUDE_CODE_OAUTH_TOKEN` with `{"value": "…"}` in a logged-in session). Every run of the company receives it in its environment; nothing else does.
 3. For an API-key company, store `ANTHROPIC_API_KEY` instead.
 4. Optional: with the secret `ANTHROPIC_API_KEY_FALLBACK`, the company keeps working while its subscription is rate-limited — its runs use that key (billed per token) until the limit resets; without it they wait. Runs receive it only during such a pause, as `ANTHROPIC_API_KEY`.
 
 ### Skills
 
-Import existing Claude Code skills once, with front and worker running. The import runs as `hyperhq`, which cannot read your home folder, so copy them first: `sudo cp -r ~/.claude/skills /var/lib/hyperhq/skills-import && sudo chown -R hyperhq: /var/lib/hyperhq/skills-import`, then `sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin skills-import --company home /var/lib/hyperhq/skills-import` (text files only; links and binaries are skipped and listed) and remove the copy. Agents use the skills listed under `skills:` in their AGENT.md; each run gets its own copy.
+Import existing Claude Code skills once, with front and worker running. The import runs as `hyperhq`, which cannot read your home folder, so copy them first: `sudo cp -r ~/.claude/skills /var/lib/hyperhq/skills-import && sudo chown -R hyperhq: /var/lib/hyperhq/skills-import`, then `sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin skills-import /var/lib/hyperhq/skills-import` (text files only; links and binaries are skipped and listed) and remove the copy. Agents use the skills listed under `skills:` in their AGENT.md; each run gets its own copy.
 
 ### GitHub tokens (hard lock)
 
@@ -89,18 +89,18 @@ Sharing one subscription across a team is not allowed; team members bring their 
 
 ## Acceptance checklist
 
-- [ ] `curl -s localhost:8470/health` → 200 with `status: "ok"` (only when every worker is reachable, ticking and linked to the front), each worker `reachable: true`, `sandbox: "bwrap"`.
+- [ ] `curl -s localhost:8470/health` → 200 with `status: "ok"` (only when the worker is reachable, ticking and linked to the front; before `company-add` it answers 503 with `worker: null`), `worker.reachable: true`, `worker.sandbox: "bwrap"`.
 - [ ] Wrong password five times → the sixth login answers 429.
 - [ ] A test agent with `model: claude-haiku-5-5` finishes a task "Reply with: ok"; its report is in the thread.
 - [ ] As `hq-home`, `ls /var/lib/hyperhq` and `cat /var/lib/hyperhq/instance.db` are denied; as `hyperhq`, `ls /var/lib/hyperhq/companies/home` is denied.
 - [ ] Inside a run (ask the agent to run `ls /var/lib/hyperhq/companies/home` and `ls /var/lib/hyperhq/companies/home/tasks`): besides system paths it sees only its own task folder, its agent's memory, its private run folder and, read-only, its project's repository and the CLI — no other task, no database, no `secret.key`.
 - [ ] `systemctl restart hyperhq-worker@home` during a run → the run ends `interrupted` and is requeued; nothing counts as failed.
 - [ ] `systemctl stop hyperhq-front` → `/health` monitor alarms; workers keep running their queues.
-- [ ] `/health` shows `snapshot_age_ms` for every worker and `instance_snapshot_age_ms` below 6 h after a day of running.
+- [ ] `/health` shows `worker.snapshot_age_ms` and `instance_snapshot_age_ms` below 6 h after a day of running.
 - [ ] A person enables a notification channel (Notifications page, "Send a test") and gets the test message.
 - [ ] An agent without `may_merge` that lists `GITHUB_TOKEN` gets the merge-less token: its secret file `GITHUB_TOKEN` (the prompt names the folder) holds the `GITHUB_TOKEN_NO_MERGE` value; check with `GH_TOKEN=$(cat <folder>/GITHUB_TOKEN) gh api user` and a merge attempt that GitHub refuses.
 - [ ] `sudo hyperhq admin update target/release/hyperhq` with a fresh build ends "updated and healthy"; `admin rollback` brings the previous binary back.
-- [ ] A routine created in Company → Routines stays disabled until enabled; "run now" creates its task; its webhook (`curl -X POST -H 'X-HyperHQ-Token: …' https://…/hooks/home/<id>`) does too, and answers 401 while the routine is disabled.
+- [ ] A routine created in Company → Routines stays disabled until enabled; "run now" creates its task; its webhook (`curl -X POST -H 'X-HyperHQ-Token: …' https://…/hooks/<id>`) does too, and answers 401 while the routine is disabled.
 - [ ] Changing your password on the profile page logs out your other browsers.
 
 ## Updates
@@ -110,9 +110,7 @@ cargo build --release -p hyperhq
 sudo hyperhq --config /etc/hyperhq/hyperhq.toml admin update target/release/hyperhq
 ```
 
-A company added later: `sudo sh ops/install.sh --company <slug>`, `sudo systemctl restart hyperhq-front` (it joins the new worker's group only on restart), `admin company-add <slug> --account <name>`, `sudo systemctl enable --now hyperhq-worker@<slug>`.
-
-Before the first update to a version with new unit files, run `sudo sh ops/install.sh --company <each slug>` again: it refreshes the units (for example the stop timeout that the drain needs). A new web UI goes in with `sudo sh ops/install.sh --web web/dist` (after `pnpm build`); the front serves it at once.
+Before the first update to a version with new unit files, run `sudo sh ops/install.sh --company <slug>` again: it refreshes the units (for example the stop timeout that the drain needs). A new web UI goes in with `sudo sh ops/install.sh --web web/dist` (after `pnpm build`); the front serves it at once.
 
 The update snapshots every database into `/var/lib/hyperhq/admin-snapshots/before-update-<time>/` (the last 5 updates are kept), keeps the running binary as `hyperhq.previous`, swaps in the new one, restarts the front and every worker, and waits up to 60 s for `/health`. If it does not turn healthy, the previous binary goes back by itself. Workers drain on restart: running runs get `drain_secs` (120 s) to finish.
 
