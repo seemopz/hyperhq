@@ -11,5 +11,6 @@ pub mod ops;
 pub mod run;
 pub mod setup;
 pub mod stream;
+pub mod system;
 pub mod uds;
 pub mod worker;

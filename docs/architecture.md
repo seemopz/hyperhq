@@ -113,6 +113,7 @@ uid, or `hq-<slug>` for company `<slug>` only.
 | Task/chat folder cleanup, protocol pruning | worker | 1 h | `src/worker/mod.rs:136` |
 | Company DB snapshot | worker | 6 h | `src/db/mod.rs:148` |
 | Instance DB snapshot | front | 6 h | `src/front.rs:633` |
+| Claude CLI version check (`cli_latest`, a notice per new version) | front | 24 h | `src/system.rs` |
 
 ---
 
@@ -130,7 +131,9 @@ data_dir/                                  0751 hyperhq            ── front
 ├── snapshots/instance-<UTC>.db            0700/0600  front's six-hourly copies
 ├── admin-snapshots/<label>/               root  `admin snapshot` / `admin update` copies
 │     instance-<UTC>.db, company-<slug>-<UTC>.db
-├── cli/<version>/bin/claude               pinned CLI installs (src/cli.rs:113); read-only in runs
+├── cli/<version>/bin/claude               0755 pinned CLI installs (src/cli.rs); read-only in runs
+├── cli-home/                              HOME and npm cache of installs, version checks, probes
+├── cli-probe.token                        0600  credential of probe runs (System view or `admin cli-token-set`)
 └── companies/                             0755 root
     └── <slug>/                            0700 hq-<slug>            ── worker of <slug>
         ├── company.db (+ -wal, -shm)      0600
@@ -195,6 +198,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `instance_audit` | 002 | Append-only (triggers abort UPDATE/DELETE) log of instance actions. |
 | `cli_versions` | 003 | Installed CLI versions: `candidate` / `active` / `previous` / `failed`. |
 | `user_channels` | 004 | Each person's notification channels, one JSON config per kind. |
+| `system_notices` | 007 | System inbox: one row per subject (`key`, e.g. `cli_update:<v>`), open until dismissed, installed or superseded. |
 
 ### Company database (`companies/<slug>/company.db`, owned by its worker)
 
@@ -258,8 +262,9 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/auth.rs` | Argon2 passwords, session tokens (only hashes stored), login throttle, directory users. |
 | `src/ldap.rs` | LDAP (LLDAP) sign-in: service bind, search, user bind; group → role mapping. |
 | `src/notify.rs` | Notification channels (webhook, Telegram, e-mail, Web Push), per-person channel API, SSRF-safe resolver, delivery endpoint for workers. |
-| `src/cli.rs` | Pinned CLI versions: install into `data_dir/cli/<v>`, probe, activate, roll back, per-company pin. |
+| `src/cli.rs` | Pinned CLI versions: install into `data_dir/cli/<v>`, probe, activate, roll back, per-company pin; latest-version check; probe token. |
 | `src/setup.rs` | `hyperhq setup`, the first-run wizard (root): asks everything, prepares and checks (OS user, sandbox, CLI probe), then writes through `admin …` children run as each file's owner (`runuser`); the company-side admin commands. |
+| `src/system.rs` | System inbox of instance admins (`/api/system*`): notices, daily CLI version check, one-click install job, rollback, probe token. Never installs on its own. |
 | `src/ops.rs` | `admin snapshot`, `admin update` (snapshot, swap, restart, health check, auto-rollback), `admin rollback [--restore]`, skill import. |
 | `src/mcp_stdio.rs` | The MCP stdio server inside runs; forwards `tools/list` and `tools/call` to the worker. |
 
@@ -891,6 +896,7 @@ The front joins a new worker group only on restart.
 | `cli-probe` | Probe the active CLI with the token in the environment. | `hyperhq` |
 | `cli-install <version>` | Run `cli_installer` (default `npm install -g --prefix {dir} @anthropic-ai/claude-code@{version}`) into `cli/<v>.installing`, rename, probe with `cli_probe_model` (one `-p` run must return a successful `result`), then mark `active` (old one `previous`). Never reinstalls an active/previous version. Workers pick it up within a minute. | `hyperhq` (with a token for the probe) |
 | `cli-rollback` | Swap `active` with the newest `previous`. | `hyperhq` |
+| `cli-token-set` | Store the probe credential (stdin's first line) in `cli-probe.token`; probes use it when the environment has none. | `hyperhq` |
 | `cli-pin <company> [version]` | Pin a company to a probed version, or follow the active one again (`src/cli.rs:47`). | `hyperhq` |
 | `skills-import --company <slug> <dir>` | Upload skill folders through the worker with the front key. | `hyperhq` |
 | `snapshot [--label]` | Copy every DB (no migration) into `admin-snapshots/<label>/`. | root |

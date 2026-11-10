@@ -27,6 +27,7 @@ pub struct FrontState {
     /// worker's OS user and could otherwise reach its socket and claim to be anyone).
     pub secret: String,
     pub notifier: crate::notify::Notifier,
+    pub system: crate::system::SystemState,
 }
 
 impl FrontState {
@@ -38,6 +39,7 @@ impl FrontState {
             db,
             secret,
             notifier,
+            system: Default::default(),
         })
     }
 }
@@ -85,6 +87,7 @@ pub fn public_router(st: Arc<FrontState>) -> Router {
         .route("/api/companies/{slug}/{*rest}", any(proxy))
         .route("/hooks/{slug}/{routine}", post(routine_hook))
         .merge(crate::notify::routes())
+        .merge(crate::system::routes())
         .route(
             "/api/{*rest}",
             any(|| async { error(StatusCode::NOT_FOUND, "not found") }),
@@ -639,6 +642,7 @@ pub async fn serve(st: Arc<FrontState>, shutdown: impl Future<Output = ()> + Sen
         st.cfg.data_dir.join("snapshots"),
         "instance",
     ));
+    tokio::spawn(crate::system::check_loop(st.clone()));
     let (tx, rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         shutdown.await;

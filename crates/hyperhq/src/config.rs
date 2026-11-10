@@ -44,6 +44,10 @@ pub struct Config {
     /// Shell command installing a CLI version; `{dir}` and `{version}` are replaced.
     #[serde(default = "default_cli_installer")]
     pub cli_installer: String,
+    /// Shell command printing the newest published CLI version; the front runs it daily. Empty
+    /// turns the check off.
+    #[serde(default = "default_cli_latest")]
+    pub cli_latest: String,
     /// Model of the probe run that must pass before a CLI version is activated.
     #[serde(default = "default_probe_model")]
     pub cli_probe_model: String,
@@ -111,6 +115,10 @@ fn default_cli_installer() -> String {
     // -g puts the binary at {dir}/bin/claude. Scripts are allowed: the package may fetch its native
     // binary in a postinstall step.
     "npm install -g --prefix {dir} @anthropic-ai/claude-code@{version}".into()
+}
+
+fn default_cli_latest() -> String {
+    "npm view @anthropic-ai/claude-code version".into()
 }
 
 fn default_probe_model() -> String {
