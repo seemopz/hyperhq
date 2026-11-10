@@ -16,22 +16,35 @@ const BATCH: i64 = 50;
 /// After this many failed hand-overs a message is dropped (the inbox item stays).
 const MAX_ATTEMPTS: i64 = 20;
 
+/// Approvals ask the lead of the task's department first (org model spec §5).
+const APPROVALS: &[&str] = &["approval", "plan", "mail"];
+const ESCALATE_AFTER_MS: i64 = 24 * REPEAT_WINDOW_MS;
+
 /// Queues a message for `user`, or, when the item is shared, for every company admin and, if it
 /// asks for a decision (a question, approval, plan, mail, agent change), for the person who
-/// created its task. Run failures and sync conflicts are the admins' to handle.
+/// created its task. Run failures and sync conflicts are the admins' to handle. An approval goes
+/// to the person leading the task's department instead of the admins, who hear of it at once only
+/// when nobody leads it (and after a day otherwise, see `escalate`).
 pub fn queue(c: &Connection, user: Option<&str>, kind: &str, task: Option<&str>, message: &str) -> anyhow::Result<()> {
     let recipients: Vec<String> = match user {
         Some(u) => vec![u.to_owned()],
-        None => c
-            .prepare(
-                "SELECT user_id FROM members WHERE role='admin'
+        None => {
+            let lead = match task.filter(|_| APPROVALS.contains(&kind)) {
+                Some(t) => super::departments::lead_of_task(c, t)?,
+                None => None,
+            };
+            c.prepare(
+                "SELECT user_id FROM members WHERE role='admin' AND ?3 IS NULL
+                 UNION
+                 SELECT ?3 WHERE ?3 IS NOT NULL
                  UNION
                  SELECT m.user_id FROM tasks t JOIN members m ON m.user_id=t.created_by_id
                  WHERE t.id=?1 AND t.created_by_kind='human'
                    AND ?2 IN ('question', 'approval', 'plan', 'mail', 'agent_change')",
             )?
-            .query_map(params![task, kind], |r| r.get(0))?
-            .collect::<Result<_, _>>()?,
+            .query_map(params![task, kind, lead], |r| r.get(0))?
+            .collect::<Result<_, _>>()?
+        }
     };
     let now = now_ms();
     for u in recipients {
@@ -48,6 +61,37 @@ pub fn queue(c: &Connection, user: Option<&str>, kind: &str, task: Option<&str>,
         }
     }
     Ok(())
+}
+
+/// An approval nobody decided within a day reaches the admins too, once (org model spec §5).
+pub fn escalate(c: &Connection, now: i64) -> anyhow::Result<usize> {
+    let due: Vec<(String, String, Option<String>, String)> = c
+        .prepare(
+            "SELECT id, kind, task_id, message FROM inbox
+             WHERE resolved_ms IS NULL AND escalated=0 AND created_ms<=?1
+               AND kind IN ('approval', 'plan', 'mail', 'delivery_review')",
+        )?
+        .query_map([now - ESCALATE_AFTER_MS], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    let admins: Vec<String> = c
+        .prepare("SELECT user_id FROM members WHERE role='admin'")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for (id, kind, task, message) in &due {
+        for admin in &admins {
+            queue(
+                c,
+                Some(admin),
+                kind,
+                task.as_deref(),
+                &format!("Open for a day: {message}"),
+            )?;
+        }
+        c.execute("UPDATE inbox SET escalated=1 WHERE id=?1", [id])?;
+    }
+    Ok(due.len())
 }
 
 #[derive(Debug, Serialize)]
@@ -175,8 +219,8 @@ mod tests {
         assert!(pending(&c, now_ms() + REPEAT_WINDOW_MS).unwrap().len() == 1);
         // A shared item on a task a member created reaches that member too.
         c.execute(
-            "INSERT INTO tasks(id, title, description, status, priority, created_ms, updated_ms, created_by_kind, created_by_id)
-             VALUES('t9', 't', '', 'open', 'normal', 0, 0, 'human', 'm1')",
+            "INSERT INTO tasks(id, title, description, status, priority, created_ms, updated_ms, created_by_kind, created_by_id, department_id)
+             VALUES('t9', 't', '', 'open', 'normal', 0, 0, 'human', 'm1', 'general')",
             [],
         )
         .unwrap();
@@ -245,5 +289,103 @@ mod tests {
             })
             .unwrap();
         assert_eq!(attempts, 2, "no answer counts as a failure for the whole batch");
+    }
+
+    /// An admin, a member who created task `t1` in General, and a second member.
+    fn routed() -> Connection {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        c.execute(
+            "INSERT INTO members(user_id, name, role, created_ms) VALUES('a1', 'Ada', 'admin', 0), ('m1', 'Max', 'member', 0), ('l1', 'Lea', 'member', 0)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO tasks(id, title, description, status, created_ms, updated_ms, created_by_kind, created_by_id, department_id)
+             VALUES('t1', 't', '', 'open', 0, 0, 'human', 'm1', 'general')",
+            [],
+        )
+        .unwrap();
+        c
+    }
+
+    fn asked(c: &Connection) -> Vec<String> {
+        let mut v: Vec<String> = pending(c, now_ms()).unwrap().into_iter().map(|o| o.user_id).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn approvals_ask_the_lead_and_not_the_admins() {
+        let c = routed();
+        c.execute("UPDATE departments SET lead_user_id='l1' WHERE id='general'", [])
+            .unwrap();
+        for kind in APPROVALS {
+            queue(&c, None, kind, Some("t1"), "x").unwrap();
+        }
+        // The lead and the task's creator, three kinds each; no admin.
+        assert_eq!(asked(&c), ["l1", "l1", "l1", "m1", "m1", "m1"]);
+    }
+
+    #[test]
+    fn approvals_without_a_human_lead_ask_the_admins() {
+        // No lead at all.
+        let c = routed();
+        queue(&c, None, "approval", Some("t1"), "x").unwrap();
+        assert_eq!(asked(&c), ["a1", "m1"]);
+        // An agent leads: agents never decide approvals.
+        let c = routed();
+        c.execute(
+            "UPDATE departments SET lead_agent_id='some-agent' WHERE id='general'",
+            [],
+        )
+        .unwrap();
+        queue(&c, None, "plan", Some("t1"), "x").unwrap();
+        assert_eq!(asked(&c), ["a1", "m1"]);
+        // The lead left the company.
+        let c = routed();
+        c.execute("UPDATE departments SET lead_user_id='gone' WHERE id='general'", [])
+            .unwrap();
+        queue(&c, None, "mail", Some("t1"), "x").unwrap();
+        assert_eq!(asked(&c), ["a1", "m1"]);
+    }
+
+    #[test]
+    fn questions_keep_their_recipients() {
+        let c = routed();
+        c.execute("UPDATE departments SET lead_user_id='l1' WHERE id='general'", [])
+            .unwrap();
+        queue(&c, None, "question", Some("t1"), "x").unwrap();
+        queue(&c, None, "run_failed", Some("t1"), "x").unwrap();
+        assert_eq!(asked(&c), ["a1", "a1", "m1"]);
+    }
+
+    #[test]
+    fn open_approvals_reach_the_admins_after_a_day() {
+        let c = routed();
+        c.execute("UPDATE departments SET lead_user_id='l1' WHERE id='general'", [])
+            .unwrap();
+        crate::worker::store::upsert_inbox(&c, "approval", Some("t1"), None, "wants rm").unwrap();
+        crate::worker::store::upsert_inbox(&c, "question", Some("t1"), None, "why?").unwrap();
+        c.execute("DELETE FROM notifications", []).unwrap();
+        let hour = REPEAT_WINDOW_MS;
+        let now = now_ms();
+        assert_eq!(escalate(&c, now + 23 * hour).unwrap(), 0);
+        assert_eq!(
+            escalate(&c, now + 25 * hour).unwrap(),
+            1,
+            "the approval, not the question"
+        );
+        let sent = pending(&c, now_ms()).unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            (sent[0].user_id.as_str(), sent[0].message.as_str()),
+            ("a1", "Open for a day: wants rm")
+        );
+        assert_eq!(escalate(&c, now + 26 * hour).unwrap(), 0, "once");
+        // A decided card is nobody's business any more.
+        let c = routed();
+        crate::worker::store::upsert_inbox(&c, "plan", Some("t1"), None, "p").unwrap();
+        c.execute("UPDATE inbox SET resolved_ms=1", []).unwrap();
+        assert_eq!(escalate(&c, now + 25 * hour).unwrap(), 0);
     }
 }

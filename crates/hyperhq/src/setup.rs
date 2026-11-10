@@ -19,6 +19,7 @@ use crate::db::{COMPANY_MIGRATIONS, open};
 use crate::run::sandbox::SandboxMode;
 use crate::worker::agents::{self, AgentDoc};
 use crate::worker::audit::Who;
+use crate::worker::departments;
 use crate::worker::secrets::Vault;
 use crate::worker::store::AgentConfig;
 
@@ -69,6 +70,16 @@ pub fn member_add(cfg: &Config, company: &str, user_id: &str, name: &str, role: 
          ON CONFLICT(user_id) DO UPDATE SET name=?2, role=?3",
         rusqlite::params![user_id, name.trim(), role, crate::db::now_ms()],
     )?;
+    departments::join_default(&tx, user_id)?;
+    // The first admin added is the Owner (the wizard adds them right after `company-add`): they
+    // lead the first department, "General".
+    if role == "admin" {
+        tx.execute(
+            "UPDATE departments SET lead_user_id=?1 WHERE id=?2 AND lead_user_id IS NULL AND lead_agent_id IS NULL
+               AND (SELECT COUNT(*) FROM members WHERE role='admin')=1",
+            rusqlite::params![user_id, departments::first(&tx)?],
+        )?;
+    }
     crate::worker::audit::record(
         &tx,
         ADMIN_CLI,
@@ -782,6 +793,13 @@ mod tests {
             .query_row("SELECT role FROM members WHERE user_id='u1'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(role, "admin");
+        // The first admin (the Owner) leads "General"; a second admin joins it, nothing more.
+        member_add(&cfg, "home", "u2", "Bob", "admin").unwrap();
+        let general = departments::get(&c, "general").unwrap().unwrap();
+        assert_eq!(
+            (general.lead_user_id.as_deref(), general.members),
+            (Some("u1"), vec!["u1".to_owned(), "u2".to_owned()])
+        );
         let vault = Vault::open(&cfg.company_dir("home").join("secret.key")).unwrap();
         assert_eq!(
             vault

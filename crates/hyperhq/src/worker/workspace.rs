@@ -311,6 +311,7 @@ mod tests {
             folder,
             connectors: Vec::new(),
             created_ms: 0,
+            department_id: "general".into(),
         }
     }
 

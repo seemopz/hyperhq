@@ -23,6 +23,7 @@ pub struct Routine {
     pub enabled: bool,
     pub next_fire_ms: Option<i64>,
     pub last_fired_ms: Option<i64>,
+    pub department_id: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -37,6 +38,7 @@ pub struct RoutineFields {
     pub project_id: Option<String>,
     pub overlap: Option<String>,
     pub enabled: Option<bool>,
+    pub department_id: Option<String>,
 }
 
 /// The next time `cron` matches after `after_ms`, in the server's local time zone.
@@ -56,7 +58,7 @@ pub fn next_fire(cron: &str, after_ms: i64) -> anyhow::Result<i64> {
     Ok(next.timestamp_millis())
 }
 
-const COLS: &str = "id,name,cron,task_title,task_description,assignee_agent_id,project_id,overlap,webhook_hash,enabled,next_fire_ms,last_fired_ms";
+const COLS: &str = "id,name,cron,task_title,task_description,assignee_agent_id,project_id,overlap,webhook_hash,enabled,next_fire_ms,last_fired_ms,department_id";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Routine> {
     Ok(Routine {
@@ -72,6 +74,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Routine> {
         enabled: r.get(9)?,
         next_fire_ms: r.get(10)?,
         last_fired_ms: r.get(11)?,
+        department_id: r.get(12)?,
     })
 }
 
@@ -115,8 +118,8 @@ pub fn save(c: &Connection, id: Option<&str>, f: &RoutineFields) -> anyhow::Resu
             let id = new_id();
             // New routines start switched off, however they are created; `enabled` turns one on.
             c.execute(
-                "INSERT INTO routines(id, name, task_title, enabled, created_ms) VALUES(?1, ?2, ?3, 0, ?4)",
-                params![id, name, title, now_ms()],
+                "INSERT INTO routines(id, name, task_title, enabled, created_ms, department_id) VALUES(?1, ?2, ?3, 0, ?4, ?5)",
+                params![id, name, title, now_ms(), super::departments::first(c)?],
             )?;
             id
         }
@@ -146,6 +149,10 @@ pub fn save(c: &Connection, id: Option<&str>, f: &RoutineFields) -> anyhow::Resu
     }
     if let Some(o) = &f.overlap {
         set("overlap", Some(o))?;
+    }
+    if let Some(d) = &f.department_id {
+        anyhow::ensure!(super::departments::get(c, d)?.is_some(), "unknown department");
+        c.execute("UPDATE routines SET department_id=?2 WHERE id=?1", params![id, d])?;
     }
     if let Some(e) = f.enabled {
         c.execute("UPDATE routines SET enabled=?2 WHERE id=?1", params![id, e])?;
@@ -217,6 +224,8 @@ pub fn fire(c: &Connection, r: &Routine, how: &str) -> anyhow::Result<Fired> {
         description: r.task_description.clone(),
         assignee_agent_id: r.assignee_agent_id.clone(),
         project_id: r.project_id.clone(),
+        // A project on the routine wins: its tasks belong to the project's department.
+        department_id: r.project_id.is_none().then(|| r.department_id.clone()),
         depends_on: match (&open, r.overlap.as_str()) {
             (Some(o), "queue") => vec![o.clone()],
             _ => vec![],

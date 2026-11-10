@@ -12,6 +12,7 @@ CREATE TABLE routines (
     enabled INTEGER NOT NULL DEFAULT 1,
     next_fire_ms INTEGER,
     last_fired_ms INTEGER,
-    created_ms INTEGER NOT NULL
+    created_ms INTEGER NOT NULL,
+    department_id TEXT NOT NULL REFERENCES departments(id)
 );
 ALTER TABLE tasks ADD COLUMN routine_id TEXT REFERENCES routines(id);

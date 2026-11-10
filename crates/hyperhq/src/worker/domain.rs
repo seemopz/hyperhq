@@ -15,6 +15,7 @@ pub struct Project {
     /// Connectors every run on the project's tasks gets besides the agent's own (spec §4).
     pub connectors: Vec<String>,
     pub created_ms: i64,
+    pub department_id: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -25,6 +26,8 @@ pub struct ProjectFields {
     pub repo_url: Option<String>,
     pub folder: Option<String>,
     pub connectors: Option<Vec<String>>,
+    /// Moving a project takes its open tasks along (org model spec §4).
+    pub department_id: Option<String>,
 }
 
 fn project_row(r: &rusqlite::Row) -> rusqlite::Result<Project> {
@@ -36,6 +39,7 @@ fn project_row(r: &rusqlite::Row) -> rusqlite::Result<Project> {
         folder: r.get(4)?,
         created_ms: r.get(5)?,
         connectors: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
+        department_id: r.get(7)?,
     })
 }
 
@@ -54,15 +58,21 @@ pub fn insert_project(c: &Connection, f: &ProjectFields) -> anyhow::Result<Proje
     let name = f.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
     let name = name.ok_or_else(|| anyhow::anyhow!("name is required"))?;
     let id = new_id();
+    let department = match &f.department_id {
+        Some(d) => d.clone(),
+        None => super::departments::first(c)?,
+    };
+    anyhow::ensure!(super::departments::get(c, &department)?.is_some(), "unknown department");
     c.execute(
-        "INSERT INTO projects(id,name,description,repo_url,folder,created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+        "INSERT INTO projects(id,name,description,repo_url,folder,created_ms,department_id) VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![
             id,
             name,
             f.description.as_deref().unwrap_or(""),
             f.repo_url,
             f.folder,
-            now_ms()
+            now_ms(),
+            department
         ],
     )?;
     if f.connectors.is_some() {
@@ -93,6 +103,15 @@ pub fn update_project(c: &Connection, id: &str, f: &ProjectFields) -> anyhow::Re
     if let Some(r) = &f.folder {
         c.execute("UPDATE projects SET folder=NULLIF(?2,'') WHERE id=?1", params![id, r])?;
     }
+    if let Some(d) = &f.department_id {
+        anyhow::ensure!(super::departments::get(c, d)?.is_some(), "unknown department");
+        c.execute("UPDATE projects SET department_id=?2 WHERE id=?1", params![id, d])?;
+        // Finished tasks keep their department, so cost history stays put.
+        c.execute(
+            "UPDATE tasks SET department_id=?2 WHERE project_id=?1 AND status NOT IN ('done', 'cancelled')",
+            params![id, d],
+        )?;
+    }
     if let Some(list) = &f.connectors {
         for n in list {
             anyhow::ensure!(super::connectors::get(c, n)?.is_some(), "no connector named {n:?}");
@@ -107,7 +126,7 @@ pub fn update_project(c: &Connection, id: &str, f: &ProjectFields) -> anyhow::Re
 
 pub fn get_project(c: &Connection, id: &str) -> anyhow::Result<Option<Project>> {
     Ok(c.query_row(
-        "SELECT id,name,description,repo_url,folder,created_ms,connectors FROM projects WHERE id=?1",
+        "SELECT id,name,description,repo_url,folder,created_ms,connectors,department_id FROM projects WHERE id=?1",
         [id],
         project_row,
     )
@@ -115,8 +134,9 @@ pub fn get_project(c: &Connection, id: &str) -> anyhow::Result<Option<Project>> 
 }
 
 pub fn list_projects(c: &Connection) -> anyhow::Result<Vec<Project>> {
-    let mut st =
-        c.prepare("SELECT id,name,description,repo_url,folder,created_ms,connectors FROM projects ORDER BY name")?;
+    let mut st = c.prepare(
+        "SELECT id,name,description,repo_url,folder,created_ms,connectors,department_id FROM projects ORDER BY name",
+    )?;
     Ok(st.query_map([], project_row)?.collect::<Result<_, _>>()?)
 }
 
@@ -391,15 +411,10 @@ pub fn is_on(c: &Connection, key: &str, project: Option<&str>) -> anyhow::Result
     Ok(setting(c, key, project)? == "on")
 }
 
-/// Who approves an agent's task for `person` (spec §4): their team lead, else the company admins.
-pub fn delivery_approvers(c: &Connection, person: &str) -> anyhow::Result<Vec<String>> {
-    let lead: Option<String> = c
-        .query_row("SELECT reports_to FROM members WHERE user_id=?1", [person], |r| {
-            r.get(0)
-        })
-        .optional()?
-        .flatten();
-    if let Some(l) = lead {
+/// Who approves an agent's task for a person (org model spec §5): the person leading the task's
+/// department, else the company admins.
+pub fn delivery_approvers(c: &Connection, task: &str) -> anyhow::Result<Vec<String>> {
+    if let Some(l) = super::departments::lead_of_task(c, task)? {
         return Ok(vec![l]);
     }
     let mut q = c.prepare("SELECT user_id FROM members WHERE role='admin' ORDER BY user_id")?;

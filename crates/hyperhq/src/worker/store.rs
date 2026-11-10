@@ -64,6 +64,7 @@ pub struct Agent {
     pub owner_user_id: Option<String>,
     /// The template it was made from, `<source>@<commit>:<path>`.
     pub template: Option<String>,
+    pub department_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +86,9 @@ pub struct Task {
     pub due_ms: Option<i64>,
     pub created_ms: i64,
     pub updated_ms: i64,
+    pub department_id: String,
+    /// Waits in its department's inbox for someone to assign it (org model spec §4).
+    pub triage: bool,
 }
 
 /// Fields of a new task; everything but the title is optional.
@@ -97,6 +101,8 @@ pub struct NewTask {
     pub assignee_agent_id: Option<String>,
     pub assignee_user_id: Option<String>,
     pub project_id: Option<String>,
+    /// Defaults to the project's department, else the oldest one (callers pass the creator's).
+    pub department_id: Option<String>,
     pub goal_id: Option<String>,
     pub parent_task_id: Option<String>,
     #[serde(default)]
@@ -155,6 +161,8 @@ pub struct InboxItem {
     pub updated_ms: i64,
     pub resolved_ms: Option<i64>,
     pub user_id: Option<String>,
+    /// The department of the item's task: people see their own departments' shared items first.
+    pub department_id: Option<String>,
 }
 
 /// Creates an agent from plain fields (it is stored as an AGENT.md document with revision 1).
@@ -180,7 +188,7 @@ pub fn get_agent(c: &Connection, id: &str) -> anyhow::Result<Option<Agent>> {
     let row = c
         .query_row(
             "SELECT id,name,model,effort,prompt,config,created_ms,description,title,role,reports_to,paused,
-                    owner_user_id,template
+                    owner_user_id,template,department_id
              FROM agents WHERE id=?1",
             [id],
             |r| {
@@ -203,7 +211,11 @@ pub fn get_agent(c: &Connection, id: &str) -> anyhow::Result<Option<Agent>> {
                         r.get::<_, Option<String>>(10)?,
                         r.get::<_, bool>(11)?,
                     ),
-                    (r.get::<_, Option<String>>(12)?, r.get::<_, Option<String>>(13)?),
+                    (
+                        r.get::<_, Option<String>>(12)?,
+                        r.get::<_, Option<String>>(13)?,
+                        r.get::<_, String>(14)?,
+                    ),
                 ))
             },
         )
@@ -213,7 +225,7 @@ pub fn get_agent(c: &Connection, id: &str) -> anyhow::Result<Option<Agent>> {
             (id, name, model, effort),
             (prompt, config, created_ms, description),
             (title, role, reports_to, paused),
-            (owner_user_id, template),
+            (owner_user_id, template, department_id),
         )| {
             Ok(Agent {
                 id,
@@ -230,6 +242,7 @@ pub fn get_agent(c: &Connection, id: &str) -> anyhow::Result<Option<Agent>> {
                 paused,
                 owner_user_id,
                 template,
+                department_id,
             })
         },
     )
@@ -247,10 +260,14 @@ pub fn list_agents(c: &Connection) -> anyhow::Result<Vec<Agent>> {
 pub fn insert_task(c: &Connection, n: &NewTask) -> anyhow::Result<Task> {
     let now = now_ms();
     let id = new_id();
+    let department = match &n.department_id {
+        Some(d) => d.clone(),
+        None => super::departments::default_for(c, n.project_id.as_deref(), Who::SYSTEM)?,
+    };
     c.execute(
         "INSERT INTO tasks(id,title,description,status,assignee_agent_id,project_id,goal_id,parent_task_id,labels,
-                           priority,due_ms,created_ms,updated_ms,assignee_user_id)
-         VALUES(?1,?2,?3,'open',?4,?5,?6,?7,?8,?9,?10,?11,?11,?12)",
+                           priority,due_ms,created_ms,updated_ms,assignee_user_id,department_id)
+         VALUES(?1,?2,?3,'open',?4,?5,?6,?7,?8,?9,?10,?11,?11,?12,?13)",
         params![
             id,
             n.title,
@@ -263,7 +280,8 @@ pub fn insert_task(c: &Connection, n: &NewTask) -> anyhow::Result<Task> {
             n.priority.as_deref().unwrap_or("normal"),
             n.due_ms,
             now,
-            n.assignee_user_id
+            n.assignee_user_id,
+            department
         ],
     )?;
     Ok(get_task(c, &id)?.expect("just inserted"))
@@ -288,7 +306,7 @@ pub fn insert_simple_task(
 }
 
 const TASK_COLS: &str = "id,title,description,status,assignee_agent_id,project_id,goal_id,parent_task_id,labels,\
-priority,due_ms,created_ms,updated_ms,assignee_user_id,held";
+priority,due_ms,created_ms,updated_ms,assignee_user_id,held,department_id,triage";
 
 fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -307,6 +325,8 @@ fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
         updated_ms: r.get(12)?,
         assignee_user_id: r.get(13)?,
         held: r.get(14)?,
+        department_id: r.get(15)?,
+        triage: r.get(16)?,
     })
 }
 
@@ -474,7 +494,8 @@ pub fn enqueue_run(
     if exists {
         // A queued run takes over a review or a person's decision, which allow more than other
         // wakes (moving a reviewed task on; running on a task blocked for that decision).
-        if matches!(trigger, "review" | "approval") {
+        // So does a lead's triage: the task is not this agent's, and only that trigger may run on it.
+        if matches!(trigger, "review" | "approval" | "triage") {
             // A person's decision does not wait out a retry's backoff either.
             c.execute(
                 "UPDATE runs SET trigger=?3, not_before_ms=MIN(not_before_ms, ?4)
@@ -672,8 +693,9 @@ pub fn inbox_for(c: &Connection, user: &str) -> anyhow::Result<Vec<InboxItem>> {
 
 pub fn open_inbox(c: &Connection) -> anyhow::Result<Vec<InboxItem>> {
     let mut st = c.prepare(
-        "SELECT id,kind,task_id,run_id,message,count,created_ms,updated_ms,resolved_ms,user_id FROM inbox
-         WHERE resolved_ms IS NULL ORDER BY updated_ms DESC",
+        "SELECT id,kind,task_id,run_id,message,count,created_ms,updated_ms,resolved_ms,user_id,
+                (SELECT department_id FROM tasks WHERE tasks.id=inbox.task_id)
+         FROM inbox WHERE resolved_ms IS NULL ORDER BY updated_ms DESC",
     )?;
     Ok(st
         .query_map([], |r| {
@@ -688,6 +710,7 @@ pub fn open_inbox(c: &Connection) -> anyhow::Result<Vec<InboxItem>> {
                 updated_ms: r.get(7)?,
                 resolved_ms: r.get(8)?,
                 user_id: r.get(9)?,
+                department_id: r.get(10)?,
             })
         })?
         .collect::<Result<_, _>>()?)

@@ -43,6 +43,11 @@ pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
             "# Your part\n\nThis task, which you asked for, is done. Check the result against what you needed. \
              If something is missing, comment what and set the status to open.\n",
         ),
+        ("triage", _) => Some(
+            "# Your part\n\nYou lead the department this task was handed to. Do not do the work yourself: \
+             decide who in your department should, and give it to them with the triage tool (list_inbox shows \
+             everything that waits).\n",
+        ),
         _ => None,
     }
 }

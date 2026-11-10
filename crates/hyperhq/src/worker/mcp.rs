@@ -106,7 +106,7 @@ pub fn tools() -> Vec<Value> {
         json!({"name": "set_status", "description": "Set a task's status: in_progress, in_review, done or blocked.",
                "inputSchema": schema(json!({"status": {"type": "string", "enum": ["in_progress", "in_review", "done", "blocked"]}, "task_id": task_id}), &["status"])}),
         json!({"name": "create_subtask", "description": "Delegate: create a sub-task of this run's task, optionally assigned to another agent by name. You are woken when all sub-tasks are finished.",
-               "inputSchema": schema(json!({"title": {"type": "string"}, "description": {"type": "string"}, "assignee": {"type": "string", "description": "Agent name"}, "person": {"type": "string", "description": "A person (member name) instead of an agent"}, "depends_on": {"type": "array", "items": {"type": "string"}}}), &["title"])}),
+               "inputSchema": schema(json!({"title": {"type": "string"}, "description": {"type": "string"}, "assignee": {"type": "string", "description": "Agent name"}, "person": {"type": "string", "description": "A person (member name) instead of an agent"}, "department": {"type": "string", "description": "Hand the sub-task to another department (its name): it lands in that department's inbox, so name no assignee"}, "depends_on": {"type": "array", "items": {"type": "string"}}}), &["title"])}),
         json!({"name": "ask_human", "description": "Ask a person a question you cannot answer yourself. Depending on your settings either this run ends and you are woken with the answer, or you record an assumption and continue.",
                "inputSchema": schema(json!({"question": {"type": "string"}}), &["question"])}),
         json!({"name": "propose_agent_change", "description": "Propose a new AGENT.md for an agent (yourself or one reporting to you). Applied directly only if you may edit agents and it does not widen your own permissions; otherwise a person decides.",
@@ -115,11 +115,12 @@ pub fn tools() -> Vec<Value> {
                "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"}, "input": {"type": "object"}}, "additionalProperties": true}}),
         json!({"name": "report", "description": "Set the short report posted to the task thread when this run ends (instead of your last message).",
                "inputSchema": schema(json!({"text": {"type": "string"}}), &["text"])}),
-        json!({"name": "propose_plan", "description": "Managers in projects with plan approval: propose all sub-tasks of this task at once. A person approves or rejects the plan; this run ends and you are woken with the decision. On approval the sub-tasks are created and assigned.",
+        json!({"name": "propose_plan", "description": "Managers in projects with plan approval, and anyone handing work to another department: propose all sub-tasks of this task at once. A person approves or rejects the plan; this run ends and you are woken with the decision. On approval the sub-tasks are created and assigned.",
                "inputSchema": schema(json!({"summary": {"type": "string", "description": "What the plan achieves and why this split"},
                    "steps": {"type": "array", "minItems": 1, "maxItems": 30, "items": {"type": "object", "properties": {
                        "title": {"type": "string"}, "description": {"type": "string"}, "assignee": {"type": "string", "description": "Agent name"},
                        "person": {"type": "string", "description": "A person (member name) instead of an agent"},
+                       "department": {"type": "string", "description": "Another department's name: the step lands in its inbox"},
                        "after": {"type": "array", "items": {"type": "integer"}, "description": "Indexes of earlier steps this one waits for"}},
                        "required": ["title"]}}}), &["summary", "steps"])}),
         json!({"name": "send_mail", "description": "Write an e-mail. It is saved as a draft and goes out only when a person sends it; you are not told the outcome, so do not wait for it.",
@@ -128,6 +129,10 @@ pub fn tools() -> Vec<Value> {
                "inputSchema": schema(json!({"action": {"type": "string", "description": "What you need, e.g. ssh:backup-host"}, "detail": {"type": "string", "description": "What you will do with it and why"}, "gate": {"type": "string", "description": "Only if the company has several gates"}}), &["action", "detail"])}),
         json!({"name": "get_approval", "description": "The state of your approval request, with its credential once approved (until it expires).",
                "inputSchema": schema(json!({"request_id": {"type": "string"}}), &[])}),
+        json!({"name": "list_inbox", "description": "Department leads: the tasks waiting in your department's inbox for someone to assign them.",
+               "inputSchema": schema(json!({}), &[])}),
+        json!({"name": "triage", "description": "Department leads: give a task from your department's inbox to an agent or a person of your department, optionally in one of its projects.",
+               "inputSchema": schema(json!({"task_id": {"type": "string"}, "assignee": {"type": "string", "description": "Agent name"}, "person": {"type": "string", "description": "A person (member name) instead of an agent"}, "project": {"type": "string", "description": "Project name"}}), &["task_id"])}),
         json!({"name": "read_knowledge", "description": "Read the company's documents (wiki). With `id` or `title`: the page, its revision and open passage comments. With `query`: matching pages. With neither: all page titles.",
                "inputSchema": schema(json!({"id": {"type": "string"}, "title": {"type": "string"}, "query": {"type": "string"}}), &[])}),
         json!({"name": "write_knowledge", "description": "Create or update a document. A new page belongs to this task's project (or the company if the task has none) and is attached to this task. To update, pass `base_revision` from read_knowledge; if someone changed the page meanwhile, read it again and merge.",
@@ -428,8 +433,19 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             let parent_id = caller.task_id.clone();
             let assignee_name = arg_str(&args, "assignee");
             let person_name = arg_str(&args, "person");
-            let (parent, assignee, person) = db(st, move |c| {
+            let department_name = arg_str(&args, "department");
+            let (parent, assignee, person, department) = db(st, move |c| {
                 let parent = task_or_404(c, &parent_id)?;
+                let department = department_name.map(|n| department_named(c, &n)).transpose()?;
+                // Work for another department spends its budget: with plan approval a person sees it
+                // first, whoever the agent is (org model spec §4).
+                if department.as_ref().is_some_and(|d| *d != parent.department_id)
+                    && domain::is_on(c, "plan_approval", parent.project_id.as_deref())?
+                {
+                    return Err(ApiError::BadRequest(
+                        "Handing work to another department needs a person's approval: put it into a propose_plan step with `department`.".into(),
+                    ));
+                }
                 let assignee = match assignee_name {
                     Some(n) => Some(
                         c.query_row("SELECT id FROM agents WHERE name=?1", [&n], |r| r.get::<_, String>(0))
@@ -448,7 +464,7 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                     ),
                     None => None,
                 };
-                Ok((parent, assignee, person))
+                Ok((parent, assignee, person, department))
             })
             .await?;
             let depends_on = args
@@ -462,6 +478,7 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                 assignee_agent_id: assignee,
                 assignee_user_id: person,
                 project_id: parent.project_id.clone(),
+                department_id: department,
                 goal_id: parent.goal_id.clone(),
                 parent_task_id: Some(parent.id.clone()),
                 depends_on,
@@ -469,6 +486,74 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             };
             let t = api::create_task_as(st, caller.actor(), n).await?;
             Ok(json!({ "task_id": t.id }))
+        }
+        "list_inbox" => {
+            let agent = caller.agent_id.clone();
+            db(st, move |c| {
+                let d = led_department(c, &agent)?;
+                let mut q = c.prepare(
+                    "SELECT id, title FROM tasks WHERE department_id=?1 AND triage=1
+                       AND status NOT IN ('done', 'cancelled') ORDER BY created_ms",
+                )?;
+                let rows: Vec<Value> = q
+                    .query_map([d], |r| {
+                        Ok(json!({"task_id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?}))
+                    })?
+                    .collect::<Result<_, _>>()?;
+                Ok(json!(rows))
+            })
+            .await
+        }
+        "triage" => {
+            let (agent, tid) = (caller.agent_id.clone(), required(&args, "task_id")?);
+            let (assignee, person, project) = (
+                arg_str(&args, "assignee"),
+                arg_str(&args, "person"),
+                arg_str(&args, "project"),
+            );
+            if assignee.is_some() == person.is_some() {
+                return Err(ApiError::BadRequest("name an assignee or a person".into()));
+            }
+            let t2 = tid.clone();
+            let u = db(st, move |c| {
+                let d = led_department(c, &agent)?;
+                let task = task_or_404(c, &t2)?;
+                // The lead's write right ends at its own department's untriaged cards.
+                if task.department_id != d || !task.triage {
+                    return Err(ApiError::Forbidden);
+                }
+                let find = |sql: &str, name: &str, what: &str| -> ApiResult<String> {
+                    c.query_row(sql, params![name, d], |r| r.get(0))
+                        .optional()?
+                        .ok_or_else(|| ApiError::BadRequest(format!("no {what} named {name:?} in your department")))
+                };
+                Ok(TaskUpdate {
+                    assignee_agent_id: assignee
+                        .map(|n| find("SELECT id FROM agents WHERE name=?1 AND department_id=?2", &n, "agent"))
+                        .transpose()?,
+                    assignee_user_id: person
+                        .map(|n| {
+                            let sql =
+                                "SELECT m.user_id FROM members m JOIN department_members dm ON dm.user_id=m.user_id
+                                       WHERE (m.name=?1 OR m.user_id=?1) AND dm.department_id=?2";
+                            find(sql, &n, "member")
+                        })
+                        .transpose()?,
+                    project_id: project
+                        .map(|n| {
+                            find(
+                                "SELECT id FROM projects WHERE name=?1 AND department_id=?2",
+                                &n,
+                                "project",
+                            )
+                        })
+                        .transpose()?,
+                    ..Default::default()
+                })
+            })
+            .await?;
+            api::update_task_as(st, caller.actor(), tid, u).await?;
+            Ok(json!("Assigned. It left the inbox."))
         }
         "report" => {
             let text = required(&args, "text")?;
@@ -579,6 +664,21 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
 }
 
 /// Managers propose plans instead of creating sub-tasks where the project wants plan approval.
+fn department_named(c: &Connection, name: &str) -> ApiResult<String> {
+    c.query_row("SELECT id FROM departments WHERE name=?1", [name], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| ApiError::BadRequest(format!("no department named {name:?}")))
+}
+
+/// The department this agent leads; the inbox tools are for leads only.
+fn led_department(c: &Connection, agent: &str) -> ApiResult<String> {
+    c.query_row("SELECT id FROM departments WHERE lead_agent_id=?1", [agent], |r| {
+        r.get(0)
+    })
+    .optional()?
+    .ok_or(ApiError::Forbidden)
+}
+
 async fn plan_required(st: &WorkerState, caller: &RunCaller) -> ApiResult<bool> {
     let caller = caller.clone();
     db(st, move |c| {
@@ -646,8 +746,12 @@ async fn propose_plan(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiR
             if after.iter().any(|&a| a >= i) {
                 return Err(ApiError::BadRequest(format!("step {i} may only wait for earlier steps")));
             }
+            let department = arg_str(step, "department")
+                .map(|n| department_named(c, &n))
+                .transpose()
+                .map_err(|_| ApiError::BadRequest(format!("step {i}: no such department")))?;
             steps.push(json!({"title": title, "description": arg_str(step, "description").unwrap_or_default(),
-                              "assignee_agent_id": agent, "assignee_user_id": person, "after": after}));
+                              "assignee_agent_id": agent, "assignee_user_id": person, "department_id": department, "after": after}));
         }
         let tx = c.transaction()?;
         let id = crate::db::new_id();
@@ -1775,6 +1879,8 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::NO_CONTENT);
+        // The lead of the task's department decides, not the person's `reports_to`.
+        human(&fx, "PATCH", "/departments/general", json!({"lead_user_id": "lea"})).await;
         let (_, v) = call(
             &fx,
             &fx.token,
@@ -2191,5 +2297,159 @@ mod tests {
         )
         .await;
         assert!(text(&v).contains("deny"), "{v}");
+    }
+
+    async fn agent_named(fx: &Fx, name: &str) -> String {
+        let (_, agents) = human(fx, "GET", "/agents", Value::Null).await;
+        let a = agents.as_array().unwrap().iter().find(|a| a["name"] == name).unwrap();
+        a["id"].as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn only_the_lead_agent_triages() {
+        let fx = fx().await;
+        // The agent called "lead" leads nothing yet: no inbox tools.
+        assert_eq!(call(&fx, &fx.token, "list_inbox", json!({})).await.1["isError"], true);
+        let (_, ops) = human(&fx, "POST", "/departments", json!({"name": "Ops"})).await;
+        let ops = ops["id"].as_str().unwrap().to_owned();
+        let lead = agent_named(&fx, "lead").await;
+        human(&fx, "PATCH", "/departments/general", json!({"lead_agent_id": lead})).await;
+        // A card in its own inbox, one in Ops' inbox, and an ordinary task of its department.
+        let (_, mine) = human(
+            &fx,
+            "POST",
+            "/tasks",
+            json!({"title": "for general", "department_id": "general"}),
+        )
+        .await;
+        let (_, theirs) = human(&fx, "POST", "/tasks", json!({"title": "for ops", "department_id": ops})).await;
+        let (mine, theirs) = (mine["id"].as_str().unwrap(), theirs["id"].as_str().unwrap());
+        let (_, v) = call(&fx, &fx.token, "list_inbox", json!({})).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&text(&v)).unwrap(),
+            json!([{"task_id": mine, "title": "for general"}])
+        );
+        let give = |task: &str| json!({"task_id": task, "assignee": "helper"});
+        assert_eq!(
+            call(&fx, &fx.token, "triage", give(theirs)).await.1["isError"],
+            true,
+            "another department's card"
+        );
+        assert_eq!(
+            call(&fx, &fx.token, "triage", give(&fx.other_task)).await.1["isError"],
+            true,
+            "not in the inbox"
+        );
+        assert_eq!(
+            call(&fx, &fx.token, "triage", json!({"task_id": mine})).await.1["isError"],
+            true,
+            "nobody named"
+        );
+        let far = json!({"task_id": mine, "person": "boss"});
+        assert_eq!(
+            call(&fx, &fx.token, "triage", far).await.1["isError"],
+            true,
+            "not in the department"
+        );
+        let (_, v) = call(&fx, &fx.token, "triage", give(mine)).await;
+        assert_eq!(v["isError"], false, "{v}");
+        let (_, t) = human(&fx, "GET", &format!("/tasks/{mine}"), Value::Null).await;
+        assert_eq!(
+            (t["task"]["triage"].clone(), t["task"]["assignee_agent_id"].clone()),
+            (json!(false), json!(agent_named(&fx, "helper").await))
+        );
+        assert_eq!(
+            call(&fx, &fx.token, "triage", give(mine)).await.1["isError"],
+            true,
+            "already assigned"
+        );
+    }
+
+    #[tokio::test]
+    async fn agents_hand_work_to_another_department_as_an_approved_sub_task() {
+        let fx = fx().await;
+        let (_, ops) = human(&fx, "POST", "/departments", json!({"name": "Ops"})).await;
+        let ops = ops["id"].clone();
+        // Plan approval is on by default: a person sees the handover first, manager or not.
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "create_subtask",
+            json!({"title": "Provision", "department": "Ops"}),
+        )
+        .await;
+        assert_eq!(v["isError"], true);
+        assert!(text(&v).contains("propose_plan"), "{v}");
+        let (_, v) = call(&fx, &fx.token, "create_subtask", json!({"title": "Own work"})).await;
+        assert_eq!(v["isError"], false, "inside the department nothing changes: {v}");
+        let plan = |d: &str| json!({"summary": "s", "steps": [{"title": "Provision", "department": d}]});
+        assert_eq!(
+            call(&fx, &fx.token, "propose_plan", plan("Nope")).await.1["isError"],
+            true
+        );
+        let (_, v) = call(&fx, &fx.token, "propose_plan", plan("Ops")).await;
+        assert_eq!(v["isError"], false, "{v}");
+        let (_, plans) = human(&fx, "GET", "/plans", json!(null)).await;
+        let id = plans[0]["id"].as_str().unwrap().to_owned();
+        let (s, _) = human(&fx, "POST", &format!("/plans/{id}/decide"), json!({"approve": true})).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let (_, tasks) = human(&fx, "GET", "/tasks", Value::Null).await;
+        let child = tasks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["title"] == "Provision")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            (child["department_id"].clone(), child["triage"].clone()),
+            (ops.clone(), json!(true))
+        );
+        assert_eq!(child["parent_task_id"], json!(fx.task));
+        let (_, parent) = human(&fx, "GET", &format!("/tasks/{}", fx.task), Value::Null).await;
+        assert_eq!(
+            parent["task"]["department_id"], "general",
+            "the parent stays with its department"
+        );
+        // With plan approval off the sub-task goes straight to the other inbox.
+        human(&fx, "PUT", "/settings/plan_approval", json!({"value": "off"})).await;
+        human(
+            &fx,
+            "PATCH",
+            &format!("/tasks/{}", fx.task),
+            json!({"status": "in_progress"}),
+        )
+        .await;
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "create_subtask",
+            json!({"title": "Direct", "department": "Ops"}),
+        )
+        .await;
+        assert_eq!(v["isError"], false, "{v}");
+        let sub: Value = serde_json::from_str(&text(&v)).unwrap();
+        let (_, t) = human(
+            &fx,
+            "GET",
+            &format!("/tasks/{}", sub["task_id"].as_str().unwrap()),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(
+            (t["task"]["department_id"].clone(), t["task"]["triage"].clone()),
+            (ops, json!(true))
+        );
+        assert_eq!(
+            call(
+                &fx,
+                &fx.token,
+                "create_subtask",
+                json!({"title": "x", "department": "Nope"})
+            )
+            .await
+            .1["isError"],
+            true
+        );
     }
 }

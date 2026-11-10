@@ -11,7 +11,8 @@ CREATE TABLE projects (
     description TEXT NOT NULL DEFAULT '',
     repo_url TEXT,
     folder TEXT,
-    created_ms INTEGER NOT NULL
+    created_ms INTEGER NOT NULL,
+    department_id TEXT NOT NULL REFERENCES departments(id)
 );
 
 CREATE TABLE project_rights (
