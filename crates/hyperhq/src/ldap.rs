@@ -127,17 +127,25 @@ async fn service_connection(cfg: &LdapConfig) -> anyhow::Result<ldap3::Ldap> {
 
 /// The stable ids of every person under `base_dn`.
 pub async fn present_ids(cfg: &LdapConfig) -> anyhow::Result<std::collections::HashSet<String>> {
+    use ldap3::adapters::{Adapter, EntriesOnly, PagedResults};
     use ldap3::{Scope, SearchEntry};
     let mut ldap = service_connection(cfg).await?;
-    let (entries, _) = ldap
-        .search(
+    // Paged, so a server's size limit (e.g. 1000 entries) does not fail the search.
+    let adapters: Vec<Box<dyn Adapter<_, _>>> = vec![Box::new(EntriesOnly::new()), Box::new(PagedResults::new(500))];
+    let mut stream = ldap
+        .streaming_search_with(
+            adapters,
             &cfg.base_dn,
             Scope::Subtree,
             &format!("({}=*)", cfg.id_attribute),
             vec![cfg.id_attribute.as_str()],
         )
-        .await?
-        .success()?;
+        .await?;
+    let mut entries = vec![];
+    while let Some(e) = stream.next().await? {
+        entries.push(e);
+    }
+    stream.finish().await.success()?;
     let _ = ldap.unbind().await;
     Ok(entries
         .into_iter()

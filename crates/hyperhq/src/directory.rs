@@ -14,18 +14,20 @@ const SYNC_EVERY: Duration = Duration::from_secs(3600);
 
 /// Sets `directory_missing` for every linked account by whether its id is in `present`, ends the
 /// sessions of those that went missing, and audits each change. Returns the ids of the changed
-/// users. An empty `present` changes nothing: a directory that lists nobody is more likely broken
-/// (wrong base DN, lost permissions) than empty. `disabled` is the admins' and never touched.
+/// users. If `present` holds none of the linked ids nothing changes: that is more likely a broken
+/// search (wrong base DN or id attribute, lost permissions) than everyone leaving. `disabled` is the admins' and never touched.
 pub fn apply_presence(c: &Connection, present: &HashSet<String>) -> anyhow::Result<Vec<String>> {
     let tx = c.unchecked_transaction()?;
     let rows = tx
-        .prepare("SELECT id, directory_id, directory_missing FROM users WHERE directory_id IS NOT NULL")?
+        .prepare(
+            "SELECT id, directory_id, directory_missing FROM users WHERE directory=1 AND directory_id IS NOT NULL",
+        )?
         .query_map([], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    if present.is_empty() && !rows.is_empty() {
-        tracing::warn!("the directory lists nobody; leaving all accounts as they are");
+    if !rows.is_empty() && !rows.iter().any(|(_, dir_id, _)| present.contains(dir_id)) {
+        tracing::warn!("the directory lists none of the linked accounts; leaving all as they are");
         return Ok(vec![]);
     }
     let mut changed = vec![];
@@ -172,7 +174,27 @@ mod tests {
         let c = open_memory(INSTANCE_MIGRATIONS).unwrap();
         let local = crate::auth::add_user(&c, "loc", "loc@example.org", "Loc", "correct horse battery", false).unwrap();
         person(&c, "u-1");
-        assert!(apply_presence(&c, &ids(&["other"])).unwrap().len() == 1);
+        assert!(
+            apply_presence(&c, &ids(&["other"])).unwrap().is_empty(),
+            "no linked id found: nothing changes"
+        );
+        let (u2, _) = person(&c, "u-2");
+        assert_eq!(
+            apply_presence(&c, &ids(&["u-1"])).unwrap(),
+            vec![u2],
+            "a partial overlap does"
+        );
         assert!(!flag(&c, &local.id, "directory_missing"));
+    }
+
+    #[test]
+    fn an_account_turned_local_is_not_touched_even_with_a_directory_id() {
+        let c = open_memory(INSTANCE_MIGRATIONS).unwrap();
+        let (u1, t1) = person(&c, "u-1");
+        person(&c, "u-2");
+        c.execute("UPDATE users SET directory=0 WHERE id=?1", [&u1]).unwrap();
+        assert!(apply_presence(&c, &ids(&["u-2"])).unwrap().is_empty());
+        assert!(!flag(&c, &u1, "directory_missing"));
+        assert!(session_user(&c, &t1).unwrap().is_some());
     }
 }
