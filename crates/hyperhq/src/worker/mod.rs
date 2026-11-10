@@ -50,6 +50,12 @@ const PASS_ENV: &[&str] = &[
 pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> + Send + 'static) -> anyhow::Result<()> {
     validate_slug(&slug)?;
     cfg.check_sandbox()?;
+    let watchdog_usec = std::env::var("WATCHDOG_USEC").ok().and_then(|v| v.parse().ok());
+    if let Err(e) = crate::sdnotify::check_tick(cfg.tick_ms, watchdog_usec) {
+        eprintln!("Error: {e}");
+        // 78 (EX_CONFIG): the unit's RestartPreventExitStatus= keeps systemd from restarting.
+        std::process::exit(78);
+    }
     let db = Db::new(open(&cfg.company_db(&slug), COMPANY_MIGRATIONS)?);
     let listener = uds::bind_exclusive(&cfg.worker_socket(&slug))?;
     let mcp_listener = uds::bind_exclusive(&cfg.worker_mcp_socket(&slug))?;
@@ -121,6 +127,7 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
     if recovered > 0 {
         tracing::warn!(recovered, "requeued runs interrupted by the last stop");
     }
+    crate::sdnotify::ready().map_err(|e| anyhow::anyhow!("ready notify failed: {e}"))?;
     let state = Arc::new(api::WorkerState::new(slug.clone(), sched.clone()));
     tokio::spawn(gates::poll_loop(state.sched.clone()));
     tokio::spawn(crate::db::snapshot_loop(

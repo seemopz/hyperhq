@@ -493,9 +493,10 @@ fn worker_refuses_to_run_unsandboxed_without_dev() {
 }
 
 /// Spec §11: the one worker is a single point of failure, so its scheduler tick pings systemd's
-/// watchdog (`WatchdogSec=` in the unit restarts a worker whose ticks stop).
+/// watchdog (`WatchdogSec=` in the unit restarts a worker whose ticks stop). Before the first tick
+/// it reports `READY=1` (`Type=notify`).
 #[tokio::test]
-async fn worker_pings_the_systemd_watchdog() {
+async fn worker_notifies_systemd_ready_then_watchdog() {
     let mut s = Stack::start("").await;
     s.stop_worker();
     let path = s.dir.path().join("notify.sock");
@@ -514,6 +515,8 @@ async fn worker_pings_the_systemd_watchdog() {
         .unwrap();
     s.workers.push((support::COMPANY.to_owned(), w));
     let mut buf = [0u8; 64];
+    let n = sock.recv(&mut buf).expect("READY within 10 s");
+    assert_eq!(&buf[..n], b"READY=1");
     let n = sock.recv(&mut buf).expect("a watchdog ping within 10 s");
     assert_eq!(&buf[..n], b"WATCHDOG=1");
 }
