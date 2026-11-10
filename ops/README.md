@@ -53,14 +53,14 @@ What the wizard does by hand (and how to add a further company later: `install.s
 sudo hyperhq setup
 ```
 
-The wizard asks for the first company, the Claude account, your admin login, the agent token (from `claude setup-token`) and a first agent (name, title, role). Nothing is written before you confirm; then it creates the company's OS user, runs the sandbox check, tests the claude CLI with your token (installing one if none is active; it suggests the newest version), writes everything (the token also becomes the probe token for later CLI updates under System), and starts front and worker. It refuses an instance that already has people or companies. Afterwards: `sudo tailscale serve --bg --https=443 http://127.0.0.1:8470`.
+The wizard asks for the first company, the Claude account, your admin login (username [admin], e-mail, full name, password), the agent token (from `claude setup-token`) and a first agent (name, title, role). Nothing is written before you confirm; then it creates the company's OS user, runs the sandbox check, tests the claude CLI with your token (installing one if none is active; it suggests the newest version), writes everything (the token also becomes the probe token for later CLI updates under System), and starts front and worker. It refuses an instance that already has people or companies. Afterwards: `sudo tailscale serve --bg --https=443 http://127.0.0.1:8470`.
 
 By hand, the same:
 
 ```bash
 sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin account-add main --kind subscription
 sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin company-add home --account main
-sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin user-add you@example.org --name "You" --instance-admin   # password on stdin
+sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin user-add admin --email you@example.org --name "You" --instance-admin   # password on stdin
 sudo systemctl enable --now hyperhq-front hyperhq-worker@home
 curl -s localhost:8470/health
 sudo tailscale serve --bg --https=443 http://127.0.0.1:8470
@@ -93,7 +93,7 @@ Agents only write drafts (`send_mail`); a person sends or discards each one in t
 
 ### LDAP
 
-With `[ldap]` in the config, people sign in with their LLDAP uid or e-mail; their groups set their company roles. New people get an account on first sign-in. An existing local account keeps its id (inbox, tasks, history) only after an instance admin links it: `PATCH /api/users/<id>` with `{"directory": true}`. Directory sessions last 12 hours and are not extended, so removing someone in LLDAP takes effect within a working day.
+With `[ldap]` in the config, people sign in with their LLDAP uid (the username); their groups set their company roles. New people get an account on first sign-in. Accounts are linked by the entry's stable id (`id_attribute`, default `entryUUID`), so renaming a uid in LLDAP keeps the account. A local username shadows the same uid: while the local `admin` exists, LLDAP's own `admin` cannot sign in to HyperHQ, and the local admin stays the break-glass login that works without LDAP. To move an existing local account to LDAP, an instance admin marks it first (`PATCH /api/users/<id>` with `{"directory": true}`); the next directory sign-in whose uid equals its username binds it and keeps its id (inbox, tasks, history). Until the admin marks the account, that uid cannot sign in through LDAP at all: the local account answers and refuses the password. A fallback `<uid>-2` username arises only when a uid is not a valid username and its cleaned form collides with an existing one (`Ada!` against a local `ada`); such a uid is always looked up in LDAP and its account found by id, so the person still signs in with the uid (the fallback name works too). If a linked person's uid later changes in LDAP to a name another account already has, the account keeps its old username and the person signs in with that. If an LLDAP entry is deleted and recreated (new `entryUUID`), the account stays linked to the old id and cannot sign in; the admin sets `{"directory": false}` and then `{"directory": true}`, which drops the old link, and the next sign-in whose uid equals the username links the new entry and keeps the account. Turning an account local (`{"directory": false}`) also clears its missing mark. An hourly job marks accounts whose LDAP entry is gone as missing and ends their sessions; they return when the entry reappears. If LDAP errors, nothing changes and a warning is logged. Directory sessions last 12 hours and are not extended, so removing someone in LLDAP takes effect within a working day.
 
 Sharing one subscription across a team is not allowed; team members bring their own seat or the company uses an API key.
 

@@ -112,6 +112,8 @@ pub struct Answers {
     pub account: String,
     /// `subscription` or `api_key`.
     pub kind: String,
+    /// Normalized by `auth::valid_username`.
+    pub username: String,
     pub email: String,
     pub name: String,
     pub password: String,
@@ -325,7 +327,11 @@ fn ask_all(t: &Term, latest_cli: Option<Option<String>>) -> anyhow::Result<Answe
     .to_owned();
 
     t.step(3, 5, "You, the admin");
-    t.hint("Your login. You administer the instance and this company.");
+    t.hint("You administer the instance and this company.");
+    t.hint("Username: your local login. It keeps working when LDAP is down.");
+    let username = auth::valid_username(&ask("Username", Some("admin"), |v| {
+        auth::valid_username(v).map(|_| ()).map_err(|e| e.to_string())
+    })?)?;
     let email = ask("E-mail", None, |v| {
         if v.contains('@') {
             Ok(())
@@ -333,7 +339,7 @@ fn ask_all(t: &Term, latest_cli: Option<Option<String>>) -> anyhow::Result<Answe
             Err("an e-mail address".into())
         }
     })?;
-    let name = ask("Your name", None, not_empty)?;
+    let name = ask("Full name", None, not_empty)?;
     let password = loop {
         let p = ask_hidden("Password (12+ characters, hidden)", |v| {
             auth::check_new_password(v).map_err(|e| e.to_string())
@@ -376,6 +382,7 @@ fn ask_all(t: &Term, latest_cli: Option<Option<String>>) -> anyhow::Result<Answe
         slug,
         account,
         kind,
+        username,
         email,
         name,
         password,
@@ -418,6 +425,20 @@ fn run_cmd(cmd: &mut Command, stdin: Option<&str>) -> anyhow::Result<String> {
         );
     }
     Ok(stdout)
+}
+
+fn user_add_args(a: &Answers) -> Vec<String> {
+    [
+        "user-add",
+        &a.username,
+        "--email",
+        &a.email,
+        "--name",
+        &a.name,
+        "--instance-admin",
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 /// `hyperhq --config <path> admin <args>` as `user`.
@@ -510,7 +531,7 @@ pub async fn run(cfg: &Config, config_path: &Path) -> anyhow::Result<()> {
 
     println!("\n{}", t.paint("1", "   Summary"));
     println!("   company {}  ·  account {} ({})", a.slug, a.account, a.kind);
-    println!("   admin   {} <{}>", a.name, a.email);
+    println!("   admin   {} ({}) <{}>", a.name, a.username, a.email);
     println!(
         "   agent   {}, {} ({}, {})",
         a.agent, a.agent_title, a.agent_role, a.agent_model
@@ -568,13 +589,13 @@ pub async fn run(cfg: &Config, config_path: &Path) -> anyhow::Result<()> {
             &mut admin_as(
                 "hyperhq",
                 &config_path,
-                &["user-add", &a.email, "--name", &a.name, "--instance-admin"],
+                &user_add_args(&a).iter().map(String::as_str).collect::<Vec<_>>(),
             ),
             Some(&a.password),
         )?;
         let user_id = out.lines().last().unwrap_or("").trim().to_owned();
         anyhow::ensure!(!user_id.is_empty(), "user-add printed no id");
-        t.ok(&format!("you ({}), instance admin", a.email));
+        t.ok(&format!("you ({}), instance admin", a.username));
         run_cmd(
             &mut admin_as(
                 &user,
@@ -642,7 +663,7 @@ pub async fn run(cfg: &Config, config_path: &Path) -> anyhow::Result<()> {
         "   UI      http://{} (or your https address, e.g. tailscale serve)",
         cfg.front.listen
     );
-    println!("   Login   {}", a.email);
+    println!("   Login   {}", a.username);
     println!("   Next    open Agents → {} → start a chat and say hello.", a.agent);
     println!();
     Ok(())
@@ -666,6 +687,7 @@ mod tests {
             slug: "home".into(),
             account: "main".into(),
             kind: "subscription".into(),
+            username: "admin".into(),
             email: "ada@example.org".into(),
             name: "Ada Lovelace".into(),
             password: "correct horse battery".into(),
@@ -676,6 +698,22 @@ mod tests {
             agent_role: "manager".into(),
             agent_model: "sonnet".into(),
         }
+    }
+
+    #[test]
+    fn user_add_args_carry_the_username() {
+        assert_eq!(
+            user_add_args(&answers()),
+            [
+                "user-add",
+                "admin",
+                "--email",
+                "ada@example.org",
+                "--name",
+                "Ada Lovelace",
+                "--instance-admin"
+            ]
+        );
     }
 
     #[test]
@@ -715,7 +753,7 @@ mod tests {
     fn a_user_alone_makes_the_instance_not_fresh() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = cfg(dir.path());
-        crate::front::add_user(&cfg, "ada@example.org", "Ada", "correct horse battery", true).unwrap();
+        crate::front::add_user(&cfg, "ada", "ada@example.org", "Ada", "correct horse battery", true).unwrap();
         assert!(fresh_instance(&cfg).is_err());
     }
 

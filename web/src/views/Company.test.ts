@@ -1,10 +1,15 @@
-import { describe as suite, expect, it } from "vitest";
+import { describe as suite, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createElement } from "react";
+import { ShellContext } from "./common";
 import type { Goal } from "../api";
 import { auditKind, connectorSecrets, cronText, descendants, filterAudit, goalTree, missingSecrets, secretUsers, step, type AuditEntry } from "./company/model";
 import { Goals } from "./company/Basics";
+import { NewLogin, Rename, Members } from "./company/Members";
 import { connectorTarget } from "./company/Connectors";
+
+// The modal portals into document.body, which a server render has not.
+vi.mock("./common", async (orig) => ({ ...(await orig<typeof import("./common")>()), Modal: ({ children }: { children: unknown }) => children }));
 
 const goal = (id: string, parent: string | null = null, status = "active"): Goal => ({ id, title: id, description: "", parent_goal_id: parent, status });
 
@@ -82,5 +87,35 @@ suite("audit log", () => {
     expect(step(3, 2, 1)).toBe(2);
     expect(step(3, 0, -1)).toBe(0);
     expect(step(0, 0, 1)).toBe(0);
+  });
+});
+
+suite("new login", () => {
+  it("asks for the username before the e-mail", () => {
+    const html = renderToStaticMarkup(createElement(NewLogin, { close: () => undefined, done: () => undefined }));
+    expect(html).toContain("Username");
+    expect(html.indexOf("Username")).toBeLessThan(html.indexOf("E-mail"));
+  });
+});
+
+suite("rename", () => {
+  const user = (id: string, directory: boolean) => ({ id, username: `u-${id}`, email: "", name: id, instance_admin: false, disabled: false, directory });
+  const member = (id: string) => ({ user_id: id, name: id, role: "member", reports_to: null });
+  const render = (el: ReturnType<typeof createElement>) =>
+    renderToStaticMarkup(createElement(ShellContext.Provider, { value: { newTask: () => undefined, role: "admin", refreshUser: () => undefined } }, el));
+
+  it("offers Rename for local accounts, including the admin themself, but not for directory people", () => {
+    const html = render(createElement(Members, {
+      slug: "lab", members: [member("me"), member("loc"), member("dir")] as never, users: [user("me", false), user("loc", false), user("dir", true)],
+      me: "me", error: null, done: () => undefined,
+    }));
+    expect(html.match(/>Rename</g)).toHaveLength(2);
+    expect(html.match(/>Reset password</g)).toHaveLength(1);
+  });
+
+  it("starts the modal with the current username and limits it to 32 characters", () => {
+    const html = render(createElement(Rename, { member: member("loc") as never, self: false, refreshUser: () => undefined, username: "alice", close: () => undefined, done: () => undefined }));
+    expect(html).toContain('value="alice"');
+    expect(html).toContain('maxLength="32"');
   });
 });

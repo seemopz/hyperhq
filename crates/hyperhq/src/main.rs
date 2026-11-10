@@ -64,6 +64,8 @@ enum AdminCmd {
     CliPin { company: String, version: Option<String> },
     /// Add a local user and print its id. The password is read from the first line of stdin.
     UserAdd {
+        username: String,
+        #[arg(long)]
         email: String,
         #[arg(long)]
         name: String,
@@ -71,6 +73,8 @@ enum AdminCmd {
         #[arg(long)]
         instance_admin: bool,
     },
+    /// Give a user a new username; their sessions stay.
+    UserRename { old: String, new: String },
     /// Add a company that uses an existing billing account.
     CompanyAdd {
         slug: String,
@@ -215,6 +219,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Admin {
             cmd:
                 AdminCmd::UserAdd {
+                    username,
                     email,
                     name,
                     instance_admin,
@@ -223,10 +228,13 @@ async fn main() -> anyhow::Result<()> {
             let password = stdin_line()?;
             println!(
                 "{}",
-                hyperhq::front::add_user(&cfg, &email, &name, &password, instance_admin)?
+                hyperhq::front::add_user(&cfg, &username, &email, &name, &password, instance_admin)?
             );
             Ok(())
         }
+        Cmd::Admin {
+            cmd: AdminCmd::UserRename { old, new },
+        } => hyperhq::front::rename_user(&cfg, &old, &new),
         Cmd::Admin {
             cmd:
                 AdminCmd::MemberAdd {

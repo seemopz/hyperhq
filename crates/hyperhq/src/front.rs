@@ -18,6 +18,7 @@ use serde_json::json;
 use crate::auth::{self, User};
 use crate::config::{Config, validate_slug};
 use crate::db::{Db, INSTANCE_MIGRATIONS, now_ms, open};
+use crate::ldap::Who;
 use crate::uds::{self, Client};
 
 pub struct FrontState {
@@ -234,36 +235,54 @@ fn identity_headers(st: &FrontState, caller: &Caller) -> Vec<(&'static str, Stri
     }
 }
 
+// Failed logins answer no sooner than this, so timing cannot tell local accounts from LDAP ones.
+#[cfg(not(test))]
+const FAILED_LOGIN_FLOOR: Duration = Duration::from_millis(1000);
+#[cfg(test)]
+const FAILED_LOGIN_FLOOR: Duration = Duration::from_millis(300);
+
 #[derive(Deserialize)]
 struct LoginBody {
-    email: String,
+    username: String,
     password: String,
 }
 
 async fn login(State(st): S, headers: HeaderMap, Json(b): Json<LoginBody>) -> Response {
+    let started = tokio::time::Instant::now();
     if !csrf_ok(&Method::POST, &headers) {
         return error(StatusCode::FORBIDDEN, "cross-site or non-JSON write refused");
     }
-    // One throttle per person, however the login is spelled (LDAP matches uid and mail without
-    // regard to case, and so do local e-mails).
-    let email = b.email.trim().to_lowercase();
-    let e1 = email.clone();
+    // One throttle per person, however the login is spelled (LDAP matches uid without regard to
+    // case, and usernames are lowercase).
+    let login = b.username.trim().to_lowercase();
+    let l1 = login.clone();
     let res = async {
-        match st.db.call(move |c| auth::login_lookup(c, &e1)).await? {
+        match st.db.call(move |c| auth::login_lookup(c, &l1)).await? {
             auth::Lookup::Throttled => Ok(auth::Login::Throttled),
-            auth::Lookup::Candidate(cand) => {
-                let pw = b.password.clone();
-                let mut user = tokio::task::spawn_blocking(move || auth::login_check(cand, &pw)).await?;
-                // Not a local password: the directory may know the person (spec §14).
-                if user.is_none()
-                    && let Some(cfg) = st.cfg.ldap.clone()
-                {
-                    match crate::ldap::authenticate(&cfg, &email, &b.password).await {
+            auth::Lookup::Found(account) => {
+                let (pw, check) = (b.password.clone(), account.clone());
+                let mut user = tokio::task::spawn_blocking(move || auth::login_check(check, &pw)).await?;
+                // Not a local account: the directory may know the person (spec §14). A linked
+                // account is looked up by its stable id, so a fallback username still signs in.
+                let who = match &account {
+                    auth::Account::Directory {
+                        directory_id: Some(id),
+                        disabled: false,
+                        ..
+                    } => Some(Who::Id(id)),
+                    auth::Account::Directory {
+                        user, disabled: false, ..
+                    } => Some(Who::Uid(&user.username)),
+                    auth::Account::Unknown => Some(Who::Uid(&login)),
+                    _ => None,
+                };
+                if let (Some(who), Some(cfg)) = (who, st.cfg.ldap.clone()) {
+                    match crate::ldap::authenticate(&cfg, who, &b.password).await {
                         Ok(Some(du)) => {
                             user = directory_login(&st, &cfg, du).await?;
                             if user.is_none() {
                                 tracing::warn!(
-                                    "LDAP vouched for {email}, but that account is disabled or not linked to the directory"
+                                    "LDAP vouched for {login}, but that account is disabled or not linked to the directory"
                                 );
                             }
                         }
@@ -271,7 +290,7 @@ async fn login(State(st): S, headers: HeaderMap, Json(b): Json<LoginBody>) -> Re
                         Err(e) => tracing::warn!("LDAP sign-in failed: {e:#}"),
                     }
                 }
-                st.db.call(move |c| auth::login_record(c, &email, user)).await
+                st.db.call(move |c| auth::login_record(c, &login, user)).await
             }
         }
     }
@@ -290,7 +309,10 @@ async fn login(State(st): S, headers: HeaderMap, Json(b): Json<LoginBody>) -> Re
             }
             resp
         }
-        Ok(auth::Login::Invalid) => error(StatusCode::UNAUTHORIZED, "invalid e-mail or password"),
+        Ok(auth::Login::Invalid) => {
+            tokio::time::sleep_until(started + FAILED_LOGIN_FLOOR).await;
+            error(StatusCode::UNAUTHORIZED, "invalid username or password")
+        }
         Ok(auth::Login::Throttled) => error(StatusCode::TOO_MANY_REQUESTS, "too many failed logins; try again later"),
         Err(e) => {
             tracing::error!("login: {e:#}");
@@ -318,27 +340,27 @@ async fn change_password(State(st): S, headers: HeaderMap, Json(b): Json<Passwor
     if let Err(e) = auth::check_new_password(&b.new) {
         return error(StatusCode::BAD_REQUEST, &format!("{e:#}"));
     }
-    let email = user.email.to_lowercase();
+    let login = user.username.clone();
     let res: anyhow::Result<Response> = async {
-        let e1 = email.clone();
-        let cand = match st.db.call(move |c| auth::login_lookup(c, &e1)).await? {
+        let l1 = login.clone();
+        let account = match st.db.call(move |c| auth::login_lookup(c, &l1)).await? {
             auth::Lookup::Throttled => {
                 return Ok(error(StatusCode::TOO_MANY_REQUESTS, "too many failed attempts; try again later"));
             }
-            auth::Lookup::Candidate(cand) => cand,
+            auth::Lookup::Found(account) => account,
         };
         let hash = tokio::task::spawn_blocking(move || {
-            auth::login_check(cand, &b.current).map(|_| auth::hash_password(&b.new)).transpose()
+            auth::login_check(account, &b.current).map(|_| auth::hash_password(&b.new)).transpose()
         })
         .await??;
         let Some(hash) = hash else {
-            st.db.call(move |c| auth::login_record(c, &email, None)).await?;
+            st.db.call(move |c| auth::login_record(c, &login, None)).await?;
             return Ok(error(StatusCode::FORBIDDEN, "the current password is wrong"));
         };
         st.db
             .call(move |c| {
                 auth::set_password_hash(c, &user.id, &hash, Some(&token))?;
-                c.execute("DELETE FROM login_failures WHERE email=?1", [auth::throttle_key(&user.email)])?;
+                c.execute("DELETE FROM login_failures WHERE email=?1", [auth::throttle_key(&user.username)])?;
                 c.execute(
                     "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.password', ?3, '{}')",
                     params![now_ms(), format!("human:{}", user.id), user.id],
@@ -364,12 +386,7 @@ async fn directory_login(
     du: crate::ldap::DirUser,
 ) -> anyhow::Result<Option<User>> {
     let (admin, roles) = crate::ldap::roles(cfg, &du.groups);
-    let (email, name) = (du.email.clone(), du.name.clone());
-    let Some(user) = st
-        .db
-        .call(move |c| auth::directory_user(c, &email, &name, admin))
-        .await?
-    else {
+    let Some(user) = st.db.call(move |c| auth::directory_user(c, &du, admin)).await? else {
         return Ok(None);
     };
     let (st, u) = (st.clone(), user.clone());
@@ -449,12 +466,14 @@ async fn list_users(State(st): S, headers: HeaderMap) -> Response {
     let res = st
         .db
         .call(|c| {
-            let mut q =
-                c.prepare("SELECT id, email, name, instance_admin, disabled, directory FROM users ORDER BY name")?;
+            let mut q = c.prepare(
+                "SELECT id, username, email, name, instance_admin, disabled, directory FROM users ORDER BY name",
+            )?;
             Ok(q.query_map([], |r| {
-                Ok(json!({"id": r.get::<_, String>(0)?, "email": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?,
-                          "instance_admin": r.get::<_, bool>(3)?, "disabled": r.get::<_, bool>(4)?,
-                          "directory": r.get::<_, bool>(5)?}))
+                Ok(json!({"id": r.get::<_, String>(0)?, "username": r.get::<_, String>(1)?,
+                          "email": r.get::<_, String>(2)?, "name": r.get::<_, String>(3)?,
+                          "instance_admin": r.get::<_, bool>(4)?, "disabled": r.get::<_, bool>(5)?,
+                          "directory": r.get::<_, bool>(6)?}))
             })?
             .collect::<Result<Vec<_>, _>>()?)
         })
@@ -471,6 +490,7 @@ async fn list_users(State(st): S, headers: HeaderMap) -> Response {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewUser {
+    username: String,
     email: String,
     name: String,
     /// A first password the person changes later (at least 12 characters).
@@ -485,17 +505,22 @@ async fn create_user(State(st): S, headers: HeaderMap, Json(b): Json<NewUser>) -
         Ok(u) => u,
         Err(r) => return *r,
     };
-    let res =
-        st.db
-            .call(move |c| {
-                let u = auth::add_user(c, &b.email, &b.name, &b.password, false)?;
-                c.execute(
+    let res = st
+        .db
+        .call(move |c| {
+            let u = auth::add_user(c, &b.username, &b.email, &b.name, &b.password, false)?;
+            c.execute(
                 "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.add', ?3, ?4)",
-                params![now_ms(), format!("human:{}", admin.id), u.id, json!({"email": u.email}).to_string()],
+                params![
+                    now_ms(),
+                    format!("human:{}", admin.id),
+                    u.id,
+                    json!({"username": u.username, "email": u.email}).to_string()
+                ],
             )?;
-                Ok(u)
-            })
-            .await;
+            Ok(u)
+        })
+        .await;
     match res {
         Ok(u) => (StatusCode::CREATED, Json(json!({ "user": u }))).into_response(),
         Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
@@ -510,6 +535,8 @@ struct UserPatch {
     password: Option<String>,
     /// Lets LDAP vouch for this (local) user from now on, keeping its id (spec §14).
     directory: Option<bool>,
+    /// A new username; the person's sessions stay.
+    username: Option<String>,
 }
 
 async fn update_user(State(st): S, headers: HeaderMap, Path(id): Path<String>, Json(p): Json<UserPatch>) -> Response {
@@ -546,6 +573,25 @@ async fn update_user(State(st): S, headers: HeaderMap, Path(id): Path<String>, J
         .db
         .call(move |c| {
             let c = c.transaction()?;
+            // First, so a PATCH that turns an account local can also set its password or username.
+            if let Some(d) = p.directory {
+                if d {
+                    // A fresh mark drops an old link (an entry recreated under a new id): the next
+                    // sign-in whose uid is the username links the account again, keeping its id.
+                    c.execute(
+                        "UPDATE users SET directory_id=NULL, directory_missing=0 WHERE id=?1 AND directory=0",
+                        [&id],
+                    )?;
+                    c.execute("UPDATE users SET directory=1 WHERE id=?1", [&id])?;
+                } else {
+                    // The presence job skips local accounts, so its flag would never clear.
+                    c.execute("UPDATE users SET directory=0, directory_missing=0 WHERE id=?1", [&id])?;
+                }
+                c.execute(
+                    "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.update', ?3, ?4)",
+                    params![now_ms(), format!("human:{}", admin.id), id, json!({"directory": d}).to_string()],
+                )?;
+            }
             if let Some(h) = &hash {
                 auth::set_password_hash(&c, &id, h, None)?;
                 c.execute(
@@ -553,11 +599,11 @@ async fn update_user(State(st): S, headers: HeaderMap, Path(id): Path<String>, J
                     params![now_ms(), format!("human:{}", admin.id), id],
                 )?;
             }
-            if let Some(d) = p.directory {
-                c.execute("UPDATE users SET directory=?2 WHERE id=?1", params![id, d])?;
+            if let Some(raw) = &p.username {
+                let new = auth::rename_user(&c, &id, raw)?;
                 c.execute(
                     "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.update', ?3, ?4)",
-                    params![now_ms(), format!("human:{}", admin.id), id, json!({"directory": d}).to_string()],
+                    params![now_ms(), format!("human:{}", admin.id), id, json!({"username": new}).to_string()],
                 )?;
             }
             if let Some(d) = p.disabled {
@@ -643,6 +689,9 @@ pub async fn serve(st: Arc<FrontState>, shutdown: impl Future<Output = ()> + Sen
         "instance",
     ));
     tokio::spawn(crate::system::check_loop(st.clone()));
+    if st.cfg.ldap.is_some() {
+        tokio::spawn(crate::directory::sync_loop(st.clone()));
+    }
     let (tx, rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         shutdown.await;
@@ -678,6 +727,7 @@ pub(crate) async fn system_request(
         st,
         &Caller::User(User {
             id: format!("system:{who}"),
+            username: String::new(),
             email: String::new(),
             name: who.to_owned(),
             instance_admin: true,
@@ -996,14 +1046,41 @@ pub fn add_account(cfg: &Config, id: &str, kind: &str) -> anyhow::Result<()> {
 }
 
 /// Returns the new user's id.
-pub fn add_user(cfg: &Config, email: &str, name: &str, password: &str, instance_admin: bool) -> anyhow::Result<String> {
+pub fn add_user(
+    cfg: &Config,
+    username: &str,
+    email: &str,
+    name: &str,
+    password: &str,
+    instance_admin: bool,
+) -> anyhow::Result<String> {
     let c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
-    let u = auth::add_user(&c, email, name, password, instance_admin).context("adding user")?;
+    let u = auth::add_user(&c, username, email, name, password, instance_admin).context("adding user")?;
     c.execute(
         "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, 'system:admin-cli', 'user.add', ?2, ?3)",
-        params![now_ms(), u.id, json!({"email": u.email, "instance_admin": instance_admin}).to_string()],
+        params![now_ms(), u.id, json!({"username": u.username, "email": u.email, "instance_admin": instance_admin}).to_string()],
     )?;
     Ok(u.id)
+}
+
+pub fn rename_user(cfg: &Config, old: &str, new: &str) -> anyhow::Result<()> {
+    let mut c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
+    let tx = c.transaction()?;
+    let id: String = tx
+        .query_row(
+            "SELECT id FROM users WHERE username=?1",
+            [old.trim().to_lowercase()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .with_context(|| format!("no user {old:?}"))?;
+    let new = auth::rename_user(&tx, &id, new)?;
+    tx.execute(
+        "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, 'system:admin-cli', 'user.update', ?2, ?3)",
+        params![now_ms(), id, json!({"username": new}).to_string()],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Ends a rate-limit pause now, in the instance DB and in every running worker on the account.
@@ -1152,7 +1229,7 @@ mod tests {
 
     async fn state(dir: &std::path::Path) -> Arc<FrontState> {
         let c = cfg(dir);
-        add_user(&c, "ada@example.org", "Ada", PW, false).unwrap();
+        add_user(&c, "ada", "ada@example.org", "Ada", PW, false).unwrap();
         add_account(&c, "a", "subscription").unwrap();
         add_account(&c, "b", "subscription").unwrap();
         for (slug, acc) in [("one", "a"), ("two", "a"), ("three", "b")] {
@@ -1218,8 +1295,7 @@ mod tests {
         let uid = st
             .db
             .call(move |c| {
-                let uid: String =
-                    c.query_row("SELECT id FROM users WHERE email='ada@example.org'", [], |r| r.get(0))?;
+                let uid: String = c.query_row("SELECT id FROM users WHERE username='ada'", [], |r| r.get(0))?;
                 c.execute(
                     "INSERT INTO user_channels(user_id, kind, config) VALUES(?1, 'webhook', ?2)",
                     rusqlite::params![uid, cfg],
@@ -1319,7 +1395,7 @@ mod tests {
 
     /// Logs in as Ada and returns the cookie header value.
     async fn session(st: &Arc<FrontState>) -> String {
-        let body = json!({"email": "ada@example.org", "password": PW}).to_string();
+        let body = json!({"username": "ada", "password": PW}).to_string();
         let ((s, _), h) = send_with(
             public_router(st.clone()),
             "POST",
@@ -1437,10 +1513,7 @@ mod tests {
         let st = state(dir.path()).await;
         let cookie = session(&st).await;
         let ((s, me), _) = send_with(public_router(st.clone()), "GET", "/auth/me", "", &[("cookie", &cookie)]).await;
-        assert_eq!(
-            (s, me["user"]["email"].clone()),
-            (StatusCode::OK, json!("ada@example.org"))
-        );
+        assert_eq!((s, me["user"]["username"].clone()), (StatusCode::OK, json!("ada")));
         let ((s, _), _) = send_with(
             public_router(st.clone()),
             "POST",
@@ -1464,25 +1537,142 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wrong_password_and_unknown_email_look_the_same() {
+    async fn wrong_password_and_unknown_username_look_the_same() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path()).await;
         let a = send(
             public_router(st.clone()),
             "POST",
             "/auth/login",
-            r#"{"email":"ada@example.org","password":"nope"}"#,
+            r#"{"username":"ada","password":"nope"}"#,
         )
         .await;
         let b = send(
             public_router(st),
             "POST",
             "/auth/login",
-            r#"{"email":"bob@example.org","password":"nope"}"#,
+            r#"{"username":"bob","password":"nope"}"#,
         )
         .await;
         assert_eq!(a, b);
         assert_eq!(a.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn failed_logins_of_local_accounts_take_the_floor_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let started = std::time::Instant::now();
+        let (s, _) = send(
+            public_router(st),
+            "POST",
+            "/auth/login",
+            r#"{"username":"ada","password":"nope"}"#,
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert!(started.elapsed() >= FAILED_LOGIN_FLOOR, "{:?}", started.elapsed());
+    }
+
+    /// LLDAP's built-in `admin` is not the local `admin`: the login lands on the local account
+    /// and never reaches the directory, while other directory people still sign in.
+    #[tokio::test]
+    async fn the_local_admin_shadows_the_directory_admin() {
+        use crate::ldap::tests::fake;
+        let dir = tempfile::tempdir().unwrap();
+        let pw_file = dir.path().join("svc");
+        std::fs::write(&pw_file, "svc-secret").unwrap();
+        let person = |dn, id, uid, password| fake::Person {
+            dn,
+            id,
+            uid,
+            mail: "lldap@example.org",
+            name: "Directory person",
+            password,
+            groups: &[],
+        };
+        let url = fake::serve(
+            ("uid=hyperhq", "svc-secret"),
+            vec![
+                person("uid=admin,ou=people", "id-admin", "admin", "lldap admin pw"),
+                person("uid=grace,ou=people", "id-grace", "grace", "grace pw"),
+            ],
+        )
+        .await;
+        let mut c = cfg(dir.path());
+        c.ldap = Some(
+            toml::from_str(&format!(
+                "url = {url:?}\nbind_dn = \"uid=hyperhq\"\nbind_password_file = {pw_file:?}\nbase_dn = \"ou=people\""
+            ))
+            .unwrap(),
+        );
+        add_user(&c, "admin", "root@example.org", "Admin", PW, true).unwrap();
+        let db = open_instance(&c).unwrap();
+        let st = Arc::new(FrontState::new(c, db).unwrap());
+        let login = |username: &str, password: &str| {
+            let body = json!({"username": username, "password": password}).to_string();
+            let st = st.clone();
+            async move {
+                send_with(
+                    public_router(st),
+                    "POST",
+                    "/auth/login",
+                    &body,
+                    &[("content-type", "application/json")],
+                )
+                .await
+            }
+        };
+        let id = |r: ((StatusCode, serde_json::Value), HeaderMap)| {
+            assert_eq!(r.0.0, StatusCode::OK, "{}", r.0.1);
+            r.0.1["user"]["id"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(login("admin", "lldap admin pw").await.0.0, StatusCode::UNAUTHORIZED);
+        let grace = id(login("grace", "grace pw").await);
+        assert_eq!(
+            id(login("grace", "grace pw").await),
+            grace,
+            "a bound account signs in again"
+        );
+        let ((s, _), h) = login("admin", PW).await;
+        assert_eq!(s, StatusCode::OK);
+        let cookie = h
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let ((_, users), _) = send_with(
+            public_router(st.clone()),
+            "GET",
+            "/api/users",
+            "",
+            &[("cookie", &cookie)],
+        )
+        .await;
+        let mut names: Vec<&str> = users
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["username"].as_str().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["admin", "grace"], "{users}");
+        // The LLDAP admin bound under a fallback name: found by its id, not by the username.
+        let du = crate::ldap::DirUser {
+            id: "id-admin".into(),
+            uid: "admin".into(),
+            email: "lldap@example.org".into(),
+            name: "Directory person".into(),
+            groups: vec![],
+        };
+        let c = open(&st.cfg.instance_db(), INSTANCE_MIGRATIONS).unwrap();
+        let bound = auth::directory_user(&c, &du, None).unwrap().unwrap();
+        assert_eq!(bound.username, "admin-2");
+        assert_eq!(id(login("admin-2", "lldap admin pw").await), bound.id);
     }
 
     #[tokio::test]
@@ -1494,7 +1684,7 @@ mod tests {
                 public_router(st.clone()),
                 "POST",
                 "/auth/login",
-                r#"{"email":"ada@example.org","password":"nope"}"#,
+                r#"{"username":"ada","password":"nope"}"#,
             )
             .await;
         }
@@ -1502,7 +1692,7 @@ mod tests {
             public_router(st),
             "POST",
             "/auth/login",
-            r#"{"email":" ADA@Example.org","password":"nope"}"#,
+            r#"{"username":" ADA","password":"nope"}"#,
         )
         .await;
         assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
@@ -1515,8 +1705,8 @@ mod tests {
         let ada = session(&st).await;
         let ((s, _), _) = send_with(public_router(st.clone()), "GET", "/api/users", "", &[("cookie", &ada)]).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "Ada is not an instance admin");
-        add_user(&st.cfg, "root@example.org", "Root", PW, true).unwrap();
-        let body = json!({"email": "root@example.org", "password": PW}).to_string();
+        add_user(&st.cfg, "root", "root@example.org", "Root", PW, true).unwrap();
+        let body = json!({"username": "root", "password": PW}).to_string();
         let ((_, _), h) = send_with(
             public_router(st.clone()),
             "POST",
@@ -1537,14 +1727,16 @@ mod tests {
         let hdrs = [("cookie", root.as_str()), ("content-type", "application/json")];
         let ((s, users), _) = send_with(public_router(st.clone()), "GET", "/api/users", "", &hdrs).await;
         assert_eq!((s, users.as_array().unwrap().len()), (StatusCode::OK, 2));
-        let new = json!({"email": "bea@example.org", "name": "Bea", "password": "a long first password"}).to_string();
+        let new =
+            json!({"username": "bea", "email": "bea@example.org", "name": "Bea", "password": "a long first password"})
+                .to_string();
         let ((s, u), _) = send_with(public_router(st.clone()), "POST", "/api/users", &new, &hdrs).await;
         assert_eq!(s, StatusCode::CREATED, "{u}");
         let bea = format!("/api/users/{}", u["user"]["id"].as_str().unwrap());
         let reset = r#"{"password":"set by the admin"}"#;
         let ((s, _), _) = send_with(public_router(st.clone()), "PATCH", &bea, reset, &hdrs).await;
         assert_eq!(s, StatusCode::NO_CONTENT);
-        let login = json!({"email": "bea@example.org", "password": "set by the admin"}).to_string();
+        let login = json!({"username": "bea", "password": "set by the admin"}).to_string();
         let ((s, _), _) = send_with(
             public_router(st.clone()),
             "POST",
@@ -1562,11 +1754,16 @@ mod tests {
             StatusCode::BAD_REQUEST,
             "an admin's own password needs the current one"
         );
+        let own_rename = r#"{"username":"Rootie"}"#;
+        let ((s, _), _) = send_with(public_router(st.clone()), "PATCH", &own, own_rename, &hdrs).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let ((_, me), _) = send_with(public_router(st.clone()), "GET", "/auth/me", "", &hdrs).await;
+        assert_eq!(me["user"]["username"], "rootie");
         let ada_id = users
             .as_array()
             .unwrap()
             .iter()
-            .find(|u| u["email"] == "ada@example.org")
+            .find(|u| u["username"] == "ada")
             .unwrap()["id"]
             .as_str()
             .unwrap()
@@ -1582,6 +1779,124 @@ mod tests {
         assert_eq!(s, StatusCode::NO_CONTENT);
         let ((s, _), _) = send_with(public_router(st), "GET", "/auth/me", "", &[("cookie", &ada)]).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "disabling logs out");
+    }
+
+    /// Signs in; the status, the body and the session cookie (if any).
+    async fn sign_in(st: &Arc<FrontState>, username: &str, password: &str) -> (StatusCode, serde_json::Value, String) {
+        let body = json!({"username": username, "password": password}).to_string();
+        let ((s, v), h) = send_with(
+            public_router(st.clone()),
+            "POST",
+            "/auth/login",
+            &body,
+            &[("content-type", "application/json")],
+        )
+        .await;
+        let cookie = h
+            .get("set-cookie")
+            .map(|c| c.to_str().unwrap().split(';').next().unwrap().to_owned())
+            .unwrap_or_default();
+        (s, v, cookie)
+    }
+
+    #[tokio::test]
+    async fn an_account_turned_local_signs_in_even_if_it_was_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        add_user(&st.cfg, "root", "root@example.org", "Root", PW, true).unwrap();
+        let c = open(&st.cfg.instance_db(), INSTANCE_MIGRATIONS).unwrap();
+        // Ada came from the directory, and the presence job no longer finds her entry.
+        c.execute(
+            "UPDATE users SET directory=1, directory_id='id-ada', directory_missing=1 WHERE username='ada'",
+            [],
+        )
+        .unwrap();
+        let ada: String = c
+            .query_row("SELECT id FROM users WHERE username='ada'", [], |r| r.get(0))
+            .unwrap();
+        let root = sign_in(&st, "root", PW).await.2;
+        let hdrs = [("cookie", root.as_str()), ("content-type", "application/json")];
+        let local = r#"{"directory":false,"password":"set by the admin"}"#;
+        let ((s, v), _) = send_with(
+            public_router(st.clone()),
+            "PATCH",
+            &format!("/api/users/{ada}"),
+            local,
+            &hdrs,
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::NO_CONTENT,
+            "turned local and given a password at once: {v}"
+        );
+        let (s, _, cookie) = sign_in(&st, "ada", "set by the admin").await;
+        assert_eq!(s, StatusCode::OK);
+        let ((s, _), _) = send_with(public_router(st), "GET", "/auth/me", "", &[("cookie", &cookie)]).await;
+        assert_eq!(s, StatusCode::OK, "a local account is no business of the presence job");
+    }
+
+    #[tokio::test]
+    async fn marking_an_account_again_relinks_a_recreated_entry() {
+        use crate::ldap::tests::fake;
+        let dir = tempfile::tempdir().unwrap();
+        let pw_file = dir.path().join("svc");
+        std::fs::write(&pw_file, "svc-secret").unwrap();
+        // Grace's entry was deleted and recreated: it has a new id.
+        let url = fake::serve(
+            ("uid=hyperhq", "svc-secret"),
+            vec![fake::Person {
+                dn: "uid=grace,ou=people",
+                id: "id-new",
+                uid: "grace",
+                mail: "grace@example.org",
+                name: "Grace",
+                password: "grace pw",
+                groups: &[],
+            }],
+        )
+        .await;
+        let mut c = cfg(dir.path());
+        c.ldap = Some(
+            toml::from_str(&format!(
+                "url = {url:?}\nbind_dn = \"uid=hyperhq\"\nbind_password_file = {pw_file:?}\nbase_dn = \"ou=people\""
+            ))
+            .unwrap(),
+        );
+        add_user(&c, "root", "root@example.org", "Root", PW, true).unwrap();
+        let grace = add_user(&c, "grace", "grace@example.org", "Grace", PW, false).unwrap();
+        let db = open_instance(&c).unwrap();
+        let st = Arc::new(FrontState::new(c, db).unwrap());
+        let conn = open(&st.cfg.instance_db(), INSTANCE_MIGRATIONS).unwrap();
+        conn.execute(
+            "UPDATE users SET directory=1, directory_id='id-old' WHERE id=?1",
+            [&grace],
+        )
+        .unwrap();
+        assert_eq!(sign_in(&st, "grace", "grace pw").await.0, StatusCode::UNAUTHORIZED);
+        let root = sign_in(&st, "root", PW).await.2;
+        let hdrs = [("cookie", root.as_str()), ("content-type", "application/json")];
+        for body in [r#"{"directory":false}"#, r#"{"directory":true}"#] {
+            let ((s, _), _) = send_with(
+                public_router(st.clone()),
+                "PATCH",
+                &format!("/api/users/{grace}"),
+                body,
+                &hdrs,
+            )
+            .await;
+            assert_eq!(s, StatusCode::NO_CONTENT);
+        }
+        let (s, v, _) = sign_in(&st, "grace", "grace pw").await;
+        assert_eq!(
+            (s, v["user"]["id"].as_str()),
+            (StatusCode::OK, Some(grace.as_str())),
+            "{v}"
+        );
+        let linked: String = conn
+            .query_row("SELECT directory_id FROM users WHERE id=?1", [&grace], |r| r.get(0))
+            .unwrap();
+        assert_eq!(linked, "id-new");
     }
 
     #[tokio::test]
@@ -1618,10 +1933,7 @@ mod tests {
         assert_eq!(me(here.clone()).await, StatusCode::OK, "this session stays");
         assert_eq!(me(elsewhere).await, StatusCode::UNAUTHORIZED, "other sessions end");
         let login = |pw: &str| {
-            let (st, body) = (
-                st.clone(),
-                json!({"email": "ada@example.org", "password": pw}).to_string(),
-            );
+            let (st, body) = (st.clone(), json!({"username": "ada", "password": pw}).to_string());
             async move {
                 send_with(
                     public_router(st),

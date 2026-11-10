@@ -96,7 +96,7 @@ function useSequence() {
 function Terminal({ onLogin }: { onLogin: (u: User) => void }) {
   const [lines, setLines] = useState<Line[]>([]);
   const [prompt, setPrompt] = useState<"user" | "pass" | null>(null);
-  const [email, setEmail] = useState("");
+  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [cmd, setCmd] = useState<{ who: string; full: string; typed: string } | null>(null);
   const [busy, setBusy] = useState(true);
@@ -151,7 +151,7 @@ function Terminal({ onLogin }: { onLogin: (u: User) => void }) {
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (prompt === "user") {
-      if (email.trim()) setPrompt("pass");
+      if (username.trim()) setPrompt("pass");
       return;
     }
     if (prompt !== "pass") return;
@@ -160,11 +160,11 @@ function Terminal({ onLogin }: { onLogin: (u: User) => void }) {
     setPassword("");
     setPrompt(null);
     setBusy(true);
-    add(`hyperhq login: ${email.trim()}`);
+    add(`hyperhq login: ${username.trim()}`);
     add("Password:");
     const auth = add("Authenticating", undefined, true);
     const [res, alive] = await Promise.all([
-      api<{ user: User }>("POST", "/auth/login", { email: email.trim(), password: pw }).then((r) => r.user, (err: unknown) => loginError(err)),
+      api<{ user: User }>("POST", "/auth/login", { username: username.trim(), password: pw }).then((r) => r.user, (err: unknown) => loginError(err)),
       wait(900),
     ]);
     if (!alive) return;
@@ -186,7 +186,7 @@ function Terminal({ onLogin }: { onLogin: (u: User) => void }) {
     if (motd.length) add("");
     const full = openCommand(location.hash);
     for (let i = 1; i <= full.length; i++) {
-      setCmd({ who: `${res.name}@hyperhq`, full, typed: full.slice(0, i) });
+      setCmd({ who: `${res.username}@hyperhq`, full, typed: full.slice(0, i) });
       if (!(await wait(45))) return;
     }
     // Reduced motion shows the summary at once, so it stays a moment to be read; a skip leaves at once.
@@ -220,10 +220,10 @@ function Terminal({ onLogin }: { onLogin: (u: User) => void }) {
           {prompt && (
             <form className="tform" aria-label="Log in" onSubmit={submit} noValidate>
               <div className="tl tline">
-                <label htmlFor="tin-user">hyperhq login:<span className="sr"> e-mail</span></label>
+                <label htmlFor="tin-user">hyperhq login:<span className="sr"> username</span></label>
                 <input
-                  id="tin-user" ref={userRef} name="username" autoComplete="username" inputMode="email" autoCapitalize="none" spellCheck={false}
-                  enterKeyHint="next" placeholder=" " value={email} onChange={(e) => setEmail(e.target.value)} readOnly={prompt === "pass"}
+                  id="tin-user" ref={userRef} name="username" autoComplete="username" autoCapitalize="none" spellCheck={false}
+                  enterKeyHint="next" placeholder=" " value={username} onChange={(e) => setUsername(e.target.value)} readOnly={prompt === "pass"}
                 />
               </div>
               {prompt === "pass" && (
@@ -259,7 +259,7 @@ function Relogin({ onLogin, note }: { onLogin: (u: User) => void; note: string }
   const ref = useRef<HTMLDialogElement>(null);
   const passRef = useRef<HTMLInputElement>(null);
   const id = useId();
-  const [email, setEmail] = useState("");
+  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -272,7 +272,7 @@ function Relogin({ onLogin, note }: { onLogin: (u: User) => void; note: string }
     e.preventDefault();
     setBusy(true);
     try {
-      const r = await api<{ user: User }>("POST", "/auth/login", { email: email.trim(), password });
+      const r = await api<{ user: User }>("POST", "/auth/login", { username: username.trim(), password });
       onLogin(r.user);
     } catch (err) {
       setError(loginError(err));
@@ -296,7 +296,7 @@ function Relogin({ onLogin, note }: { onLogin: (u: User) => void; note: string }
           <p className="muted">{note}</p>
           <div className="rlgrid">
             <label htmlFor="rl-user">hyperhq login:</label>
-            <input id="rl-user" name="username" autoComplete="username" inputMode="email" autoCapitalize="none" spellCheck={false} value={email} onChange={(e) => setEmail(e.target.value)} autoFocus />
+            <input id="rl-user" name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} value={username} onChange={(e) => setUsername(e.target.value)} autoFocus />
             <label htmlFor="rl-pass">Password:</label>
             <input
               id="rl-pass" ref={passRef} name="password" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)}

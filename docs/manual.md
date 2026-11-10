@@ -74,7 +74,7 @@ Without an entry, the company role applies. Changing a repository, folder or con
 ### Log in
 
 1. Open HyperHQ in your browser.
-2. Enter your **E-mail or user name** and **Password**.
+2. Enter your **Username** and **Password**.
 3. Click **Log in**.
 
 You land in the **Inbox** of your first company. If you belong to several companies, pick one in the company list at the top.
@@ -85,9 +85,10 @@ Five wrong passwords within 15 minutes block further tries for that account for 
 
 ### Sign in with LDAP
 
-If the owner configured LDAP, enter your LDAP uid or e-mail and your LDAP password.
+If the owner configured LDAP, enter your LDAP uid as the username and your LDAP password.
 
-- Your account is created at your first sign-in.
+- Your account is created at your first sign-in. Your username, e-mail and full name are refreshed from the directory at every sign-in. If your uid is unusable as a username (for example it starts with a digit), HyperHQ derives one and you still sign in with your uid. If that derived name is already taken, you get it with `-2` appended; you still sign in with your uid (the `-2` name works too). If your uid later changes in LDAP to a name another account already has, you keep your old username and sign in with that.
+- A local account with the same username as your uid wins: while a local `admin` exists, the directory's own `admin` cannot sign in.
 - Your LDAP groups set your role in each company the configuration names. They are applied at every sign-in, so a role change made in the UI is overwritten at your next sign-in.
 - An LDAP session lasts 12 hours and is not extended. Change your LDAP password in LDAP, not in HyperHQ.
 - An existing local account keeps its history only after an instance admin links it to the directory. There is no button for this; see [ops/README.md](../ops/README.md#ldap).
@@ -614,7 +615,7 @@ Admins see all members with:
 Instance admins also see:
 
 - **add a person…** and **Add as member**: add an existing login to this company as a member.
-- **Create a login for someone new**: enter **E-mail**, **Name** and a **First password (at least 12 characters)**, then click **Create login**. Then add the person as a member. Tell them to change their password.
+- **Create a login for someone new**: enter **Username**, **E-mail**, **Name** and a **First password (at least 12 characters)**, then click **Create login**. Then add the person as a member. Tell them to change their password.
 - **reset password**: see [Signing in](#reset-someones-password-instance-admins).
 
 With LDAP, the directory decides membership in the companies it maps.

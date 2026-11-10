@@ -51,6 +51,7 @@ export const co = (slug: string) => (method: string, path: string, body?: unknow
 
 export interface User {
   id: string;
+  username: string;
   email: string;
   name: string;
   instance_admin: boolean;
