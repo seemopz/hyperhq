@@ -50,6 +50,13 @@ export function App() {
   );
 }
 
+export type ShellState = "loading" | "ready" | "no-company" | "not-member" | "unreachable";
+
+/// The shell state for the HTTP status of `GET /me` (200 when the caller is a member).
+export function shellState(status: number): ShellState {
+  return status === 200 ? "ready" : status === 503 ? "no-company" : status === 403 ? "not-member" : "unreachable";
+}
+
 type Block = { title: "work" | "team" | "company" | "admin"; items: { key: string; route: Route; text: string }[] };
 
 /// The nav blocks for a role. Keys 1-9 number the items in order (0 is the notifications); admins get the Admin block, System only for the Owner.
@@ -88,13 +95,15 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
   const route = useRoute();
   const toast = useToast();
   const [role, setRole] = useState<string | null>(null);
-  const [noCompany, setNoCompany] = useState(false);
+  const [status, setStatus] = useState<ShellState>("loading");
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
+    setStatus("loading");
     co("GET", "/me")
-      .then((r: { role: string }) => setRole(r.role))
-      .catch((e) => (e instanceof ApiError && e.status === 503 ? setNoCompany(true) : setRole("member")));
-  }, []);
-  const ready = role !== null;
+      .then((r: { role: string }) => { setRole(r.role); setStatus("ready"); })
+      .catch((e) => setStatus(shellState(e instanceof ApiError ? e.status : 0)));
+  }, [attempt]);
+  const ready = status === "ready" && role !== null;
   // A new page starts at its top with the focus on its content (not on the first render: the page has nothing to announce yet).
   const mainRef = useRef<HTMLElement>(null);
   const first = useRef(true);
@@ -189,6 +198,13 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
                 </nav>
               </Pane>
             ))}
+            {!ready && status !== "loading" && user.instance_admin && (
+              <Pane className="nav" title="owner">
+                <nav className="links" aria-label="owner">
+                  <a href={href({ view: "admin", section: "system" })} aria-current={route.view === "admin" ? "page" : undefined}>System</a>
+                </nav>
+              </Pane>
+            )}
             <Pane className="nav navfoot" title="account">
               <a href={href({ view: "me" })} aria-current={route.view === "me" ? "page" : undefined} aria-keyshortcuts="0">
                 <span className="k" aria-hidden="true">0</span>Notifications
@@ -200,9 +216,17 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
           {/* Keyed by item: switching never carries a draft over to the next one. */}
           <main className="main" id="main" tabIndex={-1} ref={mainRef}>
             {route.view === "me" ? <Notifications /> : route.view === "admin" && route.section === "system" && user.instance_admin ? <System />
-              : noCompany ? (
+              : status === "no-company" ? (
                 <Pane title="no company" h1 className="full">
                   <div className="empty"><p>No company yet.</p><p className="muted">The Owner sets it up with <code>hyperhq admin company-add</code>. Your notifications stay under 0.</p></div>
+                </Pane>
+              ) : status === "not-member" ? (
+                <Pane title="no access" h1 className="full">
+                  <div className="empty"><p>You are not a member of this company yet. Ask an admin to add you.</p><p className="muted">Your notifications stay under 0.</p></div>
+                </Pane>
+              ) : status === "unreachable" ? (
+                <Pane title="unreachable" h1 className="full">
+                  <div className="empty"><p>The company is not reachable right now.</p><div><Button onClick={() => setAttempt((n) => n + 1)}>Retry</Button></div></div>
                 </Pane>
               ) : !ready ? null : isOff(current) ? (
                 <Pane title={current} className="full">
@@ -223,7 +247,7 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
                   {route.view === "mission" && <CompanyView section="mission" />}
                   {route.view === "costs" && <Costs />}
                   {route.view === "admin" && (role !== "admin" || route.section === "system"
-                    ? <SectionPane title="admin"><NotAllowed what={route.section === "system" ? "System" : "Admin"} /></SectionPane>
+                    ? <SectionPane title="admin"><NotAllowed what={route.section === "system" ? "System" : "Admin"} owner={route.section === "system"} /></SectionPane>
                     : route.section === "connectors" ? <ConnectorsView />
                     : route.section === "secrets" ? <SecretsView />
                     : <CompanyView section={route.section as CompanySection} />)}

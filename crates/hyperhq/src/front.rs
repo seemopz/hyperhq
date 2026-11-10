@@ -750,6 +750,10 @@ async fn proxy(State(st): S, Path(rest): Path<String>, req: Request) -> Response
         Err(resp) => return *resp,
     };
     let Some(slug) = slug else {
+        // Without a company no token can be valid: `authenticate("")` has nothing to check it against.
+        if matches!(caller, Caller::ServiceKey(_)) {
+            return error(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "no company yet: run hyperhq admin company-add",
@@ -1170,8 +1174,18 @@ mod tests {
         let (s, v) = authed(&st, "GET", "/api/company/tasks", "").await;
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
         assert!(v["error"].as_str().unwrap().contains("no company yet"), "{v}");
-        let (s, _) = send(public_router(st), "GET", "/api/company/tasks", "").await;
+        let (s, _) = send(public_router(st.clone()), "GET", "/api/company/tasks", "").await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "login comes first");
+        let (s, _) = send_with(
+            public_router(st),
+            "GET",
+            "/api/company/tasks",
+            "",
+            &[("authorization", "Bearer ghq_sk__x")],
+        )
+        .await
+        .0;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "a forged token learns nothing");
     }
 
     #[tokio::test]
@@ -1358,6 +1372,8 @@ mod tests {
         };
         // Only an admin group: the member must stay untouched (no `role: null` push).
         directory_login(&st, &ldap(vec![]), du()).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(synced.lock().unwrap().is_empty(), "no push without mapped groups");
         let mapped = vec![crate::ldap::GroupRole {
             group: "cn=staff".into(),
             role: "member".into(),

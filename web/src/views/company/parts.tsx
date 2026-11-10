@@ -13,7 +13,7 @@ export function SectionPane({ title, className, children }: { title: ReactNode; 
   );
 }
 
-export const NotAllowed = ({ what }: { what: string }) => <p className="alert" role="alert">not allowed: {what}, for company admins only.</p>;
+export const NotAllowed = ({ what, owner }: { what: string; owner?: boolean }) => <p className="alert" role="alert">not allowed: {what}, for {owner ? "the Owner" : "company admins"} only.</p>;
 
 /// Asks before an action that cannot be undone; the popup stays open with the error when it fails.
 export function Confirm({ title, yes, onYes, onClose, children }: { title: string; yes: string; onYes: () => Promise<unknown>; onClose: () => void; children: ReactNode }) {

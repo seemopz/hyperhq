@@ -11,7 +11,7 @@ import { findKey, keyList } from "./hotkeys";
 import { draftTitle } from "./views/NewTask";
 import { Pane } from "./views/common";
 import { fyi, toEntries } from "./views/Inbox";
-import { navBlocks } from "./App";
+import { navBlocks, shellState } from "./App";
 
 suite("router", () => {
   it("round-trips every route", () => {
@@ -225,5 +225,14 @@ suite("nav", () => {
       ["7", "Mission & goals"], ["8", "Costs"], ["9", "Settings"],
     ]);
     expect(items.slice(9).every((i) => i.key === " ")).toBe(true);
+  });
+});
+
+suite("shellState", () => {
+  it("maps the /me status to a shell state", () => {
+    expect(shellState(200)).toBe("ready");
+    expect(shellState(403)).toBe("not-member");
+    expect(shellState(503)).toBe("no-company");
+    expect(shellState(502)).toBe("unreachable");
   });
 });
