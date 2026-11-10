@@ -13,7 +13,8 @@ export function Members(
   { slug, members, users, me, error, done }:
   { slug: string; members: Member[]; users: InstanceUser[] | null; me: string; error: string | null; done: () => unknown },
 ) {
-  const admin = useShell().role === "admin";
+  const shell = useShell();
+  const admin = shell.role === "admin";
   const toast = useToast();
   const act = useAction();
   const call = co(slug);
@@ -77,7 +78,7 @@ export function Members(
       {popup === "add" && users && <AddPerson slug={slug} candidates={users.filter((u) => !u.disabled && !names.has(u.id))} newLogin={() => setPopup("login")} close={() => setPopup(null)} done={done} />}
       {popup === "login" && <NewLogin close={() => setPopup(null)} done={done} />}
       {reset && <ResetPassword member={reset} close={() => setReset(null)} />}
-      {rename && <Rename member={rename} username={users?.find((u) => u.id === rename.user_id)?.username ?? ""} close={() => setRename(null)} done={done} />}
+      {rename && <Rename member={rename} self={rename.user_id === me} refreshUser={shell.refreshUser} username={users?.find((u) => u.id === rename.user_id)?.username ?? ""} close={() => setRename(null)} done={done} />}
     </SectionPane>
   );
 }
@@ -173,7 +174,7 @@ function ResetPassword({ member, close }: { member: Member; close: () => void })
 }
 
 /// Instance admins change a local account's username; the sign-in name changes at once, so tell the person.
-function Rename({ member, username, close, done }: { member: Member; username: string; close: () => void; done: () => unknown }) {
+export function Rename({ member, self, refreshUser, username, close, done }: { member: Member; self: boolean; refreshUser: () => void; username: string; close: () => void; done: () => unknown }) {
   const [value, setValue] = useState(username);
   const act = useAction();
   const toast = useToast();
@@ -181,7 +182,7 @@ function Rename({ member, username, close, done }: { member: Member; username: s
     <Modal title={`rename ${member.name}`} onClose={close} narrow>
       <form className="stack" onSubmit={(e) => {
         e.preventDefault();
-        act.run(() => api("PATCH", `/api/users/${encodeURIComponent(member.user_id)}`, { username: value }), async () => { await done(); toast(`${member.name} signs in as ${value} now.`); close(); });
+        act.run(() => api("PATCH", `/api/users/${encodeURIComponent(member.user_id)}`, { username: value }), async () => { await done(); if (self) refreshUser(); toast(`${member.name} signs in as ${value} now.`); close(); });
       }}>
         <Field label="Username" hint="a–z, 0–9, “.”, “_”, “-”; starts with a letter">
           <input value={value} onChange={(e) => setValue(e.target.value.toLowerCase())} required autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={32} autoFocus />

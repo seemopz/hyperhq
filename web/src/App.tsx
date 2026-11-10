@@ -39,7 +39,7 @@ export function App() {
   };
   return (
     <ToastHost>
-      <Shell key={user.id} user={user} onLogout={() => setUser(null)} />
+      <Shell key={user.id} user={user} onUser={setUser} onLogout={() => setUser(null)} />
       {ended && (
         <div className="overlay" role="dialog" aria-modal="true" aria-label="Log in again">
           <Login onLogin={again} note="Your session ended. Log in again to continue; nothing on the page is lost." />
@@ -88,7 +88,7 @@ function shellPath(route: Route): string {
   }
 }
 
-function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
+function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => void; onLogout: () => void }) {
   const route = useRoute();
   const toast = useToast();
   const [companies, setCompanies] = useState<Company[] | null>(null);
@@ -182,7 +182,7 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
   const sections = COMPANY_SECTIONS.filter(([id]) => role === "admin" || OPEN_SECTIONS.includes(id));
   const runs = new Map(usage?.agents.map((u) => [u.key, u.runs]));
   return (
-    <ShellContext.Provider value={{ newTask, role }}>
+    <ShellContext.Provider value={{ newTask, role, refreshUser: () => { api<{ user: User }>("GET", "/auth/me").then((r) => onUser(r.user), () => undefined); } }}>
       <div className="app" id="app">
         <a className="skip" href="#main" onClick={(e) => { e.preventDefault(); mainRef.current?.focus(); }}>Skip to content</a>
         <header className="shell" ref={shellRef}>
