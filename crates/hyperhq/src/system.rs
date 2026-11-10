@@ -117,7 +117,8 @@ async fn tell_admins(st: &FrontState, text: &str) -> anyhow::Result<()> {
     let admins: Vec<String> = st
         .db
         .call(|c| {
-            let mut q = c.prepare("SELECT id FROM users WHERE instance_admin=1 AND disabled=0")?;
+            let mut q =
+                c.prepare("SELECT id FROM users WHERE instance_admin=1 AND disabled=0 AND directory_missing=0")?;
             Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
         })
         .await?;
@@ -522,5 +523,39 @@ mod tests {
         assert_eq!(call(&st, &ada, "POST", &uri, "").await.0, StatusCode::NO_CONTENT);
         assert!(open_notices(&st).is_empty());
         assert_eq!(call(&st, &ada, "POST", &uri, "").await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn admins_missing_from_the_directory_are_not_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = front(cfg(dir.path(), "echo 2.0.0")).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let hook = Router::new().fallback(move |body: String| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(body);
+                StatusCode::OK
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, hook).await });
+        let ch = json!({"kind": "webhook", "url": format!("http://{addr}/h"), "secret": "0123456789abcdef"});
+        let c = open(&st.cfg.instance_db(), INSTANCE_MIGRATIONS).unwrap();
+        c.execute(
+            "INSERT INTO user_channels(user_id, kind, config) SELECT id, 'webhook', ?1 FROM users WHERE username='ada'",
+            [ch.to_string()],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE users SET directory=1, directory_missing=1 WHERE username='ada'",
+            [],
+        )
+        .unwrap();
+        tell_admins(&st, "news").await.unwrap();
+        assert!(rx.try_recv().is_err(), "Ada cannot sign in, so she is not told");
+        c.execute("UPDATE users SET directory_missing=0", []).unwrap();
+        tell_admins(&st, "news").await.unwrap();
+        assert!(rx.try_recv().unwrap().contains("news"));
     }
 }

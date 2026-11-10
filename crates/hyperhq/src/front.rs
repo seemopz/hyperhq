@@ -573,6 +573,25 @@ async fn update_user(State(st): S, headers: HeaderMap, Path(id): Path<String>, J
         .db
         .call(move |c| {
             let c = c.transaction()?;
+            // First, so a PATCH that turns an account local can also set its password or username.
+            if let Some(d) = p.directory {
+                if d {
+                    // A fresh mark drops an old link (an entry recreated under a new id): the next
+                    // sign-in whose uid is the username links the account again, keeping its id.
+                    c.execute(
+                        "UPDATE users SET directory_id=NULL, directory_missing=0 WHERE id=?1 AND directory=0",
+                        [&id],
+                    )?;
+                    c.execute("UPDATE users SET directory=1 WHERE id=?1", [&id])?;
+                } else {
+                    // The presence job skips local accounts, so its flag would never clear.
+                    c.execute("UPDATE users SET directory=0, directory_missing=0 WHERE id=?1", [&id])?;
+                }
+                c.execute(
+                    "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.update', ?3, ?4)",
+                    params![now_ms(), format!("human:{}", admin.id), id, json!({"directory": d}).to_string()],
+                )?;
+            }
             if let Some(h) = &hash {
                 auth::set_password_hash(&c, &id, h, None)?;
                 c.execute(
@@ -585,13 +604,6 @@ async fn update_user(State(st): S, headers: HeaderMap, Path(id): Path<String>, J
                 c.execute(
                     "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.update', ?3, ?4)",
                     params![now_ms(), format!("human:{}", admin.id), id, json!({"username": new}).to_string()],
-                )?;
-            }
-            if let Some(d) = p.directory {
-                c.execute("UPDATE users SET directory=?2 WHERE id=?1", params![id, d])?;
-                c.execute(
-                    "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.update', ?3, ?4)",
-                    params![now_ms(), format!("human:{}", admin.id), id, json!({"directory": d}).to_string()],
                 )?;
             }
             if let Some(d) = p.disabled {
@@ -1767,6 +1779,124 @@ mod tests {
         assert_eq!(s, StatusCode::NO_CONTENT);
         let ((s, _), _) = send_with(public_router(st), "GET", "/auth/me", "", &[("cookie", &ada)]).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "disabling logs out");
+    }
+
+    /// Signs in; the status, the body and the session cookie (if any).
+    async fn sign_in(st: &Arc<FrontState>, username: &str, password: &str) -> (StatusCode, serde_json::Value, String) {
+        let body = json!({"username": username, "password": password}).to_string();
+        let ((s, v), h) = send_with(
+            public_router(st.clone()),
+            "POST",
+            "/auth/login",
+            &body,
+            &[("content-type", "application/json")],
+        )
+        .await;
+        let cookie = h
+            .get("set-cookie")
+            .map(|c| c.to_str().unwrap().split(';').next().unwrap().to_owned())
+            .unwrap_or_default();
+        (s, v, cookie)
+    }
+
+    #[tokio::test]
+    async fn an_account_turned_local_signs_in_even_if_it_was_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        add_user(&st.cfg, "root", "root@example.org", "Root", PW, true).unwrap();
+        let c = open(&st.cfg.instance_db(), INSTANCE_MIGRATIONS).unwrap();
+        // Ada came from the directory, and the presence job no longer finds her entry.
+        c.execute(
+            "UPDATE users SET directory=1, directory_id='id-ada', directory_missing=1 WHERE username='ada'",
+            [],
+        )
+        .unwrap();
+        let ada: String = c
+            .query_row("SELECT id FROM users WHERE username='ada'", [], |r| r.get(0))
+            .unwrap();
+        let root = sign_in(&st, "root", PW).await.2;
+        let hdrs = [("cookie", root.as_str()), ("content-type", "application/json")];
+        let local = r#"{"directory":false,"password":"set by the admin"}"#;
+        let ((s, v), _) = send_with(
+            public_router(st.clone()),
+            "PATCH",
+            &format!("/api/users/{ada}"),
+            local,
+            &hdrs,
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::NO_CONTENT,
+            "turned local and given a password at once: {v}"
+        );
+        let (s, _, cookie) = sign_in(&st, "ada", "set by the admin").await;
+        assert_eq!(s, StatusCode::OK);
+        let ((s, _), _) = send_with(public_router(st), "GET", "/auth/me", "", &[("cookie", &cookie)]).await;
+        assert_eq!(s, StatusCode::OK, "a local account is no business of the presence job");
+    }
+
+    #[tokio::test]
+    async fn marking_an_account_again_relinks_a_recreated_entry() {
+        use crate::ldap::tests::fake;
+        let dir = tempfile::tempdir().unwrap();
+        let pw_file = dir.path().join("svc");
+        std::fs::write(&pw_file, "svc-secret").unwrap();
+        // Grace's entry was deleted and recreated: it has a new id.
+        let url = fake::serve(
+            ("uid=hyperhq", "svc-secret"),
+            vec![fake::Person {
+                dn: "uid=grace,ou=people",
+                id: "id-new",
+                uid: "grace",
+                mail: "grace@example.org",
+                name: "Grace",
+                password: "grace pw",
+                groups: &[],
+            }],
+        )
+        .await;
+        let mut c = cfg(dir.path());
+        c.ldap = Some(
+            toml::from_str(&format!(
+                "url = {url:?}\nbind_dn = \"uid=hyperhq\"\nbind_password_file = {pw_file:?}\nbase_dn = \"ou=people\""
+            ))
+            .unwrap(),
+        );
+        add_user(&c, "root", "root@example.org", "Root", PW, true).unwrap();
+        let grace = add_user(&c, "grace", "grace@example.org", "Grace", PW, false).unwrap();
+        let db = open_instance(&c).unwrap();
+        let st = Arc::new(FrontState::new(c, db).unwrap());
+        let conn = open(&st.cfg.instance_db(), INSTANCE_MIGRATIONS).unwrap();
+        conn.execute(
+            "UPDATE users SET directory=1, directory_id='id-old' WHERE id=?1",
+            [&grace],
+        )
+        .unwrap();
+        assert_eq!(sign_in(&st, "grace", "grace pw").await.0, StatusCode::UNAUTHORIZED);
+        let root = sign_in(&st, "root", PW).await.2;
+        let hdrs = [("cookie", root.as_str()), ("content-type", "application/json")];
+        for body in [r#"{"directory":false}"#, r#"{"directory":true}"#] {
+            let ((s, _), _) = send_with(
+                public_router(st.clone()),
+                "PATCH",
+                &format!("/api/users/{grace}"),
+                body,
+                &hdrs,
+            )
+            .await;
+            assert_eq!(s, StatusCode::NO_CONTENT);
+        }
+        let (s, v, _) = sign_in(&st, "grace", "grace pw").await;
+        assert_eq!(
+            (s, v["user"]["id"].as_str()),
+            (StatusCode::OK, Some(grace.as_str())),
+            "{v}"
+        );
+        let linked: String = conn
+            .query_row("SELECT directory_id FROM users WHERE id=?1", [&grace], |r| r.get(0))
+            .unwrap();
+        assert_eq!(linked, "id-new");
     }
 
     #[tokio::test]

@@ -203,6 +203,12 @@ pub async fn authenticate(cfg: &LdapConfig, who: Who<'_>, password: &str) -> any
     let first = |a: &str| e.attrs.get(a).and_then(|v| v.first()).cloned();
     let id =
         first(&cfg.id_attribute).with_context(|| format!("the LDAP entry {} has no {}", e.dn, cfg.id_attribute))?;
+    ensure!(
+        !id.trim().is_empty(),
+        "the LDAP entry {} has an empty {}",
+        e.dn,
+        cfg.id_attribute
+    );
     let uid =
         first(&cfg.uid_attribute).with_context(|| format!("the LDAP entry {} has no {}", e.dn, cfg.uid_attribute))?;
     let email = first(&cfg.mail_attribute).context("the LDAP entry has no e-mail")?;
@@ -435,6 +441,7 @@ pub(crate) mod tests {
                 other("uid=bob,ou=a", "id-bob-a", "bob"),
                 other("uid=bob,ou=b", "id-bob-b", "bob"),
                 other("uid=noid,ou=people", "", "noid"),
+                other("uid=blank,ou=people", " ", "blank"),
             ],
         )
         .await;
@@ -494,6 +501,13 @@ pub(crate) mod tests {
         assert!(
             authenticate(&c, Who::Uid("noid"), "pw").await.is_err(),
             "an entry without the id attribute is an error"
+        );
+        let blank = authenticate(&c, Who::Uid("blank"), "pw").await;
+        assert!(
+            blank
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("uid=blank,ou=people")),
+            "an empty id is an error naming the entry: {blank:?}"
         );
         std::fs::write(&pw_file, "not the service password").unwrap();
         assert!(
