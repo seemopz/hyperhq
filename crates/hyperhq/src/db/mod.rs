@@ -44,6 +44,7 @@ pub const INSTANCE_MIGRATIONS: &[&str] = &[
     include_str!("migrations/instance/005_directory.sql"),
     include_str!("migrations/instance/006_company_cli.sql"),
     include_str!("migrations/instance/007_system_notices.sql"),
+    include_str!("migrations/instance/008_usernames.sql"),
 ];
 
 pub fn open(path: &Path, migrations: &[&str]) -> anyhow::Result<Connection> {

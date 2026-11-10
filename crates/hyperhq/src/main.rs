@@ -64,6 +64,8 @@ enum AdminCmd {
     CliPin { company: String, version: Option<String> },
     /// Add a local user and print its id. The password is read from the first line of stdin.
     UserAdd {
+        username: String,
+        #[arg(long)]
         email: String,
         #[arg(long)]
         name: String,
@@ -215,6 +217,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Admin {
             cmd:
                 AdminCmd::UserAdd {
+                    username,
                     email,
                     name,
                     instance_admin,
@@ -223,7 +226,7 @@ async fn main() -> anyhow::Result<()> {
             let password = stdin_line()?;
             println!(
                 "{}",
-                hyperhq::front::add_user(&cfg, &email, &name, &password, instance_admin)?
+                hyperhq::front::add_user(&cfg, &username, &email, &name, &password, instance_admin)?
             );
             Ok(())
         }

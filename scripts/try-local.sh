@@ -41,7 +41,9 @@ has() { [ -e "$dir/data/instance.db" ] && [ -n "$(sqlite3 "$dir/data/instance.db
 has "SELECT 1 FROM accounts WHERE id='main'" || hyperhq admin account-add main --kind subscription
 has "SELECT 1 FROM companies WHERE slug='home'" || hyperhq admin company-add home --account main
 if ! has "SELECT 1 FROM users LIMIT 1"; then
-    printf 'Your e-mail for the login: '
+    printf 'Your username for the login [admin]: '
+    read -r username
+    printf 'Your e-mail: '
     read -r email
     printf 'Your name: '
     read -r name
@@ -55,7 +57,7 @@ if ! has "SELECT 1 FROM users LIMIT 1"; then
         echo "That is ${#password} characters; at least 12, please."
     done
     # As instance admin you may act in every company, `home` included.
-    printf '%s\n' "$password" | hyperhq admin user-add "$email" --name "$name" --instance-admin
+    printf '%s\n' "$password" | hyperhq admin user-add "${username:-admin}" --email "$email" --name "$name" --instance-admin
 fi
 
 hyperhq front &

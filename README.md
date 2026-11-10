@@ -44,7 +44,7 @@ cargo build --workspace && (cd web && pnpm build)
 sh scripts/dev-stack.sh
 ```
 
-Then open http://localhost:8470 and log in as `dev@example.org` with the password `development password` (a local test account; data lives in `/tmp/hyperhq-dev`). Agents with the model `fake:success` (or another scenario name) run against the fake CLI; set `claude_bin = "claude"` and a real model to run real agents.
+Then open http://localhost:8470 and log in as `dev` with the password `development password` (a local test account; data lives in `/tmp/hyperhq-dev`). Agents with the model `fake:success` (or another scenario name) run against the fake CLI; set `claude_bin = "claude"` and a real model to run real agents.
 
 ### Try it with real agents (macOS or Linux)
 

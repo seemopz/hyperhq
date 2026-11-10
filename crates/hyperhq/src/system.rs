@@ -380,8 +380,8 @@ mod tests {
     }
 
     async fn front(c: Config) -> Arc<FrontState> {
-        crate::front::add_user(&c, "ada@example.org", "Ada", PW, true).unwrap();
-        crate::front::add_user(&c, "bob@example.org", "Bob", PW, false).unwrap();
+        crate::front::add_user(&c, "ada", "ada@example.org", "Ada", PW, true).unwrap();
+        crate::front::add_user(&c, "bob", "bob@example.org", "Bob", PW, false).unwrap();
         let db = crate::front::open_instance(&c).unwrap();
         Arc::new(FrontState::new(c, db).unwrap())
     }
@@ -406,12 +406,12 @@ mod tests {
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
     }
 
-    async fn login(st: &Arc<FrontState>, email: &str) -> String {
+    async fn login(st: &Arc<FrontState>, username: &str) -> String {
         let req = Request::builder()
             .method("POST")
             .uri("/auth/login")
             .header("content-type", "application/json")
-            .body(Body::from(json!({"email": email, "password": PW}).to_string()))
+            .body(Body::from(json!({"username": username, "password": PW}).to_string()))
             .unwrap();
         let resp = crate::front::public_router(st.clone()).oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -452,9 +452,9 @@ mod tests {
         check(&st).await.unwrap();
         assert_eq!(open_notices(&st), ["cli_update:2.0.0"], "one notice per version");
 
-        let bob = login(&st, "bob@example.org").await;
+        let bob = login(&st, "bob").await;
         assert_eq!(call(&st, &bob, "GET", "/api/system", "").await.0, StatusCode::FORBIDDEN);
-        let ada = login(&st, "ada@example.org").await;
+        let ada = login(&st, "ada").await;
         let (s, v) = call(&st, &ada, "GET", "/api/system", "").await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["cli"]["latest"], "2.0.0");
@@ -517,7 +517,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        let ada = login(&st, "ada@example.org").await;
+        let ada = login(&st, "ada").await;
         let uri = format!("/api/system/notices/{id}/dismiss");
         assert_eq!(call(&st, &ada, "POST", &uri, "").await.0, StatusCode::NO_CONTENT);
         assert!(open_notices(&st).is_empty());

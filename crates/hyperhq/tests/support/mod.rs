@@ -25,7 +25,7 @@ pub fn fake_bin() -> PathBuf {
     bin
 }
 
-pub const ADMIN_EMAIL: &str = "admin@example.org";
+pub const ADMIN_USERNAME: &str = "admin";
 pub const ADMIN_PASSWORD: &str = "correct horse battery staple";
 
 pub struct Stack {
@@ -74,7 +74,16 @@ impl Stack {
         let mut add = Command::new(hyperhq_bin())
             .arg("--config")
             .arg(&config)
-            .args(["admin", "user-add", ADMIN_EMAIL, "--name", "Admin", "--instance-admin"])
+            .args([
+                "admin",
+                "user-add",
+                ADMIN_USERNAME,
+                "--email",
+                "admin@example.org",
+                "--name",
+                "Admin",
+                "--instance-admin",
+            ])
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -107,17 +116,17 @@ impl Stack {
             stack.workers.push((slug.to_string(), w));
         }
         stack.wait_healthy().await;
-        stack.cookie = stack.login(ADMIN_EMAIL, ADMIN_PASSWORD).await.expect("admin login");
+        stack.cookie = stack.login(ADMIN_USERNAME, ADMIN_PASSWORD).await.expect("admin login");
         stack
     }
 
     /// Logs in and returns the session cookie (`name=value`).
-    pub async fn login(&self, email: &str, password: &str) -> Option<String> {
+    pub async fn login(&self, username: &str, password: &str) -> Option<String> {
         let (status, headers, _) = self
             .raw_request(
                 "POST",
                 "/auth/login",
-                json!({"email": email, "password": password}),
+                json!({"username": username, "password": password}),
                 None,
             )
             .await?;

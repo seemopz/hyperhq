@@ -568,7 +568,15 @@ pub async fn run(cfg: &Config, config_path: &Path) -> anyhow::Result<()> {
             &mut admin_as(
                 "hyperhq",
                 &config_path,
-                &["user-add", &a.email, "--name", &a.name, "--instance-admin"],
+                &[
+                    "user-add",
+                    "admin",
+                    "--email",
+                    &a.email,
+                    "--name",
+                    &a.name,
+                    "--instance-admin",
+                ],
             ),
             Some(&a.password),
         )?;
@@ -715,7 +723,7 @@ mod tests {
     fn a_user_alone_makes_the_instance_not_fresh() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = cfg(dir.path());
-        crate::front::add_user(&cfg, "ada@example.org", "Ada", "correct horse battery", true).unwrap();
+        crate::front::add_user(&cfg, "ada", "ada@example.org", "Ada", "correct horse battery", true).unwrap();
         assert!(fresh_instance(&cfg).is_err());
     }
 
