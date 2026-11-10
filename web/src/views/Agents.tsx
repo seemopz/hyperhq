@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { api, apiText, co, type Agent, type Task, type Template } from "../api";
+import { api, apiText, co, type Agent, type Department, type Task, type Template } from "../api";
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { useHotkeys } from "../hotkeys";
@@ -378,15 +378,16 @@ export function AgentView({ id }: { id: string }) {
       // Revisions before the text: if one lands in between, the text is newer than the base and a
       // save fails safely instead of undoing it.
       const revisions = (await call("GET", `/agents/${id}/revisions`)) as Revision[];
-      const [agent, md, doc, agents, memory, report] = await Promise.all([
+      const [agent, md, doc, agents, memory, report, departments] = await Promise.all([
         call("GET", `/agents/${id}`) as Promise<Agent>,
         apiText(`/api/company/agents/${encodeURIComponent(id)}/agent.md`),
         call("GET", `/agents/${id}/doc`) as Promise<Doc>,
         call("GET", "/agents") as Promise<Agent[]>,
         call("GET", `/agents/${id}/memory`) as Promise<{ name: string; bytes: number }[]>,
         usage(call),
+        (call("GET", "/departments") as Promise<Department[]>).catch(() => [] as Department[]),
       ]);
-      return { agent, md, doc, agents, revisions, memory, report };
+      return { agent, md, doc, agents, revisions, memory, report, departments };
     },
     0,
     [id],
@@ -435,6 +436,10 @@ export function AgentView({ id }: { id: string }) {
               <span className="chip vio">{a.model}</span>
               <span className="chip">effort {a.effort}</span>
               {a.owner_user_id && <span className="chip">personal</span>}
+              <select aria-label="Department" value={a.department_id} disabled={act.busy}
+                onChange={(e) => act.run(() => call("PATCH", `/agents/${id}`, { department_id: e.target.value }), reload)}>
+                {data.departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+              </select>
             </div>
             {a.paused
               ? <p className="warn">‖ paused · takes no runs and no chats until you resume it</p>

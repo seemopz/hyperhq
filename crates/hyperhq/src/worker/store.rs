@@ -161,8 +161,6 @@ pub struct InboxItem {
     pub updated_ms: i64,
     pub resolved_ms: Option<i64>,
     pub user_id: Option<String>,
-    /// The department of the item's task: people see their own departments' shared items first.
-    pub department_id: Option<String>,
 }
 
 /// Creates an agent from plain fields (it is stored as an AGENT.md document with revision 1).
@@ -693,9 +691,8 @@ pub fn inbox_for(c: &Connection, user: &str) -> anyhow::Result<Vec<InboxItem>> {
 
 pub fn open_inbox(c: &Connection) -> anyhow::Result<Vec<InboxItem>> {
     let mut st = c.prepare(
-        "SELECT id,kind,task_id,run_id,message,count,created_ms,updated_ms,resolved_ms,user_id,
-                (SELECT department_id FROM tasks WHERE tasks.id=inbox.task_id)
-         FROM inbox WHERE resolved_ms IS NULL ORDER BY updated_ms DESC",
+        "SELECT id,kind,task_id,run_id,message,count,created_ms,updated_ms,resolved_ms,user_id FROM inbox
+         WHERE resolved_ms IS NULL ORDER BY updated_ms DESC",
     )?;
     Ok(st
         .query_map([], |r| {
@@ -710,7 +707,6 @@ pub fn open_inbox(c: &Connection) -> anyhow::Result<Vec<InboxItem>> {
                 updated_ms: r.get(7)?,
                 resolved_ms: r.get(8)?,
                 user_id: r.get(9)?,
-                department_id: r.get(10)?,
             })
         })?
         .collect::<Result<_, _>>()?)

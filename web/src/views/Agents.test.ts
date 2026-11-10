@@ -7,7 +7,7 @@ import { summaries, type Front } from "./AgentEditor";
 
 const agent = (name: string, reports_to: string | null = null, extra: Partial<Agent> = {}): Agent => ({
   id: `id-${name}`, name, model: "claude-sonnet-5-5", effort: "medium", title: null, role: null, reports_to,
-  description: "", paused: false, owner_user_id: null, template: null, ...extra,
+  description: "", paused: false, owner_user_id: null, template: null, department_id: "general", ...extra,
 });
 
 suite("org chart", () => {

@@ -8,7 +8,6 @@ export const ADMIN_SECTIONS = [
   ["templates", "Agent templates"],
   ["gates", "Approval gates"],
   ["deck", "Nextcloud mirror"],
-  ["routines", "Routines"],
   ["audit", "Audit log"],
   ["system", "System"],
 ] as const;
@@ -16,8 +15,8 @@ export type AdminSection = (typeof ADMIN_SECTIONS)[number][0];
 const isSection = (s: string | undefined): s is AdminSection => ADMIN_SECTIONS.some(([id]) => id === s);
 
 export type Route =
-  | { view: "me" | "inbox" | "board" | "docs" | "projects" | "agents" | "people" | "mission" | "costs" }
-  | { view: "task" | "agent" | "chat" | "doc"; id: string }
+  | { view: "me" | "inbox" | "board" | "docs" | "projects" | "departments" | "agents" | "people" | "mission" | "costs" }
+  | { view: "task" | "department" | "agent" | "chat" | "doc"; id: string }
   | { view: "admin"; section: AdminSection };
 
 export function parse(hash: string): Route {
@@ -33,6 +32,7 @@ export function parse(hash: string): Route {
       return b ? { view: "doc", id: b } : { view: "docs" };
     case "team":
       if (b === "people") return { view: "people" };
+      if (b === "departments") return c ? { view: "department", id: c } : { view: "departments" };
       if (b === "agents") return c ? { view: "agent", id: c } : { view: "agents" };
       if (b === "chats" && c) return { view: "chat", id: c };
       return { view: "agents" };
@@ -56,8 +56,11 @@ export function href(route: Route): string {
       return `#/team/agents/${id}`;
     case "chat":
       return `#/team/chats/${id}`;
+    case "department":
+      return `#/team/departments/${id}`;
+    case "departments":
     case "agents":
-      return "#/team/agents";
+      return `#/team/${route.view}`;
     case "people":
       return "#/team/people";
     case "mission":

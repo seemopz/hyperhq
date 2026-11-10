@@ -460,7 +460,9 @@ mod tests {
                 .unwrap();
             assert_eq!(d, b);
         }
-        assert_eq!(get(&c, &b).unwrap().unwrap().members, ["u1", "u2"]);
+        let mut members = get(&c, &b).unwrap().unwrap().members;
+        members.sort();
+        assert_eq!(members, ["u1", "u2"]);
     }
 
     #[test]

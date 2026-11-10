@@ -102,7 +102,7 @@ suite("rename", () => {
   const user = (id: string, directory: boolean) => ({ id, username: `u-${id}`, email: "", name: id, instance_admin: false, disabled: false, directory });
   const member = (id: string) => ({ user_id: id, name: id, role: "member", reports_to: null });
   const render = (el: ReturnType<typeof createElement>) =>
-    renderToStaticMarkup(createElement(ShellContext.Provider, { value: { newTask: () => undefined, role: "admin", refreshUser: () => undefined } }, el));
+    renderToStaticMarkup(createElement(ShellContext.Provider, { value: { newTask: () => undefined, role: "admin", own: [], leads: [], refreshUser: () => undefined } }, el));
 
   it("offers Rename for local accounts, including the admin themself, but not for directory people", () => {
     const html = render(createElement(Members, {

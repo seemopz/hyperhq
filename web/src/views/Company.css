@@ -45,7 +45,7 @@
   .co-row[aria-current="true"] { background: none; box-shadow: none; }
   .co .co-acts { justify-content: flex-start; }
 }
-/* Members: name, role, team lead, actions in aligned columns on wide screens. */
+/* Members: name, role, reports to, actions in aligned columns on wide screens. */
 @media (min-width: 721px) {
   .co-line.co-member { display: grid; grid-template-columns: minmax(0, 1fr) 24ch 26ch minmax(0, max-content); }
 }

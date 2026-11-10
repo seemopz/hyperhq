@@ -16,8 +16,8 @@ import { navBlocks, shellState } from "./App";
 suite("router", () => {
   it("round-trips every route", () => {
     const routes: Route[] = [
-      ...(["me", "inbox", "board", "docs", "projects", "agents", "people", "mission", "costs"] as const).map((view) => ({ view })),
-      ...(["task", "agent", "chat", "doc"] as const).map((view) => ({ view, id: "x/1" })),
+      ...(["me", "inbox", "board", "docs", "projects", "departments", "agents", "people", "mission", "costs"] as const).map((view) => ({ view })),
+      ...(["task", "department", "agent", "chat", "doc"] as const).map((view) => ({ view, id: "x/1" })),
       ...ADMIN_SECTIONS.map(([section]) => ({ view: "admin" as const, section })),
     ];
     for (const r of routes) expect(parse(href(r))).toEqual(r);
@@ -28,13 +28,16 @@ suite("router", () => {
     expect(parse("#/c/lab")).toEqual({ view: "inbox" });
     expect(parse("#/admin/nope")).toEqual({ view: "admin", section: "settings" });
     expect(href({ view: "agents" })).toBe("#/team/agents");
+    expect(href({ view: "department", id: "d1" })).toBe("#/team/departments/d1");
+    // Routines live on the department page now.
+    expect(parse("#/admin/routines")).toEqual({ view: "admin", section: "settings" });
     expect(href({ view: "chat", id: "c1" })).toBe("#/team/chats/c1");
   });
 });
 
 const task = (id: string, status: string, priority = "normal", updated_ms = 0): Task => ({
   id, title: id, description: "", status, assignee_agent_id: null, assignee_user_id: null, held: false, project_id: null, goal_id: null,
-  parent_task_id: null, labels: [], priority, due_ms: null, created_ms: 0, updated_ms,
+  parent_task_id: null, labels: [], priority, due_ms: null, created_ms: 0, updated_ms, department_id: "general", triage: false,
 });
 
 suite("board", () => {
@@ -209,7 +212,7 @@ suite("nav", () => {
   it("gives members work, team and company", () => {
     expect(texts("member", false)).toEqual([
       ["work", ["Inbox", "Board", "Projects", "Docs"]],
-      ["team", ["Agents", "People"]],
+      ["team", ["Departments", "Agents", "People"]],
       ["company", ["Mission & goals", "Costs"]],
     ]);
   });
@@ -221,8 +224,8 @@ suite("nav", () => {
   it("numbers the items 1-9 in order", () => {
     const items = navBlocks("admin", true).flatMap((b) => b.items);
     expect(items.slice(0, 9).map((i) => [i.key, i.text])).toEqual([
-      ["1", "Inbox"], ["2", "Board"], ["3", "Projects"], ["4", "Docs"], ["5", "Agents"], ["6", "People"],
-      ["7", "Mission & goals"], ["8", "Costs"], ["9", "Settings"],
+      ["1", "Inbox"], ["2", "Board"], ["3", "Projects"], ["4", "Docs"], ["5", "Departments"], ["6", "Agents"],
+      ["7", "People"], ["8", "Mission & goals"], ["9", "Costs"],
     ]);
     expect(items.slice(9).every((i) => i.key === " ")).toBe(true);
   });

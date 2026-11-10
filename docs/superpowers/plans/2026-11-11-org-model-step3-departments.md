@@ -23,14 +23,14 @@
 2. **Default department** (`departments::default_for`): the project's department; else the creator's (an agent's own, a person's first joined); else the oldest department. Used for tasks, agents, projects and routines created without one.
 3. **Every person is in at least one department.** Adding a member (`member_add`, `PUT /members/{id}`, LDAP sync) puts them into the oldest department if they have none. Removing a member removes their memberships and their lead role.
 4. **Membership is its own table** (`department_members`); the lead is two nullable columns on `departments` (`lead_user_id`, `lead_agent_id`, at most one set). A lead need not be a member.
-5. **The department inbox is `tasks.triage = 1`.** Handover sets it; so does creating an unassigned task in a department the creator does not belong to. Giving the task an assignee clears it. No separate inbox table.
+5. **The department inbox is `tasks.triage = 1`.** Handover sets it; so does creating an unassigned task that *names* a department (`department_id` in the request) the creator does not belong to. A task whose department is only derived (from its project or its creator) is never untriaged. Giving the task an assignee clears it. No separate inbox table.
 6. **Who hears of a new untriaged card:** a human lead gets a personal inbox card (`handover`); an agent lead is woken on the task (run trigger `triage`); with no lead the card is shared (`handover`, admins are notified).
 7. **Agent leads** get two MCP tools, `list_inbox` and `triage`. Both refuse callers that are not the lead agent of the task's department, and `triage` refuses tasks with `triage = 0`.
 8. **Agent handover** is `create_subtask` / a `propose_plan` step with `department`. With `plan_approval` on for the task's project, `create_subtask` with a foreign `department` is refused for every agent (not only managers) and points to `propose_plan`.
 9. **Approval routing** (kinds `approval`, `plan`, `mail`): notified are the human lead of the task's department and, as today, the task's human creator. Admins are notified at once only when the department has no human lead, otherwise after 24 h (`inbox.escalated`). The shared inbox card and who may decide are unchanged. All other kinds keep today's recipients.
 10. **Review before delivery** asks the human lead of the task's department, else the admins (replaces `members.reports_to`). The 24 h rule applies to it too.
 11. **Lead rights:** a human lead has `manage` on the department's projects (`authz::project_right`), may edit the department's routines, name, description and members. Creating, deleting and merging departments, setting the lead, moving agents and moving projects need an admin.
-12. **Agents' department is a column, not AGENT.md front matter**, so moving is one update and templates stay untouched. The create routes take an optional `department_id`; `PATCH /agents/{id}` moves. `reports_to` must name someone in the agent's department or its lead; a lead agent may report to anyone. Checked on save and on move.
+12. **Agents' department is a column, not AGENT.md front matter**, so moving is one update and templates stay untouched. A new agent starts in its creator's first department (for a personal agent that is its owner's, the spec's default); `PATCH /agents/{id}` with `department_id` moves it, which admins may do for any agent and an owner for their personal agent among their own departments. The create dialogs got no department field: picking it is one select on the agent's page. `reports_to` must name someone in the agent's department or its lead; a lead agent may report to anyone. Checked on save and on move.
 13. **Merge** moves agents, projects, routines, members and *all* tasks (the department stops existing, so finished tasks follow) and deletes the source. **Delete** works only on an empty department and never on the last one.
 14. **Project move** takes the project's open tasks along; `done` and `cancelled` tasks keep their department (spec §4).
 15. **Views:** Inbox and Board show the person's departments (member or lead) by default, with an "all departments" toggle; a person in no department sees all. Keys: Inbox 1, Board 2, Projects 3, Docs 4, Departments 5, Agents 6, People 7, Mission & goals 8, Costs 9; Admin items lose their number.
@@ -83,7 +83,7 @@ pub fn forget_user(c, user) -> Result<()>;            // memberships and lead ro
 ```
 - `Agent`, `Project`, `Routine`, `Task` JSON gain `department_id`; `Task` also `triage: bool`. `NewTask`, `ProjectFields`, `RoutineFields` gain `department_id: Option<String>`.
 - Routes: `GET|POST /departments`, `GET|PATCH|DELETE /departments/{id}`, `PUT|DELETE /departments/{id}/members/{user_id}`, `POST /departments/{id}/merge` body `{"into": id}`. `GET /me` adds `departments: [id]` (member of) and `leads: [id]`.
-- `PATCH /agents/{id}` accepts `department_id`; `POST /agents`, `/agents/import`, `/agents/from-template` accept an optional `department_id`.
+- `PATCH /agents/{id}` accepts `department_id` (decision 12).
 
 - [ ] **Step 1: Failing unit tests** in `departments.rs`:
   - `general_exists_and_is_the_default`: fresh DB → `first` is `"general"`; `default_for(None, system)` is `"general"`.
@@ -145,19 +145,20 @@ pub fn forget_user(c, user) -> Result<()>;            // memberships and lead ro
 
 **Files:**
 - Modify: `web/src/router.ts`, `web/src/App.tsx` (`navBlocks`, dispatch, `ShellContext` value), `web/src/api.ts` (`Department`, new fields), `web/src/views/common.tsx` (`ShellContext` gains `departments: string[]`, `leads: string[]`)
-- Create: `web/src/views/Departments.tsx` (`Departments`, `DepartmentView`), `web/src/views/departments.ts` (pure helpers), `web/src/views/Departments.test.ts`
+- Create: `web/src/views/Departments.tsx` (`Departments`, `DepartmentView`), `web/src/views/Departments.test.ts`; the pure helpers go into `web/src/board.ts` (a `departments.ts` next to `Departments.tsx` collides on case-insensitive file systems)
 - Modify: `web/src/views/company/Routines.tsx` (prop `department`), `views/Company.tsx` (drop the routines section), `views/company/Basics.tsx` (project department select), `views/Agents.tsx` (department select on the agent page), `views/NewTask.tsx` (department select), `views/Task.tsx` (department line, "Hand over"), `views/Inbox.tsx`, `views/Board.tsx` (own/all toggle, untriaged cards), `web/src/logic.test.ts`
 
 **Interfaces:**
 - `router.ts`: `ADMIN_SECTIONS` without `routines`; `Route` gains `{ view: "departments" }` and `{ view: "department"; id }`; URLs `#/team/departments` and `#/team/departments/<id>`.
-- `departments.ts`:
+- `board.ts`:
   ```ts
-  export function mine<T extends { department_id?: string | null }>(items: T[], own: string[], all: boolean): T[]; // no own departments or all → everything; items without a department always stay
-  export function untriaged(tasks: Task[], department: string): Task[]; // triage && not done/cancelled, oldest first
+  export const inMine: (department: string | null | undefined, own: string[], all: boolean) => boolean; // no own departments or all → true; no department → true
+  export const untriaged: (tasks: Task[], department: string) => Task[]; // triage && not done/cancelled, oldest first
   ```
+- Inbox: an entry's department is its task's (`tasks` are loaded already, so `GET /inbox` is unchanged). Untriaged tasks show as "Department inbox" entries built from the task list; the `handover` inbox items exist for the notification and are not listed twice.
 - `DepartmentView({ id })` panes: head (name, description, lead; edit for admins and the lead), people (add/remove), agents, projects, inbox (untriaged cards with assignee and project pickers, `PATCH /tasks/{id}`), routines (`<Routines department={id} />`). `Departments` lists every department with lead, people and its agents in `orgOrder`, plus new / merge / delete for admins.
 
-- [ ] **Step 1: Failing tests.** `logic.test.ts`: router round-trip for the two new routes; `parse("#/admin/routines")` → settings; `navBlocks("member", false)` team texts `Departments, Agents, People`, keys per decision 15. `Departments.test.ts`: `mine` (own only; `all`; no own departments → everything; items without department stay) and `untriaged`.
+- [ ] **Step 1: Failing tests.** `logic.test.ts`: router round-trip for the two new routes; `parse("#/admin/routines")` → settings; `navBlocks("member", false)` team texts `Departments, Agents, People`, keys per decision 15. `Departments.test.ts`: `inMine` (own only; `all`; no own departments → everything; items without department stay) and `untriaged`.
 - [ ] **Step 2: Run** `(cd web && pnpm test)` → FAIL.
 - [ ] **Step 3: Implement** router, nav, helpers, then the views. The shell reads `departments` and `leads` from `GET /me`.
 - [ ] **Step 4: Run** `(cd web && pnpm test && pnpm typecheck && pnpm build)` → PASS.

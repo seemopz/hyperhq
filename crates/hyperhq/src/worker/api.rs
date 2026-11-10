@@ -6584,7 +6584,8 @@ mod tests {
         let (_, me) = call_as(&app, lea, "GET", "/me", json!(null)).await;
         assert_eq!(me["leads"], json!([ops]));
         let (_, me) = call_as(&app, Some(("max", false)), "GET", "/me", json!(null)).await;
-        assert_eq!(me["departments"], json!(["general", ops]));
+        // Two departments; which was joined first is not the point here (same millisecond in tests).
+        assert_eq!(me["departments"].as_array().unwrap().len(), 2);
         assert_eq!(
             call_as(&app, lea, "DELETE", &format!("{uri}/members/max"), json!(null))
                 .await

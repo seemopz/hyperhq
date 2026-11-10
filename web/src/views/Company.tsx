@@ -6,7 +6,6 @@ import { Goals, Mission, Projects } from "./company/Basics";
 import { DeckMirror, Gates } from "./company/Integrations";
 import { Members } from "./company/Members";
 import { settle, type CompanySettings, type InstanceUser, type Member } from "./company/model";
-import { Routines } from "./company/Routines";
 import { Settings } from "./company/Settings";
 import { Templates } from "./company/Templates";
 import { useShell } from "./common";
@@ -16,7 +15,7 @@ import "./Company.css";
 export { ConnectorsView } from "./company/Connectors";
 export { SecretsView } from "./company/Secrets";
 
-export type CompanySection = "mission" | "projects" | "members" | "settings" | "routines" | "templates" | "gates" | "deck" | "audit";
+export type CompanySection = "mission" | "projects" | "members" | "settings" | "templates" | "gates" | "deck" | "audit";
 const OPEN_SECTIONS: CompanySection[] = ["mission", "projects", "members"];
 
 /// One section of the company per route: mission with goals, projects, members, settings and the company's automation.
@@ -64,8 +63,6 @@ export function CompanyView({ section }: { section: CompanySection }) {
     case "settings":
       return <Settings values={data.settings.ok?.company ?? null} error={data.settings.err}
         agents={(data.agents.ok ?? []).filter((a) => !a.owner_user_id)} done={reload} />;
-    case "routines":
-      return <Routines projects={projects} />;
     case "templates":
       return <Templates done={reload} />;
     case "gates":

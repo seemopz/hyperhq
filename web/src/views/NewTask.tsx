@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { co, type Agent, type Goal, type Member, type Project, type Task } from "../api";
+import { co, type Agent, type Department, type Goal, type Member, type Project, type Task } from "../api";
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { splitLabels } from "./Board";
@@ -20,13 +20,14 @@ export function NewTask({ project: initial, close }: { project?: string; close: 
   const call = co;
   const { data } = usePoll(
     async () => {
-      const [agents, members, projects, goals] = await Promise.all([
+      const [agents, members, projects, goals, departments] = await Promise.all([
         call("GET", "/agents") as Promise<Agent[]>,
         (call("GET", "/members") as Promise<Member[]>).catch(() => [] as Member[]),
         (call("GET", "/projects") as Promise<Project[]>).catch(() => [] as Project[]),
         (call("GET", "/goals") as Promise<Goal[]>).catch(() => [] as Goal[]),
+        (call("GET", "/departments") as Promise<Department[]>).catch(() => [] as Department[]),
       ]);
-      return { agents, members, projects, goals };
+      return { agents, members, projects, goals, departments };
     },
     0,
     [],
@@ -35,6 +36,7 @@ export function NewTask({ project: initial, close }: { project?: string; close: 
   const [assignee, setAssignee] = useState("");
   const [project, setProject] = useState(initial ?? "");
   const [goal, setGoal] = useState("");
+  const [department, setDepartment] = useState("");
   const [labels, setLabels] = useState("");
   const [priority, setPriority] = useState("normal");
   const [due, setDue] = useState("");
@@ -55,6 +57,7 @@ export function NewTask({ project: initial, close }: { project?: string; close: 
           priority,
           due_ms: due ? new Date(due).getTime() : undefined,
           project_id: project || undefined,
+          department_id: department || undefined,
           goal_id: goal || undefined,
           labels: splitLabels(labels),
         });
@@ -107,6 +110,15 @@ export function NewTask({ project: initial, close }: { project?: string; close: 
               </select>
             </label>
             <label>Due<input type="datetime-local" value={due} onChange={(e) => setDue(e.target.value)} /></label>
+            {(data?.departments.length ?? 0) > 1 && (
+              <label>Department
+                <select value={department} onChange={(e) => setDepartment(e.target.value)}
+                  title="Another department than yours: the task lands in its inbox, without a project of your department.">
+                  <option value="">the project's, else mine</option>
+                  {data?.departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+                </select>
+              </label>
+            )}
             {goals.length > 0 && (
               <label>Goal
                 <select value={goal} onChange={(e) => setGoal(e.target.value)}>
