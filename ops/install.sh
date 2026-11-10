@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs or updates HyperHQ on a Debian host. Idempotent; run as root.
-#   sh install.sh [--binary ./hyperhq] [--web ./web/dist] [--company home] [--company lab]
+#   sh install.sh [--binary ./hyperhq] [--web ./web/dist] [--company home]
 # --binary installs the binary (later updates: `hyperhq admin update`), --web the built UI.
 # It never starts services and never touches nftables; ops/README.md has the next steps.
 set -eu
@@ -12,7 +12,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --binary) binary=$2; shift 2 ;;
         --web) web=$2; shift 2 ;;
-        --company) companies="$companies $2"; shift 2 ;;
+        --company) [ -z "$companies" ] || { echo "one company per instance: --company may be given once" >&2; exit 2; }; companies=" $2"; shift 2 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done

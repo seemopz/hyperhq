@@ -58,7 +58,7 @@ admin subcommands, plus a React single-page app served by the front.
 
 | Process | Started by | Runs as | What it does | Code |
 |---|---|---|---|---|
-| `hyperhq front` | `hyperhq-front.service` | `hyperhq` | Web UI, login/sessions, instance admin API, proxy to workers, `/health`, notification delivery, internal socket for workers | `src/front.rs`, `src/notify.rs`, `src/auth.rs`, `src/ldap.rs` |
+| `hyperhq front` | `hyperhq-front.service` | `hyperhq` | Web UI, login/sessions, Owner API, proxy to workers, `/health`, notification delivery, internal socket for workers | `src/front.rs`, `src/notify.rs`, `src/auth.rs`, `src/ldap.rs` |
 | `hyperhq worker --company <slug>` | `hyperhq-worker@<slug>.service` | `hq-<slug>` | Owns one company database; company API; scheduler and run supervision; background loops | `src/worker/` |
 | `claude` CLI (one per task run or live chat) | the worker (`src/run/supervisor.rs:127`) | `hq-<slug>`, inside bubblewrap when `sandbox = "bwrap"` | The agent | `src/adapter/claude.rs` |
 | `hyperhq mcp-stdio` | the CLI, from the run's `mcp.json` | same as the CLI, inside the sandbox | Bridges MCP JSON-RPC on stdio to the worker's MCP socket; needs no config file (`src/main.rs:118`) | `src/mcp_stdio.rs` |
@@ -264,7 +264,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/ldap.rs` | LDAP (LLDAP) sign-in: service bind, search, user bind; group → role mapping. |
 | `src/notify.rs` | Notification channels (webhook, Telegram, e-mail, Web Push), per-person channel API, SSRF-safe resolver, delivery endpoint for workers. |
 | `src/cli.rs` | Pinned CLI versions: install into `data_dir/cli/<v>`, probe, activate, roll back, per-company pin; latest-version check; probe token. |
-| `src/system.rs` | System inbox of instance admins (`/api/system*`): notices, daily CLI version check, one-click install job, rollback, probe token. Never installs on its own. |
+| `src/system.rs` | System inbox of the Owner (`/api/system*`): notices, daily CLI version check, one-click install job, rollback, probe token. Never installs on its own. |
 | `src/ops.rs` | `admin snapshot`, `admin update` (snapshot, swap, restart, health check, auto-rollback), `admin rollback [--restore]`, skill import. |
 | `src/mcp_stdio.rs` | The MCP stdio server inside runs; forwards `tools/list` and `tools/call` to the worker. |
 
@@ -402,8 +402,8 @@ Example: `PATCH /api/company/tasks/<id>`.
    matched route must be in `KEY_ROUTES` with a scope the key has, else 403.
 8. **`Actor` extractor** (`src/worker/api.rs:115`): a bearer token is looked up in `service_keys`;
    otherwise `x-hyperhq-front` must hash to the `front_auth_hash` the worker learned from the front
-   (`learn_account`, `src/worker/mod.rs:196`). The role comes from `members`; instance admins are
-   `Admin` everywhere.
+   (`learn_account`, `src/worker/mod.rs:196`). The role comes from `members`; the Owner is
+   `Admin`.
 9. **Handler**: runs inside `api::db(...)` on the blocking pool; calls
    `check(c, &actor, Permission::…, project)` (`src/worker/api.rs:171`), opens a transaction,
    changes data, writes `audit::record` in the same transaction, commits. Wakes (agent runs) are
@@ -751,7 +751,7 @@ given and calls `Actor::can`:
 | Actor | Rule |
 |---|---|
 | Human, no membership | nothing |
-| Human `admin` (or instance admin) | everything |
+| Human `admin` (or the Owner) | everything |
 | Human with a project right (inside that project) | `manage` → Read, WriteTasks, ManageProject; `write` → Read, WriteTasks; `read` → Read. Replaces the company role up or down. |
 | Human `member` | Read + WriteTasks |
 | Service key | Read + WriteTasks, further limited per route by `KEY_ROUTES` + scopes (`tasks:read`, `tasks:write`, `comments:write`, `agents:read`, `runs:read`) |
@@ -803,7 +803,7 @@ Config `[ldap]`: URL (`ldaps://` or `ldap://` + `starttls`), service `bind_dn` w
 `bind_password_file`, `base_dn`, mail/name attributes, optional `admin_group`, and
 `[[ldap.groups]]` group → role. Sign-in: service bind, search `(|(uid=…)(mail=…))`,
 exactly one entry, bind as that DN with the password. `roles()` takes the highest mapped role
-(`None` removes membership) and the admin flag; the front pushes them to workers via
+(`None` removes membership) and the admin flag. Without any `[[ldap.groups]]` LDAP decides only login and Owner (`admin_group`): membership is left alone and people are added by hand; the front pushes them to workers via
 `PUT /members/{id}/sync` in the background, newest sign-in wins (`src/front.rs:358`).
 
 ### 8.3 Nextcloud mirror (`src/worker/nextcloud.rs`)

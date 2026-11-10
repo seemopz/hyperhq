@@ -102,7 +102,7 @@ Five wrong passwords within 15 minutes block further tries for that account for 
 If the owner configured LDAP, enter your LDAP uid or e-mail and your LDAP password.
 
 - Your account is created at your first sign-in.
-- Your LDAP groups set your role in the company. They are applied at every sign-in, so a role change made in the UI is overwritten at your next sign-in.
+- Your LDAP groups set your role in the company (when the instance maps groups; otherwise an admin adds you by hand). They are applied at every sign-in, so a role change made in the UI is overwritten at your next sign-in.
 - An LDAP session lasts 12 hours and is not extended. Change your LDAP password in LDAP, not in HyperHQ.
 - An existing local account keeps its history only after the Owner links it to the directory. There is no button for this; see [ops/README.md](../ops/README.md#ldap).
 
@@ -633,7 +633,7 @@ The Owner also sees:
 - **Create a login for someone new**: enter **E-mail**, **Name** and a **First password (at least 12 characters)**, then click **Create login**. Then add the person as a member. Tell them to change their password.
 - **reset password**: see [Signing in](#reset-someones-password-the-owner).
 
-With LDAP, the directory decides membership in the company.
+With LDAP, the directory decides membership in the company only when `[[ldap.groups]]` are configured. Without any, LDAP decides only login and Owner (`admin_group`); add people to the company by hand.
 
 ### Settings
 

@@ -16,7 +16,7 @@ Spec §19. Nothing is imported from Paperclip; agents are rebuilt by hand. Paper
 4. Copy the nftables rules of `pc-home` for `hq-test` (later `hq-home`), `systemctl reload nftables`.
 5. `admin cli-install <version>` with the token in the environment (the probe must pass).
 6. First admin and account as in `ops/README.md` "First start", but the company is `test`: `sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin company-add test --account main`, then `sudo systemctl enable --now hyperhq-front hyperhq-worker@test` and `sudo tailscale serve --bg --https=443 http://127.0.0.1:8470`.
-7. Log in and store the token as company secret `CLAUDE_CODE_OAUTH_TOKEN` (Company → Secrets; it needs the front and worker running).
+7. Log in and store the token as company secret `CLAUDE_CODE_OAUTH_TOKEN` (Admin → Secrets; it needs the front and worker running).
 8. Acceptance checklist in `ops/README.md`, with `test` in place of `home` — every box ticked.
 
 ## 2. Test company (at least a week)
@@ -34,7 +34,7 @@ This instance runs one company, so the homelab agents move into the company from
 2. Rebuild each homelab agent from its Paperclip definition by hand (AGENT.md), with budgets and `may_*` rights no wider than in Paperclip. Secrets go in as company secrets; `GITHUB_TOKEN_NO_MERGE` for agents without `may_merge`.
 3. Projects with their repositories or folders; routines (cron) re-entered and **left disabled**.
 4. People: members, roles, team leads; notification channels per person.
-5. Optional mirrors: Deck board and documents folder (`Company → Nextcloud Deck mirror`).
+5. Optional mirrors: Deck board and documents folder (`Admin → Nextcloud mirror`).
 
 ## 4. Parallel run (a few days)
 

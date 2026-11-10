@@ -56,7 +56,7 @@ curl -s localhost:8470/health
 sudo tailscale serve --bg --https=443 http://127.0.0.1:8470
 ```
 
-Further people get their login in the UI (Company → Members → "Create a login for someone new"). Everyone changes their own password on their profile page; an instance admin resets a forgotten one next to the member ("reset password"), which logs that person out everywhere.
+Further people get their login in the UI (People → "Create a login for someone new"). Everyone changes their own password on their profile page; the Owner resets a forgotten one next to the member ("reset password"), which logs that person out everywhere.
 
 There is no claim URL: the first admin exists before the first start.
 
@@ -65,7 +65,7 @@ There is no claim URL: the first admin exists before the first start.
 Runs authenticate with a long-lived token, not with a shared login file (see `docs/spikes/claude-cli.md`):
 
 1. On any machine with a browser: `claude setup-token` (one year, model requests only).
-2. Store it as the company secret `CLAUDE_CODE_OAUTH_TOKEN`: in the UI under Company → Secrets (or `PUT /api/company/secrets/CLAUDE_CODE_OAUTH_TOKEN` with `{"value": "…"}` in a logged-in session). Every run of the company receives it in its environment; nothing else does.
+2. Store it as the company secret `CLAUDE_CODE_OAUTH_TOKEN`: in the UI under Admin → Secrets (or `PUT /api/company/secrets/CLAUDE_CODE_OAUTH_TOKEN` with `{"value": "…"}` in a logged-in session). Every run of the company receives it in its environment; nothing else does.
 3. For an API-key company, store `ANTHROPIC_API_KEY` instead.
 4. Optional: with the secret `ANTHROPIC_API_KEY_FALLBACK`, the company keeps working while its subscription is rate-limited — its runs use that key (billed per token) until the limit resets; without it they wait. Runs receive it only during such a pause, as `ANTHROPIC_API_KEY`.
 
@@ -100,7 +100,7 @@ Sharing one subscription across a team is not allowed; team members bring their 
 - [ ] A person enables a notification channel (Notifications page, "Send a test") and gets the test message.
 - [ ] An agent without `may_merge` that lists `GITHUB_TOKEN` gets the merge-less token: its secret file `GITHUB_TOKEN` (the prompt names the folder) holds the `GITHUB_TOKEN_NO_MERGE` value; check with `GH_TOKEN=$(cat <folder>/GITHUB_TOKEN) gh api user` and a merge attempt that GitHub refuses.
 - [ ] `sudo hyperhq admin update target/release/hyperhq` with a fresh build ends "updated and healthy"; `admin rollback` brings the previous binary back.
-- [ ] A routine created in Company → Routines stays disabled until enabled; "run now" creates its task; its webhook (`curl -X POST -H 'X-HyperHQ-Token: …' https://…/hooks/<id>`) does too, and answers 401 while the routine is disabled.
+- [ ] A routine created in Admin → Routines stays disabled until enabled; "run now" creates its task; its webhook (`curl -X POST -H 'X-HyperHQ-Token: …' https://…/hooks/<id>`) does too, and answers 401 while the routine is disabled.
 - [ ] Changing your password on the profile page logs out your other browsers.
 
 ## Updates
