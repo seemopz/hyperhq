@@ -170,6 +170,17 @@ impl Config {
              secret.key. Set sandbox = \"bwrap\" (run ops/spikes/sandbox-check.sh first), or dev = true \
              on a development machine"
         );
+        if self.sandbox == crate::run::sandbox::SandboxMode::Bwrap {
+            let dir = self.data_dir.canonicalize().unwrap_or_else(|_| self.data_dir.clone());
+            if let Some(sys) = crate::run::sandbox::SYSTEM_RO.iter().find(|s| dir.starts_with(s)) {
+                bail!(
+                    "data_dir {} lies under {sys}, which the sandbox mounts read-only into every run: \
+                     agents could read company.db and secret.key. Use a data_dir elsewhere, e.g. \
+                     /var/lib/hyperhq",
+                    self.data_dir.display()
+                );
+            }
+        }
         Ok(())
     }
 
@@ -291,6 +302,13 @@ mod tests {
         assert!(c.check_sandbox().is_ok());
         let c: Config = toml::from_str(&format!("{base}sandbox = \"bwrap\"")).unwrap();
         assert!(c.check_sandbox().is_ok());
+    }
+
+    #[test]
+    fn sandbox_refuses_a_data_dir_under_a_system_path() {
+        let c: Config = toml::from_str("data_dir='/opt/hyperhq'\nrun_dir='/r'\nsandbox = \"bwrap\"").unwrap();
+        let e = format!("{:#}", c.check_sandbox().unwrap_err());
+        assert!(e.contains("/opt/hyperhq lies under /opt"), "{e}");
     }
 
     #[test]
