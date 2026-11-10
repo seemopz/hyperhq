@@ -1608,11 +1608,16 @@ mod tests {
                 .await
             }
         };
+        let id = |r: ((StatusCode, serde_json::Value), HeaderMap)| {
+            assert_eq!(r.0.0, StatusCode::OK, "{}", r.0.1);
+            r.0.1["user"]["id"].as_str().unwrap().to_owned()
+        };
         assert_eq!(login("admin", "lldap admin pw").await.0.0, StatusCode::UNAUTHORIZED);
+        let grace = id(login("grace", "grace pw").await);
         assert_eq!(
-            login("grace", "grace pw").await.0.0,
-            StatusCode::OK,
-            "the directory works"
+            id(login("grace", "grace pw").await),
+            grace,
+            "a bound account signs in again"
         );
         let ((s, _), h) = login("admin", PW).await;
         assert_eq!(s, StatusCode::OK);
@@ -1625,7 +1630,14 @@ mod tests {
             .next()
             .unwrap()
             .to_owned();
-        let ((_, users), _) = send_with(public_router(st), "GET", "/api/users", "", &[("cookie", &cookie)]).await;
+        let ((_, users), _) = send_with(
+            public_router(st.clone()),
+            "GET",
+            "/api/users",
+            "",
+            &[("cookie", &cookie)],
+        )
+        .await;
         let mut names: Vec<&str> = users
             .as_array()
             .unwrap()
@@ -1634,6 +1646,18 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["admin", "grace"], "{users}");
+        // The LLDAP admin bound under a fallback name: found by its id, not by the username.
+        let du = crate::ldap::DirUser {
+            id: "id-admin".into(),
+            uid: "admin".into(),
+            email: "lldap@example.org".into(),
+            name: "Directory person".into(),
+            groups: vec![],
+        };
+        let c = open(&st.cfg.instance_db(), INSTANCE_MIGRATIONS).unwrap();
+        let bound = auth::directory_user(&c, &du, None).unwrap().unwrap();
+        assert_eq!(bound.username, "admin-2");
+        assert_eq!(id(login("admin-2", "lldap admin pw").await), bound.id);
     }
 
     #[tokio::test]

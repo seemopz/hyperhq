@@ -225,7 +225,8 @@ pub(crate) mod tests {
     }
 
     /// A directory that speaks just enough LDAP (BER) for a sign-in: simple binds, a search that
-    /// answers with every person whose uid or id appears as a value in the filter, and unbind.
+    /// answers with every person an equality filter on `uid`, `entryUUID` or `mail` names, and
+    /// unbind.
     pub(crate) mod fake {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -309,12 +310,17 @@ pub(crate) mod tests {
                                     result(id, 0x61, if ok { 0 } else { 49 })
                                 }
                                 0x63 => {
-                                    let has = |v: &str| {
-                                        let v = tlv(0x04, v.as_bytes());
-                                        body.windows(v.len()).any(|w| w == v)
+                                    // An equality filter `(attr=value)` anywhere in the request.
+                                    let has = |attr: &str, v: &str| {
+                                        let f =
+                                            tlv(0xa3, &[tlv(0x04, attr.as_bytes()), tlv(0x04, v.as_bytes())].concat());
+                                        !v.is_empty() && body.windows(f.len()).any(|w| w == f)
                                     };
                                     let mut out = Vec::new();
-                                    for p in people.iter().filter(|p| has(p.uid) || (!p.id.is_empty() && has(p.id))) {
+                                    for p in people
+                                        .iter()
+                                        .filter(|p| has("uid", p.uid) || has("entryUUID", p.id) || has("mail", p.mail))
+                                    {
                                         let attr = |k: &str, vs: &[&str]| {
                                             let set: Vec<u8> =
                                                 vs.iter().flat_map(|v| tlv(0x04, v.as_bytes())).collect();
