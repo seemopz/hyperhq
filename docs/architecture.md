@@ -923,8 +923,11 @@ are 0600 and fsynced.
 
 Front `GET /health` (`src/front.rs:698`, unauthenticated): asks the worker's `/health` (2 s
 timeout) and returns 200 `{"status":"ok"}` only if the worker is reachable, its last successful
-tick is younger than `3 × tick_ms + 5 s`, and it has learned the front's key (`front_linked`);
-otherwise 503 `degraded` (also before `company-add`, with `worker: null`). The `worker` object: `reachable`, `tick_age_ms`, `queued`, `running`,
+tick is younger than `3 × tick_ms + 5 s`, it has learned the front's key (`front_linked`), and it
+reports `"sandbox": "bwrap"` (anything else counts as unsandboxed, also with `dev = true`);
+otherwise 503 `degraded`. `problems` lists why, in this order: `no_company` (before `company-add`,
+with `worker: null`), `worker_unreachable`, `scheduler_stale`, `worker_unlinked`, `sandbox_off`;
+it is `[]` when healthy. The `worker` object: `reachable`, `tick_age_ms`, `queued`, `running`,
 `paused_until_ms`, `sandbox`, `snapshot_age_ms`; plus `instance_snapshot_age_ms`. The company name is never shown. The worker's own `/health` (`src/worker/api.rs:374`) is
 not reachable through the proxy.
 

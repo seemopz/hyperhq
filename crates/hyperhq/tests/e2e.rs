@@ -34,8 +34,13 @@ async fn task_run_succeeds_and_stores_events() {
         "report posted to the thread"
     );
     let (status, health) = s.front_get("/health").await;
-    assert_eq!(status, 200, "{health}");
+    assert_eq!(
+        (status, health["problems"].clone()),
+        (503, json!(["sandbox_off"])),
+        "{health}"
+    );
     assert_eq!(health["worker"]["reachable"], true);
+    assert_eq!(health["worker"]["sandbox"], "off");
 }
 
 #[tokio::test]

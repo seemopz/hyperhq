@@ -692,8 +692,12 @@ async fn health(State(st): S) -> Response {
         }
     };
     let stale_after = 3 * st.cfg.tick_ms as i64 + 5_000;
-    let mut ok = slug.is_some();
+    // Why the instance is degraded, so a monitor (and a dev setup) can tell the causes apart.
+    let mut problems: Vec<&'static str> = Vec::new();
     let mut entry = serde_json::Value::Null;
+    if slug.is_none() {
+        problems.push("no_company");
+    }
     if let Some(slug) = slug {
         let h = tokio::time::timeout(Duration::from_secs(2), worker(&st, &slug).get("/health")).await;
         entry = match h {
@@ -702,8 +706,15 @@ async fn health(State(st): S) -> Response {
                 let tick_age = now_ms() - v["last_tick_ms"].as_i64().unwrap_or(0);
                 // A worker that has not learned the front's key refuses every person's request.
                 let linked = v["front_linked"].as_bool().unwrap_or(false);
-                if tick_age > stale_after || !linked {
-                    ok = false;
+                if tick_age > stale_after {
+                    problems.push("scheduler_stale");
+                }
+                if !linked {
+                    problems.push("worker_unlinked");
+                }
+                // Fail closed: only a worker that says it runs agents in bubblewrap is healthy.
+                if v["sandbox"] != "bwrap" {
+                    problems.push("sandbox_off");
                 }
                 json!({
                     "reachable": true, "tick_age_ms": tick_age,
@@ -714,11 +725,12 @@ async fn health(State(st): S) -> Response {
                 })
             }
             _ => {
-                ok = false;
+                problems.push("worker_unreachable");
                 json!({"reachable": false})
             }
         };
     }
+    let ok = problems.is_empty();
     let status = if ok {
         StatusCode::OK
     } else {
@@ -729,6 +741,7 @@ async fn health(State(st): S) -> Response {
         Json(json!({
             "status": if ok { "ok" } else { "degraded" },
             "worker": entry,
+            "problems": problems,
             "instance_snapshot_age_ms": crate::db::newest_snapshot_ms(&st.cfg.data_dir.join("snapshots"), "instance")
                 .map(|t| now_ms() - t),
         })),
@@ -1086,18 +1099,21 @@ mod tests {
         assert!(format!("{err:#}").contains("busy"), "{err:#}");
     }
 
-    /// A stand-in worker that records what it receives.
+    /// A stand-in worker that records what it receives; healthy ones run sandboxed, like a server.
     fn fake_worker(path: std::path::PathBuf, healthy: bool) -> Arc<Mutex<Vec<String>>> {
+        fake_worker_health(
+            path,
+            json!({"company":"x","last_tick_ms": if healthy { now_ms() } else { 1 },"queued":0,"running":0,"paused_until_ms":0,"front_linked":true,"sandbox":"bwrap"}),
+        )
+    }
+
+    /// A stand-in worker whose `/health` answers `health`.
+    fn fake_worker_health(path: std::path::PathBuf, health: serde_json::Value) -> Arc<Mutex<Vec<String>>> {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s = seen.clone();
         let listener = uds::bind_exclusive(&path).unwrap();
         let app = Router::new()
-            .route(
-                "/health",
-                get(move || async move {
-                    Json(json!({"company":"x","last_tick_ms": if healthy { now_ms() } else { 1 },"queued":0,"running":0,"paused_until_ms":0,"front_linked":true}))
-                }),
-            )
+            .route("/health", get(move || async move { Json(health) }))
             .route(
                 "/internal/account-pause",
                 post(move |body: String| {
@@ -1108,7 +1124,10 @@ mod tests {
                     }
                 }),
             )
-            .route("/tasks/{id}", get(|Path(id): Path<String>| async move { Json(json!({"id": id})) }))
+            .route(
+                "/tasks/{id}",
+                get(|Path(id): Path<String>| async move { Json(json!({"id": id})) }),
+            )
             .route("/me", get(|| async { Json(json!({"role": "member"})) }))
             .route(
                 "/echo",
@@ -1909,11 +1928,13 @@ mod tests {
         let (s, h) = send(public_router(st.clone()), "GET", "/health", "").await;
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{h}");
         assert_eq!(h["worker"]["reachable"], false);
+        assert_eq!(h["problems"], json!(["worker_unreachable"]));
         assert!(h["worker"].get("company").is_none(), "the name is never shown: {h}");
         fake_worker(st.cfg.worker_socket("one"), true);
         let (s, h) = send(public_router(st), "GET", "/health", "").await;
         assert_eq!(s, StatusCode::OK, "{h}");
         assert_eq!(h["worker"]["reachable"], true);
+        assert_eq!(h["problems"], json!([]));
         assert!(h["worker"].get("company").is_none(), "{h}");
     }
 
@@ -1922,8 +1943,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path()).await;
         fake_worker(st.cfg.worker_socket("one"), false);
-        let (s, _) = send(public_router(st), "GET", "/health", "").await;
+        let (s, h) = send(public_router(st), "GET", "/health", "").await;
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(h["problems"], json!(["scheduler_stale"]));
+    }
+
+    #[tokio::test]
+    async fn health_degraded_when_sandbox_is_not_bwrap() {
+        for sandbox in [json!("off"), json!(null)] {
+            let dir = tempfile::tempdir().unwrap();
+            let st = state(dir.path()).await;
+            fake_worker_health(
+                st.cfg.worker_socket("one"),
+                json!({"last_tick_ms": now_ms(), "front_linked": true, "sandbox": sandbox}),
+            );
+            let (s, h) = send(public_router(st), "GET", "/health", "").await;
+            assert_eq!(
+                (s, h["problems"].clone()),
+                (StatusCode::SERVICE_UNAVAILABLE, json!(["sandbox_off"])),
+                "{h}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1933,8 +1973,8 @@ mod tests {
         let (s, h) = send(public_router(st), "GET", "/health", "").await;
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
-            (h["status"].clone(), h["worker"].clone()),
-            (json!("degraded"), json!(null))
+            (h["status"].clone(), h["worker"].clone(), h["problems"].clone()),
+            (json!("degraded"), json!(null), json!(["no_company"]))
         );
     }
 

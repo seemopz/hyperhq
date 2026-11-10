@@ -66,9 +66,10 @@ sleep 1
 hyperhq worker --company home &
 worker=$!
 trap 'kill $worker $front 2>/dev/null' EXIT INT TERM
-# Ready when /health answers; a process that died says why above.
+# Ready when /health answers at all: without a sandbox it is 503 (degraded) by design. A process
+# that died says why above.
 tries=0
-until curl -fs -o /dev/null "http://127.0.0.1:$port/health"; do
+until [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/health")" != 000 ]; do
     if ! kill -0 "$front" 2>/dev/null || ! kill -0 "$worker" 2>/dev/null || [ "$tries" -ge 30 ]; then
         echo "HyperHQ did not start (see the messages above)." >&2
         exit 1
