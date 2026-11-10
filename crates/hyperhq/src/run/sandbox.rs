@@ -95,26 +95,48 @@ pub fn bwrap_args(plan: &SandboxPlan, program: &Path, program_args: &[OsString])
     a
 }
 
-/// A program outside every read-only mount cannot start, and bwrap would only report a failed
-/// `execvp`. The worker leaves a CLI directory out when it holds the company's data.
-pub fn check_program(plan: &SandboxPlan, program: &Path) -> anyhow::Result<()> {
-    // shortcut: a relative path (a name found through PATH) is not checked, resolve it here when a host needs it
-    let visible = !program.is_absolute()
-        || SYSTEM_RO
+/// The path bwrap will exec for `program`, refused when it cannot start: bwrap would only report a
+/// failed `execvp`. The path and, for a link, its target must lie in a read-only mount. The worker
+/// leaves a CLI directory out when it holds the company's data.
+pub fn check_program(plan: &SandboxPlan, program: &Path, path_env: &str) -> anyhow::Result<PathBuf> {
+    // As execvp does inside bwrap: a bare name goes through PATH, a relative path starts at the workdir.
+    let exec = if program.components().count() > 1 {
+        plan.workdir.join(program)
+    } else {
+        std::env::split_paths(path_env)
+            .map(|d| d.join(program))
+            .find(|c| c.is_file())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "the Claude CLI {} was not found in PATH ({path_env})",
+                    program.display()
+                )
+            })?
+    };
+    let real = exec.canonicalize().unwrap_or_else(|_| exec.clone());
+    for p in [&exec, &real] {
+        // Resolved mounts as well: the host may reach a mount through a link (/home -> /var/home).
+        let visible = SYSTEM_RO
             .iter()
             .chain(&["/bin", "/sbin", "/lib", "/lib64"])
             .map(Path::new)
             .chain(plan.ro_paths.iter().map(PathBuf::as_path))
-            .any(|m| program.starts_with(m));
-    anyhow::ensure!(
-        visible,
-        "the Claude CLI {} cannot start in the sandbox: its directory {} is not mounted into runs \
-         (a directory that contains the company's data never is). Point claude_bin at a CLI \
-         installed elsewhere, e.g. under /usr/local, or install one with `hyperhq admin cli-install`",
-        program.display(),
-        program.parent().and_then(Path::parent).unwrap_or(program).display()
-    );
-    Ok(())
+            .any(|m| p.starts_with(m) || m.canonicalize().is_ok_and(|m| p.starts_with(m)));
+        anyhow::ensure!(
+            visible,
+            "the Claude CLI {}{} cannot start in the sandbox: its directory {} is not mounted into runs \
+             (a directory that contains the company's data never is). Point claude_bin at a CLI \
+             installed elsewhere, e.g. under /usr/local, or install one with `hyperhq admin cli-install`",
+            exec.display(),
+            if p == &exec {
+                String::new()
+            } else {
+                format!(" (a link to {})", real.display())
+            },
+            p.parent().and_then(Path::parent).unwrap_or(p).display()
+        );
+    }
+    Ok(exec)
 }
 
 #[cfg(test)]
@@ -185,18 +207,75 @@ mod tests {
     fn a_program_outside_the_mounts_is_refused_by_name() {
         let mut plan = plan();
         plan.ro_paths = vec!["/srv/claude".into()];
-        for ok in [
-            "/srv/claude/bin/claude",
-            "/usr/local/bin/claude",
-            "/bin/claude",
-            "claude",
-        ] {
-            assert!(check_program(&plan, Path::new(ok)).is_ok(), "{ok}");
+        for ok in ["/srv/claude/bin/claude", "/usr/local/bin/claude", "/bin/claude"] {
+            assert_eq!(check_program(&plan, Path::new(ok), "").unwrap(), Path::new(ok));
         }
-        let e = check_program(&plan, Path::new("/var/lib/gh/bin/claude")).unwrap_err();
+        // A relative path is looked up from the workdir, which is never a read-only mount.
+        for (bad, dir) in [
+            ("/var/lib/gh/bin/claude", "/var/lib/gh"),
+            ("bin/claude", "/var/lib/gh/companies/home/tasks/t1/repo"),
+        ] {
+            let e = check_program(&plan, Path::new(bad), "").unwrap_err();
+            assert!(
+                format!("{e:#}").contains(&format!("directory {dir} is not mounted")),
+                "{e:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bare_name_is_checked_where_path_finds_it() {
+        let d = tempfile::tempdir().unwrap();
+        let (hidden, shown) = (d.path().join("hidden/bin"), d.path().join("shown/bin"));
+        for bin in [&hidden, &shown] {
+            std::fs::create_dir_all(bin).unwrap();
+        }
+        std::fs::write(shown.join("claude"), "").unwrap();
+        let mut plan = plan();
+        plan.ro_paths = vec![d.path().join("shown")];
+        let path = std::env::join_paths([&hidden, &shown]).unwrap();
+        let check = |path: &str| check_program(&plan, Path::new("claude"), path);
+        // bwrap gets the path that was checked, not the bare name.
+        assert_eq!(check(path.to_str().unwrap()).unwrap(), shown.join("claude"));
+
+        std::fs::write(hidden.join("claude"), "").unwrap();
+        let e = format!("{:#}", check(path.to_str().unwrap()).unwrap_err());
+        let dir = format!("directory {} is not mounted", d.path().join("hidden").display());
+        assert!(e.contains(&dir), "{e}");
+
+        let e = format!("{:#}", check("/nowhere").unwrap_err());
+        assert!(e.contains("not found in PATH (/nowhere)"), "{e}");
+    }
+
+    #[test]
+    fn a_link_is_checked_at_its_target() {
+        let d = tempfile::tempdir().unwrap();
+        let local = d.path().join("home/.local");
+        let (bin, versions) = (local.join("bin"), local.join("share/claude/versions"));
+        let outside = d.path().join("elsewhere/lib");
+        for dir in [&bin, &versions, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(versions.join("2.1.312"), "").unwrap();
+        std::fs::write(outside.join("claude"), "").unwrap();
+        let mut plan = plan();
+        // What the worker mounts for `<prefix>/bin/claude`: the prefix.
+        plan.ro_paths = vec![local.clone()];
+
+        // The native install: the link's target lies inside the mounted prefix.
+        std::os::unix::fs::symlink(versions.join("2.1.312"), bin.join("claude")).unwrap();
+        assert_eq!(
+            check_program(&plan, &bin.join("claude"), "").unwrap(),
+            bin.join("claude")
+        );
+
+        std::os::unix::fs::symlink(outside.join("claude"), bin.join("stray")).unwrap();
+        let e = format!("{:#}", check_program(&plan, &bin.join("stray"), "").unwrap_err());
+        let real = d.path().canonicalize().unwrap().join("elsewhere");
+        assert!(e.contains("stray (a link to "), "{e}");
         assert!(
-            format!("{e:#}").contains("directory /var/lib/gh is not mounted"),
-            "{e:#}"
+            e.contains(&format!("directory {} is not mounted", real.display())),
+            "{e}"
         );
     }
 }

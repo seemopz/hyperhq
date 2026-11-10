@@ -136,8 +136,13 @@ pub async fn supervise_with_input(
     let mut cmd = adapter.command(spec);
     if let Some(plan) = &spec.sandbox {
         let std_cmd = cmd.as_std();
-        let program = std::path::PathBuf::from(std_cmd.get_program());
-        crate::run::sandbox::check_program(plan, &program)?;
+        // bwrap looks a bare name up in the PATH it is started with; without one, libc's default.
+        let path = spec
+            .env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map_or("/usr/bin:/bin", |(_, v)| v);
+        let program = crate::run::sandbox::check_program(plan, std_cmd.get_program().as_ref(), path)?;
         let args: Vec<std::ffi::OsString> = std_cmd.get_args().map(|a| a.to_owned()).collect();
         let mut wrapped = tokio::process::Command::new(&plan.bwrap);
         wrapped
