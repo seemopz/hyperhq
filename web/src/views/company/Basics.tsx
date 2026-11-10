@@ -1,13 +1,12 @@
 import { useEffect, useState } from "react";
 import { co, type Goal, type Project } from "../../api";
 import { useHotkeys } from "../../hotkeys";
-import { href } from "../../router";
 import { Button, Empty, ErrorLine, Field, Modal, useAction, useDraft, useShell } from "../common";
 import { descendants, GOAL_STATES, goalTree, type CompanySettings, type Member } from "./model";
 import { FormActions, SectionPane, useCursor } from "./parts";
 
-/// The mission every agent reads at the start of a run; admins edit it with e. Below it the active top-level goals.
-export function Mission({ text, error, goals, done }: { text: string; error: string | null; goals: Goal[]; done: () => unknown }) {
+/// The mission every agent reads at the start of a run; admins edit it with e.
+export function Mission({ text, error, done }: { text: string; error: string | null; done: () => unknown }) {
   const admin = useShell().role === "admin";
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useDraft(`mission`);
@@ -21,7 +20,6 @@ export function Mission({ text, error, goals, done }: { text: string; error: str
     setEditing(false);
   };
   useHotkeys(admin && !editing ? [{ key: "e", text: "edit mission", status: true, run: edit }] : []);
-  const top = goals.filter((g) => g.status === "active" && !g.parent_goal_id);
   return (
     <SectionPane title="mission" className="stack">
       <ErrorLine error={error ?? act.error} />
@@ -37,11 +35,6 @@ export function Mission({ text, error, goals, done }: { text: string; error: str
         </div>
       )}
       <p className="muted">Every agent reads this at the start of each run.</p>
-      <div className="stack gap2">
-        <h2 className="muted">active goals</h2>
-        {top.length ? <ul className="co-list">{top.map((g) => <li key={g.id}>{g.title}</li>)}</ul> : <p className="muted">No active goals.</p>}
-      </div>
-      <div><a className="btn" href={href({ view: "mission" })}>All goals →</a></div>
     </SectionPane>
   );
 }

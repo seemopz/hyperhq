@@ -83,7 +83,7 @@ Agents only write drafts (`send_mail`); a person sends or discards each one in t
 
 ### LDAP
 
-With `[ldap]` in the config, people sign in with their LLDAP uid or e-mail; their groups set their company roles. New people get an account on first sign-in. An existing local account keeps its id (inbox, tasks, history) only after an instance admin links it: `PATCH /api/users/<id>` with `{"directory": true}`. Directory sessions last 12 hours and are not extended, so removing someone in LLDAP takes effect within a working day.
+With `[ldap]` in the config, people sign in with their LLDAP uid or e-mail; their groups set their role in the company. New people get an account on first sign-in. An existing local account keeps its id (inbox, tasks, history) only after the Owner links it: `PATCH /api/users/<id>` with `{"directory": true}`. Directory sessions last 12 hours and are not extended, so removing someone in LLDAP takes effect within a working day.
 
 Sharing one subscription across a team is not allowed; team members bring their own seat or the company uses an API key.
 

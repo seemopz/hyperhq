@@ -214,7 +214,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `run_events` | 001 | The run's protocol: every stdout line with sequence number. Pruned after `protocol_keep_days`. |
 | `inbox` | 001, 012 | Items for people: shared (`user_id` NULL) or personal, coalesced with a `count`. |
 | `meta` | 001 | Key/value scratch. |
-| `members` | 002, 012 | Company members: role `viewer`/`member`/`admin`, team lead (`reports_to`). |
+| `members` | 002, 012 | Company members: role `member`/`admin`, team lead (`reports_to`). |
 | `projects` | 002, 025 | Projects: optional `repo_url` or `folder`, default `connectors`. |
 | `project_rights` | 002 | Per-person right on a project: `read`/`write`/`manage`. |
 | `mission`, `goals` | 002 | The single mission row and the goal tree. |
@@ -326,9 +326,9 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | File | Responsibility |
 |---|---|
 | `main.tsx` | Mounts `<App/>`. |
-| `App.tsx` | Session check (`/auth/me`), login form, re-login overlay on `SESSION_ENDED`, the shell with company switcher and view selection by route. |
-| `api.ts` | `api()` fetch wrapper (always JSON, raises `ApiError`, fires `SESSION_ENDED` on 401), `apiText()`, `co(slug)` for company calls, shared types. |
-| `router.ts` | Hash routes `#/c/<slug>/<view>[/<id>]` and `#/me`: `parse`, `href`, `useRoute`. |
+| `App.tsx` | Session check (`/auth/me`), login form, re-login overlay on `SESSION_ENDED`, the shell (`navBlocks`: work, team, company and, for admins, admin; keys 1-9) and view selection by route. |
+| `api.ts` | `api()` fetch wrapper (always JSON, raises `ApiError`, fires `SESSION_ENDED` on 401), `apiText()`, `co(method, path)` for company calls (`/api/company/…`), shared types. |
+| `router.ts` | Hash routes without a company: `#/inbox`, `#/tasks/<id>`, `#/team/agents`, `#/team/people`, `#/company/mission|costs`, `#/admin/<section>` (`ADMIN_SECTIONS`) and `#/me`: `parse`, `href`, `useRoute`. |
 | `poll.ts` | `usePoll`: load now and every N ms while the tab is visible; only the newest answer wins. |
 | `events.ts` | Turns stored stream-json lines into readable lines for the live run view. |
 | `board.ts` | Board columns and sorting. |
@@ -753,7 +753,7 @@ given and calls `Actor::can`:
 | Human, no membership | nothing |
 | Human `admin` (or instance admin) | everything |
 | Human with a project right (inside that project) | `manage` → Read, WriteTasks, ManageProject; `write` → Read, WriteTasks; `read` → Read. Replaces the company role up or down. |
-| Human `member` / `viewer` | Read + WriteTasks / Read |
+| Human `member` | Read + WriteTasks |
 | Service key | Read + WriteTasks, further limited per route by `KEY_ROUTES` + scopes (`tasks:read`, `tasks:write`, `comments:write`, `agents:read`, `runs:read`) |
 | Agent (MCP) | Read + WriteTasks, further limited by `may_write` |
 | System | everything |
@@ -801,9 +801,9 @@ worker: mark sent / back off 10 s·2^n up to 1 h; give up after 20 attempts (inb
 
 Config `[ldap]`: URL (`ldaps://` or `ldap://` + `starttls`), service `bind_dn` with
 `bind_password_file`, `base_dn`, mail/name attributes, optional `admin_group`, and
-`[[ldap.groups]]` group → company → role. Sign-in: service bind, search `(|(uid=…)(mail=…))`,
-exactly one entry, bind as that DN with the password. `roles()` takes the highest role per mapped
-company (`None` removes membership) and the admin flag; the front pushes them to workers via
+`[[ldap.groups]]` group → role. Sign-in: service bind, search `(|(uid=…)(mail=…))`,
+exactly one entry, bind as that DN with the password. `roles()` takes the highest mapped role
+(`None` removes membership) and the admin flag; the front pushes them to workers via
 `PUT /members/{id}/sync` in the background, newest sign-in wins (`src/front.rs:358`).
 
 ### 8.3 Nextcloud mirror (`src/worker/nextcloud.rs`)
@@ -979,7 +979,7 @@ built UI on `http://localhost:8470` (`dev@example.org` / `development password`,
 ### A new company API endpoint
 
 1. Add the route in `api::router` (`src/worker/api.rs:256`). The front needs no change: it proxies
-   everything under `/api/companies/<slug>/` except `internal`, `health`, `mcp`.
+   everything under `/api/company/` except `internal`, `health`, `mcp`.
 2. Write the handler like the others (e.g. `put_secret`, `src/worker/api.rs:3945`):
 
    ```rust
@@ -1040,10 +1040,10 @@ built UI on `http://localhost:8470` (`dev@example.org` / `development password`,
 
 ### A UI view
 
-1. Create `web/src/views/<Name>.tsx`; load with `usePoll(() => co(slug)("GET", "/…"), ms, [slug])`,
+1. Create `web/src/views/<Name>.tsx`; load with `usePoll(() => co("GET", "/…"), ms, [])`,
    act with `useAction()`, show errors with `ErrorLine`.
 2. Add the route to `Route`, `parse` and `href` in `web/src/router.ts`; render it in `Shell`
-   (`web/src/App.tsx:146-156`) and add a nav link.
+   (`web/src/App.tsx`) and add an entry to `navBlocks`.
 3. Put pure logic in a `.ts` module and test it in `logic.test.ts`.
 
 ### Other common changes

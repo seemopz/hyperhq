@@ -1,12 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, co, SESSION_ENDED, type Agent, type Company, type User } from "./api";
-import { COMPANY_SECTIONS, href, OPEN_SECTIONS, useRoute, type Route } from "./router";
+import { api, ApiError, co, SESSION_ENDED, type Agent, type User } from "./api";
+import { ADMIN_SECTIONS, href, useRoute, type Route } from "./router";
 import { keyText, movePane, useHotkeyHandler, useHotkeyList, useHotkeys, type Hotkey } from "./hotkeys";
 import { Inbox } from "./views/Inbox";
 import { Board } from "./views/Board";
 import { TaskView } from "./views/Task";
 import { Agents, AgentView } from "./views/Agents";
-import { CompanyView, ConnectorsView, SecretsView } from "./views/Company";
+import { CompanyView, ConnectorsView, SecretsView, type CompanySection } from "./views/Company";
 import { Costs } from "./views/Costs";
 import { ChatView } from "./views/Chat";
 import { Docs, DocView } from "./views/Docs";
@@ -15,6 +15,7 @@ import { openNotices, System } from "./views/System";
 import { NewTask } from "./views/NewTask";
 import { Login } from "./views/Login";
 import { Avatar, Button, Modal, Pane, ShellContext, ToastHost, useToast } from "./views/common";
+import { NotAllowed, SectionPane } from "./views/company/parts";
 import { usePoll } from "./poll";
 
 export function App() {
@@ -49,17 +50,24 @@ export function App() {
   );
 }
 
-// Keys 1-8 go to these; 8 is the company's first section. Board and docs can be switched off per company (spec §4).
-const NAV = [
-  ["1", "inbox", "Inbox"],
-  ["2", "board", "Board"],
-  ["3", "agents", "Agents"],
-  ["4", "docs", "Docs"],
-  ["5", "costs", "Costs"],
-  ["6", "connectors", "Connectors"],
-  ["7", "secrets", "Secrets"],
-] as const;
-type NavView = (typeof NAV)[number][1];
+type Block = { title: "work" | "team" | "company" | "admin"; items: { key: string; route: Route; text: string }[] };
+
+/// The nav blocks for a role. Keys 1-9 number the items in order (0 is the notifications); admins get the Admin block, System only for the Owner.
+export function navBlocks(role: string, owner: boolean): Block[] {
+  const blocks: { title: Block["title"]; items: [Route, string][] }[] = [
+    { title: "work", items: [[{ view: "inbox" }, "Inbox"], [{ view: "board" }, "Board"], [{ view: "projects" }, "Projects"], [{ view: "docs" }, "Docs"]] },
+    { title: "team", items: [[{ view: "agents" }, "Agents"], [{ view: "people" }, "People"]] },
+    { title: "company", items: [[{ view: "mission" }, "Mission & goals"], [{ view: "costs" }, "Costs"]] },
+  ];
+  if (role === "admin") {
+    blocks.push({
+      title: "admin",
+      items: ADMIN_SECTIONS.filter(([id]) => id !== "system" || owner).map(([section, text]): [Route, string] => [{ view: "admin", section }, text]),
+    });
+  }
+  let n = 0;
+  return blocks.map((b) => ({ title: b.title, items: b.items.map(([route, text]) => ({ key: ++n <= 9 ? String(n) : " ", route, text })) }));
+}
 
 interface Usage { key: string | null; tokens: number; runs: number }
 interface Budget { scope: string; monthly_tokens: number; used: number }
@@ -70,34 +78,23 @@ function thisMonth(): string {
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
 }
 
-/// The path in the prompt: ~/<company>/<section>[/<id>].
+/// The path in the prompt: ~/<url path>, ids cut to 8 characters.
 function shellPath(route: Route): string {
-  if (route.view === "me") return "~/notifications";
-  if (route.view === "system") return "~/system";
-  if (!("slug" in route)) return "~";
-  const base = `~/${route.slug}`;
   // shortcut: ids are UUIDs, so the prompt shows their first 8 characters; titles would need one more request per page.
-  const id = "id" in route ? route.id.slice(0, 8) : "";
-  switch (route.view) {
-    case "task": return `${base}/board/${id}`;
-    case "agent": return `${base}/agents/${id}`;
-    case "chat": return `${base}/agents/chat/${id}`;
-    case "doc": return `${base}/docs/${id}`;
-    case "company": return `${base}/company/${route.section}`;
-    default: return `${base}/${route.view}`;
-  }
+  return "~/" + href(route).slice(2).split("/").map((p, i, all) => (i === all.length - 1 && "id" in route ? p.slice(0, 8) : p)).join("/");
 }
 
 function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
   const route = useRoute();
   const toast = useToast();
-  const [companies, setCompanies] = useState<Company[] | null>(null);
+  const [role, setRole] = useState<string | null>(null);
+  const [noCompany, setNoCompany] = useState(false);
   useEffect(() => {
-    api<Company[]>("GET", "/api/companies").then(setCompanies).catch(() => setCompanies([]));
+    co("GET", "/me")
+      .then((r: { role: string }) => setRole(r.role))
+      .catch((e) => (e instanceof ApiError && e.status === 503 ? setNoCompany(true) : setRole("member")));
   }, []);
-  useEffect(() => {
-    if (route.view === "home" && companies && companies.length > 0) location.hash = href({ view: "inbox", slug: companies[0].slug });
-  }, [route, companies]);
+  const ready = role !== null;
   // A new page starts at its top with the focus on its content (not on the first render: the page has nothing to announce yet).
   const mainRef = useRef<HTMLElement>(null);
   const first = useRef(true);
@@ -110,53 +107,38 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
     await api("POST", "/auth/logout").catch(() => undefined);
     onLogout();
   };
-  // Pages outside a company (your notifications) keep the last company's navigation.
-  const [last, setLast] = useState<string | null>(null);
-  const routeSlug = "slug" in route ? route.slug : null;
-  useEffect(() => {
-    if (routeSlug) setLast(routeSlug);
-  }, [routeSlug]);
-  const slug = routeSlug ?? last ?? companies?.[0]?.slug ?? null;
-  const role = companies?.find((c) => c.slug === slug)?.role ?? "member";
   const [off, setOff] = useState<Set<string>>(new Set());
   useEffect(() => {
-    if (!slug) return;
-    let alive = true; // a slow answer for the previous company must not set this one's views
-    co(slug)("GET", "/settings")
-      .then((s: { company: Record<string, string> }) =>
-        alive && setOff(new Set(["board", "documents"].filter((k) => s.company[k] === "off"))))
-      .catch(() => alive && setOff(new Set()));
-    return () => {
-      alive = false;
-    };
-  }, [slug]);
+    if (!ready) return;
+    co("GET", "/settings")
+      .then((s: { company: Record<string, string> }) => setOff(new Set(["board", "documents"].filter((k) => s.company[k] === "off"))))
+      .catch(() => setOff(new Set()));
+  }, [ready]);
   const isOff = (view: string) => (view === "board" && off.has("board")) || (view === "docs" && off.has("documents"));
   // Count for the nav: what waits for a person in this company.
-  const waiting = usePoll(async () => (slug ? ((await co(slug)("GET", "/inbox")) as unknown[]).length : 0), 15_000, [slug]).data ?? 0;
-  const agents = usePoll(async () => (slug ? ((await co(slug)("GET", "/agents")) as Agent[]) : []), 30_000, [slug]).data ?? [];
-  // Open notices of the instance (System inbox), for instance admins only.
+  const waiting = usePoll(async () => (ready ? ((await co("GET", "/inbox")) as unknown[]).length : 0), 15_000, [ready]).data ?? 0;
+  const agents = usePoll(async () => (ready ? ((await co("GET", "/agents")) as Agent[]) : []), 30_000, [ready]).data ?? [];
+  // Open notices of the instance (System inbox), for the Owner only.
   const notices = usePoll(async () => (user.instance_admin ? openNotices() : 0), 60_000, [user.instance_admin]).data ?? 0;
-  const usage = usePoll(async () => (slug ? ((await co(slug)("GET", `/usage?month=${thisMonth()}`)) as Report) : null), 60_000, [slug]).data;
+  const usage = usePoll(async () => (ready ? ((await co("GET", `/usage?month=${thisMonth()}`)) as Report) : null), 60_000, [ready]).data;
 
   const [popup, setPopup] = useState<null | "help" | "settings" | "logout" | { newTask: string }>(null);
   const close = () => setPopup(null);
   const newTask = (project?: string) => {
-    if (!slug) return toast("You are not a member of any company yet.");
-    if (role === "viewer") return toast("Viewers can read only.");
+    if (!ready) return toast("No company yet.");
     setPopup({ newTask: project ?? "" });
   };
   const go = (r: Route) => (location.hash = href(r));
+  const blocks = navBlocks(role ?? "member", user.instance_admin);
   useHotkeyHandler();
   useHotkeys([
-    { key: "1-8", text: "go to a section", run: (k) => {
-      if (!slug) return toast("You are not a member of any company yet.");
-      if (k === "8") return go({ view: "company", slug, section: "mission" });
-      const [, view, text] = NAV[+k - 1];
-      if (isOff(view)) return toast(`${text} is turned off in the company settings.`);
-      go({ view, slug });
+    { key: "1-9", text: "go to a section", run: (k) => {
+      const item = blocks.flatMap((b) => b.items).find((i) => i.key === k);
+      if (!item) return;
+      if (isOff(item.route.view)) return toast(`${item.text} is turned off in the company settings.`);
+      go(item.route);
     } },
     { key: "0", text: "notifications", run: () => go({ view: "me" }) },
-    ...(user.instance_admin ? [{ key: "9", text: "system", run: () => go({ view: "system" }) }] : []),
     { key: "q", text: "log out", run: () => setPopup("logout") },
     { key: "[/]", text: "pane", run: (k) => movePane(k === "]" ? 1 : -1), status: true },
     { key: "?", text: "help", run: () => setPopup("help"), status: true },
@@ -176,65 +158,37 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
     return () => ro.disconnect();
   }, []);
 
+  // The nav item a page belongs to.
   const current: string =
-    route.view === "task" ? "board" : route.view === "agent" || route.view === "chat" ? "agents" : route.view === "doc" ? "docs" : route.view;
-  const section = route.view === "company" ? route.section : null;
-  const sections = COMPANY_SECTIONS.filter(([id]) => role === "admin" || OPEN_SECTIONS.includes(id));
+    route.view === "task" ? "board" : route.view === "agent" || route.view === "chat" ? "agents" : route.view === "doc" ? "docs" : route.view === "admin" ? `admin/${route.section}` : route.view;
+  const itemId = (r: Route) => (r.view === "admin" ? `admin/${r.section}` : r.view);
   const runs = new Map(usage?.agents.map((u) => [u.key, u.runs]));
   return (
-    <ShellContext.Provider value={{ newTask, role }}>
+    <ShellContext.Provider value={{ newTask, role: role ?? "member" }}>
       <div className="app" id="app">
         <a className="skip" href="#main" onClick={(e) => { e.preventDefault(); mainRef.current?.focus(); }}>Skip to content</a>
         <header className="shell" ref={shellRef}>
           <span className="prompt">
             <span className="user">{user.name}@hyperhq</span>:<span className="path">{shellPath(route)}</span>$ <span className="cursor" aria-hidden="true">_</span>
           </span>
-          {slug && <TeamBar slug={slug} agents={agents} runs={runs} />}
+          {ready && <TeamBar agents={agents} runs={runs} />}
         </header>
         <div className="body">
           <div className="navcol">
-            {slug && (
-              <Button variant="primary" onClick={() => newTask()} disabled={role === "viewer"} title={role === "viewer" ? "Viewers can read only." : undefined}>
-                + New task
-              </Button>
-            )}
-            {slug && (
-              <Pane className="nav" title={companies && companies.length > 1 ? (
-                <select aria-label="Company" value={slug} onChange={(e) => go({ view: "inbox", slug: e.target.value })}>
-                  {companies.map((c) => <option key={c.slug} value={c.slug}>{c.slug}</option>)}
-                </select>
-              ) : slug}>
-                <nav className="links" aria-label="Main">
-                  {NAV.filter(([, view]) => !isOff(view)).map(([k, view, text]) => (
-                    <a key={view} href={href({ view: view as NavView, slug })} aria-current={current === view ? "page" : undefined} aria-keyshortcuts={k}>
-                      <span className="k" aria-hidden="true">{k}</span>{text}
-                      {view === "inbox" && waiting > 0 && <span className="n" aria-label={`${waiting} waiting`}>{waiting}</span>}
+            {ready && <Button variant="primary" onClick={() => newTask()}>+ New task</Button>}
+            {ready && blocks.map((b) => (
+              <Pane key={b.title} className="nav" title={b.title}>
+                <nav className="links" aria-label={b.title}>
+                  {b.items.filter((i) => !isOff(i.route.view)).map((i) => (
+                    <a key={itemId(i.route)} href={href(i.route)} aria-current={current === itemId(i.route) ? "page" : undefined} aria-keyshortcuts={i.key === " " ? undefined : i.key}>
+                      <span className="k" aria-hidden="true">{i.key}</span>{i.text}
+                      {i.route.view === "inbox" && waiting > 0 && <span className="n" aria-label={`${waiting} waiting`}>{waiting}</span>}
+                      {i.route.view === "admin" && i.route.section === "system" && notices > 0 && <span className="n" aria-label={`${notices} open`}>{notices}</span>}
                     </a>
                   ))}
                 </nav>
               </Pane>
-            )}
-            {slug && (
-              <Pane className="nav navco" title="company">
-                <nav className="links" aria-label="Company">
-                  {sections.map(([id, text]) => (
-                    <a key={id} href={href({ view: "company", slug, section: id })} aria-current={section === id ? "page" : undefined} aria-keyshortcuts={id === "mission" ? "8" : undefined}>
-                      <span className="k" aria-hidden="true">{id === "mission" ? "8" : " "}</span>{text}
-                    </a>
-                  ))}
-                </nav>
-              </Pane>
-            )}
-            {user.instance_admin && (
-              <Pane className="nav" title="instance">
-                <nav className="links" aria-label="Instance">
-                  <a href={href({ view: "system" })} aria-current={route.view === "system" ? "page" : undefined} aria-keyshortcuts="9">
-                    <span className="k" aria-hidden="true">9</span>System
-                    {notices > 0 && <span className="n" aria-label={`${notices} open`}>{notices}</span>}
-                  </a>
-                </nav>
-              </Pane>
-            )}
+            ))}
             <Pane className="nav navfoot" title="account">
               <a href={href({ view: "me" })} aria-current={route.view === "me" ? "page" : undefined} aria-keyshortcuts="0">
                 <span className="k" aria-hidden="true">0</span>Notifications
@@ -243,38 +197,41 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
               <button type="button" className="navbtn" onClick={() => setPopup("logout")} aria-keyshortcuts="q"><span className="k" aria-hidden="true">q</span>Log out</button>
             </Pane>
           </div>
-          {/* Keyed by company and item: switching never carries a draft over to the next one. */}
+          {/* Keyed by item: switching never carries a draft over to the next one. */}
           <main className="main" id="main" tabIndex={-1} ref={mainRef}>
-            {companies && companies.length === 0 && route.view !== "me" && route.view !== "system" && (
-              <Pane title="no company" h1 className="full">
-                <div className="empty"><p>You are not a member of any company yet.</p><p className="muted">An admin can add you. Your notifications stay under 0.</p></div>
-              </Pane>
-            )}
-            {"slug" in route && isOff(current) ? (
-              <Pane title={current} className="full">
-                <div className="empty"><h1>{current === "docs" ? "Docs are" : "The board is"} turned off</h1><p className="muted">An admin can turn it on again under Company → Settings.</p></div>
-              </Pane>
-            ) : (
-              <>
-                {route.view === "me" && <Notifications />}
-                {route.view === "system" && user.instance_admin && <System />}
-                {route.view === "inbox" && <Inbox key={route.slug} slug={route.slug} />}
-                {route.view === "board" && <Board key={route.slug} slug={route.slug} />}
-                {route.view === "task" && <TaskView key={`${route.slug}/${route.id}`} slug={route.slug} id={route.id} />}
-                {route.view === "agents" && <Agents key={route.slug} slug={route.slug} />}
-                {route.view === "agent" && <AgentView key={`${route.slug}/${route.id}`} slug={route.slug} id={route.id} />}
-                {route.view === "company" && <CompanyView key={route.slug} slug={route.slug} section={route.section} />}
-                {route.view === "costs" && <Costs key={route.slug} slug={route.slug} />}
-                {route.view === "connectors" && <ConnectorsView key={route.slug} slug={route.slug} />}
-                {route.view === "secrets" && <SecretsView key={route.slug} slug={route.slug} />}
-                {route.view === "chat" && <ChatView key={`${route.slug}/${route.id}`} slug={route.slug} id={route.id} />}
-                {route.view === "docs" && <Docs key={route.slug} slug={route.slug} />}
-                {route.view === "doc" && <DocView key={`${route.slug}/${route.id}`} slug={route.slug} id={route.id} />}
-              </>
-            )}
+            {route.view === "me" ? <Notifications /> : route.view === "admin" && route.section === "system" && user.instance_admin ? <System />
+              : noCompany ? (
+                <Pane title="no company" h1 className="full">
+                  <div className="empty"><p>No company yet.</p><p className="muted">The Owner sets it up with <code>hyperhq admin company-add</code>. Your notifications stay under 0.</p></div>
+                </Pane>
+              ) : !ready ? null : isOff(current) ? (
+                <Pane title={current} className="full">
+                  <div className="empty"><h1>{current === "docs" ? "Docs are" : "The board is"} turned off</h1><p className="muted">An admin can turn it on again under Admin → Settings.</p></div>
+                </Pane>
+              ) : (
+                <>
+                  {route.view === "inbox" && <Inbox />}
+                  {route.view === "board" && <Board />}
+                  {route.view === "task" && <TaskView key={route.id} id={route.id} />}
+                  {route.view === "projects" && <CompanyView section="projects" />}
+                  {route.view === "docs" && <Docs />}
+                  {route.view === "doc" && <DocView key={route.id} id={route.id} />}
+                  {route.view === "agents" && <Agents />}
+                  {route.view === "agent" && <AgentView key={route.id} id={route.id} />}
+                  {route.view === "chat" && <ChatView key={route.id} id={route.id} />}
+                  {route.view === "people" && <CompanyView section="members" />}
+                  {route.view === "mission" && <CompanyView section="mission" />}
+                  {route.view === "costs" && <Costs />}
+                  {route.view === "admin" && (role !== "admin" || route.section === "system"
+                    ? <SectionPane title="admin"><NotAllowed what={route.section === "system" ? "System" : "Admin"} /></SectionPane>
+                    : route.section === "connectors" ? <ConnectorsView />
+                    : route.section === "secrets" ? <SecretsView />
+                    : <CompanyView section={route.section as CompanySection} />)}
+                </>
+              )}
           </main>
         </div>
-        <StatusLine ref={statusRef} live={slug ? liveText(agents.length, usage) : ""} onHelp={() => setPopup("help")} />
+        <StatusLine ref={statusRef} live={ready ? liveText(agents.length, usage) : ""} onHelp={() => setPopup("help")} />
       </div>
       {popup === "help" && <Help close={close} />}
       {popup === "settings" && (
@@ -299,7 +256,7 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
           </div>
         </Modal>
       )}
-      {popup && typeof popup === "object" && slug && <NewTask slug={slug} project={popup.newTask} close={close} />}
+      {popup && typeof popup === "object" && <NewTask project={popup.newTask} close={close} />}
     </ShellContext.Provider>
   );
 }
@@ -316,7 +273,7 @@ function liveText(agents: number, usage: Report | null | undefined): string {
 }
 
 /// One row: the agents by activity (runs this month, paused ones last); those that do not fit go under +N.
-function TeamBar({ slug, agents, runs }: { slug: string; agents: Agent[]; runs: Map<string | null, number> }) {
+function TeamBar({ agents, runs }: { agents: Agent[]; runs: Map<string | null, number> }) {
   const list = agents.slice().sort((a, b) => Number(a.paused) - Number(b.paused) || (runs.get(b.id) ?? 0) - (runs.get(a.id) ?? 0));
   const ref = useRef<HTMLElement>(null);
   // null: measure with everyone shown, then keep as many as fit next to the +N button.
@@ -343,7 +300,7 @@ function TeamBar({ slug, agents, runs }: { slug: string; agents: Agent[]; runs: 
   const shown = fit ?? list.length;
   const glyph = (a: Agent) => <span className="muted" aria-hidden="true">{a.paused ? "‖" : "○"}</span>;
   const link = (a: Agent) => (
-    <a key={a.id} href={href({ view: "agent", slug, id: a.id })} aria-label={a.paused ? `${a.name}, paused` : a.name}>
+    <a key={a.id} href={href({ view: "agent", id: a.id })} aria-label={a.paused ? `${a.name}, paused` : a.name}>
       <Avatar name={a.name} agent size={14} /><span className="name" aria-hidden="true">{a.name}</span>{glyph(a)}
     </a>
   );

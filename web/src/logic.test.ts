@@ -11,6 +11,7 @@ import { findKey, keyList } from "./hotkeys";
 import { draftTitle } from "./views/NewTask";
 import { Pane } from "./views/common";
 import { fyi, toEntries } from "./views/Inbox";
+import { navBlocks } from "./App";
 
 suite("router", () => {
   it("round-trips every route", () => {
@@ -199,5 +200,30 @@ suite("inbox entries", () => {
     const [q, review, notice] = toEntries({ ...none, items: [item("question"), item("delivery_review"), item("run_failed")] }, call);
     expect([fyi(q), fyi(review), fyi(notice)]).toEqual([false, false, true]);
     expect([q.decide, review.yes, notice.no]).toEqual([undefined, "Let through", "Dismiss"]);
+  });
+});
+
+suite("nav", () => {
+  const texts = (role: string, owner: boolean) => navBlocks(role, owner).map((b) => [b.title, b.items.map((i) => i.text)]);
+  const adminTexts = ADMIN_SECTIONS.map(([, t]) => t);
+  it("gives members work, team and company", () => {
+    expect(texts("member", false)).toEqual([
+      ["work", ["Inbox", "Board", "Projects", "Docs"]],
+      ["team", ["Agents", "People"]],
+      ["company", ["Mission & goals", "Costs"]],
+    ]);
+  });
+  it("adds the admin block, with System for the Owner only", () => {
+    expect(texts("admin", false).at(-1)).toEqual(["admin", adminTexts.filter((t) => t !== "System")]);
+    expect(texts("admin", true).at(-1)).toEqual(["admin", adminTexts]);
+    expect(texts("member", true)).toHaveLength(3);
+  });
+  it("numbers the items 1-9 in order", () => {
+    const items = navBlocks("admin", true).flatMap((b) => b.items);
+    expect(items.slice(0, 9).map((i) => [i.key, i.text])).toEqual([
+      ["1", "Inbox"], ["2", "Board"], ["3", "Projects"], ["4", "Docs"], ["5", "Agents"], ["6", "People"],
+      ["7", "Mission & goals"], ["8", "Costs"], ["9", "Settings"],
+    ]);
+    expect(items.slice(9).every((i) => i.key === " ")).toBe(true);
   });
 });

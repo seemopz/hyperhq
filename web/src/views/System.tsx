@@ -32,7 +32,7 @@ export function rollbackTarget(versions: Version[]): string | null {
   return prev[0]?.version ?? null;
 }
 
-/// The System inbox: notices about the instance and its claude CLI (instance admins only).
+/// The System inbox: notices about the instance and its claude CLI (Owner only).
 export function System() {
   // Fast enough to follow an install, which runs for minutes in the front.
   const { data, error, reload } = usePoll(() => api<Overview>("GET", "/api/system"), 5_000, []);
@@ -51,7 +51,7 @@ export function System() {
   return (
     <>
       <Pane h1 name="notices" title="system" className="full">
-        <p className="muted">Notices about this instance. Only instance admins see them; each also reaches you once on your notification channels.</p>
+        <p className="muted">Notices about this instance. Only the Owner sees them; each also reaches you once on your notification channels.</p>
         <ErrorLine error={error ?? act.error} />
         {open.length ? (
           <Rows>

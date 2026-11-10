@@ -1,7 +1,7 @@
 import { useCallback, useState, type ReactNode } from "react";
 import { co, type Agent } from "../api";
 import { usePoll } from "../poll";
-import { Pane, SaveBar, useAction, useDraft, usePhone, useShell } from "./common";
+import { Pane, SaveBar, useAction, useDraft, usePhone } from "./common";
 import "./Agents.css";
 
 /// AGENT.md frontmatter as the API sends it (crates/hyperhq/src/worker/agents.rs `Front`).
@@ -71,7 +71,6 @@ export function AgentEditor(
   { agent: Agent; doc: Doc; base: number | undefined; agents: Agent[]; saved: () => unknown },
 ) {
   const call = co;
-  const viewer = useShell().role === "viewer";
   // `from`: the revision the draft started from; a newer one makes the save fail instead of undoing it.
   const [draft, setDraft] = useJsonDraft<{ doc: Doc; from: number | undefined }>(`agent-doc:${agent.id}`);
   const act = useAction();
@@ -114,8 +113,7 @@ export function AgentEditor(
   );
 
   return (
-    // A disabled fieldset makes every control read-only for viewers in one place.
-    <fieldset className="ag-grid" disabled={viewer}>
+    <fieldset className="ag-grid">
       <Pane name="identity" title="identity" className="half">
         <label>Name<input value={f.name} onChange={(e) => set({ name: e.target.value })} aria-invalid={!NAME.test(f.name)} autoComplete="off" spellCheck={false} />
           <span className="hint">a–z, 0–9 and “-”. People mention it as @{f.name || "name"}.</span>
@@ -187,8 +185,7 @@ export function AgentEditor(
         </Fold>
       </Pane>
 
-      {viewer && <p className="muted full">Viewers can read only: an admin or member changes agents.</p>}
-      {draft && !viewer && (
+      {draft && (
         <div className="full ag-save">
           <SaveBar busy={act.busy} error={invalid ?? act.error} onSave={save} onDiscard={() => setDraft(null)} />
         </div>

@@ -5,10 +5,10 @@ import { Button, Empty, ErrorLine, Field, Modal, useAction, useShell, useToast }
 import type { InstanceUser, Member } from "./model";
 import { FormActions, SectionPane } from "./parts";
 
-const ROLES = ["viewer", "member", "admin"];
+const ROLES = ["member", "admin"];
 
 /// Members with role and team lead. Admins change both in place and remove people (with undo);
-/// instance admins also add people of the instance, create logins and reset local passwords.
+/// the Owner also adds people of the instance, create logins and reset local passwords.
 export function Members(
   { members, users, me, error, done }:
   { members: Member[]; users: InstanceUser[] | null; me: string; error: string | null; done: () => unknown },
@@ -24,6 +24,7 @@ export function Members(
   const fixed = (m: Member) => m.user_id === me || (m.role === "admin" && admins === 1);
   const local = (id: string) => users?.some((u) => u.id === id && !u.directory) ?? false;
   const directory = (id: string) => users?.some((u) => u.id === id && u.directory) ?? false;
+  const owner = (id: string) => users?.some((u) => u.id === id && u.instance_admin) ?? false;
   // Only the changed field: another admin's change to the other one stays.
   const set = (m: Member, patch: { role?: string; reports_to?: string }) => act.run(() => call("PATCH", `/members/${encodeURIComponent(m.user_id)}`, patch), done);
   const remove = async (m: Member) => {
@@ -38,7 +39,7 @@ export function Members(
         {canAdd ? <>
           <Button variant="primary" onClick={() => setPopup("add")}>[n] Add person</Button>
           <Button onClick={() => setPopup("login")}>New login</Button>
-        </> : <span className="muted">{admin ? "Only instance admins add people and create logins." : "Only company admins change members."}</span>}
+        </> : <span className="muted">{admin ? "Only the Owner adds people and creates logins." : "Only company admins change members."}</span>}
       </div>
       <ErrorLine error={error ?? act.error} />
       {members.length === 0 && <Empty title="No members yet." />}
@@ -47,6 +48,7 @@ export function Members(
           <span className="fill">
             {m.name}
             {m.user_id === me && <span className="muted"> · you</span>}
+            {owner(m.user_id) && <> <span className="chip vio">owner</span></>}
             {directory(m.user_id) && <> <span className="chip">directory</span></>}
           </span>
           {admin && !fixed(m) ? (
@@ -144,7 +146,7 @@ function NewLogin({ close, done }: { close: () => void; done: () => unknown }) {
   );
 }
 
-/// Instance admins set a new local password for someone who forgot theirs; their sessions end.
+/// The Owner sets a new local password for someone who forgot theirs; their sessions end.
 function ResetPassword({ member, close }: { member: Member; close: () => void }) {
   const [password, setPassword] = useState("");
   const act = useAction();

@@ -16,11 +16,10 @@ import "./Company.css";
 export { ConnectorsView } from "./company/Connectors";
 export { SecretsView } from "./company/Secrets";
 
-// Task 4 replaces these sections by routes.
-type CompanySection = "mission" | "goals" | "projects" | "members" | "settings" | "routines" | "templates" | "gates" | "deck" | "audit";
-const OPEN_SECTIONS: CompanySection[] = ["mission", "goals", "projects", "members"];
+export type CompanySection = "mission" | "projects" | "members" | "settings" | "routines" | "templates" | "gates" | "deck" | "audit";
+const OPEN_SECTIONS: CompanySection[] = ["mission", "projects", "members"];
 
-/// One section of the company per route, each one pane: mission, goals, projects, members, settings and the company's automation.
+/// One section of the company per route: mission with goals, projects, members, settings and the company's automation.
 export function CompanyView({ section }: { section: CompanySection }) {
   const call = co;
   const { role } = useShell();
@@ -34,7 +33,7 @@ export function CompanyView({ section }: { section: CompanySection }) {
         settle(call("GET", "/settings") as Promise<CompanySettings>),
         settle(call("GET", "/agents") as Promise<{ name: string; owner_user_id: string | null }[]>),
       ]);
-      // Instance admins only: the logins of the instance, for adding people and resetting passwords.
+      // Owner only: the logins of the instance, for adding people and resetting passwords.
       const users = await api<InstanceUser[]>("GET", "/api/users").catch(() => null);
       const me = await api<{ user: { id: string } }>("GET", "/auth/me").then((r) => r.user.id).catch(() => "");
       return { mission, goals, projects, members, settings, agents, users, me };
@@ -52,9 +51,12 @@ export function CompanyView({ section }: { section: CompanySection }) {
   const members = data.members.ok ?? [];
   switch (section) {
     case "mission":
-      return <Mission text={data.mission.ok?.text ?? ""} error={data.mission.err} goals={data.goals.ok ?? []} done={reload} />;
-    case "goals":
-      return <Goals goals={data.goals.ok ?? []} error={data.goals.err} done={reload} />;
+      return (
+        <>
+          <Mission text={data.mission.ok?.text ?? ""} error={data.mission.err} done={reload} />
+          <Goals goals={data.goals.ok ?? []} error={data.goals.err} done={reload} />
+        </>
+      );
     case "projects":
       return <Projects projects={projects} members={members} settings={data.settings.ok} error={data.projects.err} done={reload} />;
     case "members":

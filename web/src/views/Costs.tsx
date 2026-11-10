@@ -3,7 +3,7 @@ import { co, type Project } from "../api";
 import { useHotkeys } from "../hotkeys";
 import { href } from "../router";
 import { usePoll } from "../poll";
-import { Button, Empty, ErrorLine, Field, Leader, Modal, Pane, useAction, useDraft, usePhone, useShell, useToast } from "./common";
+import { Button, Empty, ErrorLine, Field, Leader, Modal, Pane, useAction, useDraft, usePhone, useToast } from "./common";
 import "./Costs.css";
 
 export interface Usage { key: string | null; name: string | null; tokens: number; cost_usd: number; runs: number }
@@ -34,8 +34,6 @@ export const monthName = (m: string, style: "long" | "short" = "long") =>
 /// Usage is always visible (anti-goal 3): key figures, budgets, and tokens and cost by agent, project and model.
 export function Costs() {
   const call = co;
-  const { role } = useShell();
-  const viewer = role === "viewer";
   const toast = useToast();
   const phone = usePhone();
   const [month, setMonth] = useState(() => thisMonth());
@@ -52,7 +50,7 @@ export function Costs() {
   const monthRef = useRef<HTMLSelectElement>(null);
   useHotkeys([
     { key: "m", text: "month", status: true, run: () => monthRef.current?.focus() },
-    ...(viewer ? [] : [{ key: "b", text: "set budget", status: true, run: () => setBudgeting(true) }]),
+    { key: "b", text: "set budget", status: true, run: () => setBudgeting(true) },
   ]);
 
   const act = useAction();
@@ -101,7 +99,7 @@ export function Costs() {
       <Pane name="budgets" title="budgets" className="half">
         <div className="tools">
           <span className="hint fill chint">Runs stop when a budget reaches 100 %. Agent budgets are set on the agent's page.</span>
-          {viewer ? <span className="muted">Viewers can read only.</span> : <Button onClick={() => setBudgeting(true)}>[b] Set a budget</Button>}
+          <Button onClick={() => setBudgeting(true)}>[b] Set a budget</Button>
         </div>
         {!now && <p className="dim">Today's limits against what {monthName(month)} used.</p>}
         {r && (r.budgets.length ? (
@@ -120,7 +118,7 @@ export function Costs() {
                       <span aria-hidden="true">{blocks(pct, phone ? 22 : 40)}</span>
                     </span>
                     {pct >= 100 && <span className="danger">full</span>}
-                    {b.scope !== "agent" && !viewer && (
+                    {b.scope !== "agent" && (
                       <Button variant="danger" size="sm" className="push" disabled={act.busy} onClick={() => remove(b, label)}>Remove</Button>
                     )}
                   </div>

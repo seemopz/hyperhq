@@ -35,7 +35,7 @@ textarea.ag-code { font-family: var(--mono); }
 .ag-panel { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .ag-panel > .pane, .ag-panel > form.pane-form > .pane { flex: none; }
 
-/* Editor: a borderless fieldset (disabled for viewers) laid out like the pane grid. */
+/* Editor: a borderless fieldset laid out like the pane grid. */
 fieldset.ag-grid { display: flex; flex-wrap: wrap; gap: 12px 10px; align-content: flex-start; border: 0; margin: 0; padding: 0; min-width: 0; }
 .ag-grid > .pane label, .ag-grid .field { min-width: 0; }
 textarea.ag-instr { min-height: 14rem; font-size: 15px; line-height: 1.6; }
