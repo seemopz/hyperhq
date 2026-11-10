@@ -3,6 +3,7 @@
 #   sh install.sh [--binary ./hyperhq] [--web ./web/dist] [--company home]
 # --binary installs the binary (later updates: `hyperhq admin update`), --web the built UI.
 # It never starts services and never touches nftables; ops/README.md has the next steps.
+# It stops early when ops/spikes/sandbox-check.sh fails: agents only run sandboxed in production.
 set -eu
 
 binary=""
@@ -35,6 +36,14 @@ ensure_user() {
 ensure_group hyperhq-sock
 ensure_user hyperhq /var/lib/hyperhq
 usermod --append --groups hyperhq-sock hyperhq
+
+# Production runs agents only inside bubblewrap (a worker with sandbox = "off" does not start), so
+# stop before installing anything on a host where it cannot work. Any unprivileged user tests the
+# same hardening as the worker unit.
+if ! sh "$here/spikes/sandbox-check.sh" hyperhq; then
+    echo "the sandbox check failed: fix the host (ops/README.md, Install) and run install.sh again" >&2
+    exit 1
+fi
 
 if [ -n "$binary" ]; then
     install -D -m 0755 "$binary" /usr/local/bin/hyperhq

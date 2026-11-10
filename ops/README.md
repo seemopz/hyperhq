@@ -39,11 +39,12 @@ cargo build --release -p hyperhq
 sudo sh ops/install.sh --binary target/release/hyperhq --web web/dist --company home
 ```
 
+`install.sh` first runs the sandbox check (`ops/spikes/sandbox-check.sh`) and stops before installing anything if it does not print `RESULT: sandbox feasible`. A worker with `sandbox = "off"` does not start (only development machines may set `dev = true`), so fix the host until the check passes; the usual fix is `apt install bubblewrap`; if `kernel.apparmor_restrict_unprivileged_userns` is `1`, `bwrap` needs an AppArmor profile granting `userns` (`docs/spikes/sandbox.md`).
+
 Then, once:
 
-1. Check the sandbox: `sudo sh ops/spikes/sandbox-check.sh hq-home` (must print `RESULT: sandbox feasible`). A worker with `sandbox = "off"` does not start (only development machines may set `dev = true`), so fix the host until the check passes.
-2. Copy the nftables rules of the matching Paperclip user (`pc-home` → `hq-home`) and reload with `systemctl reload nftables`.
-3. Install the CLI: store the probe token once (`sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin cli-token-set`, token on stdin, or later in the UI under System), then `sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin cli-install <version>` (or point `claude_bin` at an existing install). Later versions show up in the UI under System (checked daily with `cli_latest`, by default `npm view`; the front needs outbound HTTPS to the npm registry) and are installed there with one click, never automatically. The token is only for the probe run that must pass before the version becomes active; a version in use is never reinstalled, and `admin cli-rollback` returns to the previous one. To try a new version later, keep the company where it is (`admin cli-pin <current version>`), install the new one, and later `admin cli-pin` (no version) to follow the active one again.
+1. Copy the nftables rules of the matching Paperclip user (`pc-home` → `hq-home`) and reload with `systemctl reload nftables`.
+2. Install the CLI: store the probe token once (`sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin cli-token-set`, token on stdin, or later in the UI under System), then `sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin cli-install <version>` (or point `claude_bin` at an existing install). Later versions show up in the UI under System (checked daily with `cli_latest`, by default `npm view`; the front needs outbound HTTPS to the npm registry) and are installed there with one click, never automatically. The token is only for the probe run that must pass before the version becomes active; a version in use is never reinstalled, and `admin cli-rollback` returns to the previous one. To try a new version later, keep the company where it is (`admin cli-pin <current version>`), install the new one, and later `admin cli-pin` (no version) to follow the active one again.
 
 ## First start
 
