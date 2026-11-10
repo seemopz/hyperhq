@@ -135,10 +135,13 @@ mod tests {
             "the only writable paths"
         );
         let ro = pairs(&args, "--ro-bind-try");
-        assert!(
-            ro.iter()
-                .all(|p| !p.contains("company.db") && !p.contains("secret.key") && !p.contains("/var/lib/gh"))
-        );
+        // Mounting a parent would expose them as well, so check every mount source as an ancestor.
+        let company = Path::new("/var/lib/gh/companies/home");
+        for secret in [company.join("company.db"), company.join("secret.key")] {
+            for src in rw.iter().chain(&ro) {
+                assert!(!secret.starts_with(src), "{src} exposes {}", secret.display());
+            }
+        }
         assert!(ro.contains(&"/opt/claude/2.1.312".to_owned()));
         assert!(args.contains(&"--unshare-all".into()) && args.contains(&"--die-with-parent".into()));
         assert!(
