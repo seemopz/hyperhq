@@ -1,6 +1,6 @@
 CREATE TABLE users (
     id TEXT PRIMARY KEY,
-    email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    email TEXT NOT NULL COLLATE NOCASE, -- not unique: the username is the login
     name TEXT NOT NULL,
     password_hash TEXT NOT NULL,
     instance_admin INTEGER NOT NULL DEFAULT 0,

@@ -23,7 +23,7 @@ TOML
 if [ ! -e "$dir/data/instance.db" ]; then
     "$bin" --config "$dir/hyperhq.toml" admin account-add main --kind subscription
     "$bin" --config "$dir/hyperhq.toml" admin company-add lab --account main
-    echo "development password" | "$bin" --config "$dir/hyperhq.toml" admin user-add dev@example.org --name Dev --instance-admin
+    echo "development password" | "$bin" --config "$dir/hyperhq.toml" admin user-add dev --email dev@example.org --name Dev --instance-admin
 fi
 "$bin" --config "$dir/hyperhq.toml" front &
 front=$!

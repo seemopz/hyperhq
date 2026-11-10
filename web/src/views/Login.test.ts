@@ -8,7 +8,7 @@ const noop = () => undefined;
 
 suite("terminal login", () => {
   it("prints the tty's message for wrong credentials and the server's reason otherwise", () => {
-    expect(loginError(new ApiError(401, "invalid e-mail or password"))).toBe("Login incorrect");
+    expect(loginError(new ApiError(401, "invalid username or password"))).toBe("Login incorrect");
     expect(loginError(new ApiError(429, "too many failed logins; try again later"))).toBe("too many failed logins; try again later");
     expect(loginError(new TypeError("Failed to fetch"))).toMatch(/cannot be reached/);
   });
@@ -34,6 +34,7 @@ suite("terminal login", () => {
     expect(html).toContain('<h1 class="sr">Log in to HyperHQ</h1>');
     expect(html).toContain("<legend>tty1 · hyperhq</legend>");
     expect(html).toContain('aria-live="polite"');
+    expect(html).not.toMatch(/inputmode="email"/i);
   });
 
   it("asks again in a popup with labelled fields when the session ended", () => {
@@ -45,5 +46,6 @@ suite("terminal login", () => {
     expect(html).toMatch(/autocomplete="current-password"/i);
     expect(html).toContain('type="submit"');
     expect(html).toContain("Your session ended.");
+    expect(html).not.toMatch(/inputmode="email"/i);
   });
 });

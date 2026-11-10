@@ -248,7 +248,15 @@ async fn unauthenticated_and_non_member_access_is_refused() {
     let out = std::process::Command::new(support::hyperhq_bin())
         .arg("--config")
         .arg(&s.config)
-        .args(["admin", "user-add", "eve@example.org", "--name", "Eve"])
+        .args([
+            "admin",
+            "user-add",
+            "eve",
+            "--email",
+            "eve@example.org",
+            "--name",
+            "Eve",
+        ])
         .stdin(std::process::Stdio::piped())
         .spawn()
         .and_then(|mut c| {
@@ -258,7 +266,7 @@ async fn unauthenticated_and_non_member_access_is_refused() {
         })
         .unwrap();
     assert!(out.status.success());
-    let eve = s.login("eve@example.org", "another long password").await.unwrap();
+    let eve = s.login("eve", "another long password").await.unwrap();
     let (status, _, _) = s
         .raw_request("GET", "/api/company/tasks", Value::Null, Some(&eve))
         .await

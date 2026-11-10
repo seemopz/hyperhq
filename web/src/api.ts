@@ -50,6 +50,7 @@ export const co = (method: string, path: string, body?: unknown) => api<any>(met
 
 export interface User {
   id: string;
+  username: string;
   email: string;
   name: string;
   instance_admin: boolean;

@@ -117,7 +117,8 @@ async fn tell_admins(st: &FrontState, text: &str) -> anyhow::Result<()> {
     let admins: Vec<String> = st
         .db
         .call(|c| {
-            let mut q = c.prepare("SELECT id FROM users WHERE instance_admin=1 AND disabled=0")?;
+            let mut q =
+                c.prepare("SELECT id FROM users WHERE instance_admin=1 AND disabled=0 AND directory_missing=0")?;
             Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
         })
         .await?;
@@ -380,8 +381,8 @@ mod tests {
     }
 
     async fn front(c: Config) -> Arc<FrontState> {
-        crate::front::add_user(&c, "ada@example.org", "Ada", PW, true).unwrap();
-        crate::front::add_user(&c, "bob@example.org", "Bob", PW, false).unwrap();
+        crate::front::add_user(&c, "ada", "ada@example.org", "Ada", PW, true).unwrap();
+        crate::front::add_user(&c, "bob", "bob@example.org", "Bob", PW, false).unwrap();
         let db = crate::front::open_instance(&c).unwrap();
         Arc::new(FrontState::new(c, db).unwrap())
     }
@@ -406,12 +407,12 @@ mod tests {
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
     }
 
-    async fn login(st: &Arc<FrontState>, email: &str) -> String {
+    async fn login(st: &Arc<FrontState>, username: &str) -> String {
         let req = Request::builder()
             .method("POST")
             .uri("/auth/login")
             .header("content-type", "application/json")
-            .body(Body::from(json!({"email": email, "password": PW}).to_string()))
+            .body(Body::from(json!({"username": username, "password": PW}).to_string()))
             .unwrap();
         let resp = crate::front::public_router(st.clone()).oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -452,9 +453,9 @@ mod tests {
         check(&st).await.unwrap();
         assert_eq!(open_notices(&st), ["cli_update:2.0.0"], "one notice per version");
 
-        let bob = login(&st, "bob@example.org").await;
+        let bob = login(&st, "bob").await;
         assert_eq!(call(&st, &bob, "GET", "/api/system", "").await.0, StatusCode::FORBIDDEN);
-        let ada = login(&st, "ada@example.org").await;
+        let ada = login(&st, "ada").await;
         let (s, v) = call(&st, &ada, "GET", "/api/system", "").await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["cli"]["latest"], "2.0.0");
@@ -517,10 +518,44 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        let ada = login(&st, "ada@example.org").await;
+        let ada = login(&st, "ada").await;
         let uri = format!("/api/system/notices/{id}/dismiss");
         assert_eq!(call(&st, &ada, "POST", &uri, "").await.0, StatusCode::NO_CONTENT);
         assert!(open_notices(&st).is_empty());
         assert_eq!(call(&st, &ada, "POST", &uri, "").await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn admins_missing_from_the_directory_are_not_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = front(cfg(dir.path(), "echo 2.0.0")).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let hook = Router::new().fallback(move |body: String| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(body);
+                StatusCode::OK
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, hook).await });
+        let ch = json!({"kind": "webhook", "url": format!("http://{addr}/h"), "secret": "0123456789abcdef"});
+        let c = open(&st.cfg.instance_db(), INSTANCE_MIGRATIONS).unwrap();
+        c.execute(
+            "INSERT INTO user_channels(user_id, kind, config) SELECT id, 'webhook', ?1 FROM users WHERE username='ada'",
+            [ch.to_string()],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE users SET directory=1, directory_missing=1 WHERE username='ada'",
+            [],
+        )
+        .unwrap();
+        tell_admins(&st, "news").await.unwrap();
+        assert!(rx.try_recv().is_err(), "Ada cannot sign in, so she is not told");
+        c.execute("UPDATE users SET directory_missing=0", []).unwrap();
+        tell_admins(&st, "news").await.unwrap();
+        assert!(rx.try_recv().unwrap().contains("news"));
     }
 }

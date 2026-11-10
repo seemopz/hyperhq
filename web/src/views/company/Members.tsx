@@ -13,12 +13,14 @@ export function Members(
   { members, users, me, error, done }:
   { members: Member[]; users: InstanceUser[] | null; me: string; error: string | null; done: () => unknown },
 ) {
-  const admin = useShell().role === "admin";
+  const shell = useShell();
+  const admin = shell.role === "admin";
   const toast = useToast();
   const act = useAction();
   const call = co;
   const [popup, setPopup] = useState<"add" | "login" | null>(null);
   const [reset, setReset] = useState<Member | null>(null);
+  const [rename, setRename] = useState<Member | null>(null);
   const names = new Map(members.map((m) => [m.user_id, m.name]));
   const admins = members.filter((m) => m.role === "admin").length;
   const fixed = (m: Member) => m.user_id === me || (m.role === "admin" && admins === 1);
@@ -69,6 +71,7 @@ export function Members(
           {admin && (
             <span className="row co-acts">
               {m.user_id !== me && local(m.user_id) && <Button size="sm" onClick={() => setReset(m)}>Reset password</Button>}
+              {local(m.user_id) && <Button size="sm" onClick={() => setRename(m)}>Rename</Button>}
               {!fixed(m) && <Button variant="danger" size="sm" disabled={act.busy} onClick={() => remove(m)} aria-label={`Remove ${m.name}`}>Remove</Button>}
             </span>
           )}
@@ -77,6 +80,7 @@ export function Members(
       {popup === "add" && users && <AddPerson candidates={users.filter((u) => !u.disabled && !names.has(u.id))} newLogin={() => setPopup("login")} close={() => setPopup(null)} done={done} />}
       {popup === "login" && <NewLogin close={() => setPopup(null)} done={done} />}
       {reset && <ResetPassword member={reset} close={() => setReset(null)} />}
+      {rename && <Rename member={rename} self={rename.user_id === me} refreshUser={shell.refreshUser} username={users?.find((u) => u.id === rename.user_id)?.username ?? ""} close={() => setRename(null)} done={done} />}
     </SectionPane>
   );
 }
@@ -101,7 +105,7 @@ function AddPerson(
             <Field label="Person">
               <select value={pick} onChange={(e) => setPick(e.target.value)} required autoFocus>
                 <option value="">pick a login…</option>
-                {candidates.map((u) => <option key={u.id} value={u.id}>{u.name} ({u.email})</option>)}
+                {candidates.map((u) => <option key={u.id} value={u.id}>{u.name} ({u.username})</option>)}
               </select>
             </Field>
             <Field label="Role">
@@ -120,7 +124,8 @@ function AddPerson(
   );
 }
 
-function NewLogin({ close, done }: { close: () => void; done: () => unknown }) {
+export function NewLogin({ close, done }: { close: () => void; done: () => unknown }) {
+  const [username, setUsername] = useState("");
   const [email, setEmail] = useState("");
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
@@ -130,9 +135,12 @@ function NewLogin({ close, done }: { close: () => void; done: () => unknown }) {
     <Modal title="new login" onClose={close} narrow>
       <form className="grid2" onSubmit={(e) => {
         e.preventDefault();
-        act.run(() => api("POST", "/api/users", { email, name, password }), async () => { await done(); toast(`Login for ${name} created. Add them with n.`); close(); });
+        act.run(() => api("POST", "/api/users", { username, email, name, password }), async () => { await done(); toast(`Login for ${name} created. Add them with n.`); close(); });
       }}>
-        <Field label="E-mail"><input type="email" value={email} onChange={(e) => setEmail(e.target.value)} required autoComplete="off" autoFocus /></Field>
+        <Field label="Username" hint="a–z, 0–9, “.”, “_”, “-”; starts with a letter">
+          <input value={username} onChange={(e) => setUsername(e.target.value.toLowerCase())} required autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={32} autoFocus />
+        </Field>
+        <Field label="E-mail"><input type="email" value={email} onChange={(e) => setEmail(e.target.value)} required autoComplete="off" /></Field>
         <Field label="Name"><input value={name} onChange={(e) => setName(e.target.value)} required autoComplete="off" /></Field>
         <div className="full">
           <Field label="First password" hint="at least 12 characters; they change it later">
@@ -162,6 +170,27 @@ function ResetPassword({ member, close }: { member: Member; close: () => void })
         </Field>
         <ErrorLine error={act.error} />
         <FormActions busy={act.busy} save="Set password" close={close} />
+      </form>
+    </Modal>
+  );
+}
+
+/// Instance admins change a local account's username; the sign-in name changes at once, so tell the person.
+export function Rename({ member, self, refreshUser, username, close, done }: { member: Member; self: boolean; refreshUser: () => void; username: string; close: () => void; done: () => unknown }) {
+  const [value, setValue] = useState(username);
+  const act = useAction();
+  const toast = useToast();
+  return (
+    <Modal title={`rename ${member.name}`} onClose={close} narrow>
+      <form className="stack" onSubmit={(e) => {
+        e.preventDefault();
+        act.run(() => api("PATCH", `/api/users/${encodeURIComponent(member.user_id)}`, { username: value }), async () => { await done(); if (self) refreshUser(); toast(`${member.name} signs in as ${value} now.`); close(); });
+      }}>
+        <Field label="Username" hint="a–z, 0–9, “.”, “_”, “-”; starts with a letter">
+          <input value={value} onChange={(e) => setValue(e.target.value.toLowerCase())} required autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={32} autoFocus />
+        </Field>
+        <ErrorLine error={act.error} />
+        <FormActions busy={act.busy} save="Rename" close={close} />
       </form>
     </Modal>
   );

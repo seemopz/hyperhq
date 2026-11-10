@@ -22,7 +22,7 @@ hyper = { version = "1.12.0", features = ["client", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "client-legacy", "http1"] }
 ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-aws-lc-rs"] }
 lettre = { version = "0.11.23", default-features = false, features = ["smtp-transport", "tokio1", "tokio1-rustls", "builder", "aws-lc-rs", "rustls-platform-verifier"] }
-nix = { version = "0.31.3", features = ["signal", "process", "user", "fs"] }
+nix = { version = "0.31.3", features = ["signal", "process", "user", "fs", "term"] }
 rand = "0.10.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 rusqlite = { version = "0.41.0", features = ["bundled"] }

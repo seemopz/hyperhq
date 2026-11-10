@@ -136,18 +136,21 @@ async fn a_task_without_a_project_gets_a_folder() {
 #[test]
 fn a_local_user_linked_to_ldap_keeps_its_id() {
     let c = hyperhq::db::open_memory(hyperhq::db::INSTANCE_MIGRATIONS).unwrap();
-    let local = hyperhq::auth::add_user(&c, "ada@example.org", "Ada", "a long password", false).unwrap();
-    assert!(
-        hyperhq::auth::directory_user(&c, "ada@example.org", "Ada", None)
-            .unwrap()
-            .is_none(),
-        "not before an admin links it"
-    );
-    c.execute("UPDATE users SET directory=1 WHERE id=?1", [&local.id])
-        .unwrap();
-    let u = hyperhq::auth::directory_user(&c, "ada@example.org", "Ada", None)
+    let local = hyperhq::auth::add_user(&c, "ada", "ada@example.org", "Ada", "a long password", false).unwrap();
+    let du = |id: &str| hyperhq::ldap::DirUser {
+        id: id.into(),
+        uid: "ada".into(),
+        email: "ada@example.org".into(),
+        name: "Ada".into(),
+        groups: vec![],
+    };
+    let other = hyperhq::auth::directory_user(&c, &du("u-other"), None)
         .unwrap()
         .unwrap();
+    assert_ne!(other.id, local.id, "not before an admin links it");
+    c.execute("UPDATE users SET directory=1 WHERE id=?1", [&local.id])
+        .unwrap();
+    let u = hyperhq::auth::directory_user(&c, &du("u-3"), None).unwrap().unwrap();
     assert_eq!(u.id, local.id);
 }
 
@@ -199,7 +202,7 @@ async fn routines_are_changed_by_role_not_by_owner() {
         .front_request(
             "POST",
             "/api/users",
-            json!({"email": "bea@example.org", "name": "Bea", "password": "another long password"}),
+            json!({"username": "bea", "email": "bea@example.org", "name": "Bea", "password": "another long password"}),
         )
         .await;
     assert_eq!(status, 201, "{u}");
@@ -210,7 +213,7 @@ async fn routines_are_changed_by_role_not_by_owner() {
         json!({"name": "Bea", "role": "admin"}),
     )
     .await;
-    let cookie = s.login("bea@example.org", "another long password").await.unwrap();
+    let cookie = s.login("bea", "another long password").await.unwrap();
     let (status, _, body) = s
         .raw_request(
             "PATCH",
