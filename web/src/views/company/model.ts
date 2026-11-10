@@ -4,7 +4,7 @@ import type { Goal } from "../../api";
 
 export interface CompanySettings { company: Record<string, string>; projects: { key: string; project_id: string; value: string }[] }
 export interface Member { user_id: string; name: string; role: string; reports_to: string | null }
-export interface InstanceUser { id: string; email: string; name: string; instance_admin: boolean; disabled: boolean; directory: boolean }
+export interface InstanceUser { id: string; username: string; email: string; name: string; instance_admin: boolean; disabled: boolean; directory: boolean }
 export interface Secret { name: string; updated_ms: number; updated_by: string }
 export interface Key { id: string; name: string; scopes: string[]; created_ms: number; last_used_ms: number | null; revoked_ms: number | null }
 export interface Gate { name: string; url: string; token_secret: string }

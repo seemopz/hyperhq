@@ -1,10 +1,14 @@
-import { describe as suite, expect, it } from "vitest";
+import { describe as suite, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createElement } from "react";
 import type { Goal } from "../api";
 import { auditKind, connectorSecrets, cronText, descendants, filterAudit, goalTree, missingSecrets, secretUsers, step, type AuditEntry } from "./company/model";
 import { Goals } from "./company/Basics";
+import { NewLogin } from "./company/Members";
 import { connectorTarget } from "./company/Connectors";
+
+// The modal portals into document.body, which a server render has not.
+vi.mock("./common", async (orig) => ({ ...(await orig<typeof import("./common")>()), Modal: ({ children }: { children: unknown }) => children }));
 
 const goal = (id: string, parent: string | null = null, status = "active"): Goal => ({ id, title: id, description: "", parent_goal_id: parent, status });
 
@@ -82,5 +86,13 @@ suite("audit log", () => {
     expect(step(3, 2, 1)).toBe(2);
     expect(step(3, 0, -1)).toBe(0);
     expect(step(0, 0, 1)).toBe(0);
+  });
+});
+
+suite("new login", () => {
+  it("asks for the username before the e-mail", () => {
+    const html = renderToStaticMarkup(createElement(NewLogin, { close: () => undefined, done: () => undefined }));
+    expect(html).toContain("Username");
+    expect(html.indexOf("Username")).toBeLessThan(html.indexOf("E-mail"));
   });
 });

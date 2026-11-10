@@ -187,7 +187,7 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
         <a className="skip" href="#main" onClick={(e) => { e.preventDefault(); mainRef.current?.focus(); }}>Skip to content</a>
         <header className="shell" ref={shellRef}>
           <span className="prompt">
-            <span className="user">{user.name}@hyperhq</span>:<span className="path">{shellPath(route)}</span>$ <span className="cursor" aria-hidden="true">_</span>
+            <span className="user">{user.username}@hyperhq</span>:<span className="path">{shellPath(route)}</span>$ <span className="cursor" aria-hidden="true">_</span>
           </span>
           {slug && <TeamBar slug={slug} agents={agents} runs={runs} />}
         </header>
@@ -285,7 +285,7 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
             <span className="hint" id="set-theme-h">Dark is the only design for now. Other designs will be picked here.</span>
           </label>
           <h3>Account</h3>
-          <p>Signed in as <span className="vio">{user.email}</span>.</p>
+          <p>Signed in as <span className="vio">{user.username}</span>.</p>
           <details className="more"><summary>Change password</summary><PasswordForm /></details>
           <div><Button variant="primary" onClick={close}>Close</Button></div>
         </Modal>
