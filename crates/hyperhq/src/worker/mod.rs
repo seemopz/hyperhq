@@ -183,8 +183,6 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
     Ok(())
 }
 
-/// The directory a run must be able to read to start the CLI: for `<prefix>/bin/claude` the whole
-/// prefix (npm installs keep the code under `<prefix>/lib`).
 /// Drops read-only mounts that contain the company's directory (company.db, secret.key, other
 /// runs' secrets), e.g. a fallback CLI installed under the data dir. Paths are compared resolved.
 fn safe_ro_paths(paths: Vec<std::path::PathBuf>, company_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -202,6 +200,8 @@ fn safe_ro_paths(paths: Vec<std::path::PathBuf>, company_dir: &std::path::Path) 
         .collect()
 }
 
+/// The directory a run must be able to read to start the CLI: for `<prefix>/bin/claude` the whole
+/// prefix (npm installs keep the code under `<prefix>/lib`).
 fn cli_install_dir(bin: &std::path::Path) -> Option<std::path::PathBuf> {
     let path = if bin.components().count() > 1 {
         bin.to_owned()

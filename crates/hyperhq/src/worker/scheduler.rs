@@ -450,9 +450,9 @@ impl Scheduler {
             .and_then(|p| p.parent())
             .and_then(|d| d.canonicalize().ok());
         for p in programs {
-            match p.canonicalize() {
-                Ok(real) if data_dir.as_ref().is_none_or(|d| !real.starts_with(d)) => plan.ro_paths.push(real),
-                _ => {
+            match mountable_program(p, data_dir.as_deref()) {
+                Some(real) => plan.ro_paths.push(real),
+                None => {
                     tracing::warn!(program = %p.display(), "connector program not mounted (missing or inside HyperHQ's data)")
                 }
             }
@@ -1203,6 +1203,13 @@ impl Scheduler {
     }
 }
 
+/// The resolved path of a connector program a run may read, if it may: a file (never a directory,
+/// which could be a parent of company.db and secret.key) outside HyperHQ's data.
+fn mountable_program(p: &std::path::Path, data_dir: Option<&std::path::Path>) -> Option<PathBuf> {
+    let real = p.canonicalize().ok()?;
+    (real.is_file() && data_dir.is_none_or(|d| !real.starts_with(d))).then_some(real)
+}
+
 /// Wakes a person caused; they may start a run on a blocked task. Automatic wakes may not.
 const HUMAN_WAKES: &[&str] = &["assignment", "comment", "mention", "reopened", "approval"];
 
@@ -1513,6 +1520,28 @@ mod tests {
         f.s.enqueue(&a, &t, "assignment").await.unwrap();
         f.s.account.pause_until(now_ms() + 60_000);
         assert_eq!(f.s.tick().await.unwrap(), 0);
+    }
+
+    /// A connector program is mounted only as a file outside HyperHQ's data: never a directory or
+    /// a link to one, which could be a parent of company.db and secret.key.
+    #[test]
+    fn only_program_files_outside_the_data_dir_are_mountable() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let data = root.join("data");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(data.join("companies/lab")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("tool"), "").unwrap();
+        std::fs::write(data.join("companies/lab/tool"), "").unwrap();
+        std::os::unix::fs::symlink(&root, bin.join("up")).unwrap();
+        let ok = |p: &std::path::Path| mountable_program(p, Some(&data));
+        assert_eq!(ok(&bin.join("tool")), Some(bin.join("tool")));
+        assert_eq!(ok(&root), None, "a parent of the data dir");
+        assert_eq!(ok(&bin.join("up")), None, "a link to a parent");
+        assert_eq!(ok(&bin), None, "a directory");
+        assert_eq!(ok(&data.join("companies/lab/tool")), None, "inside the data dir");
+        assert_eq!(ok(&bin.join("missing")), None);
     }
 
     #[tokio::test]
