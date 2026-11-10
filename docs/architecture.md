@@ -61,10 +61,10 @@ admin subcommands, plus a React single-page app served by the front.
 | `hyperhq front` | `hyperhq-front.service` | `hyperhq` | Web UI, login/sessions, instance admin API, proxy to workers, `/health`, notification delivery, internal socket for workers | `src/front.rs`, `src/notify.rs`, `src/auth.rs`, `src/ldap.rs` |
 | `hyperhq worker --company <slug>` | `hyperhq-worker@<slug>.service` | `hq-<slug>` | Owns one company database; company API; scheduler and run supervision; background loops | `src/worker/` |
 | `claude` CLI (one per task run or live chat) | the worker (`src/run/supervisor.rs:127`) | `hq-<slug>`, inside bubblewrap when `sandbox = "bwrap"` | The agent | `src/adapter/claude.rs` |
-| `hyperhq mcp-stdio` | the CLI, from the run's `mcp.json` | same as the CLI, inside the sandbox | Bridges MCP JSON-RPC on stdio to the worker's MCP socket; needs no config file (`src/main.rs:118`) | `src/mcp_stdio.rs` |
-| `hyperhq admin …` | an operator | `hyperhq` or root (see §9) | Accounts, users, companies, CLI versions, update/rollback, snapshots, skill import | `src/main.rs:39`, `src/ops.rs`, `src/cli.rs` |
+| `hyperhq mcp-stdio` | the CLI, from the run's `mcp.json` | same as the CLI, inside the sandbox | Bridges MCP JSON-RPC on stdio to the worker's MCP socket; needs no config file (`src/main.rs:152`) | `src/mcp_stdio.rs` |
+| `hyperhq admin …` | an operator | `hyperhq` or root (see §9) | Accounts, users, companies, CLI versions, update/rollback, snapshots, skill import | `src/main.rs:43`, `src/ops.rs`, `src/cli.rs` |
 
-Logs go to stderr for every role (`src/main.rs:111`), because stdout is the JSON-RPC channel of
+Logs go to stderr for every role (`src/main.rs:145`), because stdout is the JSON-RPC channel of
 `mcp-stdio`.
 
 ### OS users, groups and sockets
@@ -81,21 +81,21 @@ user's socket).
 
 | Socket | Bound by | Mode / group | Clients | Routes |
 |---|---|---|---|---|
-| `run_dir/front.sock` | front (`src/front.rs:626`) | 0660, chown to `front_socket_group` | workers | `internal_router` (`src/front.rs:612`): `/internal/companies/{slug}/account`, `/internal/accounts/{id}/pause`, `/internal/companies/{slug}/notify` |
+| `run_dir/front.sock` | front (`src/front.rs:667`) | 0660, chown to `front_socket_group` | workers | `internal_router` (`src/front.rs:653`): `/internal/companies/{slug}/account`, `/internal/accounts/{id}/pause`, `/internal/companies/{slug}/notify` |
 | `run_dir/<slug>.sock` | worker (`src/worker/mod.rs:53`) | 0660, group `hq-<slug>` | front, `admin` commands | `api::router` (`src/worker/api.rs:256`) — the whole company API |
 | `run_dir/<slug>.mcp.sock` | worker (`src/worker/mod.rs:54`) | 0660, group `hq-<slug>` | `mcp-stdio` inside runs | `api::mcp_router` (`src/worker/api.rs:249`): `/mcp/tools`, `/mcp/call` only |
 
 All sockets are bound with `uds::bind_exclusive` (`src/uds.rs:14`): a live socket means another
 process serves it, so a second worker for the same company refuses to start; a stale file is
 replaced. The front identifies the OS user on the other end of `front.sock` with `SO_PEERCRED`
-(`Peer`, `src/front.rs:841`) and `speaks_for` (`src/front.rs:855`) allows root, the front's own
+(`Peer`, `src/front.rs:887`) and `speaks_for` (`src/front.rs:901`) allows root, the front's own
 uid, or `hq-<slug>` for company `<slug>` only.
 
 ### What speaks HTTP, and where
 
 | Surface | Listener | Notes |
 |---|---|---|
-| Public UI/API | TCP `front.listen`, default `127.0.0.1:8470` (`src/config.rs:73`) | Loopback only; published with `sudo tailscale serve --bg --https=443 http://127.0.0.1:8470`. A busy port is an error, never another port (`src/front.rs:621`). |
+| Public UI/API | TCP `front.listen`, default `127.0.0.1:8470` (`src/config.rs:77`) | Loopback only; published with `sudo tailscale serve --bg --https=443 http://127.0.0.1:8470`. A busy port is an error, never another port (`src/front.rs:666`). |
 | Front ↔ worker | HTTP/1.1 over UDS (`src/uds.rs`, hyper client, one connection per request) | Front forwards `content-type`, `content-disposition`, `content-security-policy` back (`src/uds.rs:44`). |
 | Outbound from front | `reqwest`/`lettre`/`ldap3` | Web Push, webhooks, Telegram, SMTP for notifications; LDAP. |
 | Outbound from worker | `reqwest`/`lettre`/`git` | Approval gates, Nextcloud, agent mail (SMTP), `git clone/fetch` for projects and templates. |
@@ -111,8 +111,8 @@ uid, or `hq-<slug>` for company `<slug>` only.
 | Approval-gate polling + credential housekeeping | worker | 10 s | `src/worker/gates.rs:409` |
 | Nextcloud mirror | worker | 60 s | `src/worker/nextcloud.rs:856` |
 | Task/chat folder cleanup, protocol pruning | worker | 1 h | `src/worker/mod.rs:136` |
-| Company DB snapshot | worker | 6 h | `src/db/mod.rs:148` |
-| Instance DB snapshot | front | 6 h | `src/front.rs:633` |
+| Company DB snapshot | worker | 6 h | `src/db/mod.rs:150` |
+| Instance DB snapshot | front | 6 h | `src/front.rs:674` |
 | Claude CLI version check (`cli_latest`, a notice per new version) | front | 24 h | `src/system.rs` |
 
 ---
@@ -120,7 +120,7 @@ uid, or `hq-<slug>` for company `<slug>` only.
 ## 2. Data on disk
 
 `data_dir` defaults to `/var/lib/hyperhq` in production (`ops/hyperhq.toml.example`). Helpers for
-the paths are on `Config` (`src/config.rs:146-177`) and `workspace::Layout`
+the paths are on `Config` (`src/config.rs:154-186`) and `workspace::Layout`
 (`src/worker/workspace.rs:66`).
 
 ```
@@ -173,16 +173,16 @@ Ownership rules:
 
 SQLite through `rusqlite` (bundled), one file per company plus one small instance file.
 
-- `db::open` (`src/db/mod.rs:48`) creates the file `0600` itself, then sets
+- `db::open` (`src/db/mod.rs:50`) creates the file `0600` itself, then sets
   `journal_mode=wal`, `foreign_keys=on`, `synchronous=full` (an acknowledged enqueue survives power
   loss) and a 5 s busy timeout, then migrates.
-- **Migrations** (`src/db/mod.rs:185`): plain SQL files compiled in with `include_str!`
-  (`COMPANY_MIGRATIONS`, `INSTANCE_MIGRATIONS`, `src/db/mod.rs:11-46`). `PRAGMA user_version` holds
+- **Migrations** (`src/db/mod.rs:187`): plain SQL files compiled in with `include_str!`
+  (`COMPANY_MIGRATIONS`, `INSTANCE_MIGRATIONS`, `src/db/mod.rs:11-48`). `PRAGMA user_version` holds
   the number applied; each pending file runs in its own transaction and bumps the version. A
   database with a higher version than the binary knows is refused — which is why rolling back past
   a migration needs `admin rollback --restore` (§9).
 - **Access from async code**: `Db` wraps one `Arc<Mutex<Connection>>`; `Db::call` runs the closure
-  on tokio's blocking pool (`src/db/mod.rs:203-224`). The worker API wraps that again as `api::db`
+  on tokio's blocking pool (`src/db/mod.rs:205-226`). The worker API wraps that again as `api::db`
   (`src/worker/api.rs:107`), which flattens errors into `ApiError`.
 - Ids are UUID v7 strings (`db::new_id`), times are Unix milliseconds (`db::now_ms`).
 
@@ -353,7 +353,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 ### 5.1 Login and session
 
 ```
-Browser                      front (src/front.rs:240)                    instance.db
+Browser                      front (src/front.rs:250)                    instance.db
   │ POST /auth/login {username,password}  (JSON)
   │──────────────────────────▶ csrf_ok?  ──no──▶ 403
   │                           username := trim+lowercase
@@ -361,7 +361,7 @@ Browser                      front (src/front.rs:240)                    instanc
   │                             ≥5 ──▶ 429                                insert a failure row now
   │                           spawn_blocking: login_check (argon2;        user row (or none)
   │                             unknown username verifies a dummy hash;
-  │                             every failure takes ≥ 1 s)
+  │                             every 401 takes ≥ 1 s)
   │                           no local match and [ldap] set?
   │                             ldap::authenticate → directory_login → auth::directory_user
   │                             (background: PUT /members/{id}/sync on each mapped company)
@@ -371,11 +371,11 @@ Browser                      front (src/front.rs:240)                    instanc
 ```
 
 - Throttle: `MAX_FAILURES = 5` in `FAILURE_WINDOW_MS = 15 min` (`src/auth.rs:17`), counted per
-  `throttle_key` (lowercase printable ASCII only, `src/auth.rs:179`) so every spelling of a login
+  `throttle_key` (lowercase printable ASCII only, `src/auth.rs:291`) so every spelling of a login
   shares one count. The attempt is recorded before the password check, so parallel guesses cannot
-  slip through (`src/auth.rs:190`).
+  slip through (`src/auth.rs:302`).
 - Sessions: 30 days for local users, slid forward at most once an hour on use
-  (`src/auth.rs:276`); directory users get 12 hours, never extended (`DIRECTORY_SESSION_MS`).
+  (`src/auth.rs:411`); directory users get 12 hours, never extended (`DIRECTORY_SESSION_MS`).
   `Secure` is on unless `front.secure_cookies = false` (dev only).
 - Password change (`POST /auth/password`) goes through the same throttle and ends every other
   session (`src/auth.rs` `set_password_hash`); admin reset via `PATCH /api/users/{id}` ends all.
@@ -389,15 +389,15 @@ Browser                      front (src/front.rs:240)                    instanc
 
 Example: `PATCH /api/companies/home/tasks/<id>`.
 
-1. **Route** — `/api/companies/{slug}/{*rest}` → `proxy` (`src/front.rs:761`).
-2. **Authenticate** (`src/front.rs:184`): a `Bearer ghq_sk_<slug>_…` header is a service key and is
+1. **Route** — `/api/companies/{slug}/{*rest}` → `proxy` (`src/front.rs:807`).
+2. **Authenticate** (`src/front.rs:188`): a `Bearer ghq_sk_<slug>_…` header is a service key and is
    passed through unchecked (the worker checks it); anything else needs a live session cookie, and
    mutating methods must pass `csrf_ok`.
 3. **Company check**: valid slug and a row in `companies`; otherwise 404 (after auth, so names
    cannot be probed).
 4. **Path filter**: first segment `internal`, `health` or `mcp`, or any `.`/`..` segment → 404.
    The raw (still percent-encoded) path and query are forwarded; body limit 16 MiB.
-5. **Identity headers** (`src/front.rs:219`), built from scratch so nothing the client sent under
+5. **Identity headers** (`src/front.rs:223`), built from scratch so nothing the client sent under
    these names survives: `x-hyperhq-front: <front secret>`, `x-hyperhq-user-id`,
    `x-hyperhq-user-name`, `x-hyperhq-instance-admin: 0|1` — or just the `authorization` header for
    a service key.
@@ -419,7 +419,7 @@ Example: `PATCH /api/companies/home/tasks/<id>`.
 `GET /api/companies` is handled by the front itself: it asks every worker `GET /me` with the
 caller's identity and lists the ones that answer (instance admins also see unreachable ones).
 
-Routine webhooks (`POST /hooks/{slug}/{routine}`, `src/front.rs:98`) skip the session: the front
+Routine webhooks (`POST /hooks/{slug}/{routine}`, `src/front.rs:102`) skip the session: the front
 forwards only `x-hyperhq-token` to the worker's `/internal/routines/{id}/webhook`, which compares
 its hash with `routines.webhook_hash`, requires `enabled = 1`, and refuses a second firing within
 60 s (`src/worker/api.rs:3263`). Every failure looks like 401 to the caller.
@@ -490,7 +490,7 @@ gets only `get_task`, `get_comments`, `read_knowledge`, `approve` (`CHAT_TOOLS`,
 2. **Account pause**: if the billing account is paused and the company has no
    `ANTHROPIC_API_KEY_FALLBACK` secret, nothing starts (the tick time still advances).
 3. Loads queued runs with `not_before_ms ≤ now` and all running runs.
-4. **Limits** (`[limits]`, `src/config.rs:82`; counted per company worker):
+4. **Limits** (`[limits]`, `src/config.rs:86`; counted per company worker):
    `per_agent` (default 1) counts only task runs, so an open chat never blocks task work;
    `global_tasks` (default 4; the example config sets 2) caps running task runs; `chat_pool`
    (default 2) caps chats (enforced in `chat_send`, `src/worker/chat.rs:240`).
@@ -504,7 +504,7 @@ gets only `get_task`, `get_comments`, `read_knowledge`, `approve` (`CHAT_TOOLS`,
 minute. When a run ends `rate_limited`, `finish` clamps the reset time to 1 min – 8 days
 (`src/worker/ratelimit.rs:7-11`), extends the local pause and calls the `PauseSink`, which posts
 `/internal/accounts/{id}/pause` to the front; the front stores it (extend-only) and forwards
-`/internal/account-pause` to every worker of a company on that account (`src/front.rs:914`).
+`/internal/account-pause` to every worker of a company on that account (`src/front.rs:960`).
 During a pause, `process_setup` (`src/worker/scheduler.rs:233`) gives a run the company secret
 `ANTHROPIC_API_KEY_FALLBACK` as `ANTHROPIC_API_KEY` (removing the subscription credentials) and
 marks it `on_fallback`; if that run hits its own limit, only that run waits for its reset and the
@@ -742,7 +742,7 @@ Soft rules (CLI permission rules from AGENT.md flags, `src/worker/agents.rs:392`
 - Instance-level channel secrets (Telegram bot token, SMTP password, LDAP bind password) are files
   named in the config, readable by `hyperhq` only; the config itself is group-readable by workers.
 
-### 7.5 CSRF rule (`src/front.rs:165`)
+### 7.5 CSRF rule (`src/front.rs:169`)
 
 A cookie-authenticated `POST`/`PUT`/`PATCH`/`DELETE` must have `content-type: application/json`
 and, if the browser sends `Origin`, its host must equal the `Host` header. Together with
@@ -768,7 +768,7 @@ given and calls `Actor::can`:
 `Permission` values: `Read`, `WriteTasks`, `ManageProject`, `ManageAgents`, `ManageCompany`.
 Rights come from roles, never from who created something. Personal agents (`owner_user_id`) can be
 given work only by their owner, an agent manager or the agent itself (`may_use_agent`,
-`src/worker/api.rs:2506`). The front's own calls (`system_request`, `src/front.rs:661`) use the
+`src/worker/api.rs:2506`). The front's own calls (`system_request`, `src/front.rs:706`) use the
 identity `system:<who>` with instance-admin rights.
 
 ### 7.7 Audit log
@@ -796,11 +796,11 @@ worker: mark sent / back off 10 s·2^n up to 1 h; give up after 20 attempts (inb
 - Recipients: personal items go to that person; shared items go to every company admin and, for
   an item asking for a decision on a task (question, approval, plan, mail, agent change), to the
   person who created that task (`src/worker/notify.rs:20`).
-- Channels (`src/notify.rs:54`), one per (person, kind) in `user_channels`: `webhook` (https,
+- Channels (`src/notify.rs:55`), one per (person, kind) in `user_channels`: `webhook` (https,
   public host name, HMAC with the person's secret), `telegram` (instance bot token file),
   `email` (instance SMTP), `push` (Web Push with the instance VAPID key `vapid.key`; a 404/410
   subscription is switched off). Webhook and push targets resolve through `PublicOnly`
-  (`src/notify.rs:164`), which refuses private, loopback, link-local and Tailscale CGNAT addresses.
+  (`src/notify.rs:165`), which refuses private, loopback, link-local and Tailscale CGNAT addresses.
 - People manage channels at `/api/me/channels…` and test them with `…/test`; `public_url` builds
   links to tasks.
 
@@ -811,7 +811,7 @@ Config `[ldap]`: URL (`ldaps://` or `ldap://` + `starttls`), service `bind_dn` w
 `[[ldap.groups]]` group → company → role. Sign-in: service bind, search `(<uid_attribute>=<login>)`,
 exactly one entry, bind as that DN with the password. `roles()` takes the highest role per mapped
 company (`None` removes membership) and the admin flag; the front pushes them to workers via
-`PUT /members/{id}/sync` in the background, newest sign-in wins (`src/front.rs:358`).
+`PUT /members/{id}/sync` in the background, newest sign-in wins (`src/front.rs:403`).
 Accounts are linked by the entry's `id_attribute` in `users.directory_id`, so a renamed uid keeps the
 account. Username, e-mail and full name are refreshed at each sign-in; an unusable or taken uid gets
 a fallback username (`-2`, …). An hourly job in the front (`src/directory.rs`, only with `[ldap]`)
@@ -893,7 +893,7 @@ The front joins a new worker group only on restart.
 | `hyperhq-worker@.service` | `User=hq-%i`, `SupplementaryGroups=hyperhq-sock`, `UMask=0077`, optional `EnvironmentFile=-/etc/hyperhq/worker-%i.env`, `KillMode=mixed`, `TimeoutStopSec=180`, `ReadWritePaths=/var/lib/hyperhq/companies/%i /run/hyperhq`, `InaccessiblePaths` for `instance.db` and `front.secret`. `RestrictNamespaces`, `PrivateUsers`, `RestrictSUIDSGID`, `ProtectKernelTunables`, `ProtectControlGroups` are left out on purpose: they break bubblewrap. |
 | `hyperhq.tmpfiles.conf` | `d /run/hyperhq 1770 root hyperhq-sock`. |
 
-### 9.3 `admin` subcommands (`src/main.rs:39`)
+### 9.3 `admin` subcommands (`src/main.rs:43`)
 
 | Command | What it does | Runs as |
 |---|---|---|
@@ -910,7 +910,7 @@ The front joins a new worker group only on restart.
 | `cli-install <version>` | Run `cli_installer` (default `npm install -g --prefix {dir} @anthropic-ai/claude-code@{version}`) into `cli/<v>.installing`, rename, probe with `cli_probe_model` (one `-p` run must return a successful `result`), then mark `active` (old one `previous`). Never reinstalls an active/previous version. Workers pick it up within a minute. | `hyperhq` (with a token for the probe) |
 | `cli-rollback` | Swap `active` with the newest `previous`. | `hyperhq` |
 | `cli-token-set` | Store the probe credential (stdin's first line) in `cli-probe.token`; probes use it when the environment has none. | `hyperhq` |
-| `cli-pin <company> [version]` | Pin a company to a probed version, or follow the active one again (`src/cli.rs:47`). | `hyperhq` |
+| `cli-pin <company> [version]` | Pin a company to a probed version, or follow the active one again (`src/cli.rs:155`). | `hyperhq` |
 | `skills-import --company <slug> <dir>` | Upload skill folders through the worker with the front key. | `hyperhq` |
 | `snapshot [--label]` | Copy every DB (no migration) into `admin-snapshots/<label>/`. | root |
 | `update <binary> [--target]` | See below. | root |
@@ -926,7 +926,7 @@ binary back and restart again. On success keep the last 5 `before-update-*` snap
 copy that directory's databases back (all written and synced first, then renamed, owners kept);
 save the current binary as `.failed`, install the previous one, restart, require health.
 
-### 9.4 Snapshots and retention (`src/db/mod.rs:72-176`)
+### 9.4 Snapshots and retention (`src/db/mod.rs:74-178`)
 
 | Copy | Where | When | Kept |
 |---|---|---|---|
@@ -940,7 +940,7 @@ are 0600 and fsynced.
 
 ### 9.5 `/health`
 
-Front `GET /health` (`src/front.rs:698`, unauthenticated): asks each worker's `/health` (2 s
+Front `GET /health` (`src/front.rs:744`, unauthenticated): asks each worker's `/health` (2 s
 timeout) and returns 200 `{"status":"ok"}` only if every worker is reachable, its last successful
 tick is younger than `3 × tick_ms + 5 s`, and it has learned the front's key (`front_linked`);
 otherwise 503 `degraded`. Per worker: `reachable`, `tick_age_ms`, `queued`, `running`,
@@ -1023,7 +1023,7 @@ built UI on `http://localhost:8470` (`dev@example.org` / `development password`,
    scope to `KEY_SCOPES` (line 3980); otherwise keys get 403.
 4. Test in the `api.rs` tests module with `app()`, `call()`/`call_as()`.
 5. Instance-level endpoints (users, channels) go into `front::public_router`
-   (`src/front.rs:75`); call `csrf_ok` for writes and `require_instance_admin`/`current_user`, and
+   (`src/front.rs:74`); call `csrf_ok` for writes and `require_instance_admin`/`current_user`, and
    write `instance_audit`.
 
 ### A new MCP tool
@@ -1052,9 +1052,9 @@ built UI on `http://localhost:8470` (`dev@example.org` / `development password`,
 
 ### A notification channel
 
-1. Add a variant to `notify::Channel` (`src/notify.rs:54`) with its fields, and cases in `kind()`
+1. Add a variant to `notify::Channel` (`src/notify.rs:55`) with its fields, and cases in `kind()`
    and `validate()`; route any URL through `check_webhook_url` and the `PublicOnly` client.
-2. Implement sending in `Notifier::send` (`src/notify.rs:293`); return the `Gone` error for a
+2. Implement sending in `Notifier::send` (`src/notify.rs:299`); return the `Gone` error for a
    target that will never work again.
 3. Instance secrets go into a file referenced from `NotifyConfig`, never into the TOML itself.
 4. UI: extend `Kind` and the form in `web/src/views/Notifications.tsx`.

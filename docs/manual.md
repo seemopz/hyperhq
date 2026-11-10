@@ -87,7 +87,7 @@ Five wrong passwords within 15 minutes block further tries for that account for 
 
 If the owner configured LDAP, enter your LDAP uid as the username and your LDAP password.
 
-- Your account is created at your first sign-in. Your username, e-mail and full name are refreshed from the directory at every sign-in. If your uid is unusable or taken, you get a username like `uid-2`; you still sign in with your uid.
+- Your account is created at your first sign-in. Your username, e-mail and full name are refreshed from the directory at every sign-in. If your uid is unusable as a username (for example it starts with a digit), HyperHQ derives one and you still sign in with your uid. If it collides with an existing username, you get `name-2` and sign in with that.
 - A local account with the same username as your uid wins: while a local `admin` exists, the directory's own `admin` cannot sign in.
 - Your LDAP groups set your role in each company the configuration names. They are applied at every sign-in, so a role change made in the UI is overwritten at your next sign-in.
 - An LDAP session lasts 12 hours and is not extended. Change your LDAP password in LDAP, not in HyperHQ.
