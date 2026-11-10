@@ -677,6 +677,9 @@ pub async fn serve(st: Arc<FrontState>, shutdown: impl Future<Output = ()> + Sen
         "instance",
     ));
     tokio::spawn(crate::system::check_loop(st.clone()));
+    if st.cfg.ldap.is_some() {
+        tokio::spawn(crate::directory::sync_loop(st.clone()));
+    }
     let (tx, rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         shutdown.await;

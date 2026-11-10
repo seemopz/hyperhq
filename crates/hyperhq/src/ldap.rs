@@ -106,18 +106,9 @@ pub enum Who<'a> {
     Id(&'a str),
 }
 
-/// Checks `who` and `password`. `Ok(None)` means wrong credentials or no such person; errors are
-/// directory trouble.
-pub async fn authenticate(cfg: &LdapConfig, who: Who<'_>, password: &str) -> anyhow::Result<Option<DirUser>> {
-    use ldap3::{LdapConnAsync, LdapConnSettings, Scope, SearchEntry, ldap_escape};
-    let (attr, value) = match who {
-        Who::Uid(v) => (&cfg.uid_attribute, v.trim()),
-        Who::Id(v) => (&cfg.id_attribute, v.trim()),
-    };
-    // An empty password is an anonymous bind, which LDAP servers accept.
-    if password.is_empty() || value.is_empty() {
-        return Ok(None);
-    }
+/// Connects and binds as the service account.
+async fn service_connection(cfg: &LdapConfig) -> anyhow::Result<ldap3::Ldap> {
+    use ldap3::{LdapConnAsync, LdapConnSettings};
     let settings = LdapConnSettings::new()
         .set_starttls(cfg.starttls)
         .set_conn_timeout(Duration::from_secs(10));
@@ -131,6 +122,48 @@ pub async fn authenticate(cfg: &LdapConfig, who: Who<'_>, password: &str) -> any
         .await?
         .success()
         .context("the LDAP service account cannot bind")?;
+    Ok(ldap)
+}
+
+/// The stable ids of every person under `base_dn`.
+pub async fn present_ids(cfg: &LdapConfig) -> anyhow::Result<std::collections::HashSet<String>> {
+    use ldap3::{Scope, SearchEntry};
+    let mut ldap = service_connection(cfg).await?;
+    let (entries, _) = ldap
+        .search(
+            &cfg.base_dn,
+            Scope::Subtree,
+            &format!("({}=*)", cfg.id_attribute),
+            vec![cfg.id_attribute.as_str()],
+        )
+        .await?
+        .success()?;
+    let _ = ldap.unbind().await;
+    Ok(entries
+        .into_iter()
+        .filter_map(|e| {
+            SearchEntry::construct(e)
+                .attrs
+                .remove(&cfg.id_attribute)?
+                .into_iter()
+                .next()
+        })
+        .collect())
+}
+
+/// Checks `who` and `password`. `Ok(None)` means wrong credentials or no such person; errors are
+/// directory trouble.
+pub async fn authenticate(cfg: &LdapConfig, who: Who<'_>, password: &str) -> anyhow::Result<Option<DirUser>> {
+    use ldap3::{Scope, SearchEntry, ldap_escape};
+    let (attr, value) = match who {
+        Who::Uid(v) => (&cfg.uid_attribute, v.trim()),
+        Who::Id(v) => (&cfg.id_attribute, v.trim()),
+    };
+    // An empty password is an anonymous bind, which LDAP servers accept.
+    if password.is_empty() || value.is_empty() {
+        return Ok(None);
+    }
+    let mut ldap = service_connection(cfg).await?;
     let filter = format!("({attr}={})", ldap_escape(value));
     let (entries, _) = ldap
         .search(
@@ -316,11 +349,16 @@ pub(crate) mod tests {
                                             tlv(0xa3, &[tlv(0x04, attr.as_bytes()), tlv(0x04, v.as_bytes())].concat());
                                         !v.is_empty() && body.windows(f.len()).any(|w| w == f)
                                     };
+                                    // A presence filter `(entryUUID=*)` names every entry that has one.
+                                    let present =
+                                        body.windows(11).any(|w| w == [&[0x87, 9][..], b"entryUUID"].concat());
                                     let mut out = Vec::new();
-                                    for p in people
-                                        .iter()
-                                        .filter(|p| has("uid", p.uid) || has("entryUUID", p.id) || has("mail", p.mail))
-                                    {
+                                    for p in people.iter().filter(|p| {
+                                        (present && !p.id.is_empty())
+                                            || has("uid", p.uid)
+                                            || has("entryUUID", p.id)
+                                            || has("mail", p.mail)
+                                    }) {
                                         let attr = |k: &str, vs: &[&str]| {
                                             let set: Vec<u8> =
                                                 vs.iter().flat_map(|v| tlv(0x04, v.as_bytes())).collect();
@@ -454,6 +492,38 @@ pub(crate) mod tests {
             authenticate(&c, Who::Uid("ada"), "right one").await.is_err(),
             "a broken service account is an error, not a refusal"
         );
+    }
+
+    #[tokio::test]
+    async fn present_ids_lists_every_person_with_an_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let pw_file = dir.path().join("svc");
+        std::fs::write(&pw_file, "svc-secret\n").unwrap();
+        let p = |dn, id, uid| fake::Person {
+            dn,
+            id,
+            uid,
+            mail: "x@example.org",
+            name: "X",
+            password: "pw",
+            groups: &[],
+        };
+        let url = fake::serve(
+            ("uid=hyperhq", "svc-secret"),
+            vec![
+                p("uid=a,ou=people", "id-a", "a"),
+                p("uid=b,ou=people", "id-b", "b"),
+                p("uid=c,ou=people", "", "c"),
+            ],
+        )
+        .await;
+        let c = LdapConfig {
+            url,
+            bind_password_file: pw_file,
+            ..cfg()
+        };
+        let got = present_ids(&c).await.unwrap();
+        assert_eq!(got, ["id-a", "id-b"].iter().map(|s| s.to_string()).collect());
     }
 
     #[tokio::test]

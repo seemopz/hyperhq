@@ -670,6 +670,20 @@ mod tests {
     }
 
     #[test]
+    fn a_live_session_stops_when_the_directory_entry_is_gone() {
+        let c = db();
+        let u = directory_user(&c, &du("u-5", "eve", "eve@example.org"), None)
+            .unwrap()
+            .unwrap();
+        let Login::Ok { token, .. } = login_record(&c, "eve", Some(u)).unwrap() else {
+            panic!()
+        };
+        assert!(session_user(&c, &token).unwrap().is_some());
+        c.execute("UPDATE users SET directory_missing=1", []).unwrap();
+        assert_eq!(session_user(&c, &token).unwrap(), None);
+    }
+
+    #[test]
     fn usernames_are_normalized_and_checked() {
         assert_eq!(valid_username(" Ada.L ").unwrap(), "ada.l");
         for bad in ["", "1ada", "ada lovelace", "ada@example.org", &"a".repeat(33)] {
