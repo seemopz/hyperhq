@@ -383,7 +383,9 @@ Browser                      front (src/front.rs:250)                    instanc
   admin (`PATCH /api/users/<id> {"directory": true}`); the next directory sign-in whose uid equals
   its username binds it and keeps the user id. A local username shadows the same uid, so while a
   local `admin` exists the directory's `admin` cannot sign in (the local admin is the break-glass
-  login). Directory accounts never accept a local password.
+  login). Directory accounts never accept a local password. Marking an account that was turned
+  local again drops its old link (an entry recreated under a new id) and the missing mark; turning
+  an account local clears the missing mark too, since the presence job skips local accounts.
 
 ### 5.2 A browser API call through the front to a worker
 
