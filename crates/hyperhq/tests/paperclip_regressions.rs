@@ -297,7 +297,8 @@ async fn the_report_and_the_full_protocol_are_kept() {
 async fn health_shows_a_missing_worker_and_scheduler_progress() {
     let mut s = Stack::start("").await;
     let (status, h) = s.front_get("/health").await;
-    assert_eq!(status, 200, "{h}");
+    // Test stacks run without bubblewrap: degraded for that reason only.
+    assert_eq!((status, h["problems"].clone()), (503, json!(["sandbox_off"])), "{h}");
     assert!(h["worker"]["tick_age_ms"].as_i64().unwrap() < 5_000);
     let me = &s;
     wait_for("a snapshot age in /health", || async move {
@@ -308,6 +309,7 @@ async fn health_shows_a_missing_worker_and_scheduler_progress() {
     s.stop_worker();
     let (status, h) = s.front_get("/health").await;
     assert_eq!((status, h["worker"]["reachable"].clone()), (503, json!(false)));
+    assert_eq!(h["problems"], json!(["worker_unreachable"]), "{h}");
 }
 
 /// A server restart killed the run that asked for it: a stop lets running runs finish.

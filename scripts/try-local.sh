@@ -25,6 +25,8 @@ data_dir = "$dir/data"
 run_dir = "$dir/run"
 claude_bin = "$claude"
 web_dir = "$root/web/dist"
+# No bubblewrap on macOS: agents are not isolated (never on a server).
+dev = true
 [front]
 listen = "127.0.0.1:$port"
 # Plain HTTP on this machine only.
@@ -66,9 +68,10 @@ sleep 1
 hyperhq worker --company home &
 worker=$!
 trap 'kill $worker $front 2>/dev/null' EXIT INT TERM
-# Ready when /health answers; a process that died says why above.
+# Ready when the worker is up and the missing sandbox is /health's only problem (503 by design on
+# this machine). A process that died says why above.
 tries=0
-until curl -fs -o /dev/null "http://127.0.0.1:$port/health"; do
+until curl -s "http://127.0.0.1:$port/health" | grep -q '"problems":\["sandbox_off"\]'; do
     if ! kill -0 "$front" 2>/dev/null || ! kill -0 "$worker" 2>/dev/null || [ "$tries" -ge 30 ]; then
         echo "HyperHQ did not start (see the messages above)." >&2
         exit 1

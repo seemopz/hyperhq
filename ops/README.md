@@ -39,13 +39,14 @@ cargo build --release -p hyperhq
 sudo sh ops/install.sh --binary target/release/hyperhq --web web/dist
 ```
 
+`install.sh` first runs the sandbox check (`ops/spikes/sandbox-check.sh`) and stops before installing anything if it does not print `RESULT: sandbox feasible`. A worker with `sandbox = "off"` does not start (only development machines may set `dev = true`), so fix the host until the check passes; the usual fix is `apt install bubblewrap`; if `kernel.apparmor_restrict_unprivileged_userns` is `1`, `bwrap` needs an AppArmor profile granting `userns` (`docs/spikes/sandbox.md`).
+
 Then go on with **First start**; afterwards copy the nftables rules of the matching Paperclip user (`pc-home` → `hq-home`) and reload with `systemctl reload nftables`.
 
 What the wizard does by hand (and how to add a further company later: `install.sh --company <slug>`, then the commands below):
 
-1. Check the sandbox: `sudo sh ops/spikes/sandbox-check.sh hq-home` (must print `RESULT: sandbox feasible`; otherwise set `sandbox = "off"` and know that agents of a company are not isolated from each other).
-2. Copy the nftables rules of the matching Paperclip user (`pc-home` → `hq-home`) and reload with `systemctl reload nftables`.
-3. Install the CLI: store the probe token once (`sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin cli-token-set`, token on stdin, or later in the UI under System), then `sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin cli-install <version>` (or point `claude_bin` at an existing install). Later versions show up in the UI under System (checked daily with `cli_latest`, by default `npm view`; the front needs outbound HTTPS to the npm registry) and are installed there with one click, never automatically. The token is only for the probe run that must pass before the version becomes active; a version in use is never reinstalled, and `admin cli-rollback` returns to the previous one. To try a new version later, keep the company where it is (`admin cli-pin <current version>`), install the new one, and later `admin cli-pin` (no version) to follow the active one again.
+1. Copy the nftables rules of the matching Paperclip user (`pc-home` → `hq-home`) and reload with `systemctl reload nftables`.
+2. Install the CLI: store the probe token once (`sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin cli-token-set`, token on stdin, or later in the UI under System), then `sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin cli-install <version>` (or point `claude_bin` at an existing install). Later versions show up in the UI under System (checked daily with `cli_latest`, by default `npm view`; the front needs outbound HTTPS to the npm registry) and are installed there with one click, never automatically. The token is only for the probe run that must pass before the version becomes active; a version in use is never reinstalled, and `admin cli-rollback` returns to the previous one. To try a new version later, keep the company where it is (`admin cli-pin <current version>`), install the new one, and later `admin cli-pin` (no version) to follow the active one again.
 
 ## First start
 
@@ -99,7 +100,8 @@ Sharing one subscription across a team is not allowed; team members bring their 
 
 ## Acceptance checklist
 
-- [ ] `curl -s localhost:8470/health` → 200 with `status: "ok"` (only when the worker is reachable, ticking and linked to the front; before `company-add` it answers 503 with `worker: null`), `worker.reachable: true`, `worker.sandbox: "bwrap"`.
+- [ ] `curl -s localhost:8470/health` → 200 with `status: "ok"` and `problems: []` (only when the worker is reachable, ticking, linked to the front and sandboxed; otherwise 503 and `problems` says why, e.g. `["no_company"]` before `company-add`), `worker.reachable: true`, `worker.sandbox: "bwrap"`.
+- [ ] `systemctl show hyperhq-worker@home -p WatchdogUSec` → `WatchdogUSec=1min` (the scheduler tick pings it; a worker stuck for 60 s is restarted, the journal says `Watchdog timeout`).
 - [ ] Wrong password five times → the sixth login answers 429.
 - [ ] A test agent with `model: claude-haiku-5-5` finishes a task "Reply with: ok"; its report is in the thread.
 - [ ] As `hq-home`, `ls /var/lib/hyperhq` and `cat /var/lib/hyperhq/instance.db` are denied; as `hyperhq`, `ls /var/lib/hyperhq/companies/home` is denied.

@@ -58,7 +58,7 @@ impl Stack {
         std::fs::write(
             &config,
             format!(
-                "data_dir = {:?}\nrun_dir = {:?}\nclaude_bin = {:?}\ntick_ms = 100\nlimit_minute_ms = 500\n{extra}\n[front]\nlisten = \"127.0.0.1:{port}\"\n",
+                "data_dir = {:?}\nrun_dir = {:?}\nclaude_bin = {:?}\ntick_ms = 100\nlimit_minute_ms = 500\ndev = true\n{extra}\n[front]\nlisten = \"127.0.0.1:{port}\"\n",
                 dir.path().join("data"),
                 dir.path().join("run"),
                 fake_bin(),
@@ -161,10 +161,12 @@ impl Stack {
         Client::new(self.run_dir().join(format!("{COMPANY}.sock")))
     }
 
+    /// Test stacks run without bubblewrap (`dev = true`), so `sandbox_off` is their only problem.
     pub async fn wait_healthy(&self) {
         let me = self;
-        wait_for("front /health 200", || async move {
-            (me.front_get("/health").await.0 == 200).then_some(())
+        wait_for("front /health, only sandbox_off", || async move {
+            let (_, h) = me.front_get("/health").await;
+            (h["problems"] == json!(["sandbox_off"])).then_some(())
         })
         .await;
     }

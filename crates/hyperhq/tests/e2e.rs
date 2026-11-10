@@ -34,8 +34,13 @@ async fn task_run_succeeds_and_stores_events() {
         "report posted to the thread"
     );
     let (status, health) = s.front_get("/health").await;
-    assert_eq!(status, 200, "{health}");
+    assert_eq!(
+        (status, health["problems"].clone()),
+        (503, json!(["sandbox_off"])),
+        "{health}"
+    );
     assert_eq!(health["worker"]["reachable"], true);
+    assert_eq!(health["worker"]["sandbox"], "off");
 }
 
 #[tokio::test]
@@ -449,4 +454,66 @@ async fn company_add_refuses_a_second_company() {
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("already runs company"));
+}
+
+/// Spec §11: without the sandbox an agent could read company.db and secret.key, so a worker with
+/// `sandbox = "off"` (also the default) starts only on a machine marked `dev = true`.
+#[test]
+fn worker_refuses_to_run_unsandboxed_without_dev() {
+    let dir = tempfile::Builder::new().prefix("ghq").tempdir_in("/tmp").unwrap();
+    let config = dir.path().join("hyperhq.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "data_dir = {:?}\nrun_dir = {:?}\n",
+            dir.path().join("data"),
+            dir.path().join("run")
+        ),
+    )
+    .unwrap();
+    let mut child = std::process::Command::new(support::hyperhq_bin())
+        .arg("--config")
+        .arg(&config)
+        .args(["worker", "--company", support::COMPANY])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("the worker started without a sandbox");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("dev = true"), "{stderr}");
+}
+
+/// Spec §11: the one worker is a single point of failure, so its scheduler tick pings systemd's
+/// watchdog (`WatchdogSec=` in the unit restarts a worker whose ticks stop).
+#[tokio::test]
+async fn worker_pings_the_systemd_watchdog() {
+    let mut s = Stack::start("").await;
+    s.stop_worker();
+    let path = s.dir.path().join("notify.sock");
+    let sock = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let w = std::process::Command::new(support::hyperhq_bin())
+        .arg("--config")
+        .arg(&s.config)
+        .args(["worker", "--company", support::COMPANY])
+        .env("PATH", "/usr/bin:/bin")
+        .env("RUST_LOG", "warn")
+        .env("NOTIFY_SOCKET", &path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    s.workers.push((support::COMPANY.to_owned(), w));
+    let mut buf = [0u8; 64];
+    let n = sock.recv(&mut buf).expect("a watchdog ping within 10 s");
+    assert_eq!(&buf[..n], b"WATCHDOG=1");
 }

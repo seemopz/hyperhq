@@ -3,7 +3,7 @@ data_dir = "/var/lib/hyperhq"
 run_dir = "/run/hyperhq"
 # The pinned CLI (hyperhq admin cli-install) takes precedence over this fallback.
 claude_bin = "/usr/local/bin/claude"
-# off on hosts without unprivileged user namespaces; then agents of one company are not isolated.
+# Required on servers. sandbox = "off" is refused unless dev = true (development machines only).
 sandbox = "bwrap"
 bwrap_path = "/usr/bin/bwrap"
 task_cleanup_days = 14

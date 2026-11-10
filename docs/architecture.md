@@ -249,10 +249,11 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 |---|---|
 | `src/main.rs` | CLI parsing (clap): `front`, `worker`, `mcp-stdio`, `admin …`; tracing to stderr; SIGTERM/SIGINT shutdown future. |
 | `src/lib.rs` | Module list. |
-| `src/config.rs` | `Config` from one TOML file shared by front and workers (`deny_unknown_fields`); path helpers; `validate_slug`. |
+| `src/config.rs` | `Config` from one TOML file shared by front and workers (`deny_unknown_fields`); path helpers; `validate_slug`; `check_sandbox` (`sandbox = "off"` only with `dev = true`). |
 | `src/db/mod.rs` | Open/migrate SQLite, `Db` async wrapper, snapshots (`VACUUM INTO`) and their retention. |
 | `src/db/migrations/{instance,company}/*.sql` | Schema, one file per change. |
 | `src/uds.rs` | HTTP/1.1 over Unix sockets: `bind_exclusive`, a minimal `Client`. |
+| `src/sdnotify.rs` | systemd watchdog ping (`WATCHDOG=1` to `$NOTIFY_SOCKET`, path or abstract), sent by the scheduler tick. |
 | `src/stream.rs` | Parses `claude --output-format stream-json` lines into `StreamEvent`s; reads structured fields only. |
 
 ### Front
@@ -289,7 +290,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/worker/mod.rs` | Worker start-up: open DB, bind sockets, build the scheduler (env allow-list, secrets, MCP, sandbox), recover, spawn loops, serve, drain on stop. |
 | `src/worker/api.rs` | The company HTTP API (91 route paths), the `Actor` extractor, `check()`, service-key scopes, task/comment/wake helpers used by MCP too. |
 | `src/worker/authz.rs` | `Role`, `ProjectRight`, `Permission`, `Actor::can`. |
-| `src/worker/scheduler.rs` | The run queue: tick, limits, start/execute/finish, process setup (secrets, settings, skills), MCP config, sandbox plan, recovery, shutdown/drain, cleanup. |
+| `src/worker/scheduler.rs` | The run queue: tick, limits, start/execute/finish, process setup (secrets, settings, skills), MCP config, sandbox plan, recovery, shutdown/drain, cleanup. Every successful tick pings systemd's watchdog (`src/sdnotify.rs`; `WatchdogSec=60` in the worker unit). |
 | `src/worker/chat.rs` | Live chats: one CLI with open stdin per chat, chat pool, idle close, chat → task. |
 | `src/worker/mcp.rs` | HyperHQ's MCP tools for agents: `RunCaller` (run-token auth), tool schemas, dispatch, permission prompts (`approve`), questions, plans, proposals. |
 | `src/worker/workspace.rs` | Task folders, per-task git clone from a bare repo, project folder links, results copy and cleanup, the hardened `git()` helper. |
@@ -582,8 +583,9 @@ subscription pause is not extended. `admin account-unpause` clears the pause eve
 
 Flags: `--unshare-all --share-net --die-with-parent`, **no** `--new-session` (the CLI must stay in
 the process group the supervisor signals; bwrap does not forward signals), `--chdir <workdir>`.
-With `sandbox = "off"` (the default; dev machines) runs are not isolated from each other, which
-the worker logs and `/health` reports as `"sandbox": "off"`. Feasibility on a host:
+With `sandbox = "off"` (the default) runs are not isolated from each other, so the worker refuses
+to start unless the config also says `dev = true` (`Config::check_sandbox`, development machines
+only); a dev worker logs it and `/health` reports `"sandbox": "off"`. Feasibility on a host:
 `ops/spikes/sandbox-check.sh`, background in `docs/spikes/sandbox.md`.
 
 ### 6.5 Process supervision (`src/run/supervisor.rs`)
@@ -705,7 +707,7 @@ refuses while stopping, for a paused agent or an exhausted agent/company budget,
 | `<slug>.mcp.sock` with its run token | Worker-only secrets (`MAIL_SMTP_URL`, `MAIL_FROM`, `NEXTCLOUD_MIRROR_PASSWORD`, `ANTHROPIC_API_KEY_FALLBACK` by name, gate tokens) |
 | The network (filtered by nftables outside HyperHQ) | The merge-capable `GITHUB_TOKEN` without `may_merge` |
 
-Without the sandbox (`sandbox = "off"`) an agent runs as `hq-<slug>` with full access to that
+Without the sandbox (`sandbox = "off"`, allowed only with `dev = true`) an agent runs as `hq-<slug>` with full access to that
 user's files and sockets; the front secret and service-key checks still keep it out of the people
 API, and `speaks_for`/the member filter keep it from other companies on `front.sock`.
 
@@ -942,8 +944,12 @@ are 0600 and fsynced.
 
 Front `GET /health` (`src/front.rs:744`, unauthenticated): asks the worker's `/health` (2 s
 timeout) and returns 200 `{"status":"ok"}` only if the worker is reachable, its last successful
-tick is younger than `3 × tick_ms + 5 s`, and it has learned the front's key (`front_linked`);
-otherwise 503 `degraded` (also before `company-add`, with `worker: null`). The `worker` object: `reachable`, `tick_age_ms`, `queued`, `running`,
+tick is younger than `3 × tick_ms + 5 s`, it has learned the front's key (`front_linked`), and it
+reports `"sandbox": "bwrap"` (anything else counts as unsandboxed, also with `dev = true`);
+otherwise 503 `degraded`. `problems` lists why, in this order: `no_company` (before `company-add`,
+with `worker: null`), `worker_unreachable`, `scheduler_stale`, `worker_unlinked`, `sandbox_off`;
+it is `[]` when healthy. Besides this check, systemd restarts a worker whose ticks stop for 60 s:
+each successful tick sends `WATCHDOG=1` to `$NOTIFY_SOCKET` (`WatchdogSec=60`, `NotifyAccess=main`). The `worker` object: `reachable`, `tick_age_ms`, `queued`, `running`,
 `paused_until_ms`, `sandbox`, `snapshot_age_ms`; plus `instance_snapshot_age_ms`. The company name is never shown. The worker's own `/health` (`src/worker/api.rs:374`) is
 not reachable through the proxy.
 

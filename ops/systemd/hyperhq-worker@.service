@@ -14,6 +14,10 @@ ExecStart=/usr/local/bin/hyperhq --config /etc/hyperhq/hyperhq.toml worker --com
 EnvironmentFile=-/etc/hyperhq/worker-%i.env
 Restart=on-failure
 RestartSec=5
+# The scheduler pings systemd after every successful tick (tick_ms, default 1 s). A worker whose
+# tick hangs or keeps failing for 60 s is killed and restarted (Restart=on-failure).
+WatchdogSec=60
+NotifyAccess=main
 UMask=0077
 # SIGTERM goes to the worker only: it starts no new runs, lets running ones finish for drain_secs
 # (120), then interrupts the rest with SIGINT and requeues them.

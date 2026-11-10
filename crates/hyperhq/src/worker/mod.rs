@@ -49,6 +49,7 @@ const PASS_ENV: &[&str] = &[
 
 pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> + Send + 'static) -> anyhow::Result<()> {
     validate_slug(&slug)?;
+    cfg.check_sandbox()?;
     let db = Db::new(open(&cfg.company_db(&slug), COMPANY_MIGRATIONS)?);
     let listener = uds::bind_exclusive(&cfg.worker_socket(&slug))?;
     let mcp_listener = uds::bind_exclusive(&cfg.worker_mcp_socket(&slug))?;
@@ -99,14 +100,17 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
                 SandboxMode::Bwrap => Some(scheduler::SandboxSetup {
                     bwrap: cfg.bwrap_path.clone(),
                     // Pinned CLI versions live under data_dir/cli; the fallback may live elsewhere.
-                    ro_paths: [
-                        Some(exe.clone()),
-                        Some(cfg.data_dir.join("cli")),
-                        cli_install_dir(&cfg.claude_bin),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .collect(),
+                    ro_paths: safe_ro_paths(
+                        [
+                            Some(exe.clone()),
+                            Some(cfg.data_dir.join("cli")),
+                            cli_install_dir(&cfg.claude_bin),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect(),
+                        &cfg.company_dir(&slug),
+                    ),
                 }),
             },
         },
@@ -179,6 +183,23 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
     Ok(())
 }
 
+/// Drops read-only mounts that contain the company's directory (company.db, secret.key, other
+/// runs' secrets), e.g. a fallback CLI installed under the data dir. Paths are compared resolved.
+fn safe_ro_paths(paths: Vec<std::path::PathBuf>, company_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let real = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+    let company = real(company_dir);
+    paths
+        .into_iter()
+        .filter(|p| {
+            let inside = company.starts_with(real(p));
+            if inside {
+                tracing::warn!(path = %p.display(), "not mounted into runs: it contains the company's data");
+            }
+            !inside
+        })
+        .collect()
+}
+
 /// The directory a run must be able to read to start the CLI: for `<prefix>/bin/claude` the whole
 /// prefix (npm installs keep the code under `<prefix>/lib`).
 fn cli_install_dir(bin: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -222,5 +243,32 @@ async fn learn_account(front: Client, slug: String, state: Arc<api::WorkerState>
             }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ro_paths_never_expose_the_company_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path().join("data");
+        let company = data.join("companies/lab");
+        let (cli, usr) = (data.join("cli"), d.path().join("usr"));
+        for p in [&company, &cli, &usr] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let kept = safe_ro_paths(
+            vec![
+                data.clone(),
+                company.clone(),
+                cli.clone(),
+                usr.clone(),
+                d.path().to_owned(),
+            ],
+            &company,
+        );
+        assert_eq!(kept, [cli, usr]);
     }
 }

@@ -10,6 +10,7 @@ pub mod mcp_stdio;
 pub mod notify;
 pub mod ops;
 pub mod run;
+pub mod sdnotify;
 pub mod setup;
 pub mod stream;
 pub mod system;
