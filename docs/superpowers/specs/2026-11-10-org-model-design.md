@@ -1,6 +1,6 @@
 # HyperHQ org model: one instance, one company, departments inside
 
-Status: draft for approval · Date: 2026-11-10 · Supersedes: Q29 and Q32 and the goal "several companies in one instance, cleanly separable" in `2026-10-27-hyperhq-design.md` (§2 Goals; §20 Q29, Q32).
+Status: approved · Date: 2026-11-10 · Supersedes: Q29 and Q32 and the goal "several companies in one instance, cleanly separable" in `2026-10-27-hyperhq-design.md` (§2 Goals; §20 Q29, Q32).
 
 Items marked **(call)** were settled by the spec author rather than the owner, so the owner can check them while reading. Everything else was decided by the owner.
 
@@ -50,7 +50,9 @@ The new model:
 
 ## 3. Instances and hosting
 
-- One instance runs exactly one company. `hyperhq admin add-company` refuses a second company.
+- One instance runs exactly one company. `hyperhq admin company-add` refuses a second company.
+- **No existing instance needs to be kept** (owner, 2026-11-10). Everything is built as the new model needs it, with no compatibility paths for multi-company data, URLs or APIs.
+- **(call)** The company's slug is chosen once at `company-add` and stays internal (worker unit, OS user `hq-<slug>`, data directory, socket). The public API and UI carry no slug: `/api/company/…` is proxied to the one worker, routine webhooks are `/hooks/{routine}`, and `/api/companies` is removed. The LDAP group mapping loses its `company` field. CLI commands that took a company (`cli-pin`, `skills-import`) act on the one company.
 - Different companies run as separate instances, each on its own subdomain (for example `hq.lab.<domain>`, `hq.vakium.<domain>`), never on different ports of one host. Cookies are scoped by host, so instances cannot share or overwrite sessions.
 - **(call)** One instance per host (VM or LXC). Unit names (`hyperhq-front`, `hyperhq-worker@<slug>`), `/etc/hyperhq`, `/var/lib/hyperhq` and OS users stay as they are. Running two instances on one host is out of scope, because those paths and names would collide.
 - The internal layout stays: `front` (logins, sessions, `instance.db`) plus one `worker` for the company (own OS user, own `company.db`, vault key). The company slug stays an internal name for the worker, its directory and its OS user. It disappears from the UI (§10).
@@ -122,7 +124,6 @@ The kinds are permission approvals, plan approvals, mail drafts and review befor
 - **Project connectors** (`projects.connectors`, migration 025) stay additive, as today: every run in the project gets them besides the agent's own. Listing a connector there also grants it to the project. **(call)**
 - **A connector carries its secrets.** **(call)** A connector's `secret:NAME` values end up in the run's MCP config, inside the sandbox. Granting a connector therefore grants the secrets it references. The grant dialog lists those secrets, so the admin sees what goes with it.
 - Secrets that HyperHQ itself needs for the run (the CLI's credentials, worker-only secrets) are not subject to grants.
-- **Migration**: the existing company gets one department (§12) that is granted every existing secret and connector, so nothing breaks on upgrade.
 
 ## 8. Budget
 
@@ -156,8 +157,7 @@ Four blocks in the sidebar:
 
 - **Routines** move into each department's page.
 - **System** (instance notices, Claude CLI updates) moves into Admin. **(call)** Only the Owner sees it, as only the instance admin does today.
-- **URLs** drop the company: `#/inbox`, `#/board`, `#/tasks/<id>`, `#/team/departments/<id>`, `#/company/costs`, `#/admin/secrets`. Old `#/c/<slug>/…` links redirect to the new form **(call)**.
-- **(call)** The front API stays slug-based (`/api/companies/{slug}/…`, `front.rs:87`). The UI reads the one slug from `/api/companies` on start. Nothing changes in the proxy.
+- **URLs** carry no company: `#/inbox`, `#/board`, `#/tasks/<id>`, `#/team/departments/<id>`, `#/company/costs`, `#/admin/secrets`. There are no redirects from the old `#/c/<slug>/…` form.
 - Keyboard shortcuts 1–8 are reassigned to the Work and Team items; the exact mapping is the builder's choice.
 
 ## 11. Process layout and security
@@ -175,28 +175,20 @@ Decision: **keep front + one worker. Departments are data in the one `company.db
 - **Single point of failure:** the one worker serves every department. Mitigation: systemd `WatchdogSec=`, notified by the scheduler tick; `/health` shows the scheduler is ticking; the per-department run limit (§8).
 - **Known limit:** a run can still send a secret it was legitimately given anywhere on the network (`--share-net`). Grants control what a run receives, not where it sends it. Per-department network isolation is "later".
 
-## 12. Migration
+## 12. Setup instead of migration
 
-### `lab` instance (the current one)
-1. `lab` stays in the current instance.
-2. The `vakium` company there is removed with a new `hyperhq admin remove-company <slug>`. It takes a snapshot, stops and disables the worker unit, moves `companies/<slug>` to `archive/<slug>-<UTC>`, and deletes the `companies` row. **(call)** It archives instead of deleting. The owner deletes the archive by hand.
-3. Until only one company is left, the front starts but `/health` is degraded and the System view says which command to run. **(call)** It does not refuse to start, so an upgrade never locks the owner out.
-4. Users with `instance_admin = 1` become **Owner**. The flag stays in `instance.db` and is shown as Owner. Their implicit "admin in every company" becomes Owner in the one company.
-5. Company DB migration:
-   - one department **"General"**, with the Owner as lead;
-   - every agent, project and routine goes into it, and every member becomes a department member;
-   - every existing secret and connector is granted to it;
-   - `members.role` becomes member/admin. The `viewer` role is removed (`Role::Viewer` in `authz.rs`, the UI list, the manual). No viewers exist today (owner, 2026-11-10). **(call)** Should one exist anyway, the migration makes it a member and writes an audit entry.
-6. The owner then creates real departments and moves things in the UI.
-7. `lab` already runs with `sandbox = "bwrap"` (owner, 2026-11-10), so the mandatory sandbox needs no ops step before the upgrade.
+No instance has to be kept (owner, 2026-11-10), so there is no data migration and no transition mode.
 
-### `vakium` instance
-A fresh install on its own VM/LXC and subdomain (`ops/README.md`), starting empty. Nothing is migrated.
+- **Fresh install** per company, each on its own VM/LXC and subdomain (`ops/README.md`).
+- **`company-add`** creates the one company and **(call)** its first department **"General"**, with the Owner as its lead (from step 3 on).
+- **Owner** is the `instance_admin` flag in `instance.db`. **(call)** The internal name stays; the UI and docs say Owner.
+- **Viewer** is removed from the schema and code: the `CHECK` in `002_domain.sql`, `Role::Viewer` in `authz.rs`, the LDAP ranks, the UI and the manual. **(call)** Schema changes for the new model may edit existing migrations where that keeps the schema clean, because no database has to be upgraded.
+- `lab` runs with `sandbox = "bwrap"` (owner, 2026-11-10), so the mandatory sandbox needs no extra ops step.
 
 ### Order of work (builder may refine)
-1. Single-company front and UI: `add-company` limit, `remove-company`, Owner, new URLs and nav, no switcher.
+1. Single company: `company-add` limit, slug-free API and UI, Owner, new URLs and nav, no switcher, no viewer.
 2. Mandatory sandbox, watchdog.
-3. Departments: tables, migration to "General", department pages, routines inside, inbox per department, handover, approvals routing.
+3. Departments: tables, "General" on `company-add`, department pages, routines inside, inbox per department, handover, approvals routing.
 4. Grants for secrets and connectors, department budgets, per-department run limit.
 5. Central `visible` check, MCP reads routed through it, the table-driven test.
 6. Notes.
@@ -212,7 +204,7 @@ Each step is shippable on its own. Docs: `docs/manual.md`, `docs/architecture.md
 
 ## 14. Calls made by the author (check these)
 1. One instance per host; two instances on one host is out of scope (§3).
-2. A leftover viewer (none exist) becomes a member, with an audit entry (§12).
+2. Existing migrations may be edited, since no database needs upgrading; `company-add` creates the department "General" (§12).
 3. Lead `reports_to` may cross departments; that links the org chart (§4).
 4. Personal agents belong to a department of their owner (§4).
 5. Department lead implicitly has `manage` on the department's projects (§4).
@@ -220,8 +212,8 @@ Each step is shippable on its own. Docs: `docs/manual.md`, `docs/architecture.md
 7. A run's secrets = the agent's list ∩ (department ∪ project grants) (§7).
 8. Department budgets need not add up; cross-department work counts against the task's department; per-department run limit (§8).
 9. Notes: private even from admins in the UI; only the author edits; agents never see notes; plain Markdown (§9).
-10. API stays slug-based; old `#/c/<slug>` links redirect; System view is Owner-only (§10).
-11. `remove-company` archives instead of deleting; front starts degraded instead of refusing with two companies (§12).
+10. The slug stays internal; the API is `/api/company/…` and `/hooks/{routine}`; no old-URL redirects; System view is Owner-only (§3, §10).
+11. `instance_admin` keeps its internal name and is shown as Owner (§12).
 12. Tasks and runs store their department. Handover clears the assignee and a foreign project; open tasks move with their project; moving an agent moves no tasks (§4, §8).
 13. Agent leads are woken by new inbox cards and get inbox and triage tools for their own department only. Agent handovers go through plan approval (§4).
 14. The lead is added as a recipient of approval cards. The creator keeps getting them, other notices keep today's recipients, and review before delivery uses the task's department lead (§5).
