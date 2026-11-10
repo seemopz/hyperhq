@@ -12,14 +12,13 @@ const DOT: Record<string, string> = { in_progress: "sky", in_review: "vio", bloc
 const PRIO: Record<string, [string, string]> = { urgent: ["!!", "warn"], high: ["!", "vio"], normal: ["·", "muted"], low: ["↓", "muted"] };
 
 /// Kanban in one pane: a card cursor (h/j/k/l), H/L or drag to move a card, a filter; one column at a time on phones.
-export function Board({ slug }: { slug: string }) {
-  const call = co(slug);
-  const { newTask, role } = useShell();
-  const viewer = role === "viewer";
+export function Board() {
+  const call = co;
+  const { newTask } = useShell();
   const toast = useToast();
   const [showCancelled, setShowCancelled] = useState(false);
   const [project, setProject] = useState("");
-  const [q, setQ] = useDraft(`board-filter:${slug}`);
+  const [q, setQ] = useDraft(`board-filter`);
   const { data, error, reload } = usePoll(
     async () => {
       const [tasks, agents, members, projects] = await Promise.all([
@@ -31,7 +30,7 @@ export function Board({ slug }: { slug: string }) {
       return { tasks, agents, members, projects };
     },
     10_000,
-    [slug, project],
+    [project],
   );
   const names = new Map(data?.agents.map((a) => [a.id, a.name]));
   const people = new Map(data?.members.map((m) => [m.user_id, m.name]));
@@ -111,8 +110,8 @@ export function Board({ slug }: { slug: string }) {
   useHotkeys([
     { key: "h/l", text: "column", status: true, run: (k) => { const p = moveCursor(sizes, pos, k === "l" ? 1 : -1, 0); pick(p.c, p.r, true); } },
     { key: "j/k", text: "card", status: true, run: (k) => { const p = moveCursor(sizes, pos, 0, k === "j" ? 1 : -1); pick(p.c, p.r, true); } },
-    ...(viewer ? [] : [{ key: "H/L", text: "move card", status: true, run: (k: string) => shift(k === "L" ? 1 : -1) }]),
-    { key: "enter", text: "open", status: true, run: () => { if (cur) location.hash = href({ view: "task", slug, id: cur.id }); } },
+    { key: "H/L", text: "move card", status: true, run: (k: string) => shift(k === "L" ? 1 : -1) },
+    { key: "enter", text: "open", status: true, run: () => { if (cur) location.hash = href({ view: "task", id: cur.id }); } },
     { key: "/", text: "filter", status: true, run: () => filter.current?.focus() },
     { key: "n", text: "new task", status: true, run: () => newTask(project) },
   ]);
@@ -122,8 +121,8 @@ export function Board({ slug }: { slug: string }) {
     const due = dueState(t);
     const name = who(t);
     return (
-      <a key={t.id} className="kcard" href={href({ view: "task", slug, id: t.id })} data-card={t.id} aria-current={t === cur}
-        draggable={!viewer} onDragStart={(e) => e.dataTransfer.setData("text/plain", t.id)} onFocus={() => setSel({ id: t.id, c, r })}>
+      <a key={t.id} className="kcard" href={href({ view: "task", id: t.id })} data-card={t.id} aria-current={t === cur}
+        draggable onDragStart={(e) => e.dataTransfer.setData("text/plain", t.id)} onFocus={() => setSel({ id: t.id, c, r })}>
         <span className="row">
           <span className={tone} aria-hidden="true">{glyph}</span>
           <span className="sr">{t.priority} priority,</span>
@@ -169,7 +168,7 @@ export function Board({ slug }: { slug: string }) {
         <label className="inline">
           <input type="checkbox" checked={showCancelled} onChange={(e) => setShowCancelled(e.target.checked)} /> Show cancelled
         </label>
-        <span className="fhint">{viewer ? "h/j/k/l select · / filter" : "drag a card, or H/L · / filter · n new"}</span>
+        <span className="fhint">drag a card, or H/L · / filter · n new</span>
       </div>
       <ErrorLine error={error ?? act.error} />
       <div className="kjump" role="group" aria-label="Jump to a column" ref={strip}>
@@ -183,9 +182,9 @@ export function Board({ slug }: { slug: string }) {
         <div className="kanban" style={{ "--cols": columns.length } as CSSProperties}>
           {columns.map((c, ci) => (
             <section key={c} className={over === c ? "kcol over" : "kcol"} aria-label={label(c)} data-status={c}
-              onDragOver={viewer ? undefined : (e) => { e.preventDefault(); setOver(c); }}
+              onDragOver={(e) => { e.preventDefault(); setOver(c); }}
               onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setOver(null); }}
-              onDrop={viewer ? undefined : (e) => drop(e, c)}>
+              onDrop={(e) => drop(e, c)}>
               <h2><span className={DOT[c] ?? "muted"} aria-hidden="true">●</span> {label(c)} <span className="muted">{sizes[ci]}</span></h2>
               {sizes[ci] ? cols[c].map((t, ri) => card(t, ci, ri)) : <p className="kempty muted">{data ? "No tasks" : "…"}</p>}
             </section>

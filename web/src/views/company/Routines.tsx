@@ -9,8 +9,8 @@ import { Confirm, FormActions, NotAllowed, SectionPane, useCursor } from "./part
 type Hook = { name: string; url: string; token: string; header: string };
 
 /// Recurring work (spec §6.6): each firing creates a task; by cron, by hand or by webhook. Company admins.
-export function Routines({ slug, projects }: { slug: string; projects: Project[] }) {
-  const call = co(slug);
+export function Routines({ projects }: { projects: Project[] }) {
+  const call = co;
   const toast = useToast();
   const { data, error, reload } = usePoll(
     async () => {
@@ -21,7 +21,7 @@ export function Routines({ slug, projects }: { slug: string; projects: Project[]
       return { routines, agents };
     },
     0,
-    [slug],
+    [],
   );
   const routines = data?.routines ?? [];
   const cursor = useCursor(routines.map((r) => r.id), "routine");
@@ -36,7 +36,7 @@ export function Routines({ slug, projects }: { slug: string; projects: Project[]
     { key: "e", text: "edit", status: true, run: () => cur && setEditing(cur) },
     { key: "n", text: "new routine", status: true, run: () => setEditing("new") },
   ]);
-  if (error === "not allowed") return <SectionPane slug={slug} title="routines"><NotAllowed what="Routines" /></SectionPane>;
+  if (error === "not allowed") return <SectionPane title="routines"><NotAllowed what="Routines" /></SectionPane>;
   const webhook = (r: Routine, on: boolean) =>
     act.run(async () => {
       const v = (await call(on ? "POST" : "DELETE", `/routines/${r.id}/webhook`)) as { url_path: string; token: string; header: string } | null;
@@ -45,7 +45,7 @@ export function Routines({ slug, projects }: { slug: string; projects: Project[]
       else toast(`Webhook of ${r.name} removed.`);
     }, reload);
   return (
-    <SectionPane slug={slug} title={`routines ${routines.length}`} className="flush">
+    <SectionPane title={`routines ${routines.length}`} className="flush">
       <div className="tools">
         <Button variant="primary" onClick={() => setEditing("new")}>[n] New routine</Button>
         <span className="muted fill">Each firing creates a task, for an agent if one is set.</span>
@@ -81,7 +81,7 @@ export function Routines({ slug, projects }: { slug: string; projects: Project[]
         );
       })}
       {editing && (
-        <RoutineForm slug={slug} routine={editing === "new" ? undefined : editing} agents={data?.agents ?? []} projects={projects}
+        <RoutineForm routine={editing === "new" ? undefined : editing} agents={data?.agents ?? []} projects={projects}
           close={() => setEditing(null)} done={reload} outer={act.error}
           webhook={editing !== "new" ? () => webhook(editing, !editing.webhook) : undefined}
           remove={editing !== "new" ? () => { setDeleting(editing); setEditing(null); } : undefined} />
@@ -110,8 +110,8 @@ export function Routines({ slug, projects }: { slug: string; projects: Project[]
 
 /// Creates or edits a routine in a popup; new ones start disabled. Edit also switches the webhook and deletes.
 function RoutineForm(
-  { slug, routine, agents, projects, close, done, webhook, remove, outer }:
-  { slug: string; routine?: Routine; agents: { id: string; name: string }[]; projects: Project[]; close: () => void; done: () => unknown; webhook?: () => void; remove?: () => void; outer?: string | null },
+  { routine, agents, projects, close, done, webhook, remove, outer }:
+  { routine?: Routine; agents: { id: string; name: string }[]; projects: Project[]; close: () => void; done: () => unknown; webhook?: () => void; remove?: () => void; outer?: string | null },
 ) {
   const [f, setF] = useState({
     name: routine?.name ?? "",
@@ -123,7 +123,7 @@ function RoutineForm(
     overlap: routine?.overlap ?? "skip",
   });
   const act = useAction();
-  const call = co(slug);
+  const call = co;
   const submit = () =>
     act.run(() => (routine ? call("PATCH", `/routines/${routine.id}`, f) : call("POST", "/routines", { ...f, enabled: false })), async () => { await done(); close(); });
   const words = cronText(f.cron);

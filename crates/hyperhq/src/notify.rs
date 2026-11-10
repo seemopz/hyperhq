@@ -288,11 +288,11 @@ impl Notifier {
         Some(format!("{}/#/system", self.public_url.as_deref()?))
     }
 
-    pub fn link(&self, company: &str, task: Option<&str>) -> Option<String> {
+    pub fn link(&self, task: Option<&str>) -> Option<String> {
         let base = self.public_url.as_deref()?;
         Some(match task {
-            Some(t) => format!("{base}/#/c/{company}/tasks/{t}"),
-            None => format!("{base}/#/c/{company}/inbox"),
+            Some(t) => format!("{base}/#/tasks/{t}"),
+            None => format!("{base}/#/inbox"),
         })
     }
 
@@ -617,7 +617,7 @@ async fn notify(
     let mut retry = Vec::new();
     for o in b.items {
         let m = Message {
-            link: st.notifier.link(&slug, o.task_id.as_deref()),
+            link: st.notifier.link(o.task_id.as_deref()),
             company: slug.clone(),
             kind: o.kind,
             text: o.message,
@@ -752,7 +752,7 @@ mod tests {
             kind: "question".into(),
             text: "heimdall asks: which disk?".into(),
             task_id: Some("t1".into()),
-            link: n.link("lab", Some("t1")),
+            link: n.link(Some("t1")),
         };
         let secret = "0123456789abcdef";
         n.send(
@@ -784,7 +784,7 @@ mod tests {
         );
         assert_eq!(
             v["text"],
-            "[lab] heimdall asks: which disk?\nhttps://hq.example.org/#/c/lab/tasks/t1"
+            "[lab] heimdall asks: which disk?\nhttps://hq.example.org/#/tasks/t1"
         );
     }
 

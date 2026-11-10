@@ -41,10 +41,10 @@ chat_pool = 2
 # password_file = "/var/lib/hyperhq/smtp.password"
 # from = "HyperHQ <hyperhq@example.org>"
 
-# Sign-in through LLDAP besides local passwords (spec §14). People sign in with their uid. An instance
-# admin marks a local account as directory (PATCH /api/users/<id> with {"directory": true}); the
-# next directory sign-in whose uid equals its username binds it and keeps its id. LDAP decides membership in every company that one of the
-# ldap.groups entries names.
+# Sign-in through LLDAP besides local passwords (spec §14). People sign in with their uid. The
+# Owner marks a local account as directory (PATCH /api/users/<id> with {"directory": true}); the
+# next directory sign-in whose uid equals its username binds it and keeps its id. Without any
+# ldap.groups entry, LDAP decides only login and Owner (admin_group); add people to the company by hand.
 # [ldap]
 # url = "ldaps://lldap.example.ts.net:6360"
 # bind_dn = "uid=hyperhq,ou=people,dc=example,dc=org"
@@ -55,5 +55,4 @@ chat_pool = 2
 # admin_group = "cn=hyperhq_admins,ou=groups,dc=example,dc=org"
 # [[ldap.groups]]
 # group = "cn=homelab,ou=groups,dc=example,dc=org"
-# company = "home"
 # role = "member"

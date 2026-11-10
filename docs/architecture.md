@@ -36,13 +36,13 @@ admin subcommands, plus a React single-page app served by the front.
                          HTTP/1.1 over Unix sockets    │ proxy, system calls   │ account lookup,
                          (identity headers + secret)   │                       │ pause, notify
                          ┌─────────────────────────────┴───┐     ┌────────────┴───────────┐
-                         ▼                                 ▼     │  run_dir/front.sock     │
-              run_dir/home.sock                  run_dir/lab.sock└──────────▲──────────────┘
-          ┌───────────────────────────┐   ┌───────────────────────────┐     │
-          │ hyperhq worker --company  │   │ hyperhq worker --company  │─────┘
-          │ home        (user hq-home)│   │ lab          (user hq-lab)│
-          │ owns companies/home/…     │   │ owns companies/lab/…      │
-          └──────┬────────────────────┘   └───────────────────────────┘
+                         ▼                                       │  run_dir/front.sock     │
+              run_dir/home.sock                                    └──────────▲──────────────┘
+          ┌───────────────────────────┐                                       │
+          │ hyperhq worker --company  │───────────────────────────────────────┘
+          │ home        (user hq-home)│        one company per instance:
+          │ owns companies/home/…     │        another company is another instance
+          └──────┬────────────────────┘
                  │ spawns one process group per run / live chat
                  ▼
           bwrap … -- claude -p --output-format stream-json …   (stdin: briefing, stdout: events)
@@ -58,7 +58,7 @@ admin subcommands, plus a React single-page app served by the front.
 
 | Process | Started by | Runs as | What it does | Code |
 |---|---|---|---|---|
-| `hyperhq front` | `hyperhq-front.service` | `hyperhq` | Web UI, login/sessions, instance admin API, proxy to workers, `/health`, notification delivery, internal socket for workers | `src/front.rs`, `src/notify.rs`, `src/auth.rs`, `src/ldap.rs` |
+| `hyperhq front` | `hyperhq-front.service` | `hyperhq` | Web UI, login/sessions, Owner API, proxy to workers, `/health`, notification delivery, internal socket for workers | `src/front.rs`, `src/notify.rs`, `src/auth.rs`, `src/ldap.rs` |
 | `hyperhq worker --company <slug>` | `hyperhq-worker@<slug>.service` | `hq-<slug>` | Owns one company database; company API; scheduler and run supervision; background loops | `src/worker/` |
 | `claude` CLI (one per task run or live chat) | the worker (`src/run/supervisor.rs:127`) | `hq-<slug>`, inside bubblewrap when `sandbox = "bwrap"` | The agent | `src/adapter/claude.rs` |
 | `hyperhq mcp-stdio` | the CLI, from the run's `mcp.json` | same as the CLI, inside the sandbox | Bridges MCP JSON-RPC on stdio to the worker's MCP socket; needs no config file (`src/main.rs:152`) | `src/mcp_stdio.rs` |
@@ -95,6 +95,7 @@ uid, or `hq-<slug>` for company `<slug>` only.
 
 | Surface | Listener | Notes |
 |---|---|---|
+| Public routes | (in `src/front.rs`) | `/auth/*`, `/api/users`, `ANY /api/company/{*rest}` (proxied to the one worker's `/{rest}`), `POST /hooks/{routine}` (routine webhooks), `/health`, the UI files. No slug in any public path; `/api/companies…` and `/hooks/{slug}/…` are gone. |
 | Public UI/API | TCP `front.listen`, default `127.0.0.1:8470` (`src/config.rs:77`) | Loopback only; published with `sudo tailscale serve --bg --https=443 http://127.0.0.1:8470`. A busy port is an error, never another port (`src/front.rs:666`). |
 | Front ↔ worker | HTTP/1.1 over UDS (`src/uds.rs`, hyper client, one connection per request) | Front forwards `content-type`, `content-disposition`, `content-security-policy` back (`src/uds.rs:44`). |
 | Outbound from front | `reqwest`/`lettre`/`ldap3` | Web Push, webhooks, Telegram, SMTP for notifications; LDAP. |
@@ -213,7 +214,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `run_events` | 001 | The run's protocol: every stdout line with sequence number. Pruned after `protocol_keep_days`. |
 | `inbox` | 001, 012 | Items for people: shared (`user_id` NULL) or personal, coalesced with a `count`. |
 | `meta` | 001 | Key/value scratch. |
-| `members` | 002, 012 | Company members: role `viewer`/`member`/`admin`, team lead (`reports_to`). |
+| `members` | 002, 012 | Company members: role `member`/`admin`, team lead (`reports_to`). |
 | `projects` | 002, 025 | Projects: optional `repo_url` or `folder`, default `connectors`. |
 | `project_rights` | 002 | Per-person right on a project: `read`/`write`/`manage`. |
 | `mission`, `goals` | 002 | The single mission row and the goal tree. |
@@ -258,13 +259,13 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 
 | File | Responsibility |
 |---|---|
-| `src/front.rs` | `FrontState`; public router (UI files, `/auth/*`, `/api/users`, `/api/companies`, proxy, routine webhooks, `/health`); internal router for workers; CSRF rule; identity headers; admin functions that write the instance DB (`add_account`, `add_user`, `add_company`, `unpause_account`). |
+| `src/front.rs` | `FrontState`; public router (UI files, `/auth/*`, `/api/users`, `/api/company/…` proxy, routine webhooks, `/health`); internal router for workers; CSRF rule; identity headers; admin functions that write the instance DB (`add_account`, `add_user`, `add_company`, `unpause_account`). |
 | `src/auth.rs` | Argon2 passwords, session tokens (only hashes stored), login throttle, directory users. |
 | `src/ldap.rs` | LDAP (LLDAP) sign-in: service bind, search, user bind; group → role mapping. |
 | `src/notify.rs` | Notification channels (webhook, Telegram, e-mail, Web Push), per-person channel API, SSRF-safe resolver, delivery endpoint for workers. |
 | `src/cli.rs` | Pinned CLI versions: install into `data_dir/cli/<v>`, probe, activate, roll back, per-company pin; latest-version check; probe token. |
 | `src/setup.rs` | `hyperhq setup`, the first-run wizard (root): asks everything, prepares and checks (OS user, sandbox, CLI probe), then writes through `admin …` children run as each file's owner (`runuser`); the company-side admin commands. |
-| `src/system.rs` | System inbox of instance admins (`/api/system*`): notices, daily CLI version check, one-click install job, rollback, probe token. Never installs on its own. |
+| `src/system.rs` | System inbox of the Owner (`/api/system*`): notices, daily CLI version check, one-click install job, rollback, probe token. Never installs on its own. |
 | `src/ops.rs` | `admin snapshot`, `admin update` (snapshot, swap, restart, health check, auto-rollback), `admin rollback [--restore]`, skill import. |
 | `src/mcp_stdio.rs` | The MCP stdio server inside runs; forwards `tools/list` and `tools/call` to the worker. |
 
@@ -326,9 +327,9 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | File | Responsibility |
 |---|---|
 | `main.tsx` | Mounts `<App/>`. |
-| `App.tsx` | Session check (`/auth/me`), login form, re-login overlay on `SESSION_ENDED`, the shell with company switcher and view selection by route. |
-| `api.ts` | `api()` fetch wrapper (always JSON, raises `ApiError`, fires `SESSION_ENDED` on 401), `apiText()`, `co(slug)` for company calls, shared types. |
-| `router.ts` | Hash routes `#/c/<slug>/<view>[/<id>]` and `#/me`: `parse`, `href`, `useRoute`. |
+| `App.tsx` | Session check (`/auth/me`), login form, re-login overlay on `SESSION_ENDED`, the shell (`navBlocks`: work, team, company and, for admins, admin; keys 1-9) and view selection by route. |
+| `api.ts` | `api()` fetch wrapper (always JSON, raises `ApiError`, fires `SESSION_ENDED` on 401), `apiText()`, `co(method, path)` for company calls (`/api/company/…`), shared types. |
+| `router.ts` | Hash routes without a company: `#/inbox`, `#/tasks/<id>`, `#/team/agents`, `#/team/people`, `#/company/mission|costs`, `#/admin/<section>` (`ADMIN_SECTIONS`) and `#/me`: `parse`, `href`, `useRoute`. |
 | `poll.ts` | `usePoll`: load now and every N ms while the tab is visible; only the newest answer wins. |
 | `events.ts` | Turns stored stream-json lines into readable lines for the live run view. |
 | `board.ts` | Board columns and sorting. |
@@ -389,14 +390,14 @@ Browser                      front (src/front.rs:250)                    instanc
 
 ### 5.2 A browser API call through the front to a worker
 
-Example: `PATCH /api/companies/home/tasks/<id>`.
+Example: `PATCH /api/company/tasks/<id>`.
 
-1. **Route** — `/api/companies/{slug}/{*rest}` → `proxy` (`src/front.rs:807`).
-2. **Authenticate** (`src/front.rs:188`): a `Bearer ghq_sk_<slug>_…` header is a service key and is
+1. **Route** — `/api/company/{*rest}` → `proxy` (`src/front.rs:761`).
+2. **Authenticate** (`src/front.rs:184`): a `Bearer ghq_sk_<slug>_…` header is a service key and is
    passed through unchecked (the worker checks it); anything else needs a live session cookie, and
    mutating methods must pass `csrf_ok`.
-3. **Company check**: valid slug and a row in `companies`; otherwise 404 (after auth, so names
-   cannot be probed).
+3. **Company**: the slug comes from `the_company` (the one row in `companies`), never from the path;
+   without a row the answer is 503 `no company yet` (after auth).
 4. **Path filter**: first segment `internal`, `health` or `mcp`, or any `.`/`..` segment → 404.
    The raw (still percent-encoded) path and query are forwarded; body limit 16 MiB.
 5. **Identity headers** (`src/front.rs:223`), built from scratch so nothing the client sent under
@@ -408,8 +409,8 @@ Example: `PATCH /api/companies/home/tasks/<id>`.
    matched route must be in `KEY_ROUTES` with a scope the key has, else 403.
 8. **`Actor` extractor** (`src/worker/api.rs:115`): a bearer token is looked up in `service_keys`;
    otherwise `x-hyperhq-front` must hash to the `front_auth_hash` the worker learned from the front
-   (`learn_account`, `src/worker/mod.rs:196`). The role comes from `members`; instance admins are
-   `Admin` everywhere.
+   (`learn_account`, `src/worker/mod.rs:196`). The role comes from `members`; the Owner is
+   `Admin`.
 9. **Handler**: runs inside `api::db(...)` on the blocking pool; calls
    `check(c, &actor, Permission::…, project)` (`src/worker/api.rs:171`), opens a transaction,
    changes data, writes `audit::record` in the same transaction, commits. Wakes (agent runs) are
@@ -418,10 +419,7 @@ Example: `PATCH /api/companies/home/tasks/<id>`.
     `content-security-policy`, and adds `x-content-type-options: nosniff`. An unreachable worker is
     502.
 
-`GET /api/companies` is handled by the front itself: it asks every worker `GET /me` with the
-caller's identity and lists the ones that answer (instance admins also see unreachable ones).
-
-Routine webhooks (`POST /hooks/{slug}/{routine}`, `src/front.rs:102`) skip the session: the front
+Routine webhooks (`POST /hooks/{routine}`, `src/front.rs:98`) skip the session: the front
 forwards only `x-hyperhq-token` to the worker's `/internal/routines/{id}/webhook`, which compares
 its hash with `routines.webhook_hash`, requires `enabled = 1`, and refuses a second firing within
 60 s (`src/worker/api.rs:3263`). Every failure looks like 401 to the caller.
@@ -760,9 +758,9 @@ given and calls `Actor::can`:
 | Actor | Rule |
 |---|---|
 | Human, no membership | nothing |
-| Human `admin` (or instance admin) | everything |
+| Human `admin` (or the Owner) | everything |
 | Human with a project right (inside that project) | `manage` → Read, WriteTasks, ManageProject; `write` → Read, WriteTasks; `read` → Read. Replaces the company role up or down. |
-| Human `member` / `viewer` | Read + WriteTasks / Read |
+| Human `member` | Read + WriteTasks |
 | Service key | Read + WriteTasks, further limited per route by `KEY_ROUTES` + scopes (`tasks:read`, `tasks:write`, `comments:write`, `agents:read`, `runs:read`) |
 | Agent (MCP) | Read + WriteTasks, further limited by `may_write` |
 | System | everything |
@@ -810,9 +808,9 @@ worker: mark sent / back off 10 s·2^n up to 1 h; give up after 20 attempts (inb
 
 Config `[ldap]`: URL (`ldaps://` or `ldap://` + `starttls`), service `bind_dn` with
 `bind_password_file`, `base_dn`, `uid_attribute` (default `uid`), `id_attribute` (default `entryUUID`), mail/name attributes, optional `admin_group`, and
-`[[ldap.groups]]` group → company → role. Sign-in: service bind, search `(<uid_attribute>=<login>)`,
-exactly one entry, bind as that DN with the password. `roles()` takes the highest role per mapped
-company (`None` removes membership) and the admin flag; the front pushes them to workers via
+`[[ldap.groups]]` group → role. Sign-in: service bind, search `(<uid_attribute>=<login>)`,
+exactly one entry, bind as that DN with the password. `roles()` takes the highest mapped role
+(`None` removes membership) and the admin flag. Without any `[[ldap.groups]]` LDAP decides only login and Owner (`admin_group`): membership is left alone and people are added by hand; otherwise the front pushes the role to the worker via
 `PUT /members/{id}/sync` in the background, newest sign-in wins (`src/front.rs:403`).
 Accounts are linked by the entry's `id_attribute` in `users.directory_id`, so a renamed uid keeps the
 account. Username, e-mail and full name are refreshed at each sign-in; an unusable or taken uid gets
@@ -901,10 +899,10 @@ The front joins a new worker group only on restart.
 |---|---|---|
 | `account-add <id> --kind subscription\|api_key` | Insert into `accounts`. | `hyperhq` |
 | `account-unpause <id>` | Clear `paused_until_ms`, audit, tell each worker (`/internal/account-unpause` with the front key). | `hyperhq` |
-| `company-add <slug> --account <id>` | Insert into `companies`. | `hyperhq` |
+| `company-add <slug> --account <id>` | Insert into `companies`; refused when the instance already runs a company. | `hyperhq` |
 | `user-add <username> --email … --name … [--instance-admin]` | Password from stdin's first line (≥ 12 chars); prints the new id. | `hyperhq` |
 | `user-rename <old> <new>` | Change a username (directory accounts refused). | `hyperhq` |
-| `member-add <company> <user-id> --name … --role viewer\|member\|admin` | Upsert into the company's `members` (`src/setup.rs`). | `hq-<slug>` |
+| `member-add <company> <user-id> --name … --role member\|admin` | Upsert into the company's `members` (`src/setup.rs`); used by `hyperhq setup`, which runs it as `hq-<slug>` (that user cannot read `instance.db`, so the slug is passed). | `hq-<slug>` |
 | `secret-set <company> <name>` | Value from stdin's first line, encrypted with the company's `secret.key`. | `hq-<slug>` |
 | `agent-add <company>` | AGENT.md from stdin, saved with `agents::save`. | `hq-<slug>` |
 | `cli-probe` | Probe the active CLI with the token in the environment. | `hyperhq` |
@@ -912,8 +910,8 @@ The front joins a new worker group only on restart.
 | `cli-install <version>` | Run `cli_installer` (default `npm install -g --prefix {dir} @anthropic-ai/claude-code@{version}`) into `cli/<v>.installing`, rename, probe with `cli_probe_model` (one `-p` run must return a successful `result`), then mark `active` (old one `previous`). Never reinstalls an active/previous version. Workers pick it up within a minute. | `hyperhq` (with a token for the probe) |
 | `cli-rollback` | Swap `active` with the newest `previous`. | `hyperhq` |
 | `cli-token-set` | Store the probe credential (stdin's first line) in `cli-probe.token`; probes use it when the environment has none. | `hyperhq` |
-| `cli-pin <company> [version]` | Pin a company to a probed version, or follow the active one again (`src/cli.rs:155`). | `hyperhq` |
-| `skills-import --company <slug> <dir>` | Upload skill folders through the worker with the front key. | `hyperhq` |
+| `cli-pin [version]` | Pin the company to a probed version, or follow the active one again (`src/cli.rs:47`). | `hyperhq` |
+| `skills-import <dir>` | Upload skill folders through the worker with the front key. | `hyperhq` |
 | `snapshot [--label]` | Copy every DB (no migration) into `admin-snapshots/<label>/`. | root |
 | `update <binary> [--target]` | See below. | root |
 | `rollback [--restore <dir>] [--target]` | See below. | root |
@@ -942,12 +940,11 @@ are 0600 and fsynced.
 
 ### 9.5 `/health`
 
-Front `GET /health` (`src/front.rs:744`, unauthenticated): asks each worker's `/health` (2 s
-timeout) and returns 200 `{"status":"ok"}` only if every worker is reachable, its last successful
+Front `GET /health` (`src/front.rs:744`, unauthenticated): asks the worker's `/health` (2 s
+timeout) and returns 200 `{"status":"ok"}` only if the worker is reachable, its last successful
 tick is younger than `3 × tick_ms + 5 s`, and it has learned the front's key (`front_linked`);
-otherwise 503 `degraded`. Per worker: `reachable`, `tick_age_ms`, `queued`, `running`,
-`paused_until_ms`, `sandbox`, `snapshot_age_ms`; plus `instance_snapshot_age_ms`. Company names
-appear only for a logged-in instance admin. The worker's own `/health` (`src/worker/api.rs:374`) is
+otherwise 503 `degraded` (also before `company-add`, with `worker: null`). The `worker` object: `reachable`, `tick_age_ms`, `queued`, `running`,
+`paused_until_ms`, `sandbox`, `snapshot_age_ms`; plus `instance_snapshot_age_ms`. The company name is never shown. The worker's own `/health` (`src/worker/api.rs:374`) is
 not reachable through the proxy.
 
 ---
@@ -1002,7 +999,7 @@ built UI on `http://localhost:8470` (`dev@example.org` / `development password`,
 ### A new company API endpoint
 
 1. Add the route in `api::router` (`src/worker/api.rs:256`). The front needs no change: it proxies
-   everything under `/api/companies/<slug>/` except `internal`, `health`, `mcp`.
+   everything under `/api/company/` except `internal`, `health`, `mcp`.
 2. Write the handler like the others (e.g. `put_secret`, `src/worker/api.rs:3945`):
 
    ```rust
@@ -1063,10 +1060,10 @@ built UI on `http://localhost:8470` (`dev@example.org` / `development password`,
 
 ### A UI view
 
-1. Create `web/src/views/<Name>.tsx`; load with `usePoll(() => co(slug)("GET", "/…"), ms, [slug])`,
+1. Create `web/src/views/<Name>.tsx`; load with `usePoll(() => co("GET", "/…"), ms, [])`,
    act with `useAction()`, show errors with `ErrorLine`.
 2. Add the route to `Route`, `parse` and `href` in `web/src/router.ts`; render it in `Shell`
-   (`web/src/App.tsx:146-156`) and add a nav link.
+   (`web/src/App.tsx`) and add an entry to `navBlocks`.
 3. Put pure logic in a `.ts` module and test it in `logic.test.ts`.
 
 ### Other common changes

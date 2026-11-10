@@ -26,7 +26,7 @@ suite("company goals", () => {
   });
 
   it("shows status chips, not controls, to people who are not admins", () => {
-    const html = renderToStaticMarkup(createElement(Goals, { slug: "lab", goals: [goal("ship"), goal("tty", "ship")], error: null, done: () => undefined }));
+    const html = renderToStaticMarkup(createElement(Goals, { goals: [goal("ship"), goal("tty", "ship")], error: null, done: () => undefined }));
     expect(html).toContain("└─ ");
     expect(html).toContain('class="chip vio"');
     expect(html).not.toContain("<select");
@@ -106,7 +106,7 @@ suite("rename", () => {
 
   it("offers Rename for local accounts, including the admin themself, but not for directory people", () => {
     const html = render(createElement(Members, {
-      slug: "lab", members: [member("me"), member("loc"), member("dir")] as never, users: [user("me", false), user("loc", false), user("dir", true)],
+      members: [member("me"), member("loc"), member("dir")] as never, users: [user("me", false), user("loc", false), user("dir", true)],
       me: "me", error: null, done: () => undefined,
     }));
     expect(html.match(/>Rename</g)).toHaveLength(2);

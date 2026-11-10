@@ -1,5 +1,5 @@
 import { describe as suite, expect, it } from "vitest";
-import { href, parse } from "./router";
+import { ADMIN_SECTIONS, href, parse, type Route } from "./router";
 import { clampCursor, dueState, groupByStatus, matches, moveCursor } from "./board";
 import { splitLabels } from "./views/Board";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -11,22 +11,24 @@ import { findKey, keyList } from "./hotkeys";
 import { draftTitle } from "./views/NewTask";
 import { Pane } from "./views/common";
 import { fyi, toEntries } from "./views/Inbox";
+import { navBlocks, shellState } from "./App";
 
 suite("router", () => {
-  it("parses and builds routes", () => {
-    expect(parse("#/")).toEqual({ view: "home" });
-    expect(parse(href({ view: "system" }))).toEqual({ view: "system" });
-    expect(parse("#/c/home")).toEqual({ view: "inbox", slug: "home" });
-    expect(parse("#/c/home/board")).toEqual({ view: "board", slug: "home" });
-    expect(parse("#/c/home/tasks/t%2F1")).toEqual({ view: "task", slug: "home", id: "t/1" });
-    expect(parse("#/c/home/costs")).toEqual({ view: "costs", slug: "home" });
-    expect(parse("#/c/home/docs")).toEqual({ view: "docs", slug: "home" });
-    expect(parse("#/c/home/secrets")).toEqual({ view: "secrets", slug: "home" });
-    expect(parse(href({ view: "doc", slug: "home", id: "d1" }))).toEqual({ view: "doc", slug: "home", id: "d1" });
-    expect(parse(href({ view: "chat", slug: "home", id: "c1" }))).toEqual({ view: "chat", slug: "home", id: "c1" });
-    for (const r of [parse("#/c/home/agents/a1"), parse("#/c/lab/company"), parse("#/c/x/tasks/1")]) {
-      expect(parse(href(r))).toEqual(r);
-    }
+  it("round-trips every route", () => {
+    const routes: Route[] = [
+      ...(["me", "inbox", "board", "docs", "projects", "agents", "people", "mission", "costs"] as const).map((view) => ({ view })),
+      ...(["task", "agent", "chat", "doc"] as const).map((view) => ({ view, id: "x/1" })),
+      ...ADMIN_SECTIONS.map(([section]) => ({ view: "admin" as const, section })),
+    ];
+    for (const r of routes) expect(parse(href(r))).toEqual(r);
+  });
+  it("maps urls and falls back", () => {
+    expect(parse("#/tasks/t%2F1")).toEqual({ view: "task", id: "t/1" });
+    expect(parse("#/")).toEqual({ view: "inbox" });
+    expect(parse("#/c/lab")).toEqual({ view: "inbox" });
+    expect(parse("#/admin/nope")).toEqual({ view: "admin", section: "settings" });
+    expect(href({ view: "agents" })).toBe("#/team/agents");
+    expect(href({ view: "chat", id: "c1" })).toBe("#/team/chats/c1");
   });
 });
 
@@ -141,16 +143,6 @@ suite("markdown", () => {
   });
 });
 
-suite("company sections", () => {
-  it("routes each section and falls back to the mission", () => {
-    expect(parse("#/c/lab/company")).toEqual({ view: "company", slug: "lab", section: "mission" });
-    expect(parse("#/c/lab/company/audit")).toEqual({ view: "company", slug: "lab", section: "audit" });
-    expect(parse("#/c/lab/company/nope")).toEqual({ view: "company", slug: "lab", section: "mission" });
-    expect(href({ view: "company", slug: "lab", section: "mission" })).toBe("#/c/lab/company");
-    expect(parse(href({ view: "company", slug: "lab", section: "gates" }))).toEqual({ view: "company", slug: "lab", section: "gates" });
-  });
-});
-
 suite("hotkeys", () => {
   const run = () => undefined;
   it("expands labels into keys", () => {
@@ -208,5 +200,39 @@ suite("inbox entries", () => {
     const [q, review, notice] = toEntries({ ...none, items: [item("question"), item("delivery_review"), item("run_failed")] }, call);
     expect([fyi(q), fyi(review), fyi(notice)]).toEqual([false, false, true]);
     expect([q.decide, review.yes, notice.no]).toEqual([undefined, "Let through", "Dismiss"]);
+  });
+});
+
+suite("nav", () => {
+  const texts = (role: string, owner: boolean) => navBlocks(role, owner).map((b) => [b.title, b.items.map((i) => i.text)]);
+  const adminTexts = ADMIN_SECTIONS.map(([, t]) => t);
+  it("gives members work, team and company", () => {
+    expect(texts("member", false)).toEqual([
+      ["work", ["Inbox", "Board", "Projects", "Docs"]],
+      ["team", ["Agents", "People"]],
+      ["company", ["Mission & goals", "Costs"]],
+    ]);
+  });
+  it("adds the admin block, with System for the Owner only", () => {
+    expect(texts("admin", false).at(-1)).toEqual(["admin", adminTexts.filter((t) => t !== "System")]);
+    expect(texts("admin", true).at(-1)).toEqual(["admin", adminTexts]);
+    expect(texts("member", true)).toHaveLength(3);
+  });
+  it("numbers the items 1-9 in order", () => {
+    const items = navBlocks("admin", true).flatMap((b) => b.items);
+    expect(items.slice(0, 9).map((i) => [i.key, i.text])).toEqual([
+      ["1", "Inbox"], ["2", "Board"], ["3", "Projects"], ["4", "Docs"], ["5", "Agents"], ["6", "People"],
+      ["7", "Mission & goals"], ["8", "Costs"], ["9", "Settings"],
+    ]);
+    expect(items.slice(9).every((i) => i.key === " ")).toBe(true);
+  });
+});
+
+suite("shellState", () => {
+  it("maps the /me status to a shell state", () => {
+    expect(shellState(200)).toBe("ready");
+    expect(shellState(403)).toBe("not-member");
+    expect(shellState(503)).toBe("no-company");
+    expect(shellState(502)).toBe("unreachable");
   });
 });

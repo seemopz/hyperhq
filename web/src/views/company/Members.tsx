@@ -5,19 +5,19 @@ import { Button, Empty, ErrorLine, Field, Modal, useAction, useShell, useToast }
 import type { InstanceUser, Member } from "./model";
 import { FormActions, SectionPane } from "./parts";
 
-const ROLES = ["viewer", "member", "admin"];
+const ROLES = ["member", "admin"];
 
 /// Members with role and team lead. Admins change both in place and remove people (with undo);
-/// instance admins also add people of the instance, create logins and reset local passwords.
+/// the Owner also adds people of the instance, create logins and reset local passwords.
 export function Members(
-  { slug, members, users, me, error, done }:
-  { slug: string; members: Member[]; users: InstanceUser[] | null; me: string; error: string | null; done: () => unknown },
+  { members, users, me, error, done }:
+  { members: Member[]; users: InstanceUser[] | null; me: string; error: string | null; done: () => unknown },
 ) {
   const shell = useShell();
   const admin = shell.role === "admin";
   const toast = useToast();
   const act = useAction();
-  const call = co(slug);
+  const call = co;
   const [popup, setPopup] = useState<"add" | "login" | null>(null);
   const [reset, setReset] = useState<Member | null>(null);
   const [rename, setRename] = useState<Member | null>(null);
@@ -26,6 +26,7 @@ export function Members(
   const fixed = (m: Member) => m.user_id === me || (m.role === "admin" && admins === 1);
   const local = (id: string) => users?.some((u) => u.id === id && !u.directory) ?? false;
   const directory = (id: string) => users?.some((u) => u.id === id && u.directory) ?? false;
+  const owner = (id: string) => users?.some((u) => u.id === id && u.instance_admin) ?? false;
   // Only the changed field: another admin's change to the other one stays.
   const set = (m: Member, patch: { role?: string; reports_to?: string }) => act.run(() => call("PATCH", `/members/${encodeURIComponent(m.user_id)}`, patch), done);
   const remove = async (m: Member) => {
@@ -35,12 +36,12 @@ export function Members(
   const canAdd = admin && users !== null;
   useHotkeys(canAdd ? [{ key: "n", text: "add person", status: true, run: () => setPopup("add") }] : []);
   return (
-    <SectionPane slug={slug} title={`members ${members.length}`} className="flush">
+    <SectionPane title={`members ${members.length}`} className="flush">
       <div className="tools">
         {canAdd ? <>
           <Button variant="primary" onClick={() => setPopup("add")}>[n] Add person</Button>
           <Button onClick={() => setPopup("login")}>New login</Button>
-        </> : <span className="muted">{admin ? "Only instance admins add people and create logins." : "Only company admins change members."}</span>}
+        </> : <span className="muted">{admin ? "Only the Owner adds people and creates logins." : "Only company admins change members."}</span>}
       </div>
       <ErrorLine error={error ?? act.error} />
       {members.length === 0 && <Empty title="No members yet." />}
@@ -49,6 +50,7 @@ export function Members(
           <span className="fill">
             {m.name}
             {m.user_id === me && <span className="muted"> · you</span>}
+            {owner(m.user_id) && <> <span className="chip vio">owner</span></>}
             {directory(m.user_id) && <> <span className="chip">directory</span></>}
           </span>
           {admin && !fixed(m) ? (
@@ -75,7 +77,7 @@ export function Members(
           )}
         </div>
       ))}
-      {popup === "add" && users && <AddPerson slug={slug} candidates={users.filter((u) => !u.disabled && !names.has(u.id))} newLogin={() => setPopup("login")} close={() => setPopup(null)} done={done} />}
+      {popup === "add" && users && <AddPerson candidates={users.filter((u) => !u.disabled && !names.has(u.id))} newLogin={() => setPopup("login")} close={() => setPopup(null)} done={done} />}
       {popup === "login" && <NewLogin close={() => setPopup(null)} done={done} />}
       {reset && <ResetPassword member={reset} close={() => setReset(null)} />}
       {rename && <Rename member={rename} self={rename.user_id === me} refreshUser={shell.refreshUser} username={users?.find((u) => u.id === rename.user_id)?.username ?? ""} close={() => setRename(null)} done={done} />}
@@ -84,8 +86,8 @@ export function Members(
 }
 
 function AddPerson(
-  { slug, candidates, newLogin, close, done }:
-  { slug: string; candidates: InstanceUser[]; newLogin: () => void; close: () => void; done: () => unknown },
+  { candidates, newLogin, close, done }:
+  { candidates: InstanceUser[]; newLogin: () => void; close: () => void; done: () => unknown },
 ) {
   const [pick, setPick] = useState("");
   const [role, setRole] = useState("member");
@@ -93,7 +95,7 @@ function AddPerson(
   const toast = useToast();
   const add = () => {
     const u = candidates.find((x) => x.id === pick)!;
-    act.run(() => co(slug)("PUT", `/members/${encodeURIComponent(u.id)}`, { name: u.name, role }), async () => { await done(); toast(`${u.name} is a ${role} now.`); close(); });
+    act.run(() => co("PUT", `/members/${encodeURIComponent(u.id)}`, { name: u.name, role }), async () => { await done(); toast(`${u.name} is a ${role} now.`); close(); });
   };
   return (
     <Modal title="add a person" onClose={close} narrow>
@@ -152,7 +154,7 @@ export function NewLogin({ close, done }: { close: () => void; done: () => unkno
   );
 }
 
-/// Instance admins set a new local password for someone who forgot theirs; their sessions end.
+/// The Owner sets a new local password for someone who forgot theirs; their sessions end.
 function ResetPassword({ member, close }: { member: Member; close: () => void }) {
   const [password, setPassword] = useState("");
   const act = useAction();

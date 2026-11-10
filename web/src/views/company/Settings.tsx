@@ -21,17 +21,17 @@ const GROUPS: [string, Switch[]][] = [
 
 /// Company-wide settings (spec §4, §12), grouped; every change waits for one Save in the save bar. Projects can override some.
 export function Settings(
-  { slug, values, error, agents, done }:
-  { slug: string; values: Record<string, string> | null; error: string | null; agents: { name: string }[]; done: () => unknown },
+  { values, error, agents, done }:
+  { values: Record<string, string> | null; error: string | null; agents: { name: string }[]; done: () => unknown },
 ) {
   const bar = useAction();
   const [draft, setDraft] = useState<Record<string, string>>({});
-  if (!values) return <SectionPane slug={slug} title="settings">{error === "not allowed" ? <NotAllowed what="Settings" /> : <ErrorLine error={error} />}</SectionPane>;
+  if (!values) return <SectionPane title="settings">{error === "not allowed" ? <NotAllowed what="Settings" /> : <ErrorLine error={error} />}</SectionPane>;
   const val = (k: string) => draft[k] ?? values[k] ?? "";
   const put = (k: string, v: string) => setDraft({ ...draft, [k]: v });
   // An empty language is never saved.
   const changed = Object.entries(draft).filter(([k, v]) => v !== values[k] && (k !== "agent_language" || v.trim()));
-  const save = () => bar.run(async () => { for (const [k, v] of changed) await co(slug)("PUT", `/settings/${k}`, { value: v }); }, async () => { await done(); setDraft({}); });
+  const save = () => bar.run(async () => { for (const [k, v] of changed) await co("PUT", `/settings/${k}`, { value: v }); }, async () => { await done(); setDraft({}); });
   const gate = val("review_gate");
   const known = agents.some((a) => [`agent:${a.name}`, `agent:${a.name}+human`].includes(gate));
   const sw = ([key, text, hint]: Switch) => (
@@ -41,7 +41,7 @@ export function Settings(
     </div>
   );
   return (
-    <SectionPane slug={slug} title="settings" className="flush">
+    <SectionPane title="settings" className="flush">
       <form onSubmit={(e) => { e.preventDefault(); save(); }}>
         {GROUPS.map(([title, list], i) => (
           <section key={title} className="co-line stack">

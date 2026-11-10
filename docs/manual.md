@@ -1,12 +1,12 @@
 # HyperHQ user manual
 
-HyperHQ is a workplace where people and AI agents work on tasks together. Each agent is the `claude` CLI, run in a sandbox. Work is organised per company, in a web UI.
+HyperHQ is a workplace where people and AI agents work on tasks together. Each agent is the `claude` CLI, run in a sandbox. One HyperHQ instance is one company. You work in it through a web UI.
 
 This manual is for three kinds of readers:
 
 - **Members** who create tasks, answer agents and review their work.
 - **Company admins** who set up agents, projects and settings.
-- **The owner** (instance admin) who runs the instance and creates logins.
+- **The Owner** who runs the instance and creates logins.
 
 Installing, updating and backing up HyperHQ is not covered here. See [ops/README.md](../ops/README.md) and, for moving from Paperclip, [ops/CUTOVER.md](../ops/CUTOVER.md).
 
@@ -18,7 +18,7 @@ Names in **bold** are the exact labels of views and buttons in the UI.
 
 | Concept | What it is |
 |---|---|
-| **Company** | An isolated organisation, e.g. `home`. It has its own database, agents, secrets, settings and budgets. You only see companies you are a member of. |
+| **Company** | The organisation this instance runs. It has its own database, agents, secrets, settings and budgets. An instance has exactly one company; a second company is a second instance. |
 | **Project** | A workspace inside a company. It can have a git repository or a server folder, its own connectors and its own rights. Tasks and documents can belong to a project or to the whole company. |
 | **Mission** | One text per company: why the company exists. Agents get it with every task. |
 | **Goal** | Something the company wants to reach. Goals can sit under other goals. Tasks can point to a goal. Agents get the mission and the goal chain as their "why". |
@@ -45,15 +45,14 @@ The list is fixed. Labels are free-form on top.
 
 ### Roles and rights
 
-Every person has one role per company.
+Every person has one role in the company.
 
 | Role | Can do |
 |---|---|
-| **viewer** | Read tasks, runs, agents, documents and costs. Cannot change anything. |
-| **member** | Everything a viewer can, plus: create and edit tasks, comment, assign work, decide approvals, plans and mail drafts, stop runs, write documents, chat with agents, run routines by hand, create personal agents (when allowed). |
+| **member** | Read tasks, runs, agents, documents and costs, plus: create and edit tasks, comment, assign work, decide approvals, plans and mail drafts, stop runs, write documents, chat with agents, run routines by hand, create personal agents (when allowed). |
 | **admin** | Everything. Also: agents, skills, settings, members, projects, goals, mission, routines, connectors, gates, secrets, service keys, budgets, Nextcloud mirror, audit log. |
 
-An **instance admin** (the owner) is an admin in every company. In the UI, only instance admins create logins, add people to companies and reset passwords.
+The **Owner** (the login that runs the instance) is an admin of the company. In the UI, only the Owner creates logins, adds people to the company and resets passwords. The member list shows the Owner with the badge **owner**.
 
 **Project rights** override the company role inside one project, up or down. Company admins always keep full rights.
 
@@ -67,6 +66,21 @@ Without an entry, the company role applies. Changing a repository, folder or con
 
 **Agent rights** are the `may_*` switches in an agent's `AGENT.md`. See [Rights](#rights-may_).
 
+### Navigation and keys
+
+The left column has up to four blocks. Admins see all four, members the first three.
+
+| Block | Entries (key) | URL |
+|---|---|---|
+| **work** | **Inbox** (`1`), **Board** (`2`), **Projects** (`3`), **Docs** (`4`) | `#/inbox`, `#/board`, `#/projects`, `#/docs` |
+| **team** | **Agents** (`5`), **People** (`6`) | `#/team/agents`, `#/team/people` |
+| **company** | **Mission & goals** (`7`), **Costs** (`8`) | `#/company/mission`, `#/company/costs` |
+| **admin** | **Settings** (`9`), **Secrets**, **Connectors**, **Agent templates**, **Approval gates**, **Nextcloud mirror**, **Routines**, **Audit log**, and **System** (Owner only) | `#/admin/<section>`, e.g. `#/admin/secrets` |
+
+Single pages: `#/tasks/<id>`, `#/docs/<id>`, `#/team/agents/<id>`, `#/team/chats/<id>`. Your notifications are under `0` (`#/me`). `q` logs out, `[` and `]` move between panes, `?` lists the keys of the page.
+
+If the Board or Docs are switched off, their links disappear. Until the Owner has set up the company, the page says so and only your notifications work.
+
 ---
 
 ## 2. Signing in
@@ -77,9 +91,9 @@ Without an entry, the company role applies. Changing a repository, folder or con
 2. Enter your **Username** and **Password**.
 3. Click **Log in**.
 
-You land in the **Inbox** of your first company. If you belong to several companies, pick one in the company list at the top.
+You land in the **Inbox**.
 
-There is no self sign-up. An instance admin creates your login (see [Members](#members)), or you sign in through LDAP.
+There is no self sign-up. The Owner creates your login (see [Members](#members)), or you sign in through LDAP.
 
 Five wrong passwords within 15 minutes block further tries for that account for a while. Different spellings of your name count as one.
 
@@ -89,9 +103,9 @@ If the owner configured LDAP, enter your LDAP uid as the username and your LDAP 
 
 - Your account is created at your first sign-in. Your username, e-mail and full name are refreshed from the directory at every sign-in. If your uid is unusable as a username (for example it starts with a digit), HyperHQ derives one and you still sign in with your uid. If that derived name is already taken, you get it with `-2` appended; you still sign in with your uid (the `-2` name works too). If your uid later changes in LDAP to a name another account already has, you keep your old username and sign in with that.
 - A local account with the same username as your uid wins: while a local `admin` exists, the directory's own `admin` cannot sign in.
-- Your LDAP groups set your role in each company the configuration names. They are applied at every sign-in, so a role change made in the UI is overwritten at your next sign-in.
+- Your LDAP groups set your role in the company (when the instance maps groups; otherwise an admin adds you by hand). They are applied at every sign-in, so a role change made in the UI is overwritten at your next sign-in.
 - An LDAP session lasts 12 hours and is not extended. Change your LDAP password in LDAP, not in HyperHQ.
-- An existing local account keeps its history only after an instance admin links it to the directory. There is no button for this; see [ops/README.md](../ops/README.md#ldap).
+- An existing local account keeps its history only after the Owner links it to the directory. There is no button for this; see [ops/README.md](../ops/README.md#ldap).
 
 ### Sessions
 
@@ -107,9 +121,9 @@ If the owner configured LDAP, enter your LDAP uid as the username and your LDAP 
 
 All your other sessions end.
 
-### Reset someone's password (instance admins)
+### Reset someone's password (the Owner)
 
-1. Open **Company**, section **Members**.
+1. Open **People** (block **team**).
 2. Click **reset password** next to the person. It is shown for local logins only, and not for yourself.
 3. Enter a new password with 12 or more characters and click **Set**.
 
@@ -238,7 +252,7 @@ What a comment does:
 - It answers the agent's open questions on the task.
 - `@name` wakes the named agent on this task. It can read the task and reply in the thread, but not change the task. Names are matched without regard to case. Mentions inside code blocks or `inline code` are ignored. Someone else's personal agent is not woken.
 
-Comments on `done` or `cancelled` tasks wake nobody. Viewers cannot comment.
+Comments on `done` or `cancelled` tasks wake nobody.
 
 ### Results and previews
 
@@ -417,7 +431,7 @@ Personal agents have limits:
 
 ## 6. Reviews and approvals
 
-Four company settings decide who checks agents' work. Admins set them in **Company** → **Settings**. Projects can override them (see [Projects](#projects)).
+Four company settings decide who checks agents' work. Admins set them in **Admin** → **Settings**. Projects can override them (see [Projects](#projects)).
 
 ### Review before done (review gate)
 
@@ -503,7 +517,7 @@ Click **Turn into task**. HyperHQ creates a task for the chat's agent. The title
 - Each page shows its project (or **company**), revision and last change.
 - To create a page: under **New page**, enter a **Title**, pick **Belongs to** (**the company** or a project), click **Create**.
 
-Members can create and edit pages. Viewers can read.
+Members can create and edit pages.
 
 ### Edit a page
 
@@ -571,13 +585,15 @@ What budgets do:
 
 ## 10. Company settings
 
-**Company** holds everything an admin sets up. Sections you may not use show "not allowed".
+Everyone sees **Projects**, **People** and **Mission & goals**; the rest sits in the **admin** block. Pages you may not use show "not allowed".
 
 ### Mission
 
-Edit the text under **Mission** and click **Save mission**. Admins only.
+Edit the text under **Mission** (page **Mission & goals**) and click **Save mission**. Admins only.
 
 ### Goals
+
+Below the mission on the same page.
 
 - Type a title and click **New goal**.
 - Change a goal's status: active, achieved, dropped. Only active goals can be picked for new tasks.
@@ -608,17 +624,17 @@ Click **settings** next to a project to override company settings for it. Pick *
 
 Admins see all members with:
 
-- A **Role** list: viewer, member, admin.
+- A **Role** list: member, admin.
 - **team lead**: the person who approves agents' tasks for this member.
 - **remove**: ends the membership. Their personal agents are paused, their notices are closed, and admins get a notice about their open tasks.
 
-Instance admins also see:
+The Owner also sees:
 
 - **add a person…** and **Add as member**: add an existing login to this company as a member.
 - **Create a login for someone new**: enter **Username**, **E-mail**, **Name** and a **First password (at least 12 characters)**, then click **Create login**. Then add the person as a member. Tell them to change their password.
-- **reset password**: see [Signing in](#reset-someones-password-instance-admins).
+- **reset password**: see [Signing in](#reset-someones-password-the-owner).
 
-With LDAP, the directory decides membership in the companies it maps.
+With LDAP, the directory decides membership in the company only when `[[ldap.groups]]` are configured. Without any, LDAP decides only login and Owner (`admin_group`); add people to the company by hand.
 
 ### Settings
 
@@ -756,7 +772,7 @@ Service keys let other programs use the company API. Admins manage them.
 
 **revoke** ends a key.
 
-A program sends `Authorization: Bearer <key>` to `/api/companies/<company>/…`. A key reaches only these routes:
+A program sends `Authorization: Bearer <key>` to `/api/company/…`. A key reaches only these routes:
 
 | Scope | Routes |
 |---|---|
@@ -866,7 +882,7 @@ These exist only in the API or the admin CLI, or not at all:
 - Restoring an old document revision.
 - Deleting a skill or editing a skill's extra files.
 - Removing the Nextcloud configuration.
-- Disabling a login, or linking a local login to LDAP (`PATCH /api/users/<id>`, instance admins).
+- Disabling a login, or linking a local login to LDAP (`PATCH /api/users/<id>`, the Owner).
 - Setting an agent as reviewer for a single project (the project setting offers **none** and **human**).
 - Owners changing or pausing their own personal agents (needs an admin).
 - Pinning the CLI version (admin CLI).

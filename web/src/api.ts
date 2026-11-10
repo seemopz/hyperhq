@@ -45,9 +45,8 @@ export async function apiText(path: string): Promise<string> {
   return res.text();
 }
 
-/// Shorthand for a company's API.
-export const co = (slug: string) => (method: string, path: string, body?: unknown) =>
-  api<any>(method, `/api/companies/${encodeURIComponent(slug)}${path}`, body);
+/// Shorthand for the company's API.
+export const co = (method: string, path: string, body?: unknown) => api<any>(method, `/api/company${path}`, body);
 
 export interface User {
   id: string;
@@ -55,12 +54,6 @@ export interface User {
   email: string;
   name: string;
   instance_admin: boolean;
-}
-
-export interface Company {
-  slug: string;
-  role: string;
-  reachable: boolean;
 }
 
 export interface Task {

@@ -8,11 +8,9 @@ const msg = (id: string, who: string, ms: number, extra: Partial<Msg> = {}): Msg
 
 describe("task page", () => {
   it("goes back to the inbox only when the task was opened from it", () => {
-    expect(backTo("lab", "#/c/lab/inbox")).toEqual({ href: "#/c/lab/inbox", label: "inbox" });
-    expect(backTo("lab", "#/c/lab/board")).toEqual({ href: "#/c/lab/board", label: "board" });
-    expect(backTo("lab", "")).toEqual({ href: "#/c/lab/board", label: "board" });
-    // The inbox of another company is no way back.
-    expect(backTo("lab", "#/c/other/inbox").label).toBe("board");
+    expect(backTo("#/inbox")).toEqual({ href: "#/inbox", label: "inbox" });
+    expect(backTo("#/board")).toEqual({ href: "#/board", label: "board" });
+    expect(backTo("")).toEqual({ href: "#/board", label: "board" });
   });
 
   it("folds follow-ups of the same sender, not across events or long pauses", () => {

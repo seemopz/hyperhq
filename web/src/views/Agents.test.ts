@@ -26,7 +26,7 @@ suite("org chart", () => {
     const tasks = [{ id: "t1", title: "Fix login", status: "in_progress", assignee_agent_id: "id-ceo", updated_ms: 1 } as Task];
     const report = { agents: [], budgets: [{ scope: "agent", id: "id-ceo", monthly_tokens: 1000, used: 850 }] };
     const html = renderToStaticMarkup(createElement(OrgRows, {
-      slug: "lab", agents: [agent("ceo"), agent("coder", "ceo", { paused: true })], tasks, report, cursor: "id-coder",
+      agents: [agent("ceo"), agent("coder", "ceo", { paused: true })], tasks, report, cursor: "id-coder",
     }));
     expect(html).toContain('data-row="id-coder" aria-current="true"');
     expect(html).toContain("‖ paused");

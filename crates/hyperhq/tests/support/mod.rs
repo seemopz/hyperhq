@@ -28,6 +28,9 @@ pub fn fake_bin() -> PathBuf {
 pub const ADMIN_USERNAME: &str = "admin";
 pub const ADMIN_PASSWORD: &str = "correct horse battery staple";
 
+/// The one company every test stack runs.
+pub const COMPANY: &str = "lab";
+
 pub struct Stack {
     pub cookie: String,
     pub dir: tempfile::TempDir,
@@ -46,8 +49,8 @@ fn free_port() -> u16 {
 }
 
 impl Stack {
-    /// `companies`: (slug, account). `extra` is appended to the config file.
-    pub async fn start(companies: &[(&str, &str)], extra: &str) -> Stack {
+    /// One company `lab` on account `acc`. `extra` is appended to the config file.
+    pub async fn start(extra: &str) -> Stack {
         // Unix socket paths are limited to ~104 bytes on macOS, so keep the directory short.
         let dir = tempfile::Builder::new().prefix("ghq").tempdir_in("/tmp").unwrap();
         let port = free_port();
@@ -62,15 +65,8 @@ impl Stack {
             ),
         )
         .unwrap();
-        let mut accounts: Vec<&str> = companies.iter().map(|(_, a)| *a).collect();
-        accounts.sort();
-        accounts.dedup();
-        for a in accounts {
-            admin(&config, &["account-add", a, "--kind", "subscription"]);
-        }
-        for (slug, acc) in companies {
-            admin(&config, &["company-add", slug, "--account", acc]);
-        }
+        admin(&config, &["account-add", "acc", "--kind", "subscription"]);
+        admin(&config, &["company-add", COMPANY, "--account", "acc"]);
         let mut add = Command::new(hyperhq_bin())
             .arg("--config")
             .arg(&config)
@@ -111,10 +107,7 @@ impl Stack {
             workers: vec![],
         };
         stack.front = Some(stack.spawn(&["front"]));
-        for (slug, _) in companies {
-            let w = stack.spawn(&["worker", "--company", slug]);
-            stack.workers.push((slug.to_string(), w));
-        }
+        stack.start_worker();
         stack.wait_healthy().await;
         stack.cookie = stack.login(ADMIN_USERNAME, ADMIN_PASSWORD).await.expect("admin login");
         stack
@@ -154,18 +147,18 @@ impl Stack {
         self.dir.path().join("run")
     }
 
-    pub fn task_dir(&self, company: &str, task: &str) -> PathBuf {
+    pub fn task_dir(&self, task: &str) -> PathBuf {
         self.dir
             .path()
             .join("data/companies")
-            .join(company)
+            .join(COMPANY)
             .join("tasks")
             .join(task)
     }
 
     /// Direct client for a worker's socket.
-    pub fn worker(&self, company: &str) -> Client {
-        Client::new(self.run_dir().join(format!("{company}.sock")))
+    pub fn worker(&self) -> Client {
+        Client::new(self.run_dir().join(format!("{COMPANY}.sock")))
     }
 
     pub async fn wait_healthy(&self) {
@@ -220,18 +213,15 @@ impl Stack {
         Some((status, headers, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
     }
 
-    pub async fn api(&self, company: &str, method: &str, path: &str, body: Value) -> Value {
-        let (status, v) = self
-            .front_request(method, &format!("/api/companies/{company}{path}"), body)
-            .await;
+    pub async fn api(&self, method: &str, path: &str, body: Value) -> Value {
+        let (status, v) = self.front_request(method, &format!("/api/company{path}"), body).await;
         assert!((200..300).contains(&status), "{method} {path} -> {status}: {v}");
         v
     }
 
-    pub async fn agent(&self, company: &str, name: &str, model: &str, config: Value) -> String {
+    pub async fn agent(&self, name: &str, model: &str, config: Value) -> String {
         let a = self
             .api(
-                company,
                 "POST",
                 "/agents",
                 json!({"name": name, "model": model, "prompt": "You are a test agent.", "config": config}),
@@ -240,10 +230,9 @@ impl Stack {
         a["id"].as_str().unwrap().to_owned()
     }
 
-    pub async fn task(&self, company: &str, agent: Option<&str>) -> String {
+    pub async fn task(&self, agent: Option<&str>) -> String {
         let t = self
             .api(
-                company,
                 "POST",
                 "/tasks",
                 json!({"title": "Test task", "description": "Do it.", "assignee_agent_id": agent}),
@@ -253,10 +242,8 @@ impl Stack {
     }
 
     /// Empty while the worker is unreachable (e.g. restarting), so it can be polled.
-    pub async fn runs(&self, company: &str, task: &str) -> Vec<Value> {
-        let (status, v) = self
-            .front_get(&format!("/api/companies/{company}/tasks/{task}/runs"))
-            .await;
+    pub async fn runs(&self, task: &str) -> Vec<Value> {
+        let (status, v) = self.front_get(&format!("/api/company/tasks/{task}/runs")).await;
         if status == 200 {
             v.as_array().cloned().unwrap_or_default()
         } else {
@@ -264,26 +251,23 @@ impl Stack {
         }
     }
 
-    pub async fn wait_run_outcome(&self, company: &str, task: &str) -> Value {
+    pub async fn wait_run_outcome(&self, task: &str) -> Value {
         let me = self;
         wait_for("a finished run", || async move {
-            me.runs(company, task)
-                .await
-                .into_iter()
-                .find(|r| r["status"] == "finished")
+            me.runs(task).await.into_iter().find(|r| r["status"] == "finished")
         })
         .await
     }
 
-    pub fn stop_worker(&mut self, company: &str) {
-        let i = self.workers.iter().position(|(s, _)| s == company).unwrap();
-        let (_, mut child) = self.workers.remove(i);
-        terminate(&mut child);
+    pub fn stop_worker(&mut self) {
+        for (_, mut child) in self.workers.drain(..) {
+            terminate(&mut child);
+        }
     }
 
-    pub fn start_worker(&mut self, company: &str) {
-        let w = self.spawn(&["worker", "--company", company]);
-        self.workers.push((company.to_owned(), w));
+    pub fn start_worker(&mut self) {
+        let w = self.spawn(&["worker", "--company", COMPANY]);
+        self.workers.push((COMPANY.to_owned(), w));
     }
 }
 

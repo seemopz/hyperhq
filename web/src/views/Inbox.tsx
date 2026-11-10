@@ -3,7 +3,7 @@ import { co, type InboxItem, type Task } from "../api";
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { useHotkeys } from "../hotkeys";
-import { Avatar, Button, Empty, ErrorLine, Pane, useAction, useDraft, usePhone, useShell, useToast, when } from "./common";
+import { Avatar, Button, Empty, ErrorLine, Pane, useAction, useDraft, usePhone, useToast, when } from "./common";
 
 interface Approval { id: string; task_id: string; agent: string; tool_name: string; input: Record<string, unknown>; status: string; created_ms: number }
 interface PlanStep { title: string; description: string; assignee_agent_id: string | null; assignee_user_id: string | null; after: number[] }
@@ -37,7 +37,7 @@ export interface Entry {
   decide?: (yes: boolean, reason: string) => Promise<unknown>;
 }
 
-type Call = ReturnType<typeof co>;
+type Call = typeof co;
 interface Sources { items: InboxItem[]; approvals: Approval[]; plans: Plan[]; mails: Mail[]; gates: GateRequest[]; proposals: Proposal[] }
 
 /// The seven sources as one list of entries.
@@ -99,12 +99,10 @@ const kindColor = (e: Entry) =>
 const UNDO_MS = 6000;
 
 /// Everything waiting for a person: a list (needs you, for info) and the selected entry's detail with its decision.
-export function Inbox({ slug }: { slug: string }) {
-  const call = co(slug);
-  const { role } = useShell();
+export function Inbox() {
+  const call = co;
   const toast = useToast();
   const phone = usePhone();
-  const viewer = role === "viewer";
   const { data, error, reload } = usePoll(
     async () => {
       const [items, approvals, proposals, plans, mails, gateRequests, me, tasks] = await Promise.all([
@@ -129,7 +127,7 @@ export function Inbox({ slug }: { slug: string }) {
       return { entries, mine, tasks: new Map(tasks.map((t) => [t.id, t])) };
     },
     10_000,
-    [slug],
+    [],
   );
   const reloadRef = useRef(reload);
   reloadRef.current = reload;
@@ -207,13 +205,11 @@ export function Inbox({ slug }: { slug: string }) {
   };
   useHotkeys([
     { key: "j/k", text: "move", status: true, run: (k) => pick(Math.max(0, Math.min(ordered.length - 1, index + (k === "j" ? 1 : -1))), !!document.activeElement?.closest("[data-entry]")) },
-    ...(viewer ? [] : [
-      { key: "a", text: "yes", status: true, run: () => cur && inList() && decide(cur, true) },
-      { key: "x", text: "no", status: true, run: () => cur && inList() && decide(cur, false) },
-    ]),
+    { key: "a", text: "yes", status: true, run: () => cur && inList() && decide(cur, true) },
+    { key: "x", text: "no", status: true, run: () => cur && inList() && decide(cur, false) },
     { key: "enter", text: "open task", status: true, run: () => {
       if (!cur || !inList()) return;
-      if (cur.task) location.hash = href({ view: "task", slug, id: cur.task });
+      if (cur.task) location.hash = href({ view: "task", id: cur.task });
       else toast("No task is linked to this item.");
     } },
   ]);
@@ -238,7 +234,7 @@ export function Inbox({ slug }: { slug: string }) {
           {info.length > 0 && (
             <div className="ibx-grp">
               <h3>for info {info.length}</h3>
-              {!viewer && info.some((e) => e.decide) && <Button size="sm" onClick={dismissAll}>Dismiss all</Button>}
+              {info.some((e) => e.decide) && <Button size="sm" onClick={dismissAll}>Dismiss all</Button>}
             </div>
           )}
           {info.map((e, i) => item(e, need.length + i))}
@@ -250,7 +246,7 @@ export function Inbox({ slug }: { slug: string }) {
     <Pane name="mine" title={`my tasks ${data.mine.length}`} className="flush">
       <div className="list">
         {data.mine.map((t) => (
-          <a key={t.id} className="item" href={href({ view: "task", slug, id: t.id })}>
+          <a key={t.id} className="item" href={href({ view: "task", id: t.id })}>
             <span className="fill">{t.title}<br /><span className="muted">{t.status.replace(/_/g, " ")} · {t.due_ms ? `due ${when(t.due_ms)}` : "no due date"}</span></span>
           </a>
         ))}
@@ -259,7 +255,7 @@ export function Inbox({ slug }: { slug: string }) {
   );
   const detailPane = cur ? (
     <Pane name="detail" title={`${cur.label}${cur.from ? ` · ${cur.from}` : ""}`} className="grow ibx-detail">
-      <Detail key={cur.id} slug={slug} e={cur} task={cur.task ? data?.tasks.get(cur.task) : undefined} viewer={viewer}
+      <Detail key={cur.id} e={cur} task={cur.task ? data?.tasks.get(cur.task) : undefined}
         reason={reason} setReason={setReason} decide={(yes) => decide(cur, yes)} back={phone ? () => setOpen(false) : undefined} />
     </Pane>
   ) : !phone && data ? (
@@ -279,10 +275,10 @@ export function Inbox({ slug }: { slug: string }) {
 }
 
 function Detail(
-  { slug, e, task, viewer, reason, setReason, decide, back }:
-  { slug: string; e: Entry; task?: Task; viewer: boolean; reason: string; setReason: (v: string) => void; decide: (yes: boolean) => void; back?: () => void },
+  { e, task, reason, setReason, decide, back }:
+  { e: Entry; task?: Task; reason: string; setReason: (v: string) => void; decide: (yes: boolean) => void; back?: () => void },
 ) {
-  const taskUrl = e.task ? href({ view: "task", slug, id: e.task }) : null;
+  const taskUrl = e.task ? href({ view: "task", id: e.task }) : null;
   const head = useRef<HTMLHeadingElement>(null);
   // Phone: the detail replaces the list, so its heading takes the focus.
   useEffect(() => {
@@ -319,32 +315,28 @@ function Detail(
       )}
       {e.error && <p className="alert" role="alert">Last attempt failed: {e.error}</p>}
       {e.md && <details className="more"><summary>Show AGENT.md</summary><pre className="code">{e.md}</pre></details>}
-      {viewer ? (
-        <p className="muted">Viewers can read only: an admin or member decides.</p>
-      ) : (
-        <form className="stack" onSubmit={(ev) => { ev.preventDefault(); decide(true); }}>
-          {e.reason && e.yes && (
-            <label>Reason (optional)
-              <input value={reason} onChange={(ev) => setReason(ev.target.value)} autoComplete="off" />
-              <span className="hint">enter = {e.yes}</span>
-            </label>
-          )}
-          <div className="row wrap">
-            {e.yes && <Button variant="primary" type="submit">[a] {e.yes}</Button>}
-            {e.no && <Button onClick={() => decide(false)}>[x] {e.no}</Button>}
-            {e.kind === "question" && taskUrl && <a className="btn primary" href={taskUrl}>Answer in the task thread</a>}
-            {e.note && e.kind !== "question" && <p className="muted">{e.note}</p>}
-          </div>
-        </form>
-      )}
+      <form className="stack" onSubmit={(ev) => { ev.preventDefault(); decide(true); }}>
+        {e.reason && e.yes && (
+          <label>Reason (optional)
+            <input value={reason} onChange={(ev) => setReason(ev.target.value)} autoComplete="off" />
+            <span className="hint">enter = {e.yes}</span>
+          </label>
+        )}
+        <div className="row wrap">
+          {e.yes && <Button variant="primary" type="submit">[a] {e.yes}</Button>}
+          {e.no && <Button onClick={() => decide(false)}>[x] {e.no}</Button>}
+          {e.kind === "question" && taskUrl && <a className="btn primary" href={taskUrl}>Answer in the task thread</a>}
+          {e.note && e.kind !== "question" && <p className="muted">{e.note}</p>}
+        </div>
+      </form>
     </div>
   );
 }
 
 /// Lets an agent's task through to the person it is for, or rejects it.
-export function Release({ slug, task, done }: { slug: string; task: string; done: () => void }) {
+export function Release({ task, done }: { task: string; done: () => void }) {
   const act = useAction();
-  const release = (approve: boolean) => act.run(() => co(slug)("POST", `/tasks/${task}/release`, { approve }), done);
+  const release = (approve: boolean) => act.run(() => co("POST", `/tasks/${task}/release`, { approve }), done);
   return (
     <>
       <Button variant="primary" size="sm" onClick={() => release(true)} disabled={act.busy}>Let through</Button>

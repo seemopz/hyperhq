@@ -1,7 +1,7 @@
 CREATE TABLE members (
     user_id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    role TEXT NOT NULL CHECK (role IN ('viewer', 'member', 'admin')),
+    role TEXT NOT NULL CHECK (role IN ('member', 'admin')),
     created_ms INTEGER NOT NULL
 );
 

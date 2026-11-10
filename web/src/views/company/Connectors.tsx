@@ -19,8 +19,8 @@ export const CONNECTOR_TEMPLATE = `{
 export const connectorTarget = (k: Connector) => k.url ?? [k.command, ...(k.args ?? [])].filter(Boolean).join(" ");
 
 /// MCP servers the company's agents may use (spec §9): a cursor (j/k), admins edit (e), remove (x, with undo) and add (n).
-export function ConnectorsView({ slug }: { slug: string }) {
-  const call = co(slug);
+export function ConnectorsView() {
+  const call = co;
   const admin = useShell().role === "admin";
   const toast = useToast();
   const { data, error, reload } = usePoll(
@@ -33,7 +33,7 @@ export function ConnectorsView({ slug }: { slug: string }) {
       return { connectors, projects, secrets: secrets.ok };
     },
     0,
-    [slug],
+    [],
   );
   const list = data?.connectors ?? [];
   const cursor = useCursor(list.map((k) => k.name), "connector");
@@ -83,20 +83,20 @@ export function ConnectorsView({ slug }: { slug: string }) {
             <div className="row wrap muted co-meta">
               <span>{used.length ? `projects ${used.join(", ")}` : "no project adds it"}</span>
               {admin && (need.length === 0 ? <span>no secrets</span> : miss.length
-                ? miss.map((s) => <a key={s} className="warn" href={href({ view: "secrets", slug })}>! secret {s} is not set</a>)
+                ? miss.map((s) => <a key={s} className="warn" href={href({ view: "admin", section: "secrets" })}>! secret {s} is not set</a>)
                 : <span><span className="ok" aria-hidden="true">✓</span> secret{need.length > 1 ? "s" : ""} {need.join(", ")} set</span>)}
             </div>
           </div>
         );
       })}
       {data && list.length > 0 && <p className="hint co-line">Which agents use a connector is not available yet: their AGENT.md lists are not in the API.</p>}
-      {editing !== null && <ConnectorForm slug={slug} from={editing || null} close={() => setEditing(null)} done={reload} />}
+      {editing !== null && <ConnectorForm from={editing || null} close={() => setEditing(null)} done={reload} />}
     </Pane>
   );
 }
 
 /// The connector as JSON; a new name must be free (the server refuses to replace a connector the page did not open).
-function ConnectorForm({ slug, from, close, done }: { slug: string; from: Connector | null; close: () => void; done: () => unknown }) {
+function ConnectorForm({ from, close, done }: { from: Connector | null; close: () => void; done: () => unknown }) {
   const [text, setText] = useState(() => (from ? JSON.stringify(from, null, 2) : CONNECTOR_TEMPLATE));
   const act = useAction();
   const save = () =>
@@ -107,7 +107,7 @@ function ConnectorForm({ slug, from, close, done }: { slug: string; from: Connec
       } catch (e) {
         throw new Error(`Not valid JSON: ${e instanceof Error ? e.message : e}`);
       }
-      await co(slug)("PUT", `/connectors/${encodeURIComponent(String(k.name))}${k.name === from?.name ? "" : "?create=true"}`, k);
+      await co("PUT", `/connectors/${encodeURIComponent(String(k.name))}${k.name === from?.name ? "" : "?create=true"}`, k);
     }, async () => { await done(); close(); });
   return (
     <Modal title={from ? `edit ${from.name}` : "new connector"} onClose={close}>

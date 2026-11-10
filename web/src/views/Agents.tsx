@@ -3,14 +3,14 @@ import { api, apiText, co, type Agent, type Task, type Template } from "../api";
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { useHotkeys } from "../hotkeys";
-import { Avatar, Button, Empty, ErrorLine, Leader, Modal, Pane, useAction, useDraft, useShell, useToast, when } from "./common";
+import { Avatar, Button, Empty, ErrorLine, Leader, Modal, Pane, useAction, useDraft, useToast, when } from "./common";
 import { AgentEditor, NAME, useJsonDraft, type Doc } from "./AgentEditor";
 import "./Agents.css";
 
 interface Usage { key: string | null; name: string | null; tokens: number; cost_usd: number; runs: number }
 interface Budget { scope: string; id: string; monthly_tokens: number; used: number }
 interface Report { agents: Usage[]; budgets: Budget[] }
-type Call = ReturnType<typeof co>;
+type Call = typeof co;
 
 function thisMonth(): string {
   const d = new Date();
@@ -61,15 +61,15 @@ export function spend(id: string, report: Report | null | undefined) {
 
 const NO_STATUS = "Live status is not available yet.";
 
-async function startChat(slug: string, agent: string) {
-  const c = await co(slug)("POST", "/chats", { agent_id: agent });
-  location.hash = href({ view: "chat", slug, id: c.id });
+async function startChat(agent: string) {
+  const c = await co("POST", "/chats", { agent_id: agent });
+  location.hash = href({ view: "chat", id: c.id });
 }
 
 /// The org chart rows: name (whole-row link), status, task in progress (own link), model, tokens against the budget.
 export function OrgRows(
-  { slug, agents, tasks, report, cursor, onPick }:
-  { slug: string; agents: Agent[]; tasks: Task[]; report: Report | null | undefined; cursor: string | null; onPick?: (id: string) => void },
+  { agents, tasks, report, cursor, onPick }:
+  { agents: Agent[]; tasks: Task[]; report: Report | null | undefined; cursor: string | null; onPick?: (id: string) => void },
 ) {
   const names = new Set(agents.map((a) => a.name));
   const doing = (id: string) => tasks.filter((t) => t.assignee_agent_id === id && t.status === "in_progress").sort((a, b) => b.updated_ms - a.updated_ms)[0];
@@ -85,7 +85,7 @@ export function OrgRows(
             <span className="oname">
               <span className="opre" aria-hidden="true">{branch}</span>
               <Avatar name={a.name} agent size={21} />
-              <a href={href({ view: "agent", slug, id: a.id })}>{a.name}</a>
+              <a href={href({ view: "agent", id: a.id })}>{a.name}</a>
               {a.owner_user_id && <span className="chip">personal</span>}
               {a.reports_to && !names.has(a.reports_to) && <span className="muted">reports to {a.reports_to}</span>}
               {a.title && <span className="muted">{a.title}</span>}
@@ -94,7 +94,7 @@ export function OrgRows(
               {a.paused ? <span className="warn">‖ paused</span> : <span className="muted" title={NO_STATUS}>n/a<span className="sr">: {NO_STATUS}</span></span>}
             </span>
             <span className="otask">
-              {t ? <a href={href({ view: "task", slug, id: t.id })}><span className="dim">{t.title}</span></a> : <span className="muted">no task</span>}
+              {t ? <a href={href({ view: "task", id: t.id })}><span className="dim">{t.title}</span></a> : <span className="muted">no task</span>}
             </span>
             <span className="omodel muted" title={a.model}>{shortModel(a.model)}</span>
             <span className="obud" title={use}>
@@ -111,10 +111,8 @@ export function OrgRows(
 }
 
 /// Agents as an org chart with a row cursor (j/k, enter, c), the template catalogue and the skill library.
-export function Agents({ slug }: { slug: string }) {
-  const call = co(slug);
-  const { role } = useShell();
-  const viewer = role === "viewer";
+export function Agents() {
+  const call = co;
   const toast = useToast();
   const { data, error, reload } = usePoll(
     async () => {
@@ -126,7 +124,7 @@ export function Agents({ slug }: { slug: string }) {
       return { agents, tasks, report };
     },
     30_000,
-    [slug],
+    [],
   );
   const [adding, setAdding] = useState(false);
   const order = data ? orgOrder(data.agents).map((o) => o.agent) : [];
@@ -150,33 +148,31 @@ export function Agents({ slug }: { slug: string }) {
   const act = useAction();
   useHotkeys([
     { key: "j/k", text: "move", status: true, run: (k) => pick(Math.max(0, Math.min(order.length - 1, index + (k === "j" ? 1 : -1))), true) },
-    { key: "enter", text: "open", status: true, run: () => { if (cur) location.hash = href({ view: "agent", slug, id: cur.id }); } },
-    { key: "c", text: "chat", status: true, run: () => cur ? act.run(() => startChat(slug, cur.id)) : toast("No agent selected.") },
-    ...(viewer ? [] : [{ key: "n", text: "new agent", status: true, run: () => setAdding(true) }]),
+    { key: "enter", text: "open", status: true, run: () => { if (cur) location.hash = href({ view: "agent", id: cur.id }); } },
+    { key: "c", text: "chat", status: true, run: () => cur ? act.run(() => startChat(cur.id)) : toast("No agent selected.") },
+    { key: "n", text: "new agent", status: true, run: () => setAdding(true) },
   ]);
 
   return (
     <>
       <Pane name="org" h1 title={`agents${data ? ` · ${data.agents.length}` : ""} · org chart`} className="grow flush">
         <div className="tools">
-          {viewer
-            ? <span className="muted">Viewers can read only.</span>
-            : <Button variant="primary" onClick={() => setAdding(true)}>[n] New agent</Button>}
-          <span className="fhint">j/k · enter · c chat{viewer ? "" : " · n new"}</span>
+          <Button variant="primary" onClick={() => setAdding(true)}>[n] New agent</Button>
+          <span className="fhint">j/k · enter · c chat · n new</span>
         </div>
         <ErrorLine error={error ?? act.error} />
         {data && data.agents.length === 0 ? <Empty title="No agents yet." hint="Create one, or start from a template." /> : data && (
           <div className="ag-scroll">
-            <OrgRows slug={slug} agents={data.agents} tasks={data.tasks} report={data.report} cursor={cur?.id ?? null} onPick={(id) => setSel({ id, i: order.findIndex((a) => a.id === id) })} />
+            <OrgRows agents={data.agents} tasks={data.tasks} report={data.report} cursor={cur?.id ?? null} onPick={(id) => setSel({ id, i: order.findIndex((a) => a.id === id) })} />
           </div>
         )}
         <p className="muted ag-note">Status: {NO_STATUS} Tokens and budgets are this month's.</p>
       </Pane>
       <div className="col side">
-        <Templates slug={slug} viewer={viewer} />
-        <Skills slug={slug} viewer={viewer} />
+        <Templates />
+        <Skills />
       </div>
-      {adding && <NewAgent slug={slug} close={() => setAdding(false)} done={reload} />}
+      {adding && <NewAgent close={() => setAdding(false)} done={reload} />}
     </>
   );
 }
@@ -190,11 +186,11 @@ role: worker
 You are …`;
 
 /// A name and a model are enough to start; everything else is set on the agent's page. Or a whole AGENT.md.
-function NewAgent({ slug, close, done }: { slug: string; close: () => void; done: () => unknown }) {
+function NewAgent({ close, done }: { close: () => void; done: () => unknown }) {
   const [mode, setMode] = useState<"form" | "md">("form");
-  const [name, setName] = useDraft(`new-agent-name:${slug}`);
-  const [model, setModel] = useDraft(`new-agent-model:${slug}`, "sonnet");
-  const [md, setMd] = useDraft(`new-agent-md:${slug}`, TEMPLATE);
+  const [name, setName] = useDraft(`new-agent-name`);
+  const [model, setModel] = useDraft(`new-agent-model`, "sonnet");
+  const [md, setMd] = useDraft(`new-agent-md`, TEMPLATE);
   const [tried, setTried] = useState(false);
   const act = useAction();
   const opened = (a: Agent) => {
@@ -202,12 +198,12 @@ function NewAgent({ slug, close, done }: { slug: string; close: () => void; done
     setModel("");
     setMd("");
     close();
-    location.hash = href({ view: "agent", slug, id: a.id });
+    location.hash = href({ view: "agent", id: a.id });
   };
   if (mode === "md") {
     return (
       <Modal title="new agent from AGENT.md" onClose={close}>
-        <form className="stack" onSubmit={(e) => { e.preventDefault(); act.run(async () => opened(await co(slug)("POST", "/agents/import", { agent_md: md })), done); }}>
+        <form className="stack" onSubmit={(e) => { e.preventDefault(); act.run(async () => opened(await co("POST", "/agents/import", { agent_md: md })), done); }}>
           <label>AGENT.md<textarea className="ag-code" rows={14} spellCheck={false} value={md} onChange={(e) => setMd(e.target.value)} autoFocus /></label>
           <ErrorLine error={act.error} />
           <div className="row wrap">
@@ -225,7 +221,7 @@ function NewAgent({ slug, close, done }: { slug: string; close: () => void; done
       <form className="grid2" noValidate onSubmit={(e) => {
         e.preventDefault();
         setTried(true);
-        if (!bad && model.trim()) act.run(async () => opened(await co(slug)("POST", "/agents", { name, model: model.trim(), prompt: "" })), done);
+        if (!bad && model.trim()) act.run(async () => opened(await co("POST", "/agents", { name, model: model.trim(), prompt: "" })), done);
       }}>
         <label>Name<input value={name} onChange={(e) => setName(e.target.value.toLowerCase())} placeholder="e.g. heimdall" autoComplete="off" spellCheck={false} autoFocus aria-invalid={tried && bad} />
           <span className="hint">a–z, 0–9 and “-”. People mention it as @{name || "name"}.</span>
@@ -246,38 +242,38 @@ function NewAgent({ slug, close, done }: { slug: string; close: () => void; done
 }
 
 /// Agents from the company's template catalogue; personal ones only from templates approved for it.
-function Templates({ slug, viewer }: { slug: string; viewer: boolean }) {
-  const { data, error } = usePoll(() => co(slug)("GET", "/templates") as Promise<Template[]>, 0, [slug]);
+function Templates() {
+  const { data, error } = usePoll(() => co("GET", "/templates") as Promise<Template[]>, 0, []);
   const [open, setOpen] = useState<Template | null>(null);
   return (
     <Pane name="templates" title={`from a template${data ? ` ${data.length}` : ""}`}>
       <ErrorLine error={error} />
-      {data && data.length === 0 && <p className="muted">No templates yet. An admin adds template sources under Company → Agent templates.</p>}
+      {data && data.length === 0 && <p className="muted">No templates yet. An admin adds template sources under Admin → Agent templates.</p>}
       {data?.map((t) => (
         <div key={`${t.source_id}:${t.path}`} className="stack gap2 ag-line">
           <div className="row">
             <span className="fill">{t.name ?? t.path}<br /><span className="muted">{t.source} · {t.path}</span></span>
-            {!viewer && <Button size="sm" onClick={() => setOpen(t)}>Create…</Button>}
+            <Button size="sm" onClick={() => setOpen(t)}>Create…</Button>
           </div>
           {t.description && <p className="ag-prose dim">{t.description}</p>}
           {t.personal && <span className="muted">People may use it for a personal agent.</span>}
         </div>
       ))}
-      {open && <FromTemplate slug={slug} t={open} close={() => setOpen(null)} />}
+      {open && <FromTemplate t={open} close={() => setOpen(null)} />}
     </Pane>
   );
 }
 
-function FromTemplate({ slug, t, close }: { slug: string; t: Template; close: () => void }) {
-  const key = `${slug}:${t.source_id}:${t.path}`;
+function FromTemplate({ t, close }: { t: Template; close: () => void }) {
+  const key = `${t.source_id}:${t.path}`;
   const [name, setName] = useDraft(`tpl-name:${key}`);
   const [personal, setPersonal] = useState(false);
   const act = useAction();
   const create = () => act.run(async () => {
-    const a = (await co(slug)("POST", "/agents/from-template", { source_id: t.source_id, path: t.path, name: name.trim() || undefined, personal })) as Agent;
+    const a = (await co("POST", "/agents/from-template", { source_id: t.source_id, path: t.path, name: name.trim() || undefined, personal })) as Agent;
     setName("");
     close();
-    location.hash = href({ view: "agent", slug, id: a.id });
+    location.hash = href({ view: "agent", id: a.id });
   });
   return (
     <Modal title={`new agent from ${t.name ?? t.path}`} onClose={close} narrow>
@@ -305,9 +301,9 @@ Steps…`;
 interface SkillEdit { name: string; md: string; other: Record<string, string>; existing: boolean }
 
 /// The company's skill library; agents list the ones they use under skills: in their AGENT.md.
-function Skills({ slug, viewer }: { slug: string; viewer: boolean }) {
-  const call = co(slug);
-  const { data, error, reload } = usePoll(() => call("GET", "/skills") as Promise<{ name: string; description: string }[]>, 0, [slug]);
+function Skills() {
+  const call = co;
+  const { data, error, reload } = usePoll(() => call("GET", "/skills") as Promise<{ name: string; description: string }[]>, 0, []);
   const [edit, setEdit] = useState<SkillEdit | null>(null);
   const act = useAction();
   const open = (name: string) =>
@@ -320,32 +316,32 @@ function Skills({ slug, viewer }: { slug: string; viewer: boolean }) {
     <Pane name="skills" title={`skills${data ? ` ${data.length}` : ""}`}>
       <div className="row wrap">
         <p className="muted fill">Agents list them under <code>skills:</code> in AGENT.md.</p>
-        {!viewer && <Button size="sm" onClick={() => setEdit({ name: "", md: SKILL, other: {}, existing: false })}>New skill</Button>}
+        <Button size="sm" onClick={() => setEdit({ name: "", md: SKILL, other: {}, existing: false })}>New skill</Button>
       </div>
       <ErrorLine error={error ?? act.error} />
       {data?.map((s) => (
         <div key={s.name} className="stack gap2 ag-line">
           <div className="row">
             <span className="vio fill">{s.name}</span>
-            {!viewer && <Button size="sm" disabled={act.busy} onClick={() => open(s.name)}>Edit</Button>}
+            <Button size="sm" disabled={act.busy} onClick={() => open(s.name)}>Edit</Button>
           </div>
           {s.description && <span className="ag-prose dim">{s.description}</span>}
         </div>
       ))}
       <p className="muted">Import existing ones: <code>hyperhq admin skills-import</code></p>
-      {edit && <SkillEditor slug={slug} edit={edit} close={() => setEdit(null)} done={reload} />}
+      {edit && <SkillEditor edit={edit} close={() => setEdit(null)} done={reload} />}
     </Pane>
   );
 }
 
 /// SKILL.md in a popup. A new skill may not take a name in use: saving replaces a skill whole.
-function SkillEditor({ slug, edit, close, done }: { slug: string; edit: SkillEdit; close: () => void; done: () => unknown }) {
-  const [draft, setDraft] = useJsonDraft<{ name: string; md: string }>(`skill:${slug}:${edit.existing ? edit.name : ""}`);
+function SkillEditor({ edit, close, done }: { edit: SkillEdit; close: () => void; done: () => unknown }) {
+  const [draft, setDraft] = useJsonDraft<{ name: string; md: string }>(`skill:${edit.existing ? edit.name : ""}`);
   const d = draft ?? { name: edit.name, md: edit.md };
   const act = useAction();
   const bad = !NAME.test(d.name);
   const save = () => act.run(
-    () => co(slug)("PUT", `/skills/${encodeURIComponent(d.name)}${edit.existing ? "" : "?create=true"}`, { files: { ...edit.other, "SKILL.md": d.md } }),
+    () => co("PUT", `/skills/${encodeURIComponent(d.name)}${edit.existing ? "" : "?create=true"}`, { files: { ...edit.other, "SKILL.md": d.md } }),
     () => { setDraft(null); close(); return done(); },
   );
   return (
@@ -374,10 +370,9 @@ const TABS = [["settings", "Settings"], ["md", "AGENT.md"], ["revisions", "Revis
 type Tab = (typeof TABS)[number][0];
 
 /// One agent: head with chat and pause, the activity of this month, and the tabs (settings, AGENT.md, revisions, memory).
-export function AgentView({ slug, id }: { slug: string; id: string }) {
-  const call = co(slug);
+export function AgentView({ id }: { id: string }) {
+  const call = co;
   const toast = useToast();
-  const viewer = useShell().role === "viewer";
   const { data, error, reload } = usePoll(
     async () => {
       // Revisions before the text: if one lands in between, the text is newer than the base and a
@@ -385,7 +380,7 @@ export function AgentView({ slug, id }: { slug: string; id: string }) {
       const revisions = (await call("GET", `/agents/${id}/revisions`)) as Revision[];
       const [agent, md, doc, agents, memory, report] = await Promise.all([
         call("GET", `/agents/${id}`) as Promise<Agent>,
-        apiText(`/api/companies/${encodeURIComponent(slug)}/agents/${encodeURIComponent(id)}/agent.md`),
+        apiText(`/api/company/agents/${encodeURIComponent(id)}/agent.md`),
         call("GET", `/agents/${id}/doc`) as Promise<Doc>,
         call("GET", "/agents") as Promise<Agent[]>,
         call("GET", `/agents/${id}/memory`) as Promise<{ name: string; bytes: number }[]>,
@@ -394,24 +389,24 @@ export function AgentView({ slug, id }: { slug: string; id: string }) {
       return { agent, md, doc, agents, revisions, memory, report };
     },
     0,
-    [slug, id],
+    [id],
   );
-  const [tab, setTab] = useDraft(`agent-tab:${slug}:${id}`, "settings");
-  const [, setDocDraft] = useJsonDraft<unknown>(`agent-doc:${slug}:${id}`);
-  const [, setMdDraft] = useJsonDraft<unknown>(`agent-md:${slug}:${id}`);
+  const [tab, setTab] = useDraft(`agent-tab:${id}`, "settings");
+  const [, setDocDraft] = useJsonDraft<unknown>(`agent-doc:${id}`);
+  const [, setMdDraft] = useJsonDraft<unknown>(`agent-md:${id}`);
   const act = useAction();
   const pause = () => {
-    if (!data || viewer) return;
+    if (!data) return;
     const was = data.agent.paused;
     const set = (paused: boolean) => act.run(() => call("PATCH", `/agents/${id}`, { paused }), reload);
     set(!was).then((ok) => ok && toast(`${was ? "Resumed" : "Paused"} ${data.agent.name}.`, () => set(was)));
   };
   useHotkeys([
-    { key: "c", text: "chat", status: true, run: () => act.run(() => startChat(slug, id)) },
-    ...(viewer ? [] : [{ key: "p", text: data?.agent.paused ? "resume" : "pause", status: true, run: pause }]),
-    { key: "esc", text: "agents", status: true, run: () => (location.hash = href({ view: "agents", slug })) },
+    { key: "c", text: "chat", status: true, run: () => act.run(() => startChat(id)) },
+    { key: "p", text: data?.agent.paused ? "resume" : "pause", status: true, run: pause },
+    { key: "esc", text: "agents", status: true, run: () => (location.hash = href({ view: "agents" })) },
   ]);
-  const back = <a className="btn ghost ag-back" href={href({ view: "agents", slug })}>esc ← agents</a>;
+  const back = <a className="btn ghost ag-back" href={href({ view: "agents" })}>esc ← agents</a>;
   if (!data) {
     return (
       <Pane name="main" h1 title="agent" className="full">
@@ -446,8 +441,8 @@ export function AgentView({ slug, id }: { slug: string; id: string }) {
               : <p className="muted">○ {NO_STATUS}</p>}
           </div>
           <div className="row wrap ag-acts">
-            <Button variant="primary" disabled={act.busy} onClick={() => act.run(() => startChat(slug, id))}>[c] Chat</Button>
-            {!viewer && <Button disabled={act.busy} onClick={pause}>{a.paused ? "[p] Resume" : "[p] Pause"}</Button>}
+            <Button variant="primary" disabled={act.busy} onClick={() => act.run(() => startChat(id))}>[c] Chat</Button>
+            <Button disabled={act.busy} onClick={pause}>{a.paused ? "[p] Resume" : "[p] Pause"}</Button>
             {back}
           </div>
         </div>
@@ -455,14 +450,14 @@ export function AgentView({ slug, id }: { slug: string; id: string }) {
         <Tabs value={shown} onChange={setTab} />
       </Pane>
       <div className="col side ag-side">
-        <Activity slug={slug} agent={a} agents={data.agents} report={data.report} />
+        <Activity agent={a} agents={data.agents} report={data.report} />
       </div>
       <div className="full ag-panel" role="tabpanel" id="agent-panel" aria-labelledby={`agent-tab-${shown}`}>
         {shown === "settings" && (
           // Keyed by revision: after a save or restore the form starts from the stored document.
-          <AgentEditor key={current} slug={slug} agent={a} doc={data.doc} base={current} agents={data.agents} saved={reload} />
+          <AgentEditor key={current} agent={a} doc={data.doc} base={current} agents={data.agents} saved={reload} />
         )}
-        {shown === "md" && <AgentMd key={current} slug={slug} id={id} md={data.md} base={current} viewer={viewer} saved={reload} />}
+        {shown === "md" && <AgentMd key={current} id={id} md={data.md} base={current} saved={reload} />}
         {shown === "revisions" && (
           <Pane name="revisions" title={`revisions ${data.revisions.length}`} className="full">
             {data.revisions.map((r) => (
@@ -470,14 +465,14 @@ export function AgentView({ slug, id }: { slug: string; id: string }) {
                 <span className="vio">#{r.rev}</span>
                 <span className="fill">{r.actor_kind} {r.actor_id.slice(0, 8)}</span>
                 <span className="muted">{when(r.ts_ms)}</span>
-                {r.rev === current ? <span className="chip vio">current</span> : !viewer && (
+                {r.rev === current ? <span className="chip vio">current</span> : (
                   <Button size="sm" disabled={act.busy} onClick={() => restore(r.rev)}>Restore</Button>
                 )}
               </div>
             ))}
           </Pane>
         )}
-        {shown === "memory" && <Memory slug={slug} id={id} files={data.memory} viewer={viewer} />}
+        {shown === "memory" && <Memory id={id} files={data.memory} />}
       </div>
     </>
   );
@@ -504,7 +499,7 @@ function Tabs({ value, onChange }: { value: Tab; onChange: (t: Tab) => void }) {
 }
 
 /// What the API knows about this month: runs, tokens against the budget, cost. Live runs are a gap.
-function Activity({ slug, agent, agents, report }: { slug: string; agent: Agent; agents: Agent[]; report: Report | null }) {
+function Activity({ agent, agents, report }: { agent: Agent; agents: Agent[]; report: Report | null }) {
   const s = spend(agent.id, report);
   const boss = agent.reports_to ? agents.find((x) => x.name === agent.reports_to) : undefined;
   return (
@@ -517,7 +512,7 @@ function Activity({ slug, agent, agents, report }: { slug: string; agent: Agent;
         </div>
       )}
       <Leader label="cost">${s.cost.toFixed(2)} <span className="muted">API equivalent</span></Leader>
-      <Leader label="reports to">{boss ? <a className="vio" href={href({ view: "agent", slug, id: boss.id })}>{boss.name}</a> : agent.reports_to ?? "nobody"}</Leader>
+      <Leader label="reports to">{boss ? <a className="vio" href={href({ view: "agent", id: boss.id })}>{boss.name}</a> : agent.reports_to ?? "nobody"}</Leader>
       <h3 className="muted">recent runs</h3>
       <p className="muted">Not available yet: the API has no list of runs per agent. Runs show on their task.</p>
     </Pane>
@@ -525,21 +520,21 @@ function Activity({ slug, agent, agents, report }: { slug: string; agent: Agent;
 }
 
 /// The same document as text, for pasting or copying a whole agent; the draft keeps the revision it started from.
-function AgentMd({ slug, id, md, base, viewer, saved }: { slug: string; id: string; md: string; base: number | undefined; viewer: boolean; saved: () => unknown }) {
-  const [draft, setDraft] = useJsonDraft<{ text: string; base: number | undefined }>(`agent-md:${slug}:${id}`);
+function AgentMd({ id, md, base, saved }: { id: string; md: string; base: number | undefined; saved: () => unknown }) {
+  const [draft, setDraft] = useJsonDraft<{ text: string; base: number | undefined }>(`agent-md:${id}`);
   const act = useAction();
   const toast = useToast();
   const save = () => act.run(
-    () => co(slug)("PUT", `/agents/${id}/agent.md`, { agent_md: draft!.text, base_revision: draft!.base }),
+    () => co("PUT", `/agents/${id}/agent.md`, { agent_md: draft!.text, base_revision: draft!.base }),
     async () => { setDraft(null); await saved(); toast("Saved as a new revision."); },
   );
   return (
     <Pane name="md" title="AGENT.md" className="full" onSubmit={save}>
       <p className="muted">The same document as text, for pasting or copying a whole agent.</p>
-      <textarea aria-label="AGENT.md" className="ag-code" rows={22} spellCheck={false} readOnly={viewer} value={draft?.text ?? md}
+      <textarea aria-label="AGENT.md" className="ag-code" rows={22} spellCheck={false} value={draft?.text ?? md}
         onChange={(e) => setDraft({ text: e.target.value, base: draft ? draft.base : base })} />
       <ErrorLine error={act.error} />
-      {!viewer && (
+      {(
         <div className="row wrap">
           <Button variant="primary" type="submit" disabled={act.busy || !draft}>Save as new revision</Button>
           {draft && <Button variant="ghost" onClick={() => setDraft(null)}>Discard</Button>}
@@ -550,11 +545,11 @@ function AgentMd({ slug, id, md, base, viewer, saved }: { slug: string; id: stri
 }
 
 /// Files the agent keeps between runs; open one to read or edit it.
-function Memory({ slug, id, files, viewer }: { slug: string; id: string; files: { name: string; bytes: number }[]; viewer: boolean }) {
-  const [file, setFile] = useDraft(`agent-mem-file:${slug}:${id}`);
+function Memory({ id, files }: { id: string; files: { name: string; bytes: number }[] }) {
+  const [file, setFile] = useDraft(`agent-mem-file:${id}`);
   const [texts, setTexts] = useState<Record<string, string>>({});
   const act = useAction();
-  const url = (name: string) => `/api/companies/${encodeURIComponent(slug)}/agents/${encodeURIComponent(id)}/memory/${encodeURIComponent(name)}`;
+  const url = (name: string) => `/api/company/agents/${encodeURIComponent(id)}/memory/${encodeURIComponent(name)}`;
   useEffect(() => {
     if (file && texts[file] === undefined && files.some((f) => f.name === file)) act.run(async () => {
       const t = await apiText(url(file));
@@ -571,25 +566,25 @@ function Memory({ slug, id, files, viewer }: { slug: string; id: string; files: 
       <ErrorLine error={act.error} />
       {!file ? <Empty title="No file open." hint="Pick a file to read or edit it." />
         : texts[file] === undefined ? <p className="muted">Loading…</p>
-        : <MemoryFile key={file} slug={slug} id={id} name={file} text={texts[file]} viewer={viewer} url={url(file)} saved={(t) => setTexts((x) => ({ ...x, [file]: t }))} />}
+        : <MemoryFile key={file} id={id} name={file} text={texts[file]} url={url(file)} saved={(t) => setTexts((x) => ({ ...x, [file]: t }))} />}
     </Pane>
   );
 }
 
 function MemoryFile(
-  { slug, id, name, text, viewer, url, saved }:
-  { slug: string; id: string; name: string; text: string; viewer: boolean; url: string; saved: (t: string) => void },
+  { id, name, text, url, saved }:
+  { id: string; name: string; text: string; url: string; saved: (t: string) => void },
 ) {
-  const [draft, setDraft] = useJsonDraft<string>(`agent-mem:${slug}:${id}:${name}`);
+  const [draft, setDraft] = useJsonDraft<string>(`agent-mem:${id}:${name}`);
   const act = useAction();
   const toast = useToast();
   const value = draft ?? text;
   const save = () => act.run(() => api("PUT", url, { text: value }), () => { saved(value); setDraft(null); toast(`Saved ${name}.`); });
   return (
     <form className="stack" onSubmit={(e) => { e.preventDefault(); save(); }}>
-      <textarea aria-label={name} className="ag-code" rows={12} spellCheck={false} readOnly={viewer} value={value} onChange={(e) => setDraft(e.target.value)} />
+      <textarea aria-label={name} className="ag-code" rows={12} spellCheck={false} value={value} onChange={(e) => setDraft(e.target.value)} />
       <ErrorLine error={act.error} />
-      {!viewer && (
+      {(
         <div className="row wrap">
           <Button variant="primary" type="submit" disabled={act.busy || draft === null}>Save</Button>
           {draft !== null && <Button variant="ghost" onClick={() => setDraft(null)}>Discard</Button>}

@@ -2,118 +2,117 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** One HyperHQ instance runs exactly one company. The UI and URLs no longer mention companies, the instance admin is shown as Owner, and the viewer role is gone.
+**Goal:** One HyperHQ instance runs exactly one company, and nothing outside the server's internals knows a company slug. That covers API, URLs, UI, LDAP config and CLI. The instance admin is shown as Owner, and the viewer role is gone.
 
-**Architecture:** The backend stays as it is: front + one worker per company, and slug-based `/api/companies/{slug}/…`. Only the CLI refuses a second company, a new `admin company-remove` archives one, and `/health` degrades while more than one exists. The web UI drops the slug from routes, takes the one slug from `/api/companies`, and regroups the nav into Work · Team · Company · Admin.
+**Architecture:** Front + one worker stay (spec §11). The slug remains the internal name of the worker unit, OS user, data directory and socket, and is set once by `company-add`. The front proxies `/api/company/{*rest}` to the one worker and `/hooks/{routine}` to its webhook route. The web UI drops `slug` from every view and route and regroups the nav into Work · Team · Company · Admin.
 
 **Tech Stack:** Rust (axum, rusqlite, clap), React + TypeScript (vitest).
 
-**Spec:** `docs/superpowers/specs/2026-11-10-org-model-design.md` (§3, §5, §10, §12 step 1). Departments, notes, grants, budgets and the sandbox are later plans.
+**Spec:** `docs/superpowers/specs/2026-11-10-org-model-design.md` (§3, §5, §10, §12, order of work step 1). Departments, notes, grants, budgets and the sandbox are later plans.
 
 ## Global Constraints
+- No compatibility with existing instances, data, URLs or APIs (owner, 2026-11-10). Existing migrations may be edited.
 - Code, comments, commits and docs are in English. Commits follow `type(scope): what`.
-- Done = `cargo test --workspace` and `(cd web && pnpm test && pnpm typecheck)` pass. Also run `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`.
+- Done = `cargo test --workspace` and `(cd web && pnpm test && pnpm typecheck)` pass, plus `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`.
 - Colours, fonts and radii only through the CSS variables in `web/src/styles.css`.
 - Do not edit `crates/fake-claude/fixtures/`, `target/`, `web/dist/` or `web/node_modules/`.
-- The API path `/api/companies/{slug}/…` and the proxy in `front.rs` do not change.
-- Removing a company archives it and never deletes its data.
+- The internal front↔worker protocol (`/internal/companies/{slug}/…` on `front.sock`, worker socket per slug) does not change.
 
 ## Review Focus
-1. **Old bookmarks and notification links** (`#/c/lab/tasks/<id>`, `#/system`) must land on the same page under the new URL, not on the inbox. Covered by the legacy cases in the router test (Task 3).
-2. **An instance that still has two companies after the upgrade.** The UI must show the first company by slug (`lab` before `vakium`), and `/health` must say why it is degraded. Covered in Tasks 1 and 4.
-3. **A stored `viewer` row or LDAP mapping after the upgrade** must neither crash `member_role` nor quietly grant more than intended. Covered in Task 2: the migration test, plus the config error for LDAP.
-4. **`company-remove` on a running worker or a missing directory** must stop the unit first and still succeed when the directory is already gone. Covered in Task 1.
-5. **Members who are not admins** must never see Admin-block links, and a direct `#/admin/secrets` link shows the existing "not allowed" pane. Covered in Task 4.
+1. **API calls before any company exists** (fresh install, front up, `company-add` not yet run). `/api/company/…` must answer 503 `"no company yet: run hyperhq admin company-add"`, and the UI must show that message instead of a blank page. Covered in Tasks 1 and 4.
+2. **A second `company-add`** must fail without writing anything. Covered in Task 1.
+3. **Webhook calls with a wrong or missing token** keep answering 401, and do not reveal whether a routine exists. Covered in Task 1 (the existing hook test, moved to the new path).
+4. **Members who are not admins** never see Admin-block links, and a direct `#/admin/secrets` shows the existing "not allowed" pane. Covered in Task 4.
+5. **An LDAP config with the removed `company` field or role `viewer`** fails to load with a clear message, not a silent ignore. Covered in Task 2.
 
 ---
 
-### Task 1: One company per instance in the backend
+### Task 1: One company, slug-free public API
 
 **Files:**
-- Modify: `crates/hyperhq/src/front.rs` (`add_company` ~l.1047, `health` ~l.706, tests module)
-- Modify: `crates/hyperhq/src/ops.rs` (new `remove_company`)
-- Modify: `crates/hyperhq/src/main.rs` (`AdminCmd::CompanyAdd` → guarded, new `AdminCmd::CompanyRemove`)
-- Modify: `crates/hyperhq/tests/e2e.rs`, `crates/hyperhq/tests/paperclip_regressions.rs`
-- Modify: `ops/README.md`, `docs/architecture.md` (§1 processes, §9 operations), `docs/manual.md` (instance admin → Owner wording)
+- Modify: `crates/hyperhq/src/front.rs` (`public_router` ~l.76, `routine_hook`, `proxy`, `list_companies` (delete), `health`, `add_company`, `system_request` callers, tests module)
+- Modify: `crates/hyperhq/src/worker/api.rs` (~l.3354 webhook URL becomes `/hooks/{id}`, comment ~l.3372)
+- Modify: `crates/hyperhq/src/notify.rs` (~l.291 `link`: `{base}/#/tasks/{t}` and `{base}/#/inbox`; test ~l.787)
+- Modify: `crates/hyperhq/src/main.rs` (`CliPin`, `SkillsImport` lose `company`), `crates/hyperhq/src/cli.rs` / `ops.rs` callers
+- Modify: `crates/hyperhq/src/system.rs` (callers that loop over companies)
+- Modify: `crates/hyperhq/tests/support/mod.rs`, `crates/hyperhq/tests/e2e.rs`, `crates/hyperhq/tests/paperclip_regressions.rs`
+- Modify: `scripts/dev-stack.sh`, `scripts/try-local.sh` (only if they use removed arguments), `ops/README.md`, `ops/CUTOVER.md`, `docs/architecture.md`
 
 **Interfaces:**
 - Produces:
-  - `pub fn add_only_company(cfg: &Config, slug: &str, account: &str) -> anyhow::Result<()>` in `front.rs`. It errors with `"this instance already runs company {existing}; run another company as its own instance"` when any company exists, else calls `add_company`.
-  - `pub fn remove_company(cfg: &Config, slug: &str, systemctl: &str) -> anyhow::Result<PathBuf>` in `ops.rs`. It returns the archive path.
-  - The `/health` JSON gains `"companies": <count>`. `status` is `"degraded"` (503) when count > 1, with `"error": "more than one company: run hyperhq admin company-remove <slug>"`.
-- `add_company` stays unchanged for the unit-test fixtures that seed several companies.
+  - `pub async fn the_company(db: &Db) -> anyhow::Result<Option<String>>` in `front.rs`. It reads the one slug (`SELECT slug FROM companies LIMIT 1`). Every front path that needs the worker uses it.
+  - `add_company(cfg, slug, account)`: Err `"this instance already runs company {existing}; run another company as its own instance"` when a row exists. Nothing is written.
+  - Public routes: `ANY /api/company/{*rest}` → worker `/{rest}`; `POST /hooks/{routine}`. Removed: `GET /api/companies`, `/api/companies/{slug}/…`, `/hooks/{slug}/{routine}`.
+  - `/health` JSON: `{"status", "worker": {reachable, tick_age_ms, queued, running, paused_until_ms, sandbox, snapshot_age_ms} | null, "instance_snapshot_age_ms"}`. `worker` is `null` and `status` is `"degraded"` before `company-add`. The company name is never shown.
+  - Before `company-add`, `/api/company/…` returns 503 `{"error":"no company yet: run hyperhq admin company-add"}`.
+  - e2e `Stack::start(extra: &str)` always creates company `lab` on account `acc`. The helpers `api`, `agent`, `task`, `runs`, `wait_run_outcome`, `task_dir`, `worker`, `stop_worker` and `start_worker` lose their `company` argument.
 
-- [ ] **Step 1: Write failing tests** in the `front.rs` tests module:
-  - `only_one_company_per_instance`: `add_only_company(&c, "lab", "a")` is Ok, `add_only_company(&c, "vakium", "a")` is Err and its message contains `"already runs company lab"`.
-  - `health_degraded_with_two_companies`: start `state()` (three companies), make all three workers healthy with `fake_worker(…, true)`, then `GET /health` returns 503, `h["companies"] == 3`, and `h["error"]` contains `"company-remove"`.
-- [ ] **Step 2: Write a failing test** in `ops.rs` tests, `remove_company_archives_and_forgets`. Set up a config with companies `lab` and `vakium` (create `companies/vakium/company.db` via `db::open`), plus a recording `systemctl` script like the existing update tests (`ops.rs` ~l.416). After `remove_company(&cfg, "vakium", systemctl)`:
-  - the log contains `disable --now hyperhq-worker@vakium`;
-  - `companies/vakium` no longer exists;
-  - the returned path is `data_dir/archive/vakium-<UTC>` and contains `company.db`;
-  - the `companies` table has only `lab`;
-  - `instance_audit` has action `company.remove`;
-  - `admin-snapshots/` has a new label directory.
-
-  A second case, `remove_company_without_directory`: the directory is already gone. It still succeeds and still deletes the row.
-- [ ] **Step 3: Run** `cargo test -p hyperhq only_one_company remove_company health_degraded_with_two` and expect them to FAIL (functions missing).
-- [ ] **Step 4: Implement.**
-  - `add_only_company` as above.
-  - `remove_company`, in this order: `snapshot_all(cfg, &format!("remove-{slug}-{utc}"))`, then `systemctl disable --now hyperhq-worker@{slug}` (a non-zero exit is an error), then `rename` `cfg.company_dir(slug)` to `cfg.data_dir.join("archive").join(format!("{slug}-{utc}"))` (create `archive/` with 0700; skip when the source is missing), then `DELETE FROM companies` and `instance_audit` `company.remove` in one transaction.
-  - `health`: count the companies and degrade as described. Keep the per-worker loop as it is.
-  - System notice (spec §12.3): `serve()` runs `INSERT OR IGNORE INTO system_notices(key, kind, title, body, created_ms) VALUES('companies:many', 'companies', 'More than one company on this instance', 'Run: hyperhq admin company-remove <slug> (it archives, nothing is deleted).', now)` when the count is > 1. `remove_company` resolves it (`resolved_by='system:company-remove'`) once one company is left. Test: extend `remove_company_archives_and_forgets` to seed that notice and assert it is resolved.
+- [ ] **Step 1: Write failing tests** in the `front.rs` tests module. Change `state()` to seed exactly one company `one` on account `a`.
+  - `a_second_company_is_refused`: the second `add_company(&c, "two", "a")` is Err with `"already runs company one"`, and the `companies` count stays 1.
+  - `company_api_reaches_the_one_worker`: with a `fake_worker` on `worker_socket("one")`, a logged-in `GET /api/company/me` returns 200.
+  - `company_api_before_setup`: a state with no company. `GET /api/company/tasks` (logged in) returns 503 with `"no company yet"`.
+  - `old_company_paths_are_gone`: `GET /api/companies` and `GET /api/companies/one/tasks` return 404.
+  - Health: rewrite `health_degraded_when_worker_down` and `health_degraded_when_scheduler_stalls` for the single `worker` object. Add `health_without_company`, which expects 503 and `worker: null`.
+  - Move the existing routine-hook tests to `/hooks/{routine}`, with 401 on a missing token as today.
+- [ ] **Step 2: Run** `cargo test -p hyperhq --lib front::` and expect FAIL.
+- [ ] **Step 3: Implement.**
+  - Do the routes, `the_company`, the `add_company` guard and `health` as specified.
+  - `proxy` keeps its authentication and identity headers. It takes the slug from `the_company`, not from the path.
+  - Delete `list_companies` and fix its callers. Other front code that loops over companies (`system.rs`, `notify.rs`, `unpause_account`) uses `the_company`. Keep the internal router unchanged.
+- [ ] **Step 4: Worker and notify.**
+  - The webhook URL shown in the UI becomes `/hooks/{id}` (`api.rs` ~l.3354). Its test expects that.
+  - Notify links become `#/tasks/{t}` and `#/inbox`. Keep the `[<slug>]` prefix in notification text, so messages from two instances stay distinguishable.
 - [ ] **Step 5: CLI.**
-  - `CompanyAdd` calls `add_only_company`.
-  - New `CompanyRemove { slug: String }`, `/// Archive a company and stop its worker (one instance runs one company).` It calls `ops::remove_company(&cfg, &slug, &std::env::var("HYPERHQ_SYSTEMCTL").unwrap_or("systemctl".into()))` and prints `"{slug}: archived to {path}"`.
-- [ ] **Step 6: e2e.** The CLI now refuses a second company, so two tests that only check multi-company behaviour (a non-goal now) are deleted:
-  - `rate_limit_pauses_other_company_on_same_account` in `e2e.rs`;
-  - `one_login_serves_every_company` in `paperclip_regressions.rs`.
-
-  Add `company_add_refuses_a_second_company`: `Stack::start(ONE, "")`, then `s.spawn(&["admin","company-add","two","--account","acc"])` fails, and its stderr contains `"already runs company"`.
+  - `CliPin { version: Option<String> }` and `SkillsImport { from: PathBuf }` act on `the_company`; without a company they error with `"no company yet"`.
+  - The `CompanyAdd` doc comment says the instance runs this one company.
+- [ ] **Step 6: e2e.**
+  - Change `support::Stack` as specified, and drop the company argument at every call site.
+  - Delete `rate_limit_pauses_other_company_on_same_account` (`e2e.rs`) and `one_login_serves_every_company` (`paperclip_regressions.rs`): multi-company behaviour is a non-goal.
+  - Add `company_add_refuses_a_second_company`: after `Stack::start("")`, `s.spawn(&["admin","company-add","two","--account","acc"])` exits non-zero, and its stderr contains `"already runs company"`.
 - [ ] **Step 7: Docs.**
-  - `ops/README.md`: one instance per host (VM/LXC) on its own subdomain; drop "A company added later"; add the `company-remove` steps.
-  - `docs/architecture.md`: same in §1/§9.
-  - `docs/manual.md`: "instance admin" becomes **Owner** (the person who runs the server).
-- [ ] **Step 8: Run** `cargo test --workspace`, `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`. All must pass.
-- [ ] **Step 9: Commit** `feat(admin): one company per instance, company-remove archives a company`.
+  - `ops/README.md`: one instance per host (VM/LXC) on its own subdomain; remove "A company added later"; health check now reads `worker.sandbox`.
+  - `ops/CUTOVER.md`: drop the second company.
+  - `docs/architecture.md`: §1 (one worker), the public routes table, §9.
+- [ ] **Step 8: Run** `cargo test --workspace`, `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`. All must PASS.
+- [ ] **Step 9: Commit** `feat(front): one company per instance with a slug-free public API`.
 
-### Task 2: Remove the viewer role
+### Task 2: Remove the viewer role and the LDAP company field
 
 **Files:**
-- Create: `crates/hyperhq/src/db/migrations/company/027_no_viewer.sql`
-- Modify: `crates/hyperhq/src/db/mod.rs` (append to `COMPANY_MIGRATIONS`)
+- Modify: `crates/hyperhq/src/db/migrations/company/002_domain.sql` (l.4 CHECK becomes `('member', 'admin')`)
 - Modify: `crates/hyperhq/src/worker/authz.rs` (enum, `role_allows`, tests ~l.141–154)
-- Modify: `crates/hyperhq/src/ldap.rs` (`RANK`, doc comment l.42, test fixture l.171)
-- Modify: `crates/hyperhq/src/config.rs` (`Config::load`)
-- Modify: `docs/manual.md` (§1 roles table, §10 Members)
+- Modify: `crates/hyperhq/src/ldap.rs` (`GroupRole` loses `company`, `RANK`, `roles()` returns `(Option<bool>, Option<String>)`, fixture ~l.160–175)
+- Modify: the LDAP sync callers in `front.rs` / `auth.rs` that used the per-company map
+- Modify: `crates/hyperhq/src/config.rs` (`Config::load` validation, config example test ~l.237), `ops/hyperhq.toml.example`
+- Modify: `docs/manual.md` (§1 roles, §2 LDAP, §10 Members)
 
 **Interfaces:**
-- Produces: `Role` is `Member | Admin`. Its JSON stays `"member"` / `"admin"`.
+- Produces:
+  - `Role` is `Member | Admin`, with JSON `"member"` / `"admin"`.
+  - `pub fn roles(cfg: &LdapConfig, groups: &[String]) -> (Option<bool>, Option<String>)`: whether the user is instance admin, and the company role or `None` (not a member).
 
 - [ ] **Step 1: Write failing tests.**
-  - In `db/mod.rs` tests, `viewers_become_members`:
-    1. Open a company DB with the migrations up to 026.
-    2. Insert member `u1` with role `viewer`.
-    3. Run the full `COMPANY_MIGRATIONS`.
-    4. Assert `u1` now has role `member`, and one `audit` row has action `member.role`, `actor_kind` `system`, `target` `u1`, and `detail` `{"from":"viewer","to":"member","reason":"viewer role removed"}`.
-  - In `config.rs` tests, `ldap_viewer_role_is_rejected`: a config with `[[ldap.groups]] role = "viewer"` fails to load, with a message containing `"member or admin"`.
-- [ ] **Step 2: Run** them and expect them to FAIL.
-- [ ] **Step 3: Implement.**
-  - `027_no_viewer.sql`: first `INSERT INTO audit(ts_ms, actor_kind, actor_id, action, target, detail) SELECT CAST(strftime('%s','now') AS INTEGER)*1000, 'system', 'system:migration', 'member.role', user_id, '{"from":"viewer","to":"member","reason":"viewer role removed"}' FROM members WHERE role='viewer';`, then `UPDATE members SET role='member' WHERE role='viewer';`. The table's CHECK constraint stays; SQLite cannot alter it.
-  - Remove `Role::Viewer` and adjust the authz tests: the viewer cases go, and the project-right override test uses `Role::Member` with `ProjectRight::Read` to show a downgrade.
-  - `ldap.rs`: `RANK = ["member", "admin"]`; the fixture's `viewer` becomes `member`.
-  - `Config::load`: reject any `ldap.groups[].role` that is not `member`/`admin` with `"ldap.groups: role must be member or admin (viewer was removed)"`.
-- [ ] **Step 4: Run** `cargo test --workspace` and expect PASS. Fix every compile error from the removed variant.
-- [ ] **Step 5: Docs.** Remove viewer from `docs/manual.md`; the project-rights text now says rights override "up or down" for members.
-- [ ] **Step 6: Commit** `feat(authz): remove the viewer role`.
+  - `config.rs`:
+    - `ldap_viewer_role_is_rejected`: `role = "viewer"` fails with `"member or admin"`.
+    - `ldap_company_field_is_rejected`: a `company = "x"` key fails. This comes from `deny_unknown_fields` once the field is gone.
+  - `ldap.rs`: rewrite `groups_map_to_the_highest_role_and_unlisted_means_not_a_member` for the single result.
+  - `authz.rs`: drop the viewer cases. `project_right_overrides_role` uses `Role::Member` with `ProjectRight::Read` to show a downgrade.
+- [ ] **Step 2: Run** `cargo test -p hyperhq --lib` and expect FAIL.
+- [ ] **Step 3: Implement** as specified. `Config::load` rejects other roles with `"ldap.groups: role must be member or admin"`.
+- [ ] **Step 4: Run** `cargo test --workspace`, fmt and clippy, and expect PASS.
+- [ ] **Step 5: Docs.** Remove viewer and the LDAP `company` key from `docs/manual.md` and `ops/hyperhq.toml.example`.
+- [ ] **Step 6: Commit** `feat(authz): drop the viewer role and the LDAP company mapping`.
 
-### Task 3: Slug-free routes
+### Task 3: Slug-free web client and routes
 
 **Files:**
+- Modify: `web/src/api.ts` (`co`, remove `Company`)
 - Modify: `web/src/router.ts` (rewrite)
-- Modify: `web/src/logic.test.ts` (router suite)
-- Modify: `crates/hyperhq/src/notify.rs` (~l.294–295 link format, test ~l.787)
+- Modify: every view and component that takes or passes `slug`: about 28 files, which `pnpm typecheck` lists
+- Modify: `web/src/logic.test.ts` and the other `*.test.ts` files that pass `slug`
 
 **Interfaces:**
+- Produces (`api.ts`): `export const co = (method: string, path: string, body?: unknown) => api<any>(method, \`/api/company${path}\`, body);`
 - Produces (`router.ts`):
   ```ts
   export const ADMIN_SECTIONS = [
@@ -127,11 +126,10 @@
     | { view: "admin"; section: AdminSection };
   export function parse(hash: string): Route;
   export function href(route: Route): string;
-  export function isLegacy(hash: string): boolean; // true for "#/c/…" and "#/system"
   export function useRoute(): Route;
   ```
   `COMPANY_SECTIONS` and `OPEN_SECTIONS` are removed. Routines stay in Admin until departments exist (plan 3).
-- URL table, pinned here:
+- URL table:
 
   | Route | URL |
   |---|---|
@@ -146,69 +144,58 @@
   | admin | `#/admin/<section>` (unknown section → `settings`) |
   | me | `#/me` |
 
-  Legacy forms map as follows:
-  - `#/c/<slug>` → inbox; `#/c/<slug>/<x>[/<id>]` → the same view as before;
-  - `company/mission|goals` → mission; `company/projects` → projects; `company/members` → people;
-  - other company sections, plus `connectors` and `secrets` → `admin/<section>`;
-  - `#/system` → `admin/system`.
-
 - [ ] **Step 1: Rewrite the router test** in `logic.test.ts`:
-  - **Round trip:** for every row of the table, `parse(href(r))` equals `r`.
-  - **Legacy:**
-    - `parse("#/c/lab/tasks/t%2F1")` equals `{view:"task",id:"t/1"}`;
-    - `parse("#/c/lab/company/goals")` equals `{view:"mission"}`;
-    - `parse("#/c/lab/company/members")` equals `{view:"people"}`;
-    - `parse("#/c/lab/secrets")` equals `{view:"admin",section:"secrets"}`;
-    - `parse("#/system")` equals `{view:"admin",section:"system"}`.
-  - **`isLegacy`:** true for `"#/c/lab"` and `"#/system"`, false for `"#/inbox"`.
-  - **Defaults:** `parse("#/")` and `parse("#/nope")` equal `{view:"inbox"}`.
+  - for every row of the table, `parse(href(r))` equals `r`;
+  - `parse("#/tasks/t%2F1")` equals `{view:"task",id:"t/1"}`;
+  - `parse("#/")` and `parse("#/c/lab")` equal `{view:"inbox"}`;
+  - `parse("#/admin/nope")` equals `{view:"admin",section:"settings"}`.
 - [ ] **Step 2: Run** `(cd web && pnpm test)` and expect the router suite to FAIL.
-- [ ] **Step 3: Implement** `router.ts` to the table.
-- [ ] **Step 4: Update `notify.rs` links** to `{base}/#/tasks/{t}` and `{base}/#/inbox`, and update its test expectation (~l.787) to `https://hq.example.org/#/tasks/t1`.
-- [ ] **Step 5: Run** `(cd web && pnpm test)` and `cargo test -p hyperhq notify`. Expect the router suite and notify to PASS. Typecheck still fails until Task 4.
-- [ ] **Step 6: Commit** `feat(web): slug-free routes with redirects from company URLs`. (Task 4 lands in the same PR, so the typecheck gap stays between two commits.)
+- [ ] **Step 3: Implement** `router.ts` and `co`.
+- [ ] **Step 4: Remove `slug`** from every component prop and `href(...)` call. `pnpm typecheck` lists them all. Map:
+  - `{view:"company",section:"members"}` → `{view:"people"}`
+  - `section:"projects"` → `{view:"projects"}`
+  - `section:"mission"|"goals"` → `{view:"mission"}`
+  - other company sections, `secrets` and `connectors` → `{view:"admin",section}`
+  - `system` → `{view:"admin",section:"system"}`
+- [ ] **Step 5: Run** `(cd web && pnpm test && pnpm typecheck)`. Typecheck errors may remain only in `App.tsx`, which Task 4 rewrites.
+- [ ] **Step 6: Commit** `refactor(web): slug-free API client and routes`.
 
 ### Task 4: Single-company shell and nav blocks
 
 **Files:**
 - Modify: `web/src/App.tsx` (`NAV`, `Shell`, `shellPath`, hotkeys)
 - Modify: `web/src/views/Company.tsx` (`CompanyView` section type, mission + goals on one page)
-- Modify: every view that calls `href({… slug …})` (48 call sites; `pnpm typecheck` lists them), plus the `role === "viewer"` branches in `Task.tsx` and `Inbox.tsx`
-- Modify: `web/src/views/company/Members.tsx` (Owner badge)
-- Modify: `web/src/views/company/model.ts` and `web/src/api.ts`, only if they type roles
-- Test: `web/src/views/Company.test.ts`, `web/src/logic.test.ts`
+- Modify: `web/src/views/Task.tsx`, `web/src/views/Inbox.tsx` (`viewer` branches), `web/src/views/company/Members.tsx` (role select, Owner badge)
+- Test: `web/src/logic.test.ts`
 
 **Interfaces:**
-- Consumes: `Route`, `href`, `parse`, `isLegacy`, `ADMIN_SECTIONS` from Task 3.
-- Views keep their `slug: string` prop for API calls; only route objects lose `slug`.
-- `CompanyView` takes `section: "mission" | "projects" | "members" | "settings" | "routines" | "templates" | "gates" | "deck" | "audit"`. `"mission"` renders `<Mission>` followed by `<Goals>`.
-- Exported for tests from `App.tsx`: `export function navBlocks(role: string, owner: boolean): { title: "work" | "team" | "company" | "admin"; items: { key: string; route: Route; text: string }[] }[]`.
+- Consumes: `Route`, `href`, `parse`, `ADMIN_SECTIONS`, `co` from Task 3.
+- `CompanyView({ section })` with `section: "mission" | "projects" | "members" | "settings" | "routines" | "templates" | "gates" | "deck" | "audit"`. `"mission"` renders `<Mission>` and then `<Goals>`.
+- Exported from `App.tsx`: `export function navBlocks(role: string, owner: boolean): { title: "work" | "team" | "company" | "admin"; items: { key: string; route: Route; text: string }[] }[]`.
+- The shell loads the role from `co("GET", "/me")`. On a 503 it shows "No company yet. The Owner sets it up with `hyperhq admin company-add`."
 
 - [ ] **Step 1: Write failing tests** in `logic.test.ts`, suite `nav`:
-  - `navBlocks("member", false)` gives exactly the blocks `work, team, company`, with item texts:
+  - `navBlocks("member", false)` gives exactly `work, team, company`, with item texts:
     - work: `Inbox, Board, Projects, Docs`
     - team: `Agents, People`
     - company: `Mission & goals, Costs`
-  - `navBlocks("admin", false)` adds an `admin` block of the `ADMIN_SECTIONS` texts **without** `System`.
+  - `navBlocks("admin", false)` adds `admin` with the `ADMIN_SECTIONS` texts **except** `System`.
   - `navBlocks("admin", true)` includes `System`.
-  - Keys are pinned: Inbox `1`, Board `2`, Projects `3`, Docs `4`, Agents `5`, People `6`, Mission & goals `7`, Costs `8`, Admin first item `9`. `0` stays notifications.
+  - Keys: Inbox `1`, Board `2`, Projects `3`, Docs `4`, Agents `5`, People `6`, Mission & goals `7`, Costs `8`, the first Admin item `9`. `0` stays notifications.
 - [ ] **Step 2: Run** `(cd web && pnpm test)` and expect FAIL.
 - [ ] **Step 3: Implement the shell.**
-  - Remove the company `<select>`, the "home" redirect, the `last` slug state and the "company"/"instance" panes.
-  - `slug = companies?.[0]?.slug ?? null` (the front sorts by slug).
-  - Render `navBlocks(role, user.instance_admin)` as one `Pane` per block, keeping the existing `.nav .links` markup and the inbox count badge on Inbox and the notices badge on System.
-  - On mount and on hash change: if `isLegacy(location.hash)`, then `location.replace(href(route))`.
-  - `shellPath` becomes `~/<view>[/<id8>]`, e.g. `~/team/agents/1a2b3c4d`, `~/admin/secrets`.
+  - Remove the company `<select>`, the "home" view, the `last` slug state, the "company"/"instance" panes and the "no company" pane.
+  - Render `navBlocks(role, user.instance_admin)` as one `Pane` per block. Keep the `.nav .links` markup, the inbox count badge and the notices badge on System.
+  - `shellPath`: `~/<url path>`, with ids cut to 8 characters, e.g. `~/team/agents/1a2b3c4d`.
   - Admin routes for non-admins render the existing `NotAllowed` pane. `admin/system` renders `<System/>` for the Owner only.
-  - Remove the `role === "viewer"` branches (the typecheck flags them once `viewer` is gone from the role type) and the "Viewers can read only" toasts.
-- [ ] **Step 4: Fix every `href(...)` call site** flagged by `pnpm typecheck`: drop `slug`, and map `{view:"company",section:"members"}` to `{view:"people"}` and `{view:"secrets"}` to `{view:"admin",section:"secrets"}`.
-- [ ] **Step 5: Owner badge.** In `Members.tsx`, a member whose login has `instance_admin: true` (from the `users` list already passed in) shows `owner` next to the role. In the Members admin UI, the role select offers `member`/`admin` only.
-- [ ] **Step 6: Run** `(cd web && pnpm test && pnpm typecheck && pnpm build)` and expect PASS.
-- [ ] **Step 7: Check in the browser.** Run `cargo build --workspace && (cd web && pnpm build) && sh scripts/dev-stack.sh`, then open http://localhost:8470. Check that:
-  - there are four nav blocks as admin, and no company name or switcher;
-  - `#/c/lab/company/goals` redirects to `#/company/mission`;
+  - Delete every `viewer` branch and the "Viewers can read only" toasts.
+- [ ] **Step 4: Members.** The role select offers `member` / `admin`. A member whose login has `instance_admin: true` shows the badge `owner`.
+- [ ] **Step 5: Run** `(cd web && pnpm test && pnpm typecheck && pnpm build)` and expect PASS.
+- [ ] **Step 6: Check in the browser.** Run `cargo build --workspace && (cd web && pnpm build) && sh scripts/dev-stack.sh`, then open http://localhost:8470. As admin, check that:
+  - there are four nav blocks, and no company name or switcher;
+  - `#/company/mission` shows mission and goals;
   - `#/admin/secrets` works.
 
-  Take a screenshot.
-- [ ] **Step 8: Docs.** In `docs/manual.md`, update the navigation and URL mentions and the keys 1–9; `docs/architecture.md` web section: routes.
-- [ ] **Step 9: Run** `cargo test --workspace` (the Done rule) and commit `feat(web): single-company shell with work, team, company and admin blocks`.
+  Log in as a member: there is no Admin block. Take a screenshot.
+- [ ] **Step 7: Docs.** In `docs/manual.md`, update navigation, URLs, keys 1–9 and "instance admin" → **Owner**. In `docs/architecture.md`, update the web routes.
+- [ ] **Step 8: Run** `cargo test --workspace` and `(cd web && pnpm test && pnpm typecheck)`, then commit `feat(web): single-company shell with work, team, company and admin blocks`.

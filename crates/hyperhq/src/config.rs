@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -148,7 +148,14 @@ fn default_limit_minute_ms() -> u64 {
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Config> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        let cfg: Config = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        if let Some(l) = &cfg.ldap {
+            ensure!(
+                l.groups.iter().all(|g| matches!(g.role.as_str(), "member" | "admin")),
+                "ldap.groups: role must be member or admin"
+            );
+        }
+        Ok(cfg)
     }
 
     pub fn instance_db(&self) -> PathBuf {
@@ -235,6 +242,27 @@ mod tests {
             .join("\n");
         let c: Config = toml::from_str(&uncommented).unwrap();
         assert!(c.ldap.is_some() && c.notify.smtp.is_some(), "{uncommented}");
+    }
+
+    const LDAP_BASE: &str = "data_dir='/d'\nrun_dir='/r'\n[ldap]\nurl='ldap://x'\nbind_dn='uid=a'\nbind_password_file='/p'\nbase_dn='ou=p'\n[[ldap.groups]]\ngroup='cn=g'\n";
+
+    fn load(text: &str) -> anyhow::Result<Config> {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("hyperhq.toml");
+        std::fs::write(&f, text).unwrap();
+        Config::load(&f)
+    }
+
+    #[test]
+    fn ldap_viewer_role_is_rejected() {
+        let e = load(&format!("{LDAP_BASE}role='viewer'")).unwrap_err();
+        assert!(format!("{e:#}").contains("member or admin"), "{e:#}");
+        assert!(load(&format!("{LDAP_BASE}role='admin'")).is_ok());
+    }
+
+    #[test]
+    fn ldap_company_field_is_rejected() {
+        assert!(load(&format!("{LDAP_BASE}company='x'\nrole='member'")).is_err());
     }
 
     #[test]

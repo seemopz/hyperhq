@@ -57,10 +57,7 @@ const OPEN_SIGN: &str = r"
 /// the company's user cannot read `instance.db`.
 pub fn member_add(cfg: &Config, company: &str, user_id: &str, name: &str, role: &str) -> anyhow::Result<()> {
     validate_slug(company)?;
-    anyhow::ensure!(
-        matches!(role, "viewer" | "member" | "admin"),
-        "role must be viewer, member or admin"
-    );
+    anyhow::ensure!(matches!(role, "member" | "admin"), "role must be member or admin");
     anyhow::ensure!(
         !user_id.trim().is_empty() && !name.trim().is_empty(),
         "user id and name are required"

@@ -4,7 +4,7 @@ import { useHotkeys } from "../hotkeys";
 import { Markdown } from "../markdown";
 import { href } from "../router";
 import { usePoll } from "../poll";
-import { Avatar, Button, Empty, ErrorLine, Modal, Pane, useAction, useDraft, usePhone, useShell, useToast, when } from "./common";
+import { Avatar, Button, Empty, ErrorLine, Modal, Pane, useAction, useDraft, usePhone, useToast, when } from "./common";
 import "./Docs.css";
 
 export const pages = (n: number) => `${n} ${n === 1 ? "page" : "pages"}`;
@@ -38,12 +38,10 @@ export function DocRows(
 }
 
 /// The company's documents (spec §4): search, filter by project, a j/k cursor, new page in a popup.
-export function Docs({ slug }: { slug: string }) {
-  const call = co(slug);
-  const { role } = useShell();
-  const viewer = role === "viewer";
+export function Docs() {
+  const call = co;
   const toast = useToast();
-  const [q, setQ] = useDraft(`docs-search:${slug}`);
+  const [q, setQ] = useDraft(`docs-search`);
   const term = q.trim();
   const { data: fresh, error } = usePoll(
     async () => {
@@ -54,7 +52,7 @@ export function Docs({ slug }: { slug: string }) {
       return { docs, projects };
     },
     30_000,
-    [slug, term],
+    [term],
   );
   // A new search starts from no data: keep showing the last list until its answer is in.
   const last = useRef(fresh);
@@ -92,8 +90,8 @@ export function Docs({ slug }: { slug: string }) {
   useHotkeys([
     { key: "/", text: "search", status: true, run: () => search.current?.focus() },
     { key: "j/k", text: "move", status: true, run: (k) => pick(Math.max(0, Math.min(shown.length - 1, index + (k === "j" ? 1 : -1))), !!document.activeElement?.closest("[data-doc]")) },
-    { key: "enter", text: "open", status: true, run: () => { if (selected) location.hash = href({ view: "doc", slug, id: selected.id }); } },
-    ...(viewer ? [] : [{ key: "n", text: "new page", status: true, run: () => setAdding(true) }]),
+    { key: "enter", text: "open", status: true, run: () => { if (selected) location.hash = href({ view: "doc", id: selected.id }); } },
+    { key: "n", text: "new page", status: true, run: () => setAdding(true) },
   ]);
 
   return (
@@ -109,7 +107,7 @@ export function Docs({ slug }: { slug: string }) {
             }
             if (e.key === "Escape" && q) setQ("");
           }} />
-        {!viewer && <Button variant="primary" onClick={() => setAdding(true)}>[n] New page</Button>}
+        <Button variant="primary" onClick={() => setAdding(true)}>[n] New page</Button>
         {owners.length > 1 && (
           <span className="docseg" role="group" aria-label="Belongs to">
             <button type="button" aria-pressed={cur === null} onClick={() => setProj(null)}>all <span className="muted">{all.length}</span></button>
@@ -120,37 +118,37 @@ export function Docs({ slug }: { slug: string }) {
             ))}
           </span>
         )}
-        <span className="fhint">{viewer ? "/ search · j/k move" : "/ search · j/k move · n new"}</span>
+        <span className="fhint">/ search · j/k move · n new</span>
       </div>
       <ErrorLine error={error} />
       {data && shown.length === 0 && (
         term || cur !== null ? (
           <Empty title={`Nothing found${cur !== null ? ` in ${owners.find(([id]) => id === cur)?.[1]}` : ""}.`}
             hint={`Try another word${cur !== null ? ", or all" : ""}.`}
-            action={!viewer && <Button variant="primary" onClick={() => setAdding(true)}>+ New page</Button>} />
+            action={<Button variant="primary" onClick={() => setAdding(true)}>+ New page</Button>} />
         ) : (
-          <Empty title="No documents yet." hint={viewer ? undefined : "Press n to write the first page."}
-            action={!viewer && <Button variant="primary" onClick={() => setAdding(true)}>+ New page</Button>} />
+          <Empty title="No documents yet." hint="Press n to write the first page."
+            action={<Button variant="primary" onClick={() => setAdding(true)}>+ New page</Button>} />
         )
       )}
       {shown.length > 0 && (
-        <DocRows docs={shown} owner={owner} cur={selected?.id ?? null} link={(id) => href({ view: "doc", slug, id })}
+        <DocRows docs={shown} owner={owner} cur={selected?.id ?? null} link={(id) => href({ view: "doc", id })}
           onFocus={(i) => setSel({ id: shown[i].id, i })} />
       )}
-      {adding && <NewDoc slug={slug} projects={data?.projects ?? []} project={cur} suggest={shown.length ? "" : term} close={() => setAdding(false)} />}
+      {adding && <NewDoc projects={data?.projects ?? []} project={cur} suggest={shown.length ? "" : term} close={() => setAdding(false)} />}
     </Pane>
   );
 }
 
-function NewDoc({ slug, projects, project, suggest, close }: { slug: string; projects: Project[]; project: string | null; suggest: string; close: () => void }) {
-  const [title, setTitle] = useDraft(`doc-new:${slug}`, suggest);
+function NewDoc({ projects, project, suggest, close }: { projects: Project[]; project: string | null; suggest: string; close: () => void }) {
+  const [title, setTitle] = useDraft(`doc-new`, suggest);
   const [owner, setOwner] = useState(project ?? "");
   const act = useAction();
   const submit = () =>
     act.run(async () => {
-      const d: Doc = await co(slug)("POST", "/documents", { title, project_id: owner || null });
+      const d: Doc = await co("POST", "/documents", { title, project_id: owner || null });
       setTitle("");
-      location.hash = href({ view: "doc", slug, id: d.id });
+      location.hash = href({ view: "doc", id: d.id });
     });
   return (
     <Modal title="new page" onClose={close} narrow>
@@ -184,10 +182,8 @@ const SAVE_KEY = MAC ? "⌘S" : "ctrl+S";
 const NOT_ONE = "Select text inside one paragraph or list item to comment on it.";
 
 /// One page: rendered Markdown, editing in the pane with conflict detection, passage comments, revisions, linked tasks.
-export function DocView({ slug, id }: { slug: string; id: string }) {
-  const call = co(slug);
-  const { role } = useShell();
-  const viewer = role === "viewer";
+export function DocView({ id }: { id: string }) {
+  const call = co;
   const toast = useToast();
   const phone = usePhone();
   const [editing, setEditing] = useState(false);
@@ -203,7 +199,7 @@ export function DocView({ slug, id }: { slug: string; id: string }) {
     },
     // No background reload while editing: the editor keeps its base revision.
     editing ? 0 : 15_000,
-    [slug, id],
+    [id],
   );
 
   // The selected passage: shown as a Comment button at the selection; c or the button puts it in the comment form.
@@ -232,13 +228,11 @@ export function DocView({ slug, id }: { slug: string; id: string }) {
     setTimeout(() => commentBox.current?.focus());
   };
 
-  const back = href({ view: "docs", slug });
+  const back = href({ view: "docs" });
   const startEdit = () => reload().then(() => setEditing(true));
   useHotkeys(editing ? [] : [
-    ...(viewer ? [] : [
-      { key: "e", text: "edit", status: true, run: () => { if (data) startEdit(); } },
-      { key: "c", text: "comment", status: true, run: takeQuote },
-    ]),
+    { key: "e", text: "edit", status: true, run: () => { if (data) startEdit(); } },
+    { key: "c", text: "comment", status: true, run: takeQuote },
     { key: "esc", text: "docs", status: true, run: () => (location.hash = back) },
   ]);
 
@@ -264,7 +258,7 @@ export function DocView({ slug, id }: { slug: string; id: string }) {
     <>
       <Pane name="doc" h1 title={<>{d.title} <span className="muted">· {ownerName} · rev {d.revision} · {when(d.updated_ms)}</span></>} className="grow docpane">
         <div className="tools">
-          {!viewer && !editing && <Button onClick={startEdit}>[e] Edit</Button>}
+          {!editing && <Button onClick={startEdit}>[e] Edit</Button>}
           <a className="docback" href={back}>esc ← docs</a>
           {!editing && phone && (
             <button type="button" className="doclink" onClick={() => document.querySelector<HTMLElement>("[data-pane='comments']")?.scrollIntoView()}>
@@ -274,14 +268,14 @@ export function DocView({ slug, id }: { slug: string; id: string }) {
         </div>
         <ErrorLine error={error} />
         {editing ? (
-          <Editor key={d.id} slug={slug} doc={d} reopen={() => setEditing(true)}
+          <Editor key={d.id} doc={d} reopen={() => setEditing(true)}
             close={(saved) => { setEditing(false); reload(); if (saved) toast(`Saved as rev ${saved}.`); }} />
         ) : (
           <>
             <article ref={article} className="doc-text">
-              {d.body.trim() ? <Markdown text={d.body} /> : <Empty title="This page is empty." hint={viewer ? undefined : "Press e to write it."} />}
+              {d.body.trim() ? <Markdown text={d.body} /> : <Empty title="This page is empty." hint="Press e to write it." />}
             </article>
-            {!viewer && d.body.trim() && <p className="muted">Select a passage to comment on it<span className="kbd">, then press c</span>.</p>}
+            {d.body.trim() && <p className="muted">Select a passage to comment on it<span className="kbd">, then press c</span>.</p>}
           </>
         )}
       </Pane>
@@ -289,29 +283,29 @@ export function DocView({ slug, id }: { slug: string; id: string }) {
         <Pane name="attached" title="attached to">
           {data.tasks.length === 0 ? <p className="muted">No tasks. Attach this page from a task.</p> : (
             <div className="stack gap2">
-              {data.tasks.map((t) => <a key={t.id} className="vio doctask" href={href({ view: "task", slug, id: t.id })}>{t.title}</a>)}
+              {data.tasks.map((t) => <a key={t.id} className="vio doctask" href={href({ view: "task", id: t.id })}>{t.title}</a>)}
             </div>
           )}
         </Pane>
         <Pane name="comments" title={`comments ${open.length}`} className="doccomments">
           {open.length === 0 && <p className="muted">{comments.length ? "No open comments." : "No comments yet."}</p>}
-          {open.map((c) => <CommentItem key={c.id} slug={slug} doc={id} c={c} who={who(c.author_kind, c.author_id)} viewer={viewer} done={reload} />)}
+          {open.map((c) => <CommentItem key={c.id} doc={id} c={c} who={who(c.author_kind, c.author_id)} done={reload} />)}
           {done.length > 0 && (
             <details className="more">
               <summary>{done.length} resolved</summary>
-              {done.map((c) => <CommentItem key={c.id} slug={slug} doc={id} c={c} who={who(c.author_kind, c.author_id)} viewer done={reload} />)}
+              {done.map((c) => <CommentItem key={c.id} doc={id} c={c} who={who(c.author_kind, c.author_id)} done={reload} />)}
             </details>
           )}
-          {viewer ? <p className="muted">Viewers can read only.</p> : quote ? (
-            <CommentForm slug={slug} id={id} quote={quote} box={commentBox} close={(sent) => { setQuote(""); if (sent) reload(); }} />
+          {quote ? (
+            <CommentForm id={id} quote={quote} box={commentBox} close={(sent) => { setQuote(""); if (sent) reload(); }} />
           ) : (
             // Backend gap: a comment always quotes a passage (documents::add_comment); comments on the whole page do not exist yet.
             <p className="muted">Select a passage in the text to comment on it. Comments on the whole page are not available yet.</p>
           )}
         </Pane>
-        <Revisions slug={slug} id={id} current={d.revision} who={who} />
+        <Revisions id={id} current={d.revision} who={who} />
       </div>
-      {sel && !viewer && !editing && (
+      {sel && !editing && (
         <div className={phone ? "selpop dock" : "selpop"} style={phone ? undefined : { left: Math.max(16, sel.x), top: sel.y + 6 }}
           onMouseDown={(e) => e.preventDefault()}>
           {sel.q
@@ -325,7 +319,7 @@ export function DocView({ slug, id }: { slug: string; id: string }) {
 
 /// The editor inside the doc pane. Title and text are drafts per page and base revision, so they survive a remount
 /// but never land on a newer revision without the conflict check.
-function Editor({ slug, doc, close, reopen }: { slug: string; doc: Doc; close: (saved?: number) => void; reopen: () => void }) {
+function Editor({ doc, close, reopen }: { doc: Doc; close: (saved?: number) => void; reopen: () => void }) {
   const toast = useToast();
   // The revision this edit started from: a reload of the page underneath must not move it.
   const [base] = useState(doc.revision);
@@ -334,7 +328,7 @@ function Editor({ slug, doc, close, reopen }: { slug: string; doc: Doc; close: (
   // After a conflict: the version saved meanwhile, which the next save is based on.
   const [theirs, setTheirs] = useState<Doc | null>(null);
   const act = useAction();
-  const call = co(slug);
+  const call = co;
   const form = useRef<HTMLFormElement>(null);
   const save = () => {
     if (act.busy) return;
@@ -401,14 +395,14 @@ function Editor({ slug, doc, close, reopen }: { slug: string; doc: Doc; close: (
 }
 
 function CommentForm(
-  { slug, id, quote, box, close }:
-  { slug: string; id: string; quote: string; box: React.RefObject<HTMLTextAreaElement | null>; close: (sent: boolean) => void },
+  { id, quote, box, close }:
+  { id: string; quote: string; box: React.RefObject<HTMLTextAreaElement | null>; close: (sent: boolean) => void },
 ) {
   const [body, setBody] = useDraft(`doc-comment:${id}:${quote}`);
   const act = useAction();
   const submit = () =>
     act.run(async () => {
-      await co(slug)("POST", `/documents/${id}/comments`, { quote, body });
+      await co("POST", `/documents/${id}/comments`, { quote, body });
       setBody("");
       close(true);
     });
@@ -428,8 +422,8 @@ function CommentForm(
 }
 
 export function CommentItem(
-  { slug, doc, c, who, viewer, done }:
-  { slug: string; doc: string; c: DocComment & { outdated: boolean }; who: string; viewer: boolean; done: () => unknown },
+  { doc, c, who, done }:
+  { doc: string; c: DocComment & { outdated: boolean }; who: string; done: () => unknown },
 ) {
   const act = useAction();
   return (
@@ -441,8 +435,8 @@ export function CommentItem(
         <span>{who} · {when(c.created_ms)} · rev {c.revision}</span>
         {c.outdated && <span className="chip warn">passage changed</span>}
         {/* Backend gap: resolved comments cannot be reopened (only POST …/resolve exists). */}
-        {!viewer && !c.resolved_ms && (
-          <Button size="sm" disabled={act.busy} onClick={() => act.run(() => co(slug)("POST", `/documents/${doc}/comments/${c.id}/resolve`), done)}>Resolve</Button>
+        {!c.resolved_ms && (
+          <Button size="sm" disabled={act.busy} onClick={() => act.run(() => co("POST", `/documents/${doc}/comments/${c.id}/resolve`), done)}>Resolve</Button>
         )}
       </div>
       <ErrorLine error={act.error} />
@@ -450,13 +444,13 @@ export function CommentItem(
   );
 }
 
-function Revisions({ slug, id, current, who }: { slug: string; id: string; current: number; who: Who }) {
+function Revisions({ id, current, who }: { id: string; current: number; who: Who }) {
   const [open, setOpen] = useState(false);
   const [shown, setShown] = useState<DocRevision | null>(null);
   const { data, error } = usePoll(
-    () => (open ? (co(slug)("GET", `/documents/${id}/revisions`) as Promise<DocRevision[]>) : Promise.resolve([])),
+    () => (open ? (co("GET", `/documents/${id}/revisions`) as Promise<DocRevision[]>) : Promise.resolve([])),
     0,
-    [slug, id, open, current],
+    [id, open, current],
   );
   const act = useAction();
   return (
@@ -472,7 +466,7 @@ function Revisions({ slug, id, current, who }: { slug: string; id: string; curre
                 <span className="fill">{who(r.author_kind, r.author_id)} · {when(r.created_ms)}</span>
                 <Button size="sm" onClick={() => shown?.revision === r.revision
                   ? setShown(null)
-                  : act.run(async () => setShown(await co(slug)("GET", `/documents/${id}/revisions/${r.revision}`)))}>
+                  : act.run(async () => setShown(await co("GET", `/documents/${id}/revisions/${r.revision}`)))}>
                   {shown?.revision === r.revision ? "Close" : "Open"}
                 </Button>
               </div>

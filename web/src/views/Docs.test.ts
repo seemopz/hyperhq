@@ -24,9 +24,9 @@ describe("docs", () => {
       docs: [doc("a", "Q4 roadmap"), doc("b", "<img src=x onerror=alert(1)>", "p1")],
       owner: (d: DocSummary) => (d.project_id ? "web app" : "the company"),
       cur: "b",
-      link: (id: string) => `#/c/lab/docs/${id}`,
+      link: (id: string) => `#/docs/${id}`,
     }));
-    expect(html).toContain('href="#/c/lab/docs/a"');
+    expect(html).toContain('href="#/docs/a"');
     expect(html).toMatch(/data-doc="b" aria-current="true"/);
     expect(html).toMatch(/data-doc="a" aria-current="false"/);
     expect(html).toContain("&lt;img src=x");
@@ -36,13 +36,12 @@ describe("docs", () => {
     expect(pages(4)).toBe("4 pages");
   });
 
-  it("shows a comment with its passage and hides Resolve for viewers", () => {
+  it("shows a comment with its passage and its Resolve button", () => {
     const c = { id: "c1", revision: 2, quote: "one owner", body: "Who?", author_kind: "agent", author_id: "a1", created_ms: 0, resolved_ms: null, outdated: true };
-    const props = { slug: "lab", doc: "d1", c, who: "scout", done: () => undefined };
-    const member = renderToStaticMarkup(createElement(CommentItem, { ...props, viewer: false }));
-    expect(member).toContain("“one owner”");
-    expect(member).toContain("passage changed");
-    expect(member).toContain("Resolve");
-    expect(renderToStaticMarkup(createElement(CommentItem, { ...props, viewer: true }))).not.toContain("Resolve");
+    const props = { doc: "d1", c, who: "scout", done: () => undefined };
+    const html = renderToStaticMarkup(createElement(CommentItem, props));
+    expect(html).toContain("“one owner”");
+    expect(html).toContain("passage changed");
+    expect(html).toContain("Resolve");
   });
 });

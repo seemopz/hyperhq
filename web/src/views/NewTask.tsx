@@ -16,8 +16,8 @@ export function draftTitle(description: string): string {
 }
 
 /// The New task popup: no title field, the description has the focus; assignee and project small below, the rest folded.
-export function NewTask({ slug, project: initial, close }: { slug: string; project?: string; close: () => void }) {
-  const call = co(slug);
+export function NewTask({ project: initial, close }: { project?: string; close: () => void }) {
+  const call = co;
   const { data } = usePoll(
     async () => {
       const [agents, members, projects, goals] = await Promise.all([
@@ -29,9 +29,9 @@ export function NewTask({ slug, project: initial, close }: { slug: string; proje
       return { agents, members, projects, goals };
     },
     0,
-    [slug],
+    [],
   );
-  const [description, setDescription] = useDraft(`newtask:${slug}`);
+  const [description, setDescription] = useDraft(`newtask`);
   const [assignee, setAssignee] = useState("");
   const [project, setProject] = useState(initial ?? "");
   const [goal, setGoal] = useState("");
@@ -63,7 +63,7 @@ export function NewTask({ slug, project: initial, close }: { slug: string; proje
         setDescription("");
         close();
         toast("Task created");
-        if (created) location.hash = href({ view: "task", slug, id: created.id });
+        if (created) location.hash = href({ view: "task", id: created.id });
       },
     );
   };

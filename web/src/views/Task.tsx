@@ -3,11 +3,11 @@ import { apiText, co, type Agent, type Comment, type DocSummary, type Goal, type
 import { label } from "../board";
 import { describe, type Line } from "../events";
 import { useHotkeys } from "../hotkeys";
-import { href, parse } from "../router";
+import { href } from "../router";
 import { usePoll } from "../poll";
 import { Markdown } from "../markdown";
 import { splitLabels, STATUSES } from "./Board";
-import { Avatar, Button, Empty, ErrorLine, Leader, Pane, Spinner, useAction, useDraft, usePhone, useShell, when } from "./common";
+import { Avatar, Button, Empty, ErrorLine, Leader, Pane, Spinner, useAction, useDraft, usePhone, when } from "./common";
 import { Release } from "./Inbox";
 import "./Task.css";
 
@@ -25,9 +25,8 @@ let cameFrom = "";
 if (typeof window !== "undefined") addEventListener("hashchange", (e) => { cameFrom = new URL(e.oldURL).hash; });
 
 /// The page esc leads back to: the inbox when the task was opened from it, else the board.
-export function backTo(slug: string, from: string): { href: string; label: string } {
-  const r = parse(from);
-  return r.view === "inbox" && r.slug === slug ? { href: href({ view: "inbox", slug }), label: "inbox" } : { href: href({ view: "board", slug }), label: "board" };
+export function backTo(from: string): { href: string; label: string } {
+  return from.startsWith("#/inbox") ? { href: href({ view: "inbox" }), label: "inbox" } : { href: href({ view: "board" }), label: "board" };
 }
 
 /// One line of a thread (task comments, chat messages); events are system lines between the bubbles.
@@ -133,11 +132,9 @@ export function Fold({ summary, className, children }: { summary: string; classN
   );
 }
 
-export function TaskView({ slug, id }: { slug: string; id: string }) {
-  const call = co(slug);
-  const { role } = useShell();
-  const viewer = role === "viewer";
-  const [back] = useState(() => backTo(slug, cameFrom));
+export function TaskView({ id }: { id: string }) {
+  const call = co;
+  const [back] = useState(() => backTo(cameFrom));
   const { data, error, reload } = usePoll(
     async () => {
       const [detail, runs, agents, members, tasks, projects, goals, me] = await Promise.all([
@@ -153,10 +150,10 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
       return { ...detail, runs, agents, members, tasks, projects, goals, me: me?.user_id ?? null };
     },
     5_000,
-    [slug, id],
+    [id],
   );
   const act = useAction();
-  const key = `${slug}/${id}`;
+  const key = `${id}`;
   const [comment, setComment] = useDraft(`task-comment:${key}`);
   // While editing: the text when editing began (JSON), so Save sends only the fields changed here.
   const [edit, setEdit] = useDraft(`task-edit:${key}`);
@@ -175,10 +172,8 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
     setDesc(data.task.description);
   };
   useHotkeys([
-    ...(viewer ? [] : [
-      { key: "i", text: "write", status: true, run: focusComposer },
-      { key: "e", text: "edit", status: true, run: () => (edit ? endEdit() : startEdit()) },
-    ]),
+    { key: "i", text: "write", status: true, run: focusComposer },
+    { key: "e", text: "edit", status: true, run: () => (edit ? endEdit() : startEdit()) },
     { key: "esc", text: back.label, status: true, run: () => (location.hash = back.href) },
   ]);
 
@@ -220,7 +215,7 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
         {prio && <span className={`chip ${prio[1]}`}>{prio[0]} {task.priority}</span>}
         <span className="muted">updated {when(task.updated_ms)}</span>
         <span className="row push">
-          {!edit && !viewer && <Button data-edit onClick={startEdit}>[e] Edit</Button>}
+          {!edit && <Button data-edit onClick={startEdit}>[e] Edit</Button>}
           <a className="back" href={back.href}>esc ← {back.label}</a>
         </span>
       </div>
@@ -238,7 +233,7 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
         <div className="tk-approve" role="group" aria-label="Approval">
           <span className="warn">awaiting approval</span>
           <p>An agent made this task for {assignee ?? "a person"}. It reaches them when the team lead lets it through.</p>
-          {viewer ? <p className="muted">The team lead decides.</p> : <div className="row wrap"><Release slug={slug} task={task.id} done={reload} /></div>}
+          <div className="row wrap"><Release task={task.id} done={reload} /></div>
         </div>
       )}
       <ErrorLine error={error ?? act.error} />
@@ -251,10 +246,8 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
         {head}
         <Thread msgs={msgs} typing={liveName && `${liveName} is working on it…`}
           empty={<p className="muted">No comments yet. Write one below; @name wakes that agent.</p>} />
-        {viewer
-          ? <p className="tk-composer muted">You see this company as a viewer: you can read the thread, not write in it.</p>
-          : <Composer value={comment} onChange={setComment} placeholder="Write a comment; @name wakes that agent" to={agent && `@${agent.name}`}
-            send={(body) => call("POST", `/tasks/${id}/comments`, { body })} onSent={reload} />}
+        <Composer value={comment} onChange={setComment} placeholder="Write a comment; @name wakes that agent" to={agent && `@${agent.name}`}
+          send={(body) => call("POST", `/tasks/${id}/comments`, { body })} onSent={reload} />
       </Pane>
       <div className="col side taskside" role="region" aria-label="Task details">
         <Pane name="details" title="details">
@@ -269,7 +262,7 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
           </div>
           <Fold summary="assignee, status, due, project, labels" className="stack gap6">
             <Leader label="assignee">
-              <select aria-label="Assignee" disabled={viewer}
+              <select aria-label="Assignee"
                 value={task.assignee_agent_id ? `a:${task.assignee_agent_id}` : task.assignee_user_id ? `u:${task.assignee_user_id}` : ""}
                 onChange={(e) => {
                   const v = e.target.value;
@@ -283,37 +276,37 @@ export function TaskView({ slug, id }: { slug: string; id: string }) {
               </select>
             </Leader>
             <Leader label="status">
-              <select aria-label="Status" disabled={viewer} value={task.status} onChange={(e) => update({ status: e.target.value })}>
+              <select aria-label="Status" value={task.status} onChange={(e) => update({ status: e.target.value })}>
                 {STATUSES.map((s) => <option key={s} value={s}>{label(s)}</option>)}
               </select>
             </Leader>
             <Leader label="priority">
-              <select aria-label="Priority" disabled={viewer} value={task.priority} onChange={(e) => update({ priority: e.target.value })}>
+              <select aria-label="Priority" value={task.priority} onChange={(e) => update({ priority: e.target.value })}>
                 {["low", "normal", "high", "urgent"].map((p) => <option key={p}>{p}</option>)}
               </select>
             </Leader>
-            <Leader label="due"><Due ms={task.due_ms} disabled={viewer} save={(due_ms) => update({ due_ms })} /></Leader>
+            <Leader label="due"><Due ms={task.due_ms} save={(due_ms) => update({ due_ms })} /></Leader>
             <Leader label="project">
-              <select aria-label="Project" disabled={viewer} value={task.project_id ?? ""} onChange={(e) => update({ project_id: e.target.value })}>
+              <select aria-label="Project" value={task.project_id ?? ""} onChange={(e) => update({ project_id: e.target.value })}>
                 <option value="">none</option>
                 {data.projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
               </select>
             </Leader>
             <Leader label="goal">
-              <select aria-label="Goal" disabled={viewer} value={task.goal_id ?? ""} onChange={(e) => update({ goal_id: e.target.value })}>
+              <select aria-label="Goal" value={task.goal_id ?? ""} onChange={(e) => update({ goal_id: e.target.value })}>
                 <option value="">none</option>
                 {data.goals.filter((g) => g.status === "active" || g.id === task.goal_id).map((g) => <option key={g.id} value={g.id}>{g.title}</option>)}
               </select>
             </Leader>
-            <Labels labels={task.labels} viewer={viewer} busy={act.busy} save={(labels) => update({ labels })} />
+            <Labels labels={task.labels} busy={act.busy} save={(labels) => update({ labels })} />
           </Fold>
         </Pane>
-        <Links slug={slug} task={task} viewer={viewer} dependsOn={data.depends_on} subtasks={data.children} docs={data.documents} tasks={data.tasks} done={reload} />
-        <Results slug={slug} id={id} />
+        <Links task={task} dependsOn={data.depends_on} subtasks={data.children} docs={data.documents} tasks={data.tasks} done={reload} />
+        <Results id={id} />
         <Pane name="runs" title={<>runs {runs.length}{live && <> · <Spinner className="sky" /> #{liveN} live</>}</>}>
           {runs.length === 0 ? <Empty title="No runs yet." hint="Runs start when an agent works on the task." /> : (
             <Fold summary={`${runs.length} runs${live ? ` · #${liveN} live` : ""}`} className="tk-rows">
-              {list.map(({ run, n }) => <RunItem key={run.id} slug={slug} run={run} n={n} agent={names.get(run.agent_id)} viewer={viewer} done={reload} />)}
+              {list.map(({ run, n }) => <RunItem key={run.id} run={run} n={n} agent={names.get(run.agent_id)} done={reload} />)}
             </Fold>
           )}
         </Pane>
@@ -342,14 +335,14 @@ function Clamp({ text }: { text: string }) {
 }
 
 /// Labels as chips; editing turns them into one comma-separated field.
-function Labels({ labels, viewer, busy, save }: { labels: string[]; viewer: boolean; busy: boolean; save: (labels: string[]) => Promise<boolean> }) {
+function Labels({ labels, busy, save }: { labels: string[]; busy: boolean; save: (labels: string[]) => Promise<boolean> }) {
   const [text, setText] = useState<string | null>(null);
   if (text === null) {
     return (
       <div className="row wrap">
         <span className="muted">labels</span>
         <span className="row wrap gap6 fill">{labels.map((l) => <span key={l} className="chip">#{l}</span>)}</span>
-        {!viewer && <Button size="sm" onClick={() => setText(labels.join(", "))}>{labels.length ? "Edit labels" : "Add labels"}</Button>}
+        <Button size="sm" onClick={() => setText(labels.join(", "))}>{labels.length ? "Edit labels" : "Add labels"}</Button>
       </div>
     );
   }
@@ -363,14 +356,14 @@ function Labels({ labels, viewer, busy, save }: { labels: string[]; viewer: bool
 }
 
 /// Saved when the field loses focus: saving on every change would send half-typed dates.
-function Due({ ms, disabled, save }: { ms: number | null; disabled: boolean; save: (ms: number) => Promise<boolean> }) {
+function Due({ ms, save }: { ms: number | null; save: (ms: number) => Promise<boolean> }) {
   const [draft, setDraft] = useState<string | null>(null);
   const commit = async () => {
     if (draft === null) return;
     if (draft === localInput(ms) || (await save(draft ? new Date(draft).getTime() : 0))) setDraft(null);
   };
   return (
-    <input type="datetime-local" aria-label="Due" disabled={disabled} value={draft ?? localInput(ms)} onChange={(e) => setDraft(e.target.value)}
+    <input type="datetime-local" aria-label="Due" value={draft ?? localInput(ms)} onChange={(e) => setDraft(e.target.value)}
       onBlur={(e) => (e.currentTarget.validity.badInput ? setDraft(null) : commit())} />
   );
 }
@@ -384,16 +377,16 @@ function localInput(ms: number | null): string {
 
 /// Parent, sub-tasks, what the task waits for and its documents, each editable in place.
 function Links(
-  { slug, task, viewer, dependsOn, subtasks, docs, tasks, done }:
-  { slug: string; task: Task; viewer: boolean; dependsOn: string[]; subtasks: string[]; docs: DocSummary[]; tasks: Task[]; done: () => void },
+  { task, dependsOn, subtasks, docs, tasks, done }:
+  { task: Task; dependsOn: string[]; subtasks: string[]; docs: DocSummary[]; tasks: Task[]; done: () => void },
 ) {
-  const call = co(slug);
+  const call = co;
   const act = useAction();
   const [dep, setDep] = useState("");
   const [all, setAll] = useState<DocSummary[] | null>(null);
   const [doc, setDoc] = useState("");
   const title = (t: string) => tasks.find((x) => x.id === t)?.title ?? t.slice(-6);
-  const link = (t: string) => <a className="vio fill" href={href({ view: "task", slug, id: t })}>{title(t)}</a>;
+  const link = (t: string) => <a className="vio fill" href={href({ view: "task", id: t })}>{title(t)}</a>;
   const candidates = tasks.filter((t) => t.id !== task.id && !dependsOn.includes(t.id) && !["done", "cancelled"].includes(t.status));
   const attached = new Set(docs.map((d) => d.id));
   return (
@@ -405,27 +398,25 @@ function Links(
           <h3 className="muted">waits for</h3>
           {dependsOn.map((d) => (
             <div key={d} className="row">{link(d)}
-              {!viewer && <Button variant="danger" size="sm" aria-label={`Stop waiting for ${title(d)}`} disabled={act.busy}
-                onClick={() => act.run(() => call("DELETE", `/tasks/${task.id}/dependencies/${d}`), done)}>Remove</Button>}
+              <Button variant="danger" size="sm" aria-label={`Stop waiting for ${title(d)}`} disabled={act.busy}
+                onClick={() => act.run(() => call("DELETE", `/tasks/${task.id}/dependencies/${d}`), done)}>Remove</Button>
             </div>
           ))}
-          {viewer ? dependsOn.length === 0 && <p className="muted">Waits for nothing.</p> : (
-            <form className="row wrap" onSubmit={(e) => { e.preventDefault(); act.run(() => call("POST", `/tasks/${task.id}/dependencies`, { depends_on: dep }), () => { setDep(""); done(); }); }}>
-              <select className="fill" aria-label="Wait for" value={dep} onChange={(e) => setDep(e.target.value)}>
-                <option value="">{dependsOn.length ? "and another task…" : "nothing yet; pick a task…"}</option>
-                {candidates.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}
-              </select>
-              <Button type="submit" disabled={act.busy || !dep}>Add</Button>
-            </form>
-          )}
+          <form className="row wrap" onSubmit={(e) => { e.preventDefault(); act.run(() => call("POST", `/tasks/${task.id}/dependencies`, { depends_on: dep }), () => { setDep(""); done(); }); }}>
+            <select className="fill" aria-label="Wait for" value={dep} onChange={(e) => setDep(e.target.value)}>
+              <option value="">{dependsOn.length ? "and another task…" : "nothing yet; pick a task…"}</option>
+              {candidates.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}
+            </select>
+            <Button type="submit" disabled={act.busy || !dep}>Add</Button>
+          </form>
         </div>
         <div className="stack gap4">
           <div className="row"><h3 className="muted fill">documents</h3>
-            {!viewer && all === null && <Button size="sm" onClick={() => act.run(async () => setAll(await call("GET", "/documents")))}>Attach</Button>}
+            {all === null && <Button size="sm" onClick={() => act.run(async () => setAll(await call("GET", "/documents")))}>Attach</Button>}
           </div>
           {docs.map((d) => (
-            <div key={d.id} className="row"><a className="vio fill" href={href({ view: "doc", slug, id: d.id })}>{d.title}</a>
-              {!viewer && <Button variant="danger" size="sm" disabled={act.busy} onClick={() => act.run(() => call("DELETE", `/tasks/${task.id}/documents/${d.id}`), done)}>Detach</Button>}
+            <div key={d.id} className="row"><a className="vio fill" href={href({ view: "doc", id: d.id })}>{d.title}</a>
+              <Button variant="danger" size="sm" disabled={act.busy} onClick={() => act.run(() => call("DELETE", `/tasks/${task.id}/documents/${d.id}`), done)}>Detach</Button>
             </div>
           ))}
           {docs.length === 0 && all === null && <p className="muted">No documents attached.</p>}
@@ -457,13 +448,13 @@ function size(bytes: number): string {
 }
 
 /// Files the agent put into `results/` (spec §12): text, Markdown and images open inline, others open in a new tab.
-function Results({ slug, id }: { slug: string; id: string }) {
-  const { data } = usePoll(() => co(slug)("GET", `/tasks/${id}/artifacts`) as Promise<ResultFile[]>, 15_000, [slug, id]);
+function Results({ id }: { id: string }) {
+  const { data } = usePoll(() => co("GET", `/tasks/${id}/artifacts`) as Promise<ResultFile[]>, 15_000, [id]);
   const [open, setOpen] = useState<string | null>(null);
   const [text, setText] = useState<string | null>(null);
   const shown = useRef<string | null>(null);
   const url = (p: string) =>
-    `/api/companies/${encodeURIComponent(slug)}/tasks/${encodeURIComponent(id)}/artifacts/${p.split("/").map(encodeURIComponent).join("/")}`;
+    `/api/company/tasks/${encodeURIComponent(id)}/artifacts/${p.split("/").map(encodeURIComponent).join("/")}`;
   const kind = (p: string) => (/\.(png|jpe?g|gif|webp)$/i.test(p) ? "image" : /\.(md|markdown|txt|log|csv|json|ya?ml|toml|diff|patch)$/i.test(p) ? "text" : "file");
   const show = async (p: string) => {
     shown.current = open === p ? null : p;
@@ -507,7 +498,7 @@ function Results({ slug, id }: { slug: string; id: string }) {
 }
 
 /// One line per run (glyph, #n, state, trigger, time); details, Stop and the protocol open under it.
-function RunItem({ slug, run, n, agent, viewer, done }: { slug: string; run: Run; n: number; agent?: string; viewer: boolean; done: () => void }) {
+function RunItem({ run, n, agent, done }: { run: Run; n: number; agent?: string; done: () => void }) {
   const running = run.status === "running";
   const [open, setOpen] = useState(running);
   const act = useAction();
@@ -525,9 +516,9 @@ function RunItem({ slug, run, n, agent, viewer, done }: { slug: string; run: Run
         <div className="stack gap6 tk-runbody">
           <p className="muted">@{agent ?? "agent"}{run.attempt > 1 ? ` · attempt ${run.attempt}` : ""} · tokens and cost: not available per run</p>
           {run.outcome_detail && <p className="muted pre">{run.outcome_detail.slice(0, 500)}</p>}
-          {running && !viewer && <div><Button variant="danger" size="sm" disabled={act.busy} onClick={() => act.run(() => co(slug)("POST", `/runs/${run.id}/stop`), done)}>Stop</Button></div>}
+          {running && <div><Button variant="danger" size="sm" disabled={act.busy} onClick={() => act.run(() => co("POST", `/runs/${run.id}/stop`), done)}>Stop</Button></div>}
           <ErrorLine error={act.error} />
-          {run.status !== "queued" && <Protocol slug={slug} run={run} />}
+          {run.status !== "queued" && <Protocol run={run} />}
         </div>
       )}
     </details>
@@ -537,7 +528,7 @@ function RunItem({ slug, run, n, agent, viewer, done }: { slug: string; run: Run
 const MARK: Record<Line["kind"], [string, string]> = { tool: ["▸", "muted"], result: ["✓", "ok"], error: ["!", "danger"], info: [" ", "muted"], text: [" ", ""] };
 
 /// The run's stream, polled every second while it runs (spec §15: live view; no streaming yet).
-function Protocol({ slug, run }: { slug: string; run: Run }) {
+function Protocol({ run }: { run: Run }) {
   const [lines, setLines] = useState<Line[]>([]);
   const after = useRef(-1);
   const box = useRef<HTMLDivElement>(null);
@@ -551,7 +542,7 @@ function Protocol({ slug, run }: { slug: string; run: Run }) {
       if (loading) return;
       loading = true;
       try {
-        const evs: { seq: number; event: string }[] = await co(slug)("GET", `/runs/${run.id}/events?after=${after.current}&limit=500`);
+        const evs: { seq: number; event: string }[] = await co("GET", `/runs/${run.id}/events?after=${after.current}&limit=500`);
         if (!alive || evs.length === 0) return;
         after.current = evs[evs.length - 1].seq;
         setLines((l) => [...l, ...evs.flatMap((e) => describe(e.event))]);
@@ -565,7 +556,7 @@ function Protocol({ slug, run }: { slug: string; run: Run }) {
       alive = false;
       if (t) clearInterval(t);
     };
-  }, [slug, run.id, run.status]);
+  }, [run.id, run.status]);
   const h = useRef(0);
   useLayoutEffect(() => {
     const el = box.current;

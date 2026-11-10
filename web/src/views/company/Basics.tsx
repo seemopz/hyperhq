@@ -1,16 +1,15 @@
 import { useEffect, useState } from "react";
 import { co, type Goal, type Project } from "../../api";
 import { useHotkeys } from "../../hotkeys";
-import { href } from "../../router";
 import { Button, Empty, ErrorLine, Field, Modal, useAction, useDraft, useShell } from "../common";
 import { descendants, GOAL_STATES, goalTree, type CompanySettings, type Member } from "./model";
 import { FormActions, SectionPane, useCursor } from "./parts";
 
-/// The mission every agent reads at the start of a run; admins edit it with e. Below it the active top-level goals.
-export function Mission({ slug, text, error, goals, done }: { slug: string; text: string; error: string | null; goals: Goal[]; done: () => unknown }) {
+/// The mission every agent reads at the start of a run; admins edit it with e.
+export function Mission({ text, error, done }: { text: string; error: string | null; done: () => unknown }) {
   const admin = useShell().role === "admin";
   const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useDraft(`mission:${slug}`);
+  const [draft, setDraft] = useDraft(`mission`);
   const act = useAction();
   const edit = () => {
     if (!draft) setDraft(text);
@@ -21,12 +20,11 @@ export function Mission({ slug, text, error, goals, done }: { slug: string; text
     setEditing(false);
   };
   useHotkeys(admin && !editing ? [{ key: "e", text: "edit mission", status: true, run: edit }] : []);
-  const top = goals.filter((g) => g.status === "active" && !g.parent_goal_id);
   return (
-    <SectionPane slug={slug} title="mission" className="stack">
+    <SectionPane title="mission" className="stack">
       <ErrorLine error={error ?? act.error} />
       {editing ? (
-        <form className="stack" onSubmit={(e) => { e.preventDefault(); act.run(() => co(slug)("PUT", "/mission", { text: draft }), async () => { await done(); close(); }); }}>
+        <form className="stack" onSubmit={(e) => { e.preventDefault(); act.run(() => co("PUT", "/mission", { text: draft }), async () => { await done(); close(); }); }}>
           <textarea className="prose" rows={5} aria-label="Mission" value={draft} onChange={(e) => setDraft(e.target.value)} autoFocus />
           <FormActions busy={act.busy} save="Save mission" close={close} />
         </form>
@@ -37,11 +35,6 @@ export function Mission({ slug, text, error, goals, done }: { slug: string; text
         </div>
       )}
       <p className="muted">Every agent reads this at the start of each run.</p>
-      <div className="stack gap2">
-        <h2 className="muted">active goals</h2>
-        {top.length ? <ul className="co-list">{top.map((g) => <li key={g.id}>{g.title}</li>)}</ul> : <p className="muted">No active goals.</p>}
-      </div>
-      <div><a className="btn" href={href({ view: "company", slug, section: "goals" })}>All goals →</a></div>
     </SectionPane>
   );
 }
@@ -49,19 +42,19 @@ export function Mission({ slug, text, error, goals, done }: { slug: string; text
 const GOAL_TONE: Record<string, string> = { active: "vio", achieved: "ok", dropped: "" };
 
 /// Goals as a tree, filtered by status; admins change status and parent in place and add goals below.
-export function Goals({ slug, goals, error, done }: { slug: string; goals: Goal[]; error: string | null; done: () => unknown }) {
+export function Goals({ goals, error, done }: { goals: Goal[]; error: string | null; done: () => unknown }) {
   const admin = useShell().role === "admin";
   const [filter, setFilter] = useState("active");
-  const [title, setTitle] = useDraft(`goal-new:${slug}`);
+  const [title, setTitle] = useDraft(`goal-new`);
   const [parent, setParent] = useState("");
   const act = useAction();
-  const call = co(slug);
+  const call = co;
   const name = new Map(goals.map((g) => [g.id, g.title]));
   const set = (g: Goal, patch: Partial<Goal>) => act.run(() => call("PATCH", `/goals/${g.id}`, patch), done);
   const count = (s: string) => goals.filter((g) => s === "all" || g.status === s).length;
   const rows = goalTree(goals, filter);
   return (
-    <SectionPane slug={slug} title={`goals ${goals.length}`} className="flush">
+    <SectionPane title={`goals ${goals.length}`} className="flush">
       <div className="tools" role="group" aria-label="Show goals">
         <div className="segmented co-seg">
           {[...GOAL_STATES, "all"].map((s) => (
@@ -116,8 +109,8 @@ export function Goals({ slug, goals, error, done }: { slug: string; goals: Goal[
 
 /// Projects with a cursor (j/k); admins edit (e), change own settings (s) and create (n), each in a popup.
 export function Projects(
-  { slug, projects, members, settings, error, done }:
-  { slug: string; projects: Project[]; members: Member[]; settings: CompanySettings | null; error: string | null; done: () => unknown },
+  { projects, members, settings, error, done }:
+  { projects: Project[]; members: Member[]; settings: CompanySettings | null; error: string | null; done: () => unknown },
 ) {
   const admin = useShell().role === "admin";
   const cursor = useCursor(projects.map((p) => p.id), "project");
@@ -135,7 +128,7 @@ export function Projects(
     ] : []),
   ]);
   return (
-    <SectionPane slug={slug} title={`projects ${projects.length}`} className="flush">
+    <SectionPane title={`projects ${projects.length}`} className="flush">
       <div className="tools">
         {admin ? <Button variant="primary" onClick={() => setCreating(true)}>[n] New project</Button> : <span className="muted">Only company admins change projects.</span>}
         <span className="fhint">{admin ? "j/k select · e edit · s settings" : "j/k select"}</span>
@@ -166,19 +159,19 @@ export function Projects(
           </div>
         );
       })}
-      {creating && <NewProject slug={slug} close={() => setCreating(false)} done={done} />}
-      {edit && <ProjectEdit slug={slug} project={edit} members={members} close={() => setEdit(null)} done={done} />}
-      {own && settings && <ProjectSettings slug={slug} project={own} company={settings.company} overrides={overrides(own.id)} close={() => setOwn(null)} done={done} />}
+      {creating && <NewProject close={() => setCreating(false)} done={done} />}
+      {edit && <ProjectEdit project={edit} members={members} close={() => setEdit(null)} done={done} />}
+      {own && settings && <ProjectSettings project={own} company={settings.company} overrides={overrides(own.id)} close={() => setOwn(null)} done={done} />}
     </SectionPane>
   );
 }
 
-function NewProject({ slug, close, done }: { slug: string; close: () => void; done: () => unknown }) {
-  const [name, setName] = useDraft(`project-new:${slug}`);
+function NewProject({ close, done }: { close: () => void; done: () => unknown }) {
+  const [name, setName] = useDraft(`project-new`);
   const act = useAction();
   return (
     <Modal title="new project" onClose={close} narrow>
-      <form className="stack" onSubmit={(e) => { e.preventDefault(); act.run(() => co(slug)("POST", "/projects", { name: name.trim() }), async () => { await done(); setName(""); close(); }); }}>
+      <form className="stack" onSubmit={(e) => { e.preventDefault(); act.run(() => co("POST", "/projects", { name: name.trim() }), async () => { await done(); setName(""); close(); }); }}>
         <Field label="Name"><input value={name} onChange={(e) => setName(e.target.value)} required autoComplete="off" autoFocus /></Field>
         <ErrorLine error={act.error} />
         <FormActions busy={act.busy} save="Create" close={close} />
@@ -190,12 +183,12 @@ function NewProject({ slug, close, done }: { slug: string; close: () => void; do
 const RIGHTS = ["read", "write", "manage"];
 
 /// Name, description, repository or folder, connectors, and per-project rights (spec §14). Rights save on change.
-function ProjectEdit({ slug, project, members, close, done }: { slug: string; project: Project; members: Member[]; close: () => void; done: () => unknown }) {
+function ProjectEdit({ project, members, close, done }: { project: Project; members: Member[]; close: () => void; done: () => unknown }) {
   const [f, setF] = useState(project);
   const [rights, setRights] = useState<{ user_id: string; right: string }[] | null>(null);
   const [library, setLibrary] = useState<string[]>([]);
   const act = useAction();
-  const call = co(slug);
+  const call = co;
   const loadRights = () => (call("GET", `/projects/${project.id}/rights`) as Promise<{ user_id: string; right: string }[]>).then(setRights);
   // Mounted when the popup opens: rights and the connector library load once per opening.
   useEffect(() => {
@@ -262,11 +255,11 @@ const OVERRIDABLE = ["review_before_delivery", "review_after_completion", "plan_
 
 /// A project may differ from the company in these settings; "company" removes the override. Saves on change.
 function ProjectSettings(
-  { slug, project, company, overrides, close, done }:
-  { slug: string; project: Project; company: Record<string, string>; overrides: { key: string; value: string }[]; close: () => void; done: () => unknown },
+  { project, company, overrides, close, done }:
+  { project: Project; company: Record<string, string>; overrides: { key: string; value: string }[]; close: () => void; done: () => unknown },
 ) {
   const act = useAction();
-  const call = co(slug);
+  const call = co;
   const own = new Map(overrides.map((o) => [o.key, o.value]));
   const set = (key: string, value: string) =>
     act.run(() => (value === "" ? call("DELETE", `/projects/${project.id}/settings/${key}`) : call("PUT", `/settings/${key}`, { value, project_id: project.id })), done);

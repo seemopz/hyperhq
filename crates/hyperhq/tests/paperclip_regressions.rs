@@ -9,23 +9,21 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use support::{Stack, fake_records, terminate, wait_for};
 
-const ONE: &[(&str, &str)] = &[("lab", "acc")];
-
 /// `spawn E2BIG`: the whole comment history went into one environment variable, retried forever.
 #[tokio::test]
 async fn e2big_briefing_goes_by_stdin_and_stays_small() {
-    let s = Stack::start(ONE, "").await;
-    let a = s.agent("lab", "worker", "fake:success", Value::Null).await;
-    let t = s.task("lab", None).await;
+    let s = Stack::start("").await;
+    let a = s.agent("worker", "fake:success", Value::Null).await;
+    let t = s.task(None).await;
     for i in 0..600 {
         let body = json!({"body": format!("{i}: {}", "x".repeat(1000))});
-        s.api("lab", "POST", &format!("/tasks/{t}/comments"), body).await;
+        s.api("POST", &format!("/tasks/{t}/comments"), body).await;
     }
-    s.api("lab", "PATCH", &format!("/tasks/{t}"), json!({"assignee_agent_id": a}))
+    s.api("PATCH", &format!("/tasks/{t}"), json!({"assignee_agent_id": a}))
         .await;
-    let run = s.wait_run_outcome("lab", &t).await;
+    let run = s.wait_run_outcome(&t).await;
     assert_eq!(run["outcome"], "success");
-    let recs = fake_records(&s.task_dir("lab", &t));
+    let recs = fake_records(&s.task_dir(&t));
     assert_eq!(recs.len(), 1);
     let rec = &recs[0];
     let stdin = rec["stdin_bytes"].as_u64().unwrap();
@@ -45,34 +43,30 @@ async fn e2big_briefing_goes_by_stdin_and_stays_small() {
 /// E2BIG, second half: a failing run is not retried endlessly; past its policy a person hears of it.
 #[tokio::test]
 async fn e2big_failures_are_retried_with_a_cap() {
-    let s = Stack::start(ONE, "").await;
+    let s = Stack::start("").await;
     let retry = json!({"retry": {"mode": "fixed", "attempts": 1}});
-    let a = s.agent("lab", "crasher", "fake:crash", retry).await;
-    let t = s.task("lab", Some(&a)).await;
+    let a = s.agent("crasher", "fake:crash", retry).await;
+    let t = s.task(Some(&a)).await;
     let me = &s;
     let t2 = t.as_str();
     wait_for("the task is blocked", || async move {
-        let task = me.api("lab", "GET", &format!("/tasks/{t2}"), Value::Null).await;
+        let task = me.api("GET", &format!("/tasks/{t2}"), Value::Null).await;
         (task["task"]["status"] == "blocked").then_some(())
     })
     .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(s.runs("lab", &t).await.len(), 1, "no retry past the policy");
-    assert_eq!(
-        s.api("lab", "GET", "/inbox", Value::Null).await[0]["kind"],
-        "run_failed"
-    );
+    assert_eq!(s.runs(&t).await.len(), 1, "no retry past the policy");
+    assert_eq!(s.api("GET", "/inbox", Value::Null).await[0]["kind"], "run_failed");
 }
 
 /// Session resume was broken in CLI mode: runs start fresh unless an agent opts in.
 #[tokio::test]
 async fn session_resume_is_off_by_default() {
-    let s = Stack::start(ONE, "").await;
-    let a = s.agent("lab", "worker", "fake:success", Value::Null).await;
-    let t = s.task("lab", Some(&a)).await;
-    s.wait_run_outcome("lab", &t).await;
+    let s = Stack::start("").await;
+    let a = s.agent("worker", "fake:success", Value::Null).await;
+    let t = s.task(Some(&a)).await;
+    s.wait_run_outcome(&t).await;
     s.api(
-        "lab",
         "POST",
         &format!("/tasks/{t}/comments"),
         json!({"body": "one more thing"}),
@@ -81,11 +75,11 @@ async fn session_resume_is_off_by_default() {
     let me = &s;
     let t2 = t.as_str();
     wait_for("a second finished run", || async move {
-        let runs = me.runs("lab", t2).await;
+        let runs = me.runs(t2).await;
         (runs.iter().filter(|r| r["status"] == "finished").count() >= 2).then_some(())
     })
     .await;
-    for rec in fake_records(&s.task_dir("lab", &t)) {
+    for rec in fake_records(&s.task_dir(&t)) {
         assert!(
             !rec["argv"].as_array().unwrap().iter().any(|a| a == "--resume"),
             "a fresh run with a briefing, never --resume by default"
@@ -96,10 +90,10 @@ async fn session_resume_is_off_by_default() {
 /// A clean run got SIGTERM (exit 143) and counted as `adapter_failed`.
 #[tokio::test]
 async fn exit_143_after_a_result_is_a_success() {
-    let s = Stack::start(ONE, "").await;
-    let a = s.agent("lab", "a", "fake:exit143_after_success", Value::Null).await;
-    let t = s.task("lab", Some(&a)).await;
-    let run = s.wait_run_outcome("lab", &t).await;
+    let s = Stack::start("").await;
+    let a = s.agent("a", "fake:exit143_after_success", Value::Null).await;
+    let t = s.task(Some(&a)).await;
+    let run = s.wait_run_outcome(&t).await;
     assert_eq!(
         (run["outcome"].clone(), run["exit_code"].clone()),
         (json!("success"), json!(143))
@@ -109,21 +103,21 @@ async fn exit_143_after_a_result_is_a_success() {
 /// "Please log in" in a tool's output raised a false `claude_auth_required`.
 #[tokio::test]
 async fn login_text_in_tool_output_is_not_an_auth_failure() {
-    let s = Stack::start(ONE, "").await;
-    let a = s.agent("lab", "a", "fake:login_text_in_tool_output", Value::Null).await;
-    let t = s.task("lab", Some(&a)).await;
-    assert_eq!(s.wait_run_outcome("lab", &t).await["outcome"], "success");
-    assert_eq!(s.api("lab", "GET", "/inbox", Value::Null).await, json!([]));
+    let s = Stack::start("").await;
+    let a = s.agent("a", "fake:login_text_in_tool_output", Value::Null).await;
+    let t = s.task(Some(&a)).await;
+    assert_eq!(s.wait_run_outcome(&t).await["outcome"], "success");
+    assert_eq!(s.api("GET", "/inbox", Value::Null).await, json!([]));
 }
 
 /// A service stop hit its timeout and left Postgres' `postmaster.pid` behind: a stopped worker
 /// leaves nothing that stops the next start.
 #[tokio::test]
 async fn a_stopped_worker_starts_again_cleanly() {
-    let mut s = Stack::start(ONE, "").await;
+    let mut s = Stack::start("").await;
     for _ in 0..3 {
-        s.stop_worker("lab");
-        s.start_worker("lab");
+        s.stop_worker();
+        s.start_worker();
         s.wait_healthy().await;
     }
 }
@@ -131,11 +125,11 @@ async fn a_stopped_worker_starts_again_cleanly() {
 /// Tasks without a project got an empty home: every task gets a folder with `results/`.
 #[tokio::test]
 async fn a_task_without_a_project_gets_a_folder() {
-    let s = Stack::start(ONE, "").await;
-    let a = s.agent("lab", "a", "fake:success", Value::Null).await;
-    let t = s.task("lab", Some(&a)).await;
-    s.wait_run_outcome("lab", &t).await;
-    assert!(s.task_dir("lab", &t).join("results").is_dir());
+    let s = Stack::start("").await;
+    let a = s.agent("a", "fake:success", Value::Null).await;
+    let t = s.task(Some(&a)).await;
+    s.wait_run_outcome(&t).await;
+    assert!(s.task_dir(&t).join("results").is_dir());
 }
 
 /// A switch of the auth mode left an empty inbox: a local user linked to LDAP keeps its id.
@@ -163,22 +157,10 @@ fn a_local_user_linked_to_ldap_keeps_its_id() {
 /// Silent port drift: a busy port is an error, never a quiet move to another one.
 #[tokio::test]
 async fn a_busy_port_fails_instead_of_drifting() {
-    let s = Stack::start(ONE, "").await;
+    let s = Stack::start("").await;
     let out = s.spawn(&["front"]).wait_with_output().unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("busy"));
-}
-
-/// Two instances' cookies collided: one instance (one login) serves every company.
-#[tokio::test]
-async fn one_login_serves_every_company() {
-    let s = Stack::start(&[("lab", "acc"), ("home", "acc")], "").await;
-    for company in ["lab", "home"] {
-        let (status, _) = s.front_get(&format!("/api/companies/{company}/tasks")).await;
-        assert_eq!(status, 200, "{company}");
-    }
-    let (_, list) = s.front_get("/api/companies").await;
-    assert_eq!(list.as_array().unwrap().len(), 2);
 }
 
 /// A company import failed (422) on unpinned skills: templates are pinned to a full commit.
@@ -193,7 +175,7 @@ fn templates_are_pinned_to_a_commit() {
 /// A setup-token reaper logged 5,760 errors a day: a failing periodic job logs rarely.
 #[tokio::test]
 async fn a_failing_periodic_job_does_not_flood_the_log() {
-    let s = Stack::start(ONE, "").await;
+    let s = Stack::start("").await;
     // A worker for a company the front does not know: its account lookup fails every second.
     let mut w = s.spawn(&["worker", "--company", "ghost"]);
     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -207,10 +189,9 @@ async fn a_failing_periodic_job_does_not_flood_the_log() {
 /// Only the routine's owner could change its triggers: rights come from roles.
 #[tokio::test]
 async fn routines_are_changed_by_role_not_by_owner() {
-    let s = Stack::start(ONE, "").await;
+    let s = Stack::start("").await;
     let r = s
         .api(
-            "lab",
             "POST",
             "/routines",
             json!({"name": "weekly", "cron": "0 9 * * 1", "task_title": "Report"}),
@@ -227,7 +208,6 @@ async fn routines_are_changed_by_role_not_by_owner() {
     assert_eq!(status, 201, "{u}");
     let bea = u["user"]["id"].as_str().unwrap();
     s.api(
-        "lab",
         "PUT",
         &format!("/members/{bea}"),
         json!({"name": "Bea", "role": "admin"}),
@@ -237,7 +217,7 @@ async fn routines_are_changed_by_role_not_by_owner() {
     let (status, _, body) = s
         .raw_request(
             "PATCH",
-            &format!("/api/companies/lab/routines/{rid}"),
+            &format!("/api/company/routines/{rid}"),
             json!({"cron": "0 10 * * 1"}),
             Some(&cookie),
         )
@@ -249,10 +229,9 @@ async fn routines_are_changed_by_role_not_by_owner() {
 /// A timer could not write with an agent key, so a 30-day board key was used: scoped keys.
 #[tokio::test]
 async fn a_scoped_service_key_writes_from_a_timer() {
-    let s = Stack::start(ONE, "").await;
+    let s = Stack::start("").await;
     let key = s
         .api(
-            "lab",
             "POST",
             "/service-keys",
             json!({"name": "deck-sync", "scopes": ["tasks:read", "tasks:write"]}),
@@ -266,7 +245,7 @@ async fn a_scoped_service_key_writes_from_a_timer() {
     tokio::spawn(conn);
     let req = hyper::Request::builder()
         .method("POST")
-        .uri("/api/companies/lab/tasks")
+        .uri("/api/company/tasks")
         .header("host", "localhost")
         .header("content-type", "application/json")
         .header("authorization", format!("Bearer {token}"))
@@ -296,20 +275,19 @@ fn agents_cannot_widen_their_own_rights() {
 /// protocol is kept.
 #[tokio::test]
 async fn the_report_and_the_full_protocol_are_kept() {
-    let s = Stack::start(ONE, "").await;
-    let a = s.agent("lab", "worker", "fake:success", Value::Null).await;
-    let t = s.task("lab", Some(&a)).await;
-    let run = s.wait_run_outcome("lab", &t).await;
+    let s = Stack::start("").await;
+    let a = s.agent("worker", "fake:success", Value::Null).await;
+    let t = s.task(Some(&a)).await;
+    let run = s.wait_run_outcome(&t).await;
     let events = s
         .api(
-            "lab",
             "GET",
             &format!("/runs/{}/events", run["id"].as_str().unwrap()),
             Value::Null,
         )
         .await;
     assert!(events.as_array().unwrap().len() >= 3, "every stream line is stored");
-    let task = s.api("lab", "GET", &format!("/tasks/{t}"), Value::Null).await;
+    let task = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
     assert_eq!(task["comments"].as_array().unwrap().last().unwrap()["body"], "Done.");
 }
 
@@ -317,39 +295,35 @@ async fn the_report_and_the_full_protocol_are_kept() {
 /// scheduler's progress when it is there.
 #[tokio::test]
 async fn health_shows_a_missing_worker_and_scheduler_progress() {
-    let mut s = Stack::start(ONE, "").await;
+    let mut s = Stack::start("").await;
     let (status, h) = s.front_get("/health").await;
     assert_eq!(status, 200, "{h}");
-    assert!(h["workers"][0]["tick_age_ms"].as_i64().unwrap() < 5_000);
+    assert!(h["worker"]["tick_age_ms"].as_i64().unwrap() < 5_000);
     let me = &s;
     wait_for("a snapshot age in /health", || async move {
         let (_, h) = me.front_get("/health").await;
-        h["workers"][0]["snapshot_age_ms"].as_i64().filter(|a| *a < 60_000)
+        h["worker"]["snapshot_age_ms"].as_i64().filter(|a| *a < 60_000)
     })
     .await;
-    s.stop_worker("lab");
+    s.stop_worker();
     let (status, h) = s.front_get("/health").await;
-    assert_eq!((status, h["workers"][0]["reachable"].clone()), (503, json!(false)));
+    assert_eq!((status, h["worker"]["reachable"].clone()), (503, json!(false)));
 }
 
 /// A server restart killed the run that asked for it: a stop lets running runs finish.
 #[tokio::test]
 async fn a_restart_lets_the_running_run_finish() {
-    let mut s = Stack::start(ONE, "").await;
-    let a = s.agent("lab", "a", "fake:tool_call_long", Value::Null).await;
-    let t = s.task("lab", Some(&a)).await;
+    let mut s = Stack::start("").await;
+    let a = s.agent("a", "fake:tool_call_long", Value::Null).await;
+    let t = s.task(Some(&a)).await;
     let me = &s;
     let t2 = t.as_str();
     wait_for("the run is running", || async move {
-        me.runs("lab", t2)
-            .await
-            .iter()
-            .any(|r| r["status"] == "running")
-            .then_some(())
+        me.runs(t2).await.iter().any(|r| r["status"] == "running").then_some(())
     })
     .await;
-    s.stop_worker("lab");
-    s.start_worker("lab");
-    let run = s.wait_run_outcome("lab", &t).await;
+    s.stop_worker();
+    s.start_worker();
+    let run = s.wait_run_outcome(&t).await;
     assert_eq!(run["outcome"], "success", "drained, not interrupted");
 }

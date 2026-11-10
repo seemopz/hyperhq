@@ -1957,7 +1957,25 @@ mod tests {
         )
         .await;
         assert_eq!(v["isError"], true, "a step cannot wait for itself");
-        human(&fx, "PUT", "/members/vic", json!({"name": "Vic", "role": "viewer"})).await;
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "propose_plan",
+            json!({"summary": "s", "steps": [{"title": "a", "person": "Vic"}]}),
+        )
+        .await;
+        assert!(text(&v).contains("no member named"), "a non-member takes no step: {v}");
+        human(&fx, "PUT", "/members/vic", json!({"name": "Vic", "role": "member"})).await;
+        let (_, p) = human(&fx, "POST", "/projects", json!({"name": "infra"})).await;
+        let pid = p["id"].as_str().unwrap().to_owned();
+        human(
+            &fx,
+            "PUT",
+            &format!("/projects/{pid}/rights/vic"),
+            json!({"right": "read"}),
+        )
+        .await;
+        human(&fx, "PATCH", &format!("/tasks/{}", fx.task), json!({"project_id": pid})).await;
         let (_, v) = call(
             &fx,
             &fx.token,
@@ -1966,8 +1984,8 @@ mod tests {
         )
         .await;
         assert!(
-            text(&v).contains("may not work on tasks"),
-            "a viewer takes no step: {v}"
+            text(&v).contains("may not work on tasks in this project"),
+            "read-only in the project takes no step: {v}"
         );
         let plan = json!({"summary": "Split the migration", "steps": [
             {"title": "Export", "assignee": "helper"},
