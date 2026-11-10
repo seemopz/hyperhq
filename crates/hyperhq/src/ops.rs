@@ -102,21 +102,39 @@ fn restart(plan: &UpdatePlan, units: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn healthy(plan: &UpdatePlan) -> bool {
+/// Why a `/health` answer that is not a success counts as unhealthy: the `problems` it lists.
+fn health_problems(status: reqwest::StatusCode, body: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let problems: Vec<&str> = v["problems"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str())
+        .collect();
+    if problems.is_empty() {
+        format!("/health answered {status} without a list of problems")
+    } else {
+        format!("/health reported: {}", problems.join(", "))
+    }
+}
+
+/// Waits for `/health` to turn ok; the error says what the last attempt saw.
+async fn healthy(plan: &UpdatePlan) -> Result<(), String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()
         .expect("http client");
     let deadline = tokio::time::Instant::now() + plan.health_timeout;
+    let mut why = "/health did not answer".to_owned();
     while tokio::time::Instant::now() < deadline {
-        if let Ok(r) = client.get(&plan.health_url).send().await
-            && r.status().is_success()
-        {
-            return true;
-        }
+        why = match client.get(&plan.health_url).send().await {
+            Ok(r) if r.status().is_success() => return Ok(()),
+            Ok(r) => health_problems(r.status(), &r.text().await.unwrap_or_default()),
+            Err(_) => "/health did not answer".to_owned(),
+        };
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    false
+    Err(why)
 }
 
 /// Puts `from` in place of `to` by renaming a copy next to it, so the swap is atomic.
@@ -162,14 +180,18 @@ pub async fn update(cfg: &Config, plan: &UpdatePlan) -> anyhow::Result<PathBuf> 
     install_copy(&plan.new, &plan.target)?;
     // A failed restart is as bad as an unhealthy one: go back either way.
     let started = restart(plan, &units);
-    if started.is_ok() && healthy(plan).await {
+    let why = match &started {
+        Ok(()) => healthy(plan).await,
+        Err(e) => Err(e.to_string()),
+    };
+    let Err(why) = why else {
         prune_update_snapshots(cfg, KEEP_UPDATE_SNAPSHOTS);
         return Ok(snaps);
-    }
+    };
     install_copy(&plan.previous(), &plan.target).context("putting the previous binary back")?;
-    let back = restart(plan, &units).is_ok() && healthy(plan).await;
+    let back = restart(plan, &units).is_ok() && healthy(plan).await.is_ok();
     anyhow::bail!(
-        "the new binary did not {} within {} s; the previous one is back{}. Snapshots: {}",
+        "the new binary did not {} within {} s ({why}); the previous one is back{}. Snapshots: {}",
         if started.is_ok() { "turn healthy" } else { "start" },
         plan.health_timeout.as_secs(),
         if back {
@@ -223,7 +245,9 @@ pub async fn rollback(cfg: &Config, plan: &UpdatePlan, restore: Option<&Path>) -
     install_copy(&plan.target, &failed)?;
     install_copy(&plan.previous(), &plan.target)?;
     restart(plan, &units)?;
-    anyhow::ensure!(healthy(plan).await, "the previous binary is back but /health is not ok");
+    if let Err(why) = healthy(plan).await {
+        anyhow::bail!("the previous binary is back but not healthy: {why}");
+    }
     Ok(())
 }
 
@@ -416,7 +440,12 @@ mod tests {
         let systemctl = script("systemctl", &format!("echo \"$@\" >> {}/systemctl.log", dir.display()));
         let app = axum::Router::new().route(
             "/health",
-            axum::routing::get(move || async move { axum::http::StatusCode::from_u16(status).unwrap() }),
+            axum::routing::get(move || async move {
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    r#"{"status":"degraded","problems":["sandbox_off","scheduler_stale"]}"#,
+                )
+            }),
         );
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
@@ -455,6 +484,14 @@ mod tests {
         let (cfg, plan) = stage(dir.path(), 503).await;
         let err = update(&cfg, &plan).await.unwrap_err().to_string();
         assert!(err.contains("did not turn healthy"), "{err}");
+        assert!(
+            err.contains("(/health reported: sandbox_off, scheduler_stale)"),
+            "{err}"
+        );
+        assert_eq!(
+            health_problems(reqwest::StatusCode::BAD_GATEWAY, ""),
+            "/health answered 502 Bad Gateway without a list of problems"
+        );
         assert!(std::fs::read_to_string(&plan.target).unwrap().contains("echo old"));
         let restarts = std::fs::read_to_string(dir.path().join("systemctl.log")).unwrap();
         assert_eq!(
