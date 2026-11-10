@@ -894,6 +894,7 @@ The front joins a new worker group only on restart.
 | `secret-set <company> <name>` | Value from stdin's first line, encrypted with the company's `secret.key`. | `hq-<slug>` |
 | `agent-add <company>` | AGENT.md from stdin, saved with `agents::save`. | `hq-<slug>` |
 | `cli-probe` | Probe the active CLI with the token in the environment. | `hyperhq` |
+| `cli-latest` | Print the newest published version (`cli_latest`); the wizard's suggestion. | `hyperhq` |
 | `cli-install <version>` | Run `cli_installer` (default `npm install -g --prefix {dir} @anthropic-ai/claude-code@{version}`) into `cli/<v>.installing`, rename, probe with `cli_probe_model` (one `-p` run must return a successful `result`), then mark `active` (old one `previous`). Never reinstalls an active/previous version. Workers pick it up within a minute. | `hyperhq` (with a token for the probe) |
 | `cli-rollback` | Swap `active` with the newest `previous`. | `hyperhq` |
 | `cli-token-set` | Store the probe credential (stdin's first line) in `cli-probe.token`; probes use it when the environment has none. | `hyperhq` |

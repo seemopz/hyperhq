@@ -53,7 +53,7 @@ What the wizard does by hand (and how to add a further company later: `install.s
 sudo hyperhq setup
 ```
 
-The wizard asks for the first company, the Claude account, your admin login, the agent token (from `claude setup-token`) and a first agent (name, title, role). Nothing is written before you confirm; then it creates the company's OS user, runs the sandbox check, tests the claude CLI with your token (installing a version if none is active), writes everything, and starts front and worker. It refuses an instance that already has people or companies. Afterwards: `sudo tailscale serve --bg --https=443 http://127.0.0.1:8470`.
+The wizard asks for the first company, the Claude account, your admin login, the agent token (from `claude setup-token`) and a first agent (name, title, role). Nothing is written before you confirm; then it creates the company's OS user, runs the sandbox check, tests the claude CLI with your token (installing one if none is active; it suggests the newest version), writes everything (the token also becomes the probe token for later CLI updates under System), and starts front and worker. It refuses an instance that already has people or companies. Afterwards: `sudo tailscale serve --bg --https=443 http://127.0.0.1:8470`.
 
 By hand, the same:
 

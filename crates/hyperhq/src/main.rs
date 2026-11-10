@@ -54,6 +54,8 @@ enum AdminCmd {
     /// Run a short test against the active claude CLI with the token in the environment
     /// (CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY).
     CliProbe,
+    /// Print the newest published claude CLI version (empty when version checks are off).
+    CliLatest,
     /// Re-activate the previous claude CLI version.
     CliRollback,
     /// Store the credential probe runs use (a `claude setup-token` token or an API key), read from stdin.
@@ -187,6 +189,12 @@ async fn main() -> anyhow::Result<()> {
         } => {
             let v = hyperhq::cli::rollback(&cfg, "system:admin-cli")?;
             println!("active again: {v}; workers switch within a minute");
+            Ok(())
+        }
+        Cmd::Admin {
+            cmd: AdminCmd::CliLatest,
+        } => {
+            println!("{}", hyperhq::cli::latest(&cfg).await?.unwrap_or_default());
             Ok(())
         }
         Cmd::Admin {

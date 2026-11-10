@@ -303,7 +303,8 @@ fn agent_name(v: &str) -> Result<(), String> {
     }
 }
 
-fn ask_all(t: &Term, cli_active: bool) -> anyhow::Result<Answers> {
+/// `latest_cli`: `None` when a CLI is active (nothing to install), else the suggested version.
+fn ask_all(t: &Term, latest_cli: Option<Option<String>>) -> anyhow::Result<Answers> {
     t.step(1, 5, "Your company");
     t.hint("The slug becomes the company's address, folder and OS user (hq-<slug>).");
     let slug = ask("Company slug", None, |v| validate_slug(v).map_err(|e| e.to_string()))?;
@@ -317,11 +318,11 @@ fn ask_all(t: &Term, cli_active: bool) -> anyhow::Result<Answers> {
             Ok(())
         }
     })?;
-    let kind = ask(
-        "Kind (subscription / api_key)",
-        Some("subscription"),
-        one_of(&["subscription", "api_key"]),
-    )?;
+    let kind = match ask("Kind: [1] subscription  [2] API key", Some("1"), one_of(&["1", "2"]))?.as_str() {
+        "2" => "api_key",
+        _ => "subscription",
+    }
+    .to_owned();
 
     t.step(3, 5, "You, the admin");
     t.hint("Your login. You administer the instance and this company.");
@@ -352,11 +353,12 @@ fn ask_all(t: &Term, cli_active: bool) -> anyhow::Result<Answers> {
         t.hint("Stored encrypted as company secret CLAUDE_CODE_OAUTH_TOKEN.");
         ask_hidden("Token (hidden)", not_empty)?
     };
-    let cli_version = if cli_active {
-        None
-    } else {
-        t.hint("No claude CLI is installed yet. Which version should be installed?");
-        Some(ask("claude CLI version (e.g. 2.1.319)", None, not_empty)?)
+    let cli_version = match latest_cli {
+        None => None,
+        Some(latest) => {
+            t.hint("No claude CLI is installed yet. Enter takes the newest one; it stays until you update it.");
+            Some(ask("claude CLI version", latest.as_deref(), not_empty)?)
+        }
     };
 
     t.step(5, 5, "Your first agent");
@@ -497,7 +499,14 @@ pub async fn run(cfg: &Config, config_path: &Path) -> anyhow::Result<()> {
     println!("   Five short steps: company, Claude account, you, the agent token, a first agent.");
     println!("   Nothing is written until you confirm at the end. Ctrl-C leaves without a trace.");
 
-    let a = ask_all(&t, active_cli.is_some())?;
+    let latest_cli = if active_cli.is_some() {
+        None
+    } else {
+        // As `hyperhq`: the lookup keeps npm's files in the data directory.
+        let out = run_cmd(&mut admin_as("hyperhq", &config_path, &["cli-latest"]), None);
+        Some(out.ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()))
+    };
+    let a = ask_all(&t, latest_cli)?;
 
     println!("\n{}", t.paint("1", "   Summary"));
     println!("   company {}  ·  account {} ({})", a.slug, a.account, a.kind);
@@ -580,6 +589,12 @@ pub async fn run(cfg: &Config, config_path: &Path) -> anyhow::Result<()> {
             Some(&a.token),
         )?;
         t.ok(&format!("secret {}", a.token_name()));
+        // The same credential tests future CLI updates (System → claude CLI).
+        run_cmd(
+            &mut admin_as("hyperhq", &config_path, &["cli-token-set"]),
+            Some(&a.token),
+        )?;
+        t.ok("token also checks future claude CLI updates");
         run_cmd(
             &mut admin_as(&user, &config_path, &["agent-add", &a.slug]),
             Some(&starter_agent(&a)),
