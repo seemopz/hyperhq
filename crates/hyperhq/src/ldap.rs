@@ -1,6 +1,6 @@
-//! Sign-in against LDAP (LLDAP), spec §14. A service account finds the person by uid or e-mail,
-//! a bind with their password proves who they are, and their groups decide company roles. A local
-//! user with the same e-mail keeps its user id (and with it inbox, tasks and history).
+//! Sign-in against LDAP (LLDAP), spec §14. A service account finds the person by uid (or by the
+//! stable id an account is linked to), a bind with their password proves who they are, and their
+//! groups decide company roles.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -22,6 +22,12 @@ pub struct LdapConfig {
     pub bind_password_file: PathBuf,
     /// Where people live, e.g. `ou=people,dc=example,dc=org`.
     pub base_dn: String,
+    /// The login name a person types.
+    #[serde(default = "default_uid")]
+    pub uid_attribute: String,
+    /// The entry's stable id, which survives renames; accounts are linked by it.
+    #[serde(default = "default_id")]
+    pub id_attribute: String,
     #[serde(default = "default_mail")]
     pub mail_attribute: String,
     #[serde(default = "default_name")]
@@ -43,6 +49,14 @@ pub struct GroupRole {
     pub role: String,
 }
 
+fn default_uid() -> String {
+    "uid".into()
+}
+
+fn default_id() -> String {
+    "entryUUID".into()
+}
+
 fn default_mail() -> String {
     "mail".into()
 }
@@ -53,6 +67,10 @@ fn default_name() -> String {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DirUser {
+    /// The stable id (`id_attribute`).
+    pub id: String,
+    /// The login name (`uid_attribute`), as the directory has it.
+    pub uid: String,
     pub email: String,
     pub name: String,
     pub groups: Vec<String>,
@@ -79,12 +97,25 @@ pub fn roles(cfg: &LdapConfig, groups: &[String]) -> (Option<bool>, BTreeMap<Str
     (cfg.admin_group.as_deref().map(has), out)
 }
 
-/// Checks `login` (uid or e-mail) and `password`. `Ok(None)` means wrong credentials or no such
-/// person; errors are directory trouble.
-pub async fn authenticate(cfg: &LdapConfig, login: &str, password: &str) -> anyhow::Result<Option<DirUser>> {
+/// Which entry a sign-in names.
+#[derive(Debug, Clone, Copy)]
+pub enum Who<'a> {
+    /// A typed login, matched against `uid_attribute`.
+    Uid(&'a str),
+    /// The stable id a linked account stores, matched against `id_attribute`.
+    Id(&'a str),
+}
+
+/// Checks `who` and `password`. `Ok(None)` means wrong credentials or no such person; errors are
+/// directory trouble.
+pub async fn authenticate(cfg: &LdapConfig, who: Who<'_>, password: &str) -> anyhow::Result<Option<DirUser>> {
     use ldap3::{LdapConnAsync, LdapConnSettings, Scope, SearchEntry, ldap_escape};
+    let (attr, value) = match who {
+        Who::Uid(v) => (&cfg.uid_attribute, v.trim()),
+        Who::Id(v) => (&cfg.id_attribute, v.trim()),
+    };
     // An empty password is an anonymous bind, which LDAP servers accept.
-    if password.is_empty() || login.trim().is_empty() {
+    if password.is_empty() || value.is_empty() {
         return Ok(None);
     }
     let settings = LdapConnSettings::new()
@@ -100,14 +131,15 @@ pub async fn authenticate(cfg: &LdapConfig, login: &str, password: &str) -> anyh
         .await?
         .success()
         .context("the LDAP service account cannot bind")?;
-    let who = ldap_escape(login.trim());
-    let filter = format!("(|(uid={who})({}={who}))", cfg.mail_attribute);
+    let filter = format!("({attr}={})", ldap_escape(value));
     let (entries, _) = ldap
         .search(
             &cfg.base_dn,
             Scope::Subtree,
             &filter,
             vec![
+                cfg.id_attribute.as_str(),
+                cfg.uid_attribute.as_str(),
                 cfg.mail_attribute.as_str(),
                 cfg.name_attribute.as_str(),
                 "cn",
@@ -128,9 +160,15 @@ pub async fn authenticate(cfg: &LdapConfig, login: &str, password: &str) -> anyh
         return Ok(None);
     }
     let first = |a: &str| e.attrs.get(a).and_then(|v| v.first()).cloned();
+    let id =
+        first(&cfg.id_attribute).with_context(|| format!("the LDAP entry {} has no {}", e.dn, cfg.id_attribute))?;
+    let uid =
+        first(&cfg.uid_attribute).with_context(|| format!("the LDAP entry {} has no {}", e.dn, cfg.uid_attribute))?;
     let email = first(&cfg.mail_attribute).context("the LDAP entry has no e-mail")?;
     ensure!(email.contains('@'), "the LDAP e-mail {email:?} is not an address");
     Ok(Some(DirUser {
+        id,
+        uid,
         // LLDAP keeps the display name in `cn` too (Authelia's LLDAP defaults read it there).
         name: first(&cfg.name_attribute)
             .or_else(|| first("cn"))
@@ -141,7 +179,7 @@ pub async fn authenticate(cfg: &LdapConfig, login: &str, password: &str) -> anyh
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn cfg() -> LdapConfig {
@@ -151,6 +189,8 @@ mod tests {
             bind_dn: "uid=hyperhq".into(),
             bind_password_file: "/dev/null".into(),
             base_dn: "ou=people".into(),
+            uid_attribute: default_uid(),
+            id_attribute: default_id(),
             mail_attribute: default_mail(),
             name_attribute: default_name(),
             admin_group: Some("cn=hq_admins,ou=groups".into()),
@@ -185,12 +225,14 @@ mod tests {
     }
 
     /// A directory that speaks just enough LDAP (BER) for a sign-in: simple binds, a search that
-    /// answers with every person whose uid or mail appears in the filter, and unbind.
-    mod fake {
+    /// answers with every person whose uid or id appears as a value in the filter, and unbind.
+    pub(crate) mod fake {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         pub struct Person {
             pub dn: &'static str,
+            /// `entryUUID`; empty means the entry has none.
+            pub id: &'static str,
             pub uid: &'static str,
             pub mail: &'static str,
             pub name: &'static str,
@@ -267,16 +309,22 @@ mod tests {
                                     result(id, 0x61, if ok { 0 } else { 49 })
                                 }
                                 0x63 => {
-                                    let has = |v: &str| body.windows(v.len()).any(|w| w == v.as_bytes());
+                                    let has = |v: &str| {
+                                        let v = tlv(0x04, v.as_bytes());
+                                        body.windows(v.len()).any(|w| w == v)
+                                    };
                                     let mut out = Vec::new();
-                                    for p in people.iter().filter(|p| has(p.uid) || has(p.mail)) {
+                                    for p in people.iter().filter(|p| has(p.uid) || (!p.id.is_empty() && has(p.id))) {
                                         let attr = |k: &str, vs: &[&str]| {
                                             let set: Vec<u8> =
                                                 vs.iter().flat_map(|v| tlv(0x04, v.as_bytes())).collect();
                                             tlv(0x30, &[tlv(0x04, k.as_bytes()), tlv(0x31, &set)].concat())
                                         };
                                         // As LLDAP answers per Authelia's guide: the name in `cn`.
+                                        let uuid: &[&str] = if p.id.is_empty() { &[] } else { &[p.id] };
                                         let attrs = [
+                                            attr("entryUUID", uuid),
+                                            attr("uid", &[p.uid]),
                                             attr("mail", &[p.mail]),
                                             attr("cn", &[p.name]),
                                             attr("memberOf", p.groups),
@@ -302,6 +350,8 @@ mod tests {
         }
     }
 
+    const ADA_ID: &str = "5f1c0e2a-7b3d-4e8f-9a01-0000000000ad";
+
     #[tokio::test]
     async fn sign_in_against_a_directory() {
         let dir = tempfile::tempdir().unwrap();
@@ -309,24 +359,31 @@ mod tests {
         std::fs::write(&pw_file, "svc-secret\n").unwrap();
         let ada = fake::Person {
             dn: "uid=ada,ou=people",
+            id: ADA_ID,
             uid: "ada",
             mail: "ada@example.org",
             name: "Ada Lovelace",
             password: "right one",
             groups: &["cn=home_admins,ou=groups"],
         };
-        let twin = |uid, mail| fake::Person {
-            dn: "uid=twin,ou=people",
+        let other = |dn, id, uid| fake::Person {
+            dn,
+            id,
             uid,
-            mail,
-            name: "Twin",
+            mail: "x@example.org",
+            name: "Other",
             password: "pw",
             groups: &[],
         };
         let url = fake::serve(
             ("uid=hyperhq", "svc-secret"),
-            // One person's uid is the other's mail: `bob` finds two entries.
-            vec![ada, twin("bob", "x@example.org"), twin("robert", "bob")],
+            vec![
+                ada,
+                // Two entries with one uid (different branches): `bob` is ambiguous.
+                other("uid=bob,ou=a", "id-bob-a", "bob"),
+                other("uid=bob,ou=b", "id-bob-b", "bob"),
+                other("uid=noid,ou=people", "", "noid"),
+            ],
         )
         .await;
         let c = LdapConfig {
@@ -334,10 +391,12 @@ mod tests {
             bind_password_file: pw_file.clone(),
             ..cfg()
         };
-        let by_uid = authenticate(&c, "ada", "right one").await.unwrap().unwrap();
+        let by_uid = authenticate(&c, Who::Uid("ada"), "right one").await.unwrap().unwrap();
         assert_eq!(
             by_uid,
             DirUser {
+                id: ADA_ID.into(),
+                uid: "ada".into(),
                 email: "ada@example.org".into(),
                 name: "Ada Lovelace".into(),
                 groups: vec!["cn=home_admins,ou=groups".into()]
@@ -345,19 +404,48 @@ mod tests {
         );
         assert_eq!(roles(&c, &by_uid.groups).1["home"].as_deref(), Some("admin"));
         assert_eq!(
-            authenticate(&c, "ada@example.org", "right one").await.unwrap(),
+            authenticate(&c, Who::Id(ADA_ID), "right one").await.unwrap(),
             Some(by_uid)
         );
-        assert_eq!(authenticate(&c, "ada", "wrong").await.unwrap(), None, "wrong password");
-        assert_eq!(authenticate(&c, "nobody", "pw").await.unwrap(), None, "unknown person");
         assert_eq!(
-            authenticate(&c, "bob", "pw").await.unwrap(),
+            authenticate(&c, Who::Uid("ada@example.org"), "right one")
+                .await
+                .unwrap(),
+            None,
+            "e-mail is no login"
+        );
+        assert_eq!(
+            authenticate(&c, Who::Uid("ada"), "wrong").await.unwrap(),
+            None,
+            "wrong password"
+        );
+        assert_eq!(
+            authenticate(&c, Who::Id(ADA_ID), "wrong").await.unwrap(),
+            None,
+            "wrong password"
+        );
+        assert_eq!(
+            authenticate(&c, Who::Uid("nobody"), "pw").await.unwrap(),
+            None,
+            "unknown person"
+        );
+        assert_eq!(
+            authenticate(&c, Who::Id("no-such-id"), "pw").await.unwrap(),
+            None,
+            "unknown id"
+        );
+        assert_eq!(
+            authenticate(&c, Who::Uid("bob"), "pw").await.unwrap(),
             None,
             "ambiguous: matches two people"
         );
+        assert!(
+            authenticate(&c, Who::Uid("noid"), "pw").await.is_err(),
+            "an entry without the id attribute is an error"
+        );
         std::fs::write(&pw_file, "not the service password").unwrap();
         assert!(
-            authenticate(&c, "ada", "right one").await.is_err(),
+            authenticate(&c, Who::Uid("ada"), "right one").await.is_err(),
             "a broken service account is an error, not a refusal"
         );
     }
@@ -365,6 +453,6 @@ mod tests {
     #[tokio::test]
     async fn empty_passwords_never_reach_the_directory() {
         // The URL is unreachable: an empty password must answer before connecting.
-        assert_eq!(authenticate(&cfg(), "ada", "").await.unwrap(), None);
+        assert_eq!(authenticate(&cfg(), Who::Uid("ada"), "").await.unwrap(), None);
     }
 }

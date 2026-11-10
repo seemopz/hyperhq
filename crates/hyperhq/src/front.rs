@@ -18,6 +18,7 @@ use serde_json::json;
 use crate::auth::{self, User};
 use crate::config::{Config, validate_slug};
 use crate::db::{Db, INSTANCE_MIGRATIONS, now_ms, open};
+use crate::ldap::Who;
 use crate::uds::{self, Client};
 
 pub struct FrontState {
@@ -234,6 +235,12 @@ fn identity_headers(st: &FrontState, caller: &Caller) -> Vec<(&'static str, Stri
     }
 }
 
+// Failed logins answer no sooner than this, so timing cannot tell local accounts from LDAP ones.
+#[cfg(not(test))]
+const FAILED_LOGIN_FLOOR: Duration = Duration::from_millis(1000);
+#[cfg(test)]
+const FAILED_LOGIN_FLOOR: Duration = Duration::from_millis(300);
+
 #[derive(Deserialize)]
 struct LoginBody {
     username: String,
@@ -241,6 +248,7 @@ struct LoginBody {
 }
 
 async fn login(State(st): S, headers: HeaderMap, Json(b): Json<LoginBody>) -> Response {
+    let started = tokio::time::Instant::now();
     if !csrf_ok(&Method::POST, &headers) {
         return error(StatusCode::FORBIDDEN, "cross-site or non-JSON write refused");
     }
@@ -252,12 +260,24 @@ async fn login(State(st): S, headers: HeaderMap, Json(b): Json<LoginBody>) -> Re
         match st.db.call(move |c| auth::login_lookup(c, &l1)).await? {
             auth::Lookup::Throttled => Ok(auth::Login::Throttled),
             auth::Lookup::Found(account) => {
-                let local = matches!(account, auth::Account::Local { .. });
-                let pw = b.password.clone();
-                let mut user = tokio::task::spawn_blocking(move || auth::login_check(account, &pw)).await?;
-                // Not a local account: the directory may know the person (spec §14).
-                if !local && let Some(cfg) = st.cfg.ldap.clone() {
-                    match crate::ldap::authenticate(&cfg, &login, &b.password).await {
+                let (pw, check) = (b.password.clone(), account.clone());
+                let mut user = tokio::task::spawn_blocking(move || auth::login_check(check, &pw)).await?;
+                // Not a local account: the directory may know the person (spec §14). A linked
+                // account is looked up by its stable id, so a fallback username still signs in.
+                let who = match &account {
+                    auth::Account::Directory {
+                        directory_id: Some(id),
+                        disabled: false,
+                        ..
+                    } => Some(Who::Id(id)),
+                    auth::Account::Directory {
+                        user, disabled: false, ..
+                    } => Some(Who::Uid(&user.username)),
+                    auth::Account::Unknown => Some(Who::Uid(&login)),
+                    _ => None,
+                };
+                if let (Some(who), Some(cfg)) = (who, st.cfg.ldap.clone()) {
+                    match crate::ldap::authenticate(&cfg, who, &b.password).await {
                         Ok(Some(du)) => {
                             user = directory_login(&st, &cfg, du).await?;
                             if user.is_none() {
@@ -289,7 +309,10 @@ async fn login(State(st): S, headers: HeaderMap, Json(b): Json<LoginBody>) -> Re
             }
             resp
         }
-        Ok(auth::Login::Invalid) => error(StatusCode::UNAUTHORIZED, "invalid username or password"),
+        Ok(auth::Login::Invalid) => {
+            tokio::time::sleep_until(started + FAILED_LOGIN_FLOOR).await;
+            error(StatusCode::UNAUTHORIZED, "invalid username or password")
+        }
         Ok(auth::Login::Throttled) => error(StatusCode::TOO_MANY_REQUESTS, "too many failed logins; try again later"),
         Err(e) => {
             tracing::error!("login: {e:#}");
@@ -363,12 +386,7 @@ async fn directory_login(
     du: crate::ldap::DirUser,
 ) -> anyhow::Result<Option<User>> {
     let (admin, roles) = crate::ldap::roles(cfg, &du.groups);
-    let (email, name) = (du.email.clone(), du.name.clone());
-    let Some(user) = st
-        .db
-        .call(move |c| auth::directory_user(c, &email, &name, admin))
-        .await?
-    else {
+    let Some(user) = st.db.call(move |c| auth::directory_user(c, &du, admin)).await? else {
         return Ok(None);
     };
     let (st, u) = (st.clone(), user.clone());
@@ -1523,6 +1541,99 @@ mod tests {
         .await;
         assert_eq!(a, b);
         assert_eq!(a.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn failed_logins_of_local_accounts_take_the_floor_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let started = std::time::Instant::now();
+        let (s, _) = send(
+            public_router(st),
+            "POST",
+            "/auth/login",
+            r#"{"username":"ada","password":"nope"}"#,
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert!(started.elapsed() >= FAILED_LOGIN_FLOOR, "{:?}", started.elapsed());
+    }
+
+    /// LLDAP's built-in `admin` is not the local `admin`: the login lands on the local account
+    /// and never reaches the directory, while other directory people still sign in.
+    #[tokio::test]
+    async fn the_local_admin_shadows_the_directory_admin() {
+        use crate::ldap::tests::fake;
+        let dir = tempfile::tempdir().unwrap();
+        let pw_file = dir.path().join("svc");
+        std::fs::write(&pw_file, "svc-secret").unwrap();
+        let person = |dn, id, uid, password| fake::Person {
+            dn,
+            id,
+            uid,
+            mail: "lldap@example.org",
+            name: "Directory person",
+            password,
+            groups: &[],
+        };
+        let url = fake::serve(
+            ("uid=hyperhq", "svc-secret"),
+            vec![
+                person("uid=admin,ou=people", "id-admin", "admin", "lldap admin pw"),
+                person("uid=grace,ou=people", "id-grace", "grace", "grace pw"),
+            ],
+        )
+        .await;
+        let mut c = cfg(dir.path());
+        c.ldap = Some(
+            toml::from_str(&format!(
+                "url = {url:?}\nbind_dn = \"uid=hyperhq\"\nbind_password_file = {pw_file:?}\nbase_dn = \"ou=people\""
+            ))
+            .unwrap(),
+        );
+        add_user(&c, "admin", "root@example.org", "Admin", PW, true).unwrap();
+        let db = open_instance(&c).unwrap();
+        let st = Arc::new(FrontState::new(c, db).unwrap());
+        let login = |username: &str, password: &str| {
+            let body = json!({"username": username, "password": password}).to_string();
+            let st = st.clone();
+            async move {
+                send_with(
+                    public_router(st),
+                    "POST",
+                    "/auth/login",
+                    &body,
+                    &[("content-type", "application/json")],
+                )
+                .await
+            }
+        };
+        assert_eq!(login("admin", "lldap admin pw").await.0.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            login("grace", "grace pw").await.0.0,
+            StatusCode::OK,
+            "the directory works"
+        );
+        let ((s, _), h) = login("admin", PW).await;
+        assert_eq!(s, StatusCode::OK);
+        let cookie = h
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let ((_, users), _) = send_with(public_router(st), "GET", "/api/users", "", &[("cookie", &cookie)]).await;
+        let mut names: Vec<&str> = users
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["username"].as_str().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["admin", "grace"], "{users}");
     }
 
     #[tokio::test]

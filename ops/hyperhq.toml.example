@@ -50,6 +50,8 @@ chat_pool = 2
 # bind_dn = "uid=hyperhq,ou=people,dc=example,dc=org"
 # bind_password_file = "/var/lib/hyperhq/ldap.password"
 # base_dn = "ou=people,dc=example,dc=org"
+# uid_attribute = "uid"          # the login people type (default)
+# id_attribute = "entryUUID"     # stable id accounts are linked by; survives renames (default)
 # admin_group = "cn=hyperhq_admins,ou=groups,dc=example,dc=org"
 # [[ldap.groups]]
 # group = "cn=homelab,ou=groups,dc=example,dc=org"

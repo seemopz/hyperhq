@@ -95,10 +95,10 @@ fn username_taken(c: &Connection, username: &str) -> anyhow::Result<bool> {
     )
 }
 
-/// `raw` made a valid username (invalid characters dropped, a leading letter ensured), with
-/// `-2`, `-3`, … appended until no one has it.
-fn free_username(c: &Connection, raw: &str) -> anyhow::Result<String> {
-    let mut base: String = raw.to_lowercase().chars().filter(|&ch| username_char(ch)).collect();
+/// A directory `uid` made a valid username (invalid characters dropped, a leading letter
+/// ensured), with `-2`, `-3`, … appended until no one has it.
+pub fn free_username(c: &Connection, uid: &str) -> anyhow::Result<String> {
+    let mut base: String = uid.to_lowercase().chars().filter(|&ch| username_char(ch)).collect();
     if !base.starts_with(|ch: char| ch.is_ascii_lowercase()) {
         base.insert(0, 'u');
     }
@@ -200,51 +200,72 @@ pub enum Login {
     Throttled,
 }
 
-/// The user for a person the directory (LDAP) vouched for: the existing directory user with this
-/// e-mail (keeping its id), or a new one without a usable password. `None` if that user is
-/// disabled, or if a local user has the e-mail and no instance admin linked it to the directory.
+/// The user for a person the directory (LDAP) vouched for: the account linked to the entry's id,
+/// else a directory account an instance admin marked whose username is the uid (it gets linked and
+/// keeps its id), else a new one without a usable password. The username follows the uid while
+/// that is a valid, free username. `None` if the account is disabled or was turned back into a
+/// local one.
 pub fn directory_user(
     c: &Connection,
-    email: &str,
-    name: &str,
+    du: &crate::ldap::DirUser,
     instance_admin: Option<bool>,
 ) -> anyhow::Result<Option<User>> {
-    let name = if name.trim().is_empty() { email } else { name };
-    let existing: Option<(String, bool, bool)> = c
-        .query_row(
-            "SELECT id, disabled, directory FROM users WHERE email=?1",
-            [email],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    let id = match existing {
-        Some((id, false, true)) => {
-            c.execute("UPDATE users SET name=?2 WHERE id=?1", params![id, name])?;
-            id
-        }
-        // Disabled, or a local account no instance admin linked to the directory.
-        Some(_) => return Ok(None),
-        // Nobody can log in locally with this password: it is random and never shown.
-        None => {
-            // shortcut: named after the e-mail, not the directory uid, until accounts link by directory id.
-            let local_part = email.split('@').next().unwrap_or_default();
-            let id = add_user(c, &free_username(c, local_part)?, email, name, &new_token().0, false)?.id;
-            c.execute("UPDATE users SET directory=1 WHERE id=?1", [&id])?;
-            id
-        }
+    let name = if du.name.trim().is_empty() { &du.email } else { &du.name };
+    let wanted = valid_username(&du.uid).ok();
+    // (id, refused): disabled, or no longer a directory account.
+    let find = |sql: &str, key: &str| {
+        c.query_row(sql, [key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))
+            .optional()
     };
+    let mut found = find(
+        "SELECT id, disabled OR NOT directory FROM users WHERE directory_id=?1",
+        &du.id,
+    )?;
+    if found.is_none()
+        && let Some(w) = &wanted
+    {
+        found = find(
+            "SELECT id, disabled FROM users WHERE directory=1 AND directory_id IS NULL AND username=?1",
+            w,
+        )?;
+    }
+    let id = match found {
+        Some((_, true)) => return Ok(None),
+        Some((id, false)) => id,
+        // Nobody can log in locally with this password: it is random and never shown.
+        None => add_user(c, &free_username(c, &du.uid)?, &du.email, name, &new_token().0, false)?.id,
+    };
+    // `directory_missing` is the presence job's flag; a sign-in proves the person is back.
+    c.execute(
+        "UPDATE users SET directory=1, directory_id=?2, email=?3, name=?4, directory_missing=0 WHERE id=?1",
+        params![id, du.id, du.email, name],
+    )?;
+    if let Some(w) = &wanted {
+        c.execute(
+            "UPDATE users SET username=?2 WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM users WHERE username=?2 AND id<>?1)",
+            params![id, w],
+        )?;
+    }
     if let Some(admin) = instance_admin {
         c.execute("UPDATE users SET instance_admin=?2 WHERE id=?1", params![id, admin])?;
     }
-    Ok(c.query_row(
+    let user = c.query_row(
         &format!("SELECT {USER_COLUMNS} FROM users WHERE id=?1"),
         [&id],
         user_row,
-    )
-    .optional()?)
+    )?;
+    if wanted.as_ref() != Some(&user.username) {
+        tracing::warn!(
+            uid = %du.uid,
+            username = %user.username,
+            "the directory uid is not a free, valid username; the account keeps a fallback"
+        );
+    }
+    Ok(Some(user))
 }
 
 /// The account a login names, as read for step 2.
+#[derive(Clone)]
 pub enum Account {
     Local {
         user: User,
@@ -546,44 +567,106 @@ mod tests {
         assert_eq!(cookie("hyperhq_sessionx=abc", SESSION_COOKIE), None);
     }
 
-    #[test]
-    fn directory_people_keep_their_local_id_and_disabled_stays_out() {
-        let c = db();
-        let local = add_user(&c, "ada", "ada@example.org", "Ada", "a long password", false).unwrap();
-        // Not linked yet: the directory cannot take over the local account.
-        assert!(
-            directory_user(&c, "ada@example.org", "Mallory", Some(true))
-                .unwrap()
-                .is_none()
-        );
-        c.execute("UPDATE users SET directory=1 WHERE id=?1", [&local.id])
-            .unwrap();
-        let u = directory_user(&c, "ada@example.org", "Ada Lovelace", Some(true))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            (u.id.as_str(), u.name.as_str(), u.instance_admin),
-            (local.id.as_str(), "Ada Lovelace", true)
-        );
-        let fresh = directory_user(&c, "bob@example.org", " ", None).unwrap().unwrap();
-        assert_eq!(
-            (fresh.name.as_str(), fresh.instance_admin),
-            ("bob@example.org", false),
-            "an empty name falls back"
-        );
-        c.execute("UPDATE users SET disabled=1 WHERE id=?1", [&fresh.id])
-            .unwrap();
-        assert!(directory_user(&c, "bob@example.org", "Bob", None).unwrap().is_none());
+    fn du(id: &str, uid: &str, mail: &str) -> crate::ldap::DirUser {
+        crate::ldap::DirUser {
+            id: id.into(),
+            uid: uid.into(),
+            email: mail.into(),
+            name: "Ada L".into(),
+            groups: vec![],
+        }
     }
 
     #[test]
-    fn directory_users_get_a_free_username_from_the_e_mail() {
+    fn directory_accounts_follow_their_id_through_changes() {
         let c = db();
-        add_user(&c, "ada", "ada@example.org", "Ada", "a long password", false).unwrap();
-        let name = |e: &str| directory_user(&c, e, "X", None).unwrap().unwrap().username;
-        assert_eq!(name("ada@other.org"), "ada-2");
-        assert_eq!(name("ada@third.org"), "ada-3");
-        assert_eq!(name("1 B\u{e9}a+x@example.org"), "u1bax");
+        let first = directory_user(&c, &du("u-1", "ada", "ada@example.org"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.username, "ada");
+        let again = directory_user(&c, &du("u-1", "lovelace", "new@example.org"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (again.id, again.username.as_str(), again.email.as_str()),
+            (first.id, "lovelace", "new@example.org")
+        );
+    }
+
+    #[test]
+    fn a_local_username_shadows_the_same_uid() {
+        let c = db();
+        let local = add_user(&c, "admin", "a@example.org", "Admin", "correct horse battery", true).unwrap();
+        let dir = directory_user(&c, &du("u-9", "admin", "lldap@example.org"), None)
+            .unwrap()
+            .unwrap();
+        assert_ne!(dir.id, local.id);
+        assert_eq!(dir.username, "admin-2");
+    }
+
+    #[test]
+    fn an_unusable_uid_gets_a_fallback_and_still_signs_in() {
+        let c = db();
+        let u = directory_user(&c, &du("u-2", "1 Ada", "x@example.org"), None)
+            .unwrap()
+            .unwrap();
+        assert!(valid_username(&u.username).is_ok());
+        let again = directory_user(&c, &du("u-2", "1 Ada", "x@example.org"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!((again.id, again.username), (u.id, u.username));
+    }
+
+    #[test]
+    fn a_linked_local_account_is_bound_by_username_and_keeps_its_id() {
+        let c = db();
+        let local = add_user(&c, "ada", "ada@example.org", "Ada", "correct horse battery", false).unwrap();
+        c.execute("UPDATE users SET directory=1 WHERE id=?1", [&local.id])
+            .unwrap();
+        let u = directory_user(&c, &du("u-3", "ada", "ada@example.org"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(u.id, local.id);
+        // An instance admin turns it back into a local account: the entry cannot take it over.
+        c.execute("UPDATE users SET directory=0 WHERE id=?1", [&local.id])
+            .unwrap();
+        assert!(
+            directory_user(&c, &du("u-3", "ada", "ada@example.org"), None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_returning_person_is_back_but_disabled_stays_out() {
+        let c = db();
+        let mut d = du("u-4", "bob", "bob@example.org");
+        d.name = " ".into();
+        let u = directory_user(&c, &d, Some(true)).unwrap().unwrap();
+        assert_eq!(
+            (u.name.as_str(), u.instance_admin),
+            ("bob@example.org", true),
+            "an empty name falls back"
+        );
+        let flags = || {
+            c.query_row(
+                "SELECT disabled, directory_missing FROM users WHERE id=?1",
+                [&u.id],
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .unwrap()
+        };
+        c.execute("UPDATE users SET directory_missing=1", []).unwrap();
+        assert!(directory_user(&c, &d, None).unwrap().is_some());
+        assert_eq!(
+            flags(),
+            (false, false),
+            "a sign-in shows the person is in the directory again"
+        );
+        c.execute("UPDATE users SET disabled=1, directory_missing=1", [])
+            .unwrap();
+        assert!(directory_user(&c, &d, None).unwrap().is_none());
+        assert_eq!(flags(), (true, true), "an instance admin's disable stays");
     }
 
     #[test]
