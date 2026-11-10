@@ -456,6 +456,38 @@ async fn company_add_refuses_a_second_company() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("already runs company"));
 }
 
+/// What `hyperhq setup` runs with the agent token on stdin, so System can probe CLI updates
+/// without a second entry.
+#[test]
+fn cli_token_set_stores_the_probe_token_from_stdin() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("hyperhq.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "data_dir = {:?}\nrun_dir = {:?}\n",
+            dir.path().join("data"),
+            dir.path().join("run")
+        ),
+    )
+    .unwrap();
+    let mut child = std::process::Command::new(support::hyperhq_bin())
+        .arg("--config")
+        .arg(&config)
+        .args(["admin", "cli-token-set"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"sk-ant-oat01-wizard\n").unwrap();
+    assert!(child.wait().unwrap().success());
+    let file = dir.path().join("data/cli-probe.token");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "sk-ant-oat01-wizard");
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
 /// Spec §11: without the sandbox an agent could read company.db and secret.key, so a worker with
 /// `sandbox = "off"` (also the default) starts only on a machine marked `dev = true`.
 #[test]
