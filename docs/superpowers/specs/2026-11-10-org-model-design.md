@@ -92,7 +92,6 @@ Company (mission, goals, company budget, vault, connector library)
 | Company | **Owner** | Everything an admin can, plus logins: create, reset password, disable. Runs the server. Replaces today's instance admin. |
 | Company | **Admin** | Everything in the company: departments, agents, settings, secrets, connectors, gates, templates, audit log, budgets. |
 | Company | **Member** | As today's `member`. |
-| Company | **Viewer** **(call)** | As today's `viewer` (read only). It is kept so that migrating existing viewers never grants them write rights. |
 | Company | **Guest** | *Later.* Sees only projects explicitly shared with them. |
 | Department | **Lead** | Triage the inbox, assign work, `manage` on the department's projects, edit the department's routines, decide its approvals. |
 | Department | **Member** | Appears in the department's default views and receives its inbox. No extra rights beyond the company role. |
@@ -187,7 +186,7 @@ Decision: **keep front + one worker. Departments are data in the one `company.db
    - one department **"General"**, with the Owner as lead;
    - every agent, project and routine goes into it, and every member becomes a department member;
    - every existing secret and connector is granted to it;
-   - `members.role` keeps viewer/member/admin.
+   - `members.role` becomes member/admin. The `viewer` role is removed (`Role::Viewer` in `authz.rs`, the UI list, the manual). No viewers exist today (owner, 2026-11-10). **(call)** Should one exist anyway, the migration makes it a member and writes an audit entry.
 6. The owner then creates real departments and moves things in the UI.
 7. `lab` already runs with `sandbox = "bwrap"` (owner, 2026-11-10), so the mandatory sandbox needs no ops step before the upgrade.
 
@@ -213,7 +212,7 @@ Each step is shippable on its own. Docs: `docs/manual.md`, `docs/architecture.md
 
 ## 14. Calls made by the author (check these)
 1. One instance per host; two instances on one host is out of scope (§3).
-2. Keep the Viewer role so the migration never grants write rights (§5).
+2. A leftover viewer (none exist) becomes a member, with an audit entry (§12).
 3. Lead `reports_to` may cross departments; that links the org chart (§4).
 4. Personal agents belong to a department of their owner (§4).
 5. Department lead implicitly has `manage` on the department's projects (§4).
