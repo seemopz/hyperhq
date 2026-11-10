@@ -33,9 +33,12 @@ pub struct Config {
     /// Keep it below the worker unit's `TimeoutStopSec`.
     #[serde(default = "default_drain_secs")]
     pub drain_secs: u64,
-    /// `off` (default; dev machines) or `bwrap` (Linux with unprivileged user namespaces).
+    /// `bwrap` on servers (Linux with unprivileged user namespaces); `off` only together with `dev`.
     #[serde(default)]
     pub sandbox: crate::run::sandbox::SandboxMode,
+    /// A development machine: allows `sandbox = "off"`. Never set on a server.
+    #[serde(default)]
+    pub dev: bool,
     #[serde(default = "default_bwrap")]
     pub bwrap_path: PathBuf,
     /// Group of the front's internal socket, so workers (other OS users) can reach it.
@@ -158,6 +161,18 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Spec §11: an unsandboxed run can read `company.db` and `secret.key`, so a worker runs
+    /// without the sandbox only on a machine marked `dev`.
+    pub fn check_sandbox(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.sandbox != crate::run::sandbox::SandboxMode::Off || self.dev,
+            "sandbox is off: agent runs would not be isolated from each other or from company.db and \
+             secret.key. Set sandbox = \"bwrap\" (run ops/spikes/sandbox-check.sh first), or dev = true \
+             on a development machine"
+        );
+        Ok(())
+    }
+
     pub fn instance_db(&self) -> PathBuf {
         self.data_dir.join("instance.db")
     }
@@ -263,6 +278,19 @@ mod tests {
     #[test]
     fn ldap_company_field_is_rejected() {
         assert!(load(&format!("{LDAP_BASE}company='x'\nrole='member'")).is_err());
+    }
+
+    #[test]
+    fn sandbox_off_needs_dev() {
+        let base = "data_dir='/d'\nrun_dir='/r'\n";
+        let c: Config = toml::from_str(base).unwrap();
+        assert!(!c.dev);
+        let e = format!("{:#}", c.check_sandbox().unwrap_err());
+        assert!(e.contains("sandbox = \"bwrap\"") && e.contains("dev = true"), "{e}");
+        let c: Config = toml::from_str(&format!("{base}dev = true")).unwrap();
+        assert!(c.check_sandbox().is_ok());
+        let c: Config = toml::from_str(&format!("{base}sandbox = \"bwrap\"")).unwrap();
+        assert!(c.check_sandbox().is_ok());
     }
 
     #[test]

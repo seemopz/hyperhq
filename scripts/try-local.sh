@@ -25,6 +25,8 @@ data_dir = "$dir/data"
 run_dir = "$dir/run"
 claude_bin = "$claude"
 web_dir = "$root/web/dist"
+# No bubblewrap on macOS: agents are not isolated (never on a server).
+dev = true
 [front]
 listen = "127.0.0.1:$port"
 # Plain HTTP on this machine only.

@@ -58,7 +58,7 @@ impl Stack {
         std::fs::write(
             &config,
             format!(
-                "data_dir = {:?}\nrun_dir = {:?}\nclaude_bin = {:?}\ntick_ms = 100\nlimit_minute_ms = 500\n{extra}\n[front]\nlisten = \"127.0.0.1:{port}\"\n",
+                "data_dir = {:?}\nrun_dir = {:?}\nclaude_bin = {:?}\ntick_ms = 100\nlimit_minute_ms = 500\ndev = true\n{extra}\n[front]\nlisten = \"127.0.0.1:{port}\"\n",
                 dir.path().join("data"),
                 dir.path().join("run"),
                 fake_bin(),

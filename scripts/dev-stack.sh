@@ -12,6 +12,8 @@ data_dir = "$dir/data"
 run_dir = "$dir/run"
 claude_bin = "$root/target/debug/fake-claude"
 web_dir = "$root/web/dist"
+# No bubblewrap on macOS: agents are not isolated (never on a server).
+dev = true
 tick_ms = 500
 [front]
 listen = "127.0.0.1:${HYPERHQ_DEV_PORT:-8470}"

@@ -49,6 +49,7 @@ const PASS_ENV: &[&str] = &[
 
 pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> + Send + 'static) -> anyhow::Result<()> {
     validate_slug(&slug)?;
+    cfg.check_sandbox()?;
     let db = Db::new(open(&cfg.company_db(&slug), COMPANY_MIGRATIONS)?);
     let listener = uds::bind_exclusive(&cfg.worker_socket(&slug))?;
     let mcp_listener = uds::bind_exclusive(&cfg.worker_mcp_socket(&slug))?;

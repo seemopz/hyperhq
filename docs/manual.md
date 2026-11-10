@@ -829,7 +829,7 @@ Webhook messages are JSON with `company`, `kind`, `text`, `task_id` and `link`. 
 - **Its memory**, one folder per agent, kept between runs.
 - **HyperHQ's tools** over MCP (below). They act as the agent, limited to its run's task, that task's sub-tasks, and tasks it created.
 
-Each run is sandboxed when the instance runs with bubblewrap. Concurrency per company (instance defaults): one run per agent, four task runs, two chats.
+Each run is sandboxed with bubblewrap; only development setups run without it. Concurrency per company (instance defaults): one run per agent, four task runs, two chats.
 
 ### Wakes
 

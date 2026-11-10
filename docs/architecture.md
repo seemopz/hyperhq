@@ -575,8 +575,9 @@ subscription pause is not extended. `admin account-unpause` clears the pause eve
 
 Flags: `--unshare-all --share-net --die-with-parent`, **no** `--new-session` (the CLI must stay in
 the process group the supervisor signals; bwrap does not forward signals), `--chdir <workdir>`.
-With `sandbox = "off"` (the default; dev machines) runs are not isolated from each other, which
-the worker logs and `/health` reports as `"sandbox": "off"`. Feasibility on a host:
+With `sandbox = "off"` (the default) runs are not isolated from each other, so the worker refuses
+to start unless the config also says `dev = true` (`Config::check_sandbox`, development machines
+only); a dev worker logs it and `/health` reports `"sandbox": "off"`. Feasibility on a host:
 `ops/spikes/sandbox-check.sh`, background in `docs/spikes/sandbox.md`.
 
 ### 6.5 Process supervision (`src/run/supervisor.rs`)
@@ -698,7 +699,7 @@ refuses while stopping, for a paused agent or an exhausted agent/company budget,
 | `<slug>.mcp.sock` with its run token | Worker-only secrets (`MAIL_SMTP_URL`, `MAIL_FROM`, `NEXTCLOUD_MIRROR_PASSWORD`, `ANTHROPIC_API_KEY_FALLBACK` by name, gate tokens) |
 | The network (filtered by nftables outside HyperHQ) | The merge-capable `GITHUB_TOKEN` without `may_merge` |
 
-Without the sandbox (`sandbox = "off"`) an agent runs as `hq-<slug>` with full access to that
+Without the sandbox (`sandbox = "off"`, allowed only with `dev = true`) an agent runs as `hq-<slug>` with full access to that
 user's files and sockets; the front secret and service-key checks still keep it out of the people
 API, and `speaks_for`/the member filter keep it from other companies on `front.sock`.
 
