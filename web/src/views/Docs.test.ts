@@ -38,7 +38,7 @@ describe("docs", () => {
 
   it("shows a comment with its passage and hides Resolve for viewers", () => {
     const c = { id: "c1", revision: 2, quote: "one owner", body: "Who?", author_kind: "agent", author_id: "a1", created_ms: 0, resolved_ms: null, outdated: true };
-    const props = { slug: "lab", doc: "d1", c, who: "scout", done: () => undefined };
+    const props = { doc: "d1", c, who: "scout", done: () => undefined };
     const member = renderToStaticMarkup(createElement(CommentItem, { ...props, viewer: false }));
     expect(member).toContain("“one owner”");
     expect(member).toContain("passage changed");

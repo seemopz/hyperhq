@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from "react";
-import { api, ApiError, co, type Company, type User } from "../api";
+import { api, ApiError, co, type User } from "../api";
 import { parse } from "../router";
 import { Button, ErrorLine, Spinner } from "./common";
 import "./Login.css";
@@ -24,7 +24,7 @@ export function loginError(err: unknown): string {
 /// The command the terminal types after a login: the app stays on the page in the address bar.
 export function openCommand(hash: string): string {
   const r = parse(hash);
-  const target = r.view === "home" ? "inbox" : r.view === "me" ? "notifications" : "id" in r ? `${r.view} ${r.id.slice(0, 8)}` : r.view;
+  const target = r.view === "me" ? "notifications" : "id" in r ? `${r.view} ${r.id.slice(0, 8)}` : r.view;
   return `hyperhq open ${target}`;
 }
 
@@ -40,15 +40,11 @@ export function summaryLines(inbox: number, usage: Usage | null): string[] {
 }
 
 async function summary(): Promise<string[]> {
-  const companies = await api<Company[]>("GET", "/api/companies");
-  const r = parse(location.hash);
-  const slug = "slug" in r && companies.some((c) => c.slug === r.slug) ? r.slug : companies[0]?.slug;
-  if (!slug) return ["You are not a member of any company yet."];
   const d = new Date();
   const month = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
   const [inbox, usage] = await Promise.all([
-    co(slug)("GET", "/inbox") as Promise<unknown[]>,
-    (co(slug)("GET", `/usage?month=${month}`) as Promise<Usage>).catch(() => null),
+    co("GET", "/inbox") as Promise<unknown[]>,
+    (co("GET", `/usage?month=${month}`) as Promise<Usage>).catch(() => null),
   ]);
   return summaryLines(inbox.length, usage);
 }

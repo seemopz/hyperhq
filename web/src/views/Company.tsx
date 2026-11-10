@@ -1,6 +1,6 @@
 import { api, co, type Goal, type Project } from "../api";
 import { usePoll } from "../poll";
-import { COMPANY_SECTIONS, OPEN_SECTIONS, type CompanySection } from "../router";
+import { ADMIN_SECTIONS } from "../router";
 import { AuditLog } from "./company/Audit";
 import { Goals, Mission, Projects } from "./company/Basics";
 import { DeckMirror, Gates } from "./company/Integrations";
@@ -16,9 +16,13 @@ import "./Company.css";
 export { ConnectorsView } from "./company/Connectors";
 export { SecretsView } from "./company/Secrets";
 
+// Task 4 replaces these sections by routes.
+type CompanySection = "mission" | "goals" | "projects" | "members" | "settings" | "routines" | "templates" | "gates" | "deck" | "audit";
+const OPEN_SECTIONS: CompanySection[] = ["mission", "goals", "projects", "members"];
+
 /// One section of the company per route, each one pane: mission, goals, projects, members, settings and the company's automation.
-export function CompanyView({ slug, section }: { slug: string; section: CompanySection }) {
-  const call = co(slug);
+export function CompanyView({ section }: { section: CompanySection }) {
+  const call = co;
   const { role } = useShell();
   const { data, reload } = usePoll(
     async () => {
@@ -36,37 +40,37 @@ export function CompanyView({ slug, section }: { slug: string; section: CompanyS
       return { mission, goals, projects, members, settings, agents, users, me };
     },
     0,
-    [slug],
+    [],
   );
   // The rest is for admins: a member who follows a link gets the reason instead of controls that would fail.
   if (role !== "admin" && !OPEN_SECTIONS.includes(section)) {
-    const title = COMPANY_SECTIONS.find(([id]) => id === section)![1];
-    return <SectionPane slug={slug} title={title.toLowerCase()}><NotAllowed what={title} /></SectionPane>;
+    const title = ADMIN_SECTIONS.find(([id]) => id === section)?.[1] ?? section;
+    return <SectionPane title={title.toLowerCase()}><NotAllowed what={title} /></SectionPane>;
   }
   if (!data) return null;
   const projects = data.projects.ok ?? [];
   const members = data.members.ok ?? [];
   switch (section) {
     case "mission":
-      return <Mission slug={slug} text={data.mission.ok?.text ?? ""} error={data.mission.err} goals={data.goals.ok ?? []} done={reload} />;
+      return <Mission text={data.mission.ok?.text ?? ""} error={data.mission.err} goals={data.goals.ok ?? []} done={reload} />;
     case "goals":
-      return <Goals slug={slug} goals={data.goals.ok ?? []} error={data.goals.err} done={reload} />;
+      return <Goals goals={data.goals.ok ?? []} error={data.goals.err} done={reload} />;
     case "projects":
-      return <Projects slug={slug} projects={projects} members={members} settings={data.settings.ok} error={data.projects.err} done={reload} />;
+      return <Projects projects={projects} members={members} settings={data.settings.ok} error={data.projects.err} done={reload} />;
     case "members":
-      return <Members slug={slug} members={members} users={data.users} me={data.me} error={data.members.err} done={reload} />;
+      return <Members members={members} users={data.users} me={data.me} error={data.members.err} done={reload} />;
     case "settings":
-      return <Settings slug={slug} values={data.settings.ok?.company ?? null} error={data.settings.err}
+      return <Settings values={data.settings.ok?.company ?? null} error={data.settings.err}
         agents={(data.agents.ok ?? []).filter((a) => !a.owner_user_id)} done={reload} />;
     case "routines":
-      return <Routines slug={slug} projects={projects} />;
+      return <Routines projects={projects} />;
     case "templates":
-      return <Templates slug={slug} done={reload} />;
+      return <Templates done={reload} />;
     case "gates":
-      return <Gates slug={slug} />;
+      return <Gates />;
     case "deck":
-      return <DeckMirror slug={slug} projects={projects} />;
+      return <DeckMirror projects={projects} />;
     case "audit":
-      return <AuditLog slug={slug} members={members} projects={projects} />;
+      return <AuditLog members={members} projects={projects} />;
   }
 }

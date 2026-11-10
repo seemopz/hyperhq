@@ -16,8 +16,8 @@ suite("terminal login", () => {
   it("types the page the app stays on", () => {
     expect(openCommand("")).toBe("hyperhq open inbox");
     expect(openCommand("#/me")).toBe("hyperhq open notifications");
-    expect(openCommand("#/c/acme/board")).toBe("hyperhq open board");
-    expect(openCommand("#/c/acme/tasks/0123456789abcdef")).toBe("hyperhq open task 01234567");
+    expect(openCommand("#/board")).toBe("hyperhq open board");
+    expect(openCommand("#/tasks/0123456789abcdef")).toBe("hyperhq open task 01234567");
   });
 
   it("sums up only what the API knows", () => {

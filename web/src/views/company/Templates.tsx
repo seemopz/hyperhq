@@ -9,24 +9,24 @@ import { FormActions, NotAllowed, SectionPane } from "./parts";
 interface Source { id: string; name: string; url: string; commit: string; updated_ms: number }
 
 /// Template sources pinned to commits (spec §11): moving to a new commit shows the diff first.
-export function Templates({ slug, done }: { slug: string; done: () => unknown }) {
-  const call = co(slug);
+export function Templates({ done }: { done: () => unknown }) {
+  const call = co;
   const { data, error, reload } = usePoll(
     async () => {
       const [sources, templates] = await Promise.all([call("GET", "/templates/sources") as Promise<Source[]>, call("GET", "/templates") as Promise<Template[]>]);
       return { sources, templates };
     },
     0,
-    [slug],
+    [],
   );
   const [adding, setAdding] = useState(false);
   const [update, setUpdate] = useState<Source | null>(null);
   const act = useAction();
   const refresh = async () => { await reload(); await done(); };
   useHotkeys(error === "not allowed" ? [] : [{ key: "n", text: "add source", status: true, run: () => setAdding(true) }]);
-  if (error === "not allowed") return <SectionPane slug={slug} title="agent templates"><NotAllowed what="Agent templates" /></SectionPane>;
+  if (error === "not allowed") return <SectionPane title="agent templates"><NotAllowed what="Agent templates" /></SectionPane>;
   return (
-    <SectionPane slug={slug} title="agent templates" className="flush">
+    <SectionPane title="agent templates" className="flush">
       <div className="tools">
         <Button variant="primary" onClick={() => setAdding(true)}>[n] Add source</Button>
         <span className="muted fill">Git repositories with AGENT.md templates, pinned to a commit.</span>
@@ -53,24 +53,24 @@ export function Templates({ slug, done }: { slug: string; done: () => unknown })
                   <input type="checkbox" checked={t.personal} disabled={act.busy} aria-label={`People may use ${t.name ?? t.path} for personal agents`}
                     onChange={(e) => act.run(() => call("PUT", `/templates/sources/${s.id}/personal`, { path: t.path, personal: e.target.checked }), refresh)} /> personal
                 </label>
-                <a className="btn sm" href={href({ view: "agents", slug })}>Create agent →</a>
+                <a className="btn sm" href={href({ view: "agents" })}>Create agent →</a>
               </div>
             ))}
           </div>
         );
       })}
-      {adding && <AddSource slug={slug} close={() => setAdding(false)} done={refresh} />}
-      {update && <UpdateSource slug={slug} source={update} close={() => setUpdate(null)} done={refresh} />}
+      {adding && <AddSource close={() => setAdding(false)} done={refresh} />}
+      {update && <UpdateSource source={update} close={() => setUpdate(null)} done={refresh} />}
     </SectionPane>
   );
 }
 
-function AddSource({ slug, close, done }: { slug: string; close: () => void; done: () => unknown }) {
+function AddSource({ close, done }: { close: () => void; done: () => unknown }) {
   const [form, setForm] = useState({ name: "", url: "", commit: "" });
   const act = useAction();
   return (
     <Modal title="add a template source" onClose={close}>
-      <form className="grid2" onSubmit={(e) => { e.preventDefault(); act.run(() => co(slug)("POST", "/templates/sources", form), async () => { await done(); close(); }); }}>
+      <form className="grid2" onSubmit={(e) => { e.preventDefault(); act.run(() => co("POST", "/templates/sources", form), async () => { await done(); close(); }); }}>
         <Field label="Name"><input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. acme/agents" required autoComplete="off" autoFocus /></Field>
         <Field label="Git URL"><input value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} placeholder="https://…" required autoComplete="off" /></Field>
         <div className="full">
@@ -86,12 +86,12 @@ function AddSource({ slug, close, done }: { slug: string; close: () => void; don
 }
 
 /// New commit → Show diff → Pin: nothing changes before the diff was seen.
-function UpdateSource({ slug, source, close, done }: { slug: string; source: Source; close: () => void; done: () => unknown }) {
+function UpdateSource({ source, close, done }: { source: Source; close: () => void; done: () => unknown }) {
   const [commit, setCommit] = useState("");
   const [diff, setDiff] = useState<{ commit: string; text: string } | null>(null);
   const act = useAction();
   const toast = useToast();
-  const call = co(slug);
+  const call = co;
   const shown = diff?.commit === commit ? diff : null;
   return (
     <Modal title={`update ${source.name}`} onClose={close}>

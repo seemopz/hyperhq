@@ -2,12 +2,12 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button, ErrorLine, Modal, Pane, useAction, useShell } from "../common";
 import { step } from "./model";
 
-/// The one pane of a company page: `<title> · <company>`, and the caller's role when it is not admin.
-export function SectionPane({ slug, title, className, children }: { slug: string; title: ReactNode; className?: string; children: ReactNode }) {
+/// The one pane of a company page: `<title>`, and the caller's role when it is not admin.
+export function SectionPane({ title, className, children }: { title: ReactNode; className?: string; children: ReactNode }) {
   const { role } = useShell();
   return (
     <Pane name="section" h1 className={`full co ${className ?? ""}`}
-      title={<>{title}<span className="co-sub"> · {slug}{role === "admin" ? "" : ` · you are ${role}`}</span></>}>
+      title={<>{title}{role === "admin" ? null : <span className="co-sub"> · you are {role}</span>}</>}>
       {children}
     </Pane>
   );

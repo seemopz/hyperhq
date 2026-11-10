@@ -21,7 +21,7 @@ suite("company goals", () => {
   });
 
   it("shows status chips, not controls, to people who are not admins", () => {
-    const html = renderToStaticMarkup(createElement(Goals, { slug: "lab", goals: [goal("ship"), goal("tty", "ship")], error: null, done: () => undefined }));
+    const html = renderToStaticMarkup(createElement(Goals, { goals: [goal("ship"), goal("tty", "ship")], error: null, done: () => undefined }));
     expect(html).toContain("└─ ");
     expect(html).toContain('class="chip vio"');
     expect(html).not.toContain("<select");

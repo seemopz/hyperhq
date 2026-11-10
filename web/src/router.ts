@@ -1,77 +1,72 @@
 import { useEffect, useState } from "react";
 
-// Hash routes: #/c/<slug>/<view>[/<id>]; the company page has one route per section: #/c/<slug>/company/<section>.
-export const COMPANY_SECTIONS = [
-  ["mission", "Mission"],
-  ["goals", "Goals"],
-  ["projects", "Projects"],
-  ["members", "Members"],
+// Hash routes for the one company of this instance: #/<view>[/<id>]. Admin pages live under #/admin/<section>.
+export const ADMIN_SECTIONS = [
   ["settings", "Settings"],
-  ["routines", "Routines"],
+  ["secrets", "Secrets"],
+  ["connectors", "Connectors"],
   ["templates", "Agent templates"],
   ["gates", "Approval gates"],
-  ["deck", "Deck mirror"],
+  ["deck", "Nextcloud mirror"],
+  ["routines", "Routines"],
   ["audit", "Audit log"],
+  ["system", "System"],
 ] as const;
-export type CompanySection = (typeof COMPANY_SECTIONS)[number][0];
-/// Sections members and viewers may read; the rest is for admins.
-export const OPEN_SECTIONS: CompanySection[] = ["mission", "goals", "projects", "members"];
-const isSection = (s: string | undefined): s is CompanySection => COMPANY_SECTIONS.some(([id]) => id === s);
+export type AdminSection = (typeof ADMIN_SECTIONS)[number][0];
+const isSection = (s: string | undefined): s is AdminSection => ADMIN_SECTIONS.some(([id]) => id === s);
 
 export type Route =
-  | { view: "home" }
-  | { view: "me" }
-  | { view: "system" }
-  | { view: "inbox" | "board" | "agents" | "costs" | "docs" | "connectors" | "secrets"; slug: string }
-  | { view: "company"; slug: string; section: CompanySection }
-  | { view: "task" | "agent" | "chat" | "doc"; slug: string; id: string };
+  | { view: "me" | "inbox" | "board" | "docs" | "projects" | "agents" | "people" | "mission" | "costs" }
+  | { view: "task" | "agent" | "chat" | "doc"; id: string }
+  | { view: "admin"; section: AdminSection };
 
 export function parse(hash: string): Route {
-  const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
-  if (parts[0] === "me") return { view: "me" };
-  if (parts[0] === "system") return { view: "system" };
-  if (parts[0] !== "c" || !parts[1]) return { view: "home" };
-  const slug = parts[1];
-  switch (parts[2]) {
-    case "tasks":
-      return parts[3] ? { view: "task", slug, id: parts[3] } : { view: "board", slug };
-    case "agents":
-      return parts[3] ? { view: "agent", slug, id: parts[3] } : { view: "agents", slug };
-    case "chats":
-      return parts[3] ? { view: "chat", slug, id: parts[3] } : { view: "agents", slug };
-    case "docs":
-      return parts[3] ? { view: "doc", slug, id: parts[3] } : { view: "docs", slug };
-    case "company":
-      return { view: "company", slug, section: isSection(parts[3]) ? parts[3] : "mission" };
+  const [a, b, c] = hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
+  switch (a) {
+    case "me":
     case "board":
-    case "costs":
-    case "inbox":
-    case "connectors":
-    case "secrets":
-      return { view: parts[2], slug };
+    case "projects":
+      return { view: a };
+    case "tasks":
+      return b ? { view: "task", id: b } : { view: "board" };
+    case "docs":
+      return b ? { view: "doc", id: b } : { view: "docs" };
+    case "team":
+      if (b === "people") return { view: "people" };
+      if (b === "agents") return c ? { view: "agent", id: c } : { view: "agents" };
+      if (b === "chats" && c) return { view: "chat", id: c };
+      return { view: "agents" };
+    case "company":
+      return { view: b === "costs" ? "costs" : "mission" };
+    case "admin":
+      return { view: "admin", section: isSection(b) ? b : "settings" };
     default:
-      return { view: "inbox", slug };
+      return { view: "inbox" };
   }
 }
 
 export function href(route: Route): string {
-  if (route.view === "home") return "#/";
-  if (route.view === "me") return "#/me";
-  if (route.view === "system") return "#/system";
-  const base = `#/c/${encodeURIComponent(route.slug)}`;
+  const id = "id" in route ? encodeURIComponent(route.id) : "";
   switch (route.view) {
     case "task":
-      return `${base}/tasks/${encodeURIComponent(route.id)}`;
-    case "agent":
-      return `${base}/agents/${encodeURIComponent(route.id)}`;
-    case "chat":
-      return `${base}/chats/${encodeURIComponent(route.id)}`;
+      return `#/tasks/${id}`;
     case "doc":
-      return `${base}/docs/${encodeURIComponent(route.id)}`;
-    case "company":
-      return route.section === "mission" ? `${base}/company` : `${base}/company/${route.section}`;
+      return `#/docs/${id}`;
+    case "agent":
+      return `#/team/agents/${id}`;
+    case "chat":
+      return `#/team/chats/${id}`;
+    case "agents":
+      return "#/team/agents";
+    case "people":
+      return "#/team/people";
+    case "mission":
+    case "costs":
+      return `#/company/${route.view}`;
+    case "admin":
+      return `#/admin/${route.section}`;
     default:
-      return `${base}/${route.view}`;
+      return `#/${route.view}`;
   }
 }
 

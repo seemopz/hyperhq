@@ -8,12 +8,12 @@ import { NotAllowed, SectionPane } from "./parts";
 const PAGE = 200;
 
 /// The append-only audit log (spec §14), newest first, 200 at a time; filtered by who, kind and words. Company admins.
-export function AuditLog({ slug, members, projects }: { slug: string; members: Member[]; projects: Project[] }) {
+export function AuditLog({ members, projects }: { members: Member[]; projects: Project[] }) {
   const [entries, setEntries] = useState<AuditEntry[] | null>(null);
   const [more, setMore] = useState(true);
   const [who, setWho] = useState("everyone");
   const [kind, setKind] = useState("");
-  const [q, setQ] = useDraft(`audit-q:${slug}`);
+  const [q, setQ] = useDraft(`audit-q`);
   const act = useAction();
   const search = useRef<HTMLInputElement>(null);
   // Targets and actors as names where the page knows them (people, projects); other ids stay as they are.
@@ -21,7 +21,7 @@ export function AuditLog({ slug, members, projects }: { slug: string; members: M
   const load = (from: AuditEntry[]) => {
     const before = from.length ? from[from.length - 1].seq : Number.MAX_SAFE_INTEGER;
     return act.run(async () => {
-      const page = (await co(slug)("GET", `/audit?before=${before}`)) as AuditEntry[];
+      const page = (await co("GET", `/audit?before=${before}`)) as AuditEntry[];
       setEntries([...from, ...page]);
       setMore(page.length === PAGE);
     });
@@ -29,15 +29,15 @@ export function AuditLog({ slug, members, projects }: { slug: string; members: M
   useEffect(() => {
     load([]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [slug]);
+  }, []);
   const allowed = act.error !== "not allowed";
   useHotkeys(allowed ? [{ key: "/", text: "search", status: true, run: () => search.current?.focus() }] : []);
-  if (!allowed) return <SectionPane slug={slug} title="audit log"><NotAllowed what="the audit log" /></SectionPane>;
+  if (!allowed) return <SectionPane title="audit log"><NotAllowed what="the audit log" /></SectionPane>;
   const kinds = [...new Set((entries ?? []).map((e) => auditKind(e.action)))].sort();
   const shown = filterAudit(entries ?? [], who, kind, q, names);
   const actor = (e: AuditEntry) => names.get(e.actor_id) ?? `${e.actor_kind === "human" ? "person" : e.actor_kind} …${e.actor_id.slice(-6)}`;
   return (
-    <SectionPane slug={slug} title={`audit log${entries ? ` ${entries.length}${more ? "+" : ""}` : ""}`} className="flush">
+    <SectionPane title={`audit log${entries ? ` ${entries.length}${more ? "+" : ""}` : ""}`} className="flush">
       <div className="tools">
         <select aria-label="Who" value={who} onChange={(e) => setWho(e.target.value)}>
           {["everyone", "people", "agents"].map((w) => <option key={w}>{w}</option>)}

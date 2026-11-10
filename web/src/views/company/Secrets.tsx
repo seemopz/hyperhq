@@ -15,8 +15,8 @@ const SCOPES: [string, string][] = [
 ];
 
 /// Secrets for agents and service keys for other programs: values go in and never come out. Company admins.
-export function SecretsView({ slug }: { slug: string }) {
-  const call = co(slug);
+export function SecretsView() {
+  const call = co;
   const { data, reload } = usePoll(
     async () => {
       const [secrets, keys, connectors, gates] = await Promise.all([
@@ -28,7 +28,7 @@ export function SecretsView({ slug }: { slug: string }) {
       return { secrets, keys, connectors: connectors.ok ?? [], gates: gates.ok ?? [] };
     },
     0,
-    [slug],
+    [],
   );
   const [secretForm, setSecretForm] = useState<{ name: string; replace: boolean } | null>(null);
   const [keyForm, setKeyForm] = useState(false);
@@ -42,24 +42,24 @@ export function SecretsView({ slug }: { slug: string }) {
     <>
       <Pane name="secrets" h1 className="half co flush" title={<>secrets <span className="co-sub">· for agents</span></>}>
         {data.secrets.err === "not allowed" ? <div className="co-line"><NotAllowed what="Secrets" /></div> : (
-          <Secrets slug={slug} list={data.secrets.ok} error={data.secrets.err} connectors={data.connectors} gates={data.gates}
+          <Secrets list={data.secrets.ok} error={data.secrets.err} connectors={data.connectors} gates={data.gates}
             open={(name, replace) => setSecretForm({ name, replace })} done={reload} />
         )}
       </Pane>
       <Pane name="keys" className="half co flush" title="service keys">
         {data.keys.err === "not allowed" ? <div className="co-line"><NotAllowed what="Service keys" /></div> : (
-          <Keys slug={slug} list={data.keys.ok} error={data.keys.err} open={() => setKeyForm(true)} done={reload} />
+          <Keys list={data.keys.ok} error={data.keys.err} open={() => setKeyForm(true)} done={reload} />
         )}
       </Pane>
-      {secretForm && <SecretForm slug={slug} {...secretForm} users={secretUsers(secretForm.name, data.connectors, data.gates)} close={() => setSecretForm(null)} done={reload} />}
-      {keyForm && <KeyForm slug={slug} close={() => setKeyForm(false)} done={reload} />}
+      {secretForm && <SecretForm {...secretForm} users={secretUsers(secretForm.name, data.connectors, data.gates)} close={() => setSecretForm(null)} done={reload} />}
+      {keyForm && <KeyForm close={() => setKeyForm(false)} done={reload} />}
     </>
   );
 }
 
 function Secrets(
-  { slug, list, error, connectors, gates, open, done }:
-  { slug: string; list: Secret[] | null; error: string | null; connectors: Connector[]; gates: Gate[]; open: (name: string, replace: boolean) => void; done: () => unknown },
+  { list, error, connectors, gates, open, done }:
+  { list: Secret[] | null; error: string | null; connectors: Connector[]; gates: Gate[]; open: (name: string, replace: boolean) => void; done: () => unknown },
 ) {
   const [deleting, setDeleting] = useState<Secret | null>(null);
   const toast = useToast();
@@ -99,7 +99,7 @@ function Secrets(
       ))}
       {deleting && (
         <Confirm title={`delete ${deleting.name}`} yes={`Delete ${deleting.name}`} onClose={() => setDeleting(null)}
-          onYes={async () => { await co(slug)("DELETE", `/secrets/${encodeURIComponent(deleting.name)}`); await done(); toast(`Secret ${deleting.name} deleted.`); }}>
+          onYes={async () => { await co("DELETE", `/secrets/${encodeURIComponent(deleting.name)}`); await done(); toast(`Secret ${deleting.name} deleted.`); }}>
           <p><code className="vio">{deleting.name}</code> is {used(deleting.name)}. {deleting.name === "CLAUDE_CODE_OAUTH_TOKEN" ? "No run can start without it." : "They lose it with their next run."} The value cannot be brought back.</p>
         </Confirm>
       )}
@@ -108,8 +108,8 @@ function Secrets(
 }
 
 function SecretForm(
-  { slug, name: initial, replace, users, close, done }:
-  { slug: string; name: string; replace: boolean; users: string[]; close: () => void; done: () => unknown },
+  { name: initial, replace, users, close, done }:
+  { name: string; replace: boolean; users: string[]; close: () => void; done: () => unknown },
 ) {
   const [name, setName] = useState(initial);
   const [value, setValue] = useState("");
@@ -119,7 +119,7 @@ function SecretForm(
     <Modal title={replace ? `replace ${initial}` : "new secret"} onClose={close} narrow>
       <form className="stack" onSubmit={(e) => {
         e.preventDefault();
-        act.run(() => co(slug)("PUT", `/secrets/${encodeURIComponent(name.trim())}`, { value }), async () => { await done(); toast(`Secret ${name.trim()} ${replace ? "replaced" : "set"}.`); close(); });
+        act.run(() => co("PUT", `/secrets/${encodeURIComponent(name.trim())}`, { value }), async () => { await done(); toast(`Secret ${name.trim()} ${replace ? "replaced" : "set"}.`); close(); });
       }}>
         {replace
           ? <p>Replace the value of <code className="vio">{initial}</code>. {users.length ? `Used by ${users.join(", ")}; they get` : "Agents get"} the new value with their next run.</p>
@@ -138,7 +138,7 @@ function SecretForm(
   );
 }
 
-function Keys({ slug, list, error, open, done }: { slug: string; list: Key[] | null; error: string | null; open: () => void; done: () => unknown }) {
+function Keys({ list, error, open, done }: { list: Key[] | null; error: string | null; open: () => void; done: () => unknown }) {
   const [revoking, setRevoking] = useState<Key | null>(null);
   const toast = useToast();
   return (
@@ -160,7 +160,7 @@ function Keys({ slug, list, error, open, done }: { slug: string; list: Key[] | n
       ))}
       {revoking && (
         <Confirm title={`revoke ${revoking.name}`} yes={`Revoke ${revoking.name}`} onClose={() => setRevoking(null)}
-          onYes={async () => { await co(slug)("POST", `/service-keys/${revoking.id}/revoke`); await done(); toast(`Key ${revoking.name} revoked.`); }}>
+          onYes={async () => { await co("POST", `/service-keys/${revoking.id}/revoke`); await done(); toast(`Key ${revoking.name} revoked.`); }}>
           <p>Tools using <span className="vio">{revoking.name}</span> lose access at once. A revoked key cannot be turned on again; create a new one instead.</p>
         </Confirm>
       )}
@@ -169,7 +169,7 @@ function Keys({ slug, list, error, open, done }: { slug: string; list: Key[] | n
 }
 
 /// Name and scopes; the new key is shown once, in the same popup.
-function KeyForm({ slug, close, done }: { slug: string; close: () => void; done: () => unknown }) {
+function KeyForm({ close, done }: { close: () => void; done: () => unknown }) {
   const [name, setName] = useState("");
   const [scopes, setScopes] = useState<string[]>(["tasks:read"]);
   const [token, setToken] = useState<string | null>(null);
@@ -193,7 +193,7 @@ function KeyForm({ slug, close, done }: { slug: string; close: () => void; done:
     <Modal title="new service key" onClose={close} narrow>
       <form className="stack" onSubmit={(e) => {
         e.preventDefault();
-        act.run(async () => setToken((await co(slug)("POST", "/service-keys", { name: name.trim(), scopes })).token), done);
+        act.run(async () => setToken((await co("POST", "/service-keys", { name: name.trim(), scopes })).token), done);
       }}>
         <Field label="Name" hint="Say which tool uses it.">
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. deck-sync" required autoComplete="off" spellCheck={false} autoFocus />

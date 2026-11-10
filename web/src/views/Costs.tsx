@@ -32,8 +32,8 @@ export const monthName = (m: string, style: "long" | "short" = "long") =>
   new Date(`${m}-01T00:00:00Z`).toLocaleDateString("en-US", style === "long" ? { month: "long", year: "numeric", timeZone: "UTC" } : { month: "short", timeZone: "UTC" });
 
 /// Usage is always visible (anti-goal 3): key figures, budgets, and tokens and cost by agent, project and model.
-export function Costs({ slug }: { slug: string }) {
-  const call = co(slug);
+export function Costs() {
+  const call = co;
   const { role } = useShell();
   const viewer = role === "viewer";
   const toast = useToast();
@@ -47,7 +47,7 @@ export function Costs({ slug }: { slug: string }) {
       (call("GET", `/usage?month=${before}`) as Promise<Report>).catch(() => null),
     ]);
     return { cur, prev };
-  }, 30_000, [slug, month]);
+  }, 30_000, [month]);
   const [budgeting, setBudgeting] = useState(false);
   const monthRef = useRef<HTMLSelectElement>(null);
   useHotkeys([
@@ -76,7 +76,7 @@ export function Costs({ slug }: { slug: string }) {
     <div className="kpi"><span className="muted">{name}</span><span className={`kv ${cls}`}>{value}</span>{d}</div>
   );
   const agentLink = (u: { key: string | null; name?: string | null }) =>
-    u.key ? <a className="vio" href={href({ view: "agent", slug, id: u.key })}>{u.name ?? u.key}</a> : <span>{u.name ?? "agent"}</span>;
+    u.key ? <a className="vio" href={href({ view: "agent", id: u.key })}>{u.name ?? u.key}</a> : <span>{u.name ?? "agent"}</span>;
 
   return (
     <>
@@ -144,7 +144,7 @@ export function Costs({ slug }: { slug: string }) {
           </Pane>
         </>
       )}
-      {budgeting && <BudgetForm slug={slug} close={() => setBudgeting(false)} done={reload} />}
+      {budgeting && <BudgetForm close={() => setBudgeting(false)} done={reload} />}
     </>
   );
 }
@@ -178,22 +178,22 @@ export function CostTable({ title, what, rows, name }: { title: string; what: st
 }
 
 /// Monthly token limits for the company or a project (spec §13); agents' limits live in their AGENT.md.
-function BudgetForm({ slug, close, done }: { slug: string; close: () => void; done: () => void }) {
+function BudgetForm({ close, done }: { close: () => void; done: () => void }) {
   const [projects, setProjects] = useState<Project[]>([]);
-  const [scope, setScope] = useDraft(`budget-scope:${slug}`, "company/company");
-  const [tokens, setTokens] = useDraft(`budget-tokens:${slug}`);
+  const [scope, setScope] = useDraft(`budget-scope`, "company/company");
+  const [tokens, setTokens] = useDraft(`budget-tokens`);
   const [bad, setBad] = useState(false);
   const act = useAction();
   const toast = useToast();
   // Projects load only once the form opens.
   useEffect(() => {
-    (co(slug)("GET", "/projects") as Promise<Project[]>).then(setProjects).catch(() => {});
-  }, [slug]);
+    (co("GET", "/projects") as Promise<Project[]>).then(setProjects).catch(() => {});
+  }, []);
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
     const n = tokens.trim();
     if (!/^[1-9][0-9]*$/.test(n)) return setBad(true);
-    act.run(() => co(slug)("PUT", `/budgets/${scope}`, { monthly_tokens: Number(n) }), () => {
+    act.run(() => co("PUT", `/budgets/${scope}`, { monthly_tokens: Number(n) }), () => {
       setTokens("");
       setScope("");
       close();

@@ -8,16 +8,16 @@ import { settle, type Gate, type Secret } from "./model";
 import { FormActions, NotAllowed, SectionPane } from "./parts";
 
 /// "✓ token from secret x" or a link to the secrets page when it is not set; nothing while the secrets are unknown.
-function SecretState({ slug, name, secrets, what }: { slug: string; name: string; secrets: Secret[] | null; what: string }) {
+function SecretState({ name, secrets, what }: { name: string; secrets: Secret[] | null; what: string }) {
   if (!secrets) return <span className="muted">{what} from secret {name}</span>;
   return secrets.some((s) => s.name === name)
     ? <span className="muted"><span className="ok" aria-hidden="true">✓</span> {what} from secret {name}</span>
-    : <a className="warn" href={href({ view: "secrets", slug })}>! secret {name} is not set</a>;
+    : <a className="warn" href={href({ view: "admin", section: "secrets" })}>! secret {name} is not set</a>;
 }
 
 /// External approval gates (spec §7; docs/approval-gate-interface.md). Removing offers undo.
-export function Gates({ slug }: { slug: string }) {
-  const call = co(slug);
+export function Gates() {
+  const call = co;
   const toast = useToast();
   const { data, error, reload } = usePoll(
     async () => {
@@ -25,18 +25,18 @@ export function Gates({ slug }: { slug: string }) {
       return { gates, secrets: secrets.ok };
     },
     0,
-    [slug],
+    [],
   );
   const [adding, setAdding] = useState(false);
   const act = useAction();
   useHotkeys(error === "not allowed" ? [] : [{ key: "n", text: "new gate", status: true, run: () => setAdding(true) }]);
-  if (error === "not allowed") return <SectionPane slug={slug} title="approval gates"><NotAllowed what="Approval gates" /></SectionPane>;
+  if (error === "not allowed") return <SectionPane title="approval gates"><NotAllowed what="Approval gates" /></SectionPane>;
   const remove = async (g: Gate) => {
     if (!(await act.run(() => call("DELETE", `/gates/${encodeURIComponent(g.name)}`), reload))) return;
     toast(`Gate ${g.name} removed.`, () => act.run(() => call("PUT", `/gates/${encodeURIComponent(g.name)}`, g), reload));
   };
   return (
-    <SectionPane slug={slug} title={`approval gates ${data?.gates.length ?? ""}`} className="flush">
+    <SectionPane title={`approval gates ${data?.gates.length ?? ""}`} className="flush">
       <div className="tools">
         <Button variant="primary" onClick={() => setAdding(true)}>[n] New gate</Button>
         <span className="muted fill">Before steps like a deploy, an agent asks a gate. HyperHQ calls the gate's URL with its token; the gate approves, denies or asks its own approvers, and the inbox shows the answer.</span>
@@ -47,22 +47,22 @@ export function Gates({ slug }: { slug: string }) {
         <div key={g.name} className="co-line row wrap">
           <span className="fill stack gap2">
             <span><span className="vio">{g.name}</span> <span className="muted break">{g.url}</span></span>
-            <SecretState slug={slug} name={g.token_secret} secrets={data.secrets} what="token" />
+            <SecretState name={g.token_secret} secrets={data.secrets} what="token" />
           </span>
           <Button variant="danger" size="sm" disabled={act.busy} onClick={() => remove(g)} aria-label={`Remove gate ${g.name}`}>Remove</Button>
         </div>
       ))}
-      {adding && <NewGate slug={slug} secrets={data?.secrets ?? []} close={() => setAdding(false)} done={reload} />}
+      {adding && <NewGate secrets={data?.secrets ?? []} close={() => setAdding(false)} done={reload} />}
     </SectionPane>
   );
 }
 
-function NewGate({ slug, secrets, close, done }: { slug: string; secrets: Secret[]; close: () => void; done: () => unknown }) {
+function NewGate({ secrets, close, done }: { secrets: Secret[]; close: () => void; done: () => unknown }) {
   const [form, setForm] = useState({ name: "", url: "", token_secret: "" });
   const act = useAction();
   return (
     <Modal title="new gate" onClose={close}>
-      <form className="grid2" onSubmit={(e) => { e.preventDefault(); act.run(() => co(slug)("PUT", `/gates/${encodeURIComponent(form.name)}`, form), async () => { await done(); close(); }); }}>
+      <form className="grid2" onSubmit={(e) => { e.preventDefault(); act.run(() => co("PUT", `/gates/${encodeURIComponent(form.name)}`, form), async () => { await done(); close(); }); }}>
         <Field label="Name" hint="Agents ask for it by this name.">
           <input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value.trim() })} placeholder="e.g. deploy" required autoComplete="off" autoFocus />
         </Field>
@@ -90,8 +90,8 @@ interface Mirror {
 const STACKS = ["open", "in_progress", "done"];
 
 /// Deck boards and folders mirrored to projects (spec §4). HyperHQ wins conflicts; Deck's version goes to the thread.
-export function DeckMirror({ slug, projects }: { slug: string; projects: Project[] }) {
-  const call = co(slug);
+export function DeckMirror({ projects }: { projects: Project[] }) {
+  const call = co;
   const toast = useToast();
   const { data, error, reload } = usePoll(
     async () => {
@@ -99,14 +99,14 @@ export function DeckMirror({ slug, projects }: { slug: string; projects: Project
       return { mirror, secrets: secrets.ok };
     },
     0,
-    [slug],
+    [],
   );
   const [link, setLink] = useState<"board" | "folder" | null>(null);
   const [cfg, setCfg] = useState<{ url: string; user: string } | null>(null);
   const [result, setResult] = useState<string | null>(null);
   const act = useAction();
-  if (error === "not allowed") return <SectionPane slug={slug} title="nextcloud deck mirror"><NotAllowed what="the Deck mirror" /></SectionPane>;
-  if (!data) return <SectionPane slug={slug} title="nextcloud deck mirror"><ErrorLine error={error} /></SectionPane>;
+  if (error === "not allowed") return <SectionPane title="nextcloud deck mirror"><NotAllowed what="the Deck mirror" /></SectionPane>;
+  if (!data) return <SectionPane title="nextcloud deck mirror"><ErrorLine error={error} /></SectionPane>;
   const m = data.mirror;
   const current = cfg ?? m.config ?? { url: "", user: "" };
   const name = (id: string | null) => (id ? projects.find((p) => p.id === id)?.name ?? id : "the company");
@@ -114,12 +114,12 @@ export function DeckMirror({ slug, projects }: { slug: string; projects: Project
     if (await act.run(del, reload)) toast(text, () => act.run(undo, reload));
   };
   return (
-    <SectionPane slug={slug} title="nextcloud deck mirror" className="flush">
+    <SectionPane title="nextcloud deck mirror" className="flush">
       <div className="co-line stack gap2">
         {m.config
           ? <p><span className="ok" aria-hidden="true">✓</span> Configured · <span className="vio">{m.config.url.replace(/^https?:\/\//, "")}</span> as {m.config.user}</p>
           : <p className="muted">Not connected yet: enter the Nextcloud URL and user under Connection settings.</p>}
-        <p><SecretState slug={slug} name={m.password_secret} secrets={data.secrets} what="app password" /></p>
+        <p><SecretState name={m.password_secret} secrets={data.secrets} what="app password" /></p>
         <p className="hint">Last sync and its errors are not available yet; Sync now reports its own result.</p>
         <ErrorLine error={act.error} />
         {m.config && (
@@ -163,17 +163,17 @@ export function DeckMirror({ slug, projects }: { slug: string; projects: Project
           <div className="full"><Button variant="primary" type="submit" disabled={act.busy}>Save</Button></div>
         </form>
       </details>
-      {link === "board" && <LinkBoard slug={slug} projects={projects} close={() => setLink(null)} done={reload} />}
-      {link === "folder" && <LinkFolder slug={slug} projects={projects} close={() => setLink(null)} done={reload} />}
+      {link === "board" && <LinkBoard projects={projects} close={() => setLink(null)} done={reload} />}
+      {link === "folder" && <LinkFolder projects={projects} close={() => setLink(null)} done={reload} />}
     </SectionPane>
   );
 }
 
-function LinkBoard({ slug, projects, close, done }: { slug: string; projects: Project[]; close: () => void; done: () => unknown }) {
+function LinkBoard({ projects, close, done }: { projects: Project[]; close: () => void; done: () => unknown }) {
   const [f, setF] = useState<Record<string, string>>({ project: "", board_id: "", open: "1", in_progress: "2", done: "3" });
   const act = useAction();
   const save = () => act.run(
-    () => co(slug)("PUT", `/projects/${f.project}/deck`, { board_id: Number(f.board_id), stacks: Object.fromEntries(STACKS.map((k) => [k, Number(f[k])])) }),
+    () => co("PUT", `/projects/${f.project}/deck`, { board_id: Number(f.board_id), stacks: Object.fromEntries(STACKS.map((k) => [k, Number(f[k])])) }),
     async () => { await done(); close(); },
   );
   return (
@@ -205,13 +205,13 @@ function LinkBoard({ slug, projects, close, done }: { slug: string; projects: Pr
   );
 }
 
-function LinkFolder({ slug, projects, close, done }: { slug: string; projects: Project[]; close: () => void; done: () => unknown }) {
+function LinkFolder({ projects, close, done }: { projects: Project[]; close: () => void; done: () => unknown }) {
   const [project, setProject] = useState("");
   const [path, setPath] = useState("");
   const act = useAction();
   return (
     <Modal title="link a folder" onClose={close}>
-      <form className="grid2" onSubmit={(e) => { e.preventDefault(); act.run(() => co(slug)("PUT", "/nextcloud/folders", { project_id: project || null, path }), async () => { await done(); close(); }); }}>
+      <form className="grid2" onSubmit={(e) => { e.preventDefault(); act.run(() => co("PUT", "/nextcloud/folders", { project_id: project || null, path }), async () => { await done(); close(); }); }}>
         <Field label="Documents of">
           <select value={project} onChange={(e) => setProject(e.target.value)} autoFocus>
             <option value="">the company</option>

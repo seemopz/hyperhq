@@ -1,5 +1,5 @@
 import { describe as suite, expect, it } from "vitest";
-import { href, parse } from "./router";
+import { ADMIN_SECTIONS, href, parse, type Route } from "./router";
 import { clampCursor, dueState, groupByStatus, matches, moveCursor } from "./board";
 import { splitLabels } from "./views/Board";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -13,20 +13,21 @@ import { Pane } from "./views/common";
 import { fyi, toEntries } from "./views/Inbox";
 
 suite("router", () => {
-  it("parses and builds routes", () => {
-    expect(parse("#/")).toEqual({ view: "home" });
-    expect(parse(href({ view: "system" }))).toEqual({ view: "system" });
-    expect(parse("#/c/home")).toEqual({ view: "inbox", slug: "home" });
-    expect(parse("#/c/home/board")).toEqual({ view: "board", slug: "home" });
-    expect(parse("#/c/home/tasks/t%2F1")).toEqual({ view: "task", slug: "home", id: "t/1" });
-    expect(parse("#/c/home/costs")).toEqual({ view: "costs", slug: "home" });
-    expect(parse("#/c/home/docs")).toEqual({ view: "docs", slug: "home" });
-    expect(parse("#/c/home/secrets")).toEqual({ view: "secrets", slug: "home" });
-    expect(parse(href({ view: "doc", slug: "home", id: "d1" }))).toEqual({ view: "doc", slug: "home", id: "d1" });
-    expect(parse(href({ view: "chat", slug: "home", id: "c1" }))).toEqual({ view: "chat", slug: "home", id: "c1" });
-    for (const r of [parse("#/c/home/agents/a1"), parse("#/c/lab/company"), parse("#/c/x/tasks/1")]) {
-      expect(parse(href(r))).toEqual(r);
-    }
+  it("round-trips every route", () => {
+    const routes: Route[] = [
+      ...(["me", "inbox", "board", "docs", "projects", "agents", "people", "mission", "costs"] as const).map((view) => ({ view })),
+      ...(["task", "agent", "chat", "doc"] as const).map((view) => ({ view, id: "x/1" })),
+      ...ADMIN_SECTIONS.map(([section]) => ({ view: "admin" as const, section })),
+    ];
+    for (const r of routes) expect(parse(href(r))).toEqual(r);
+  });
+  it("maps urls and falls back", () => {
+    expect(parse("#/tasks/t%2F1")).toEqual({ view: "task", id: "t/1" });
+    expect(parse("#/")).toEqual({ view: "inbox" });
+    expect(parse("#/c/lab")).toEqual({ view: "inbox" });
+    expect(parse("#/admin/nope")).toEqual({ view: "admin", section: "settings" });
+    expect(href({ view: "agents" })).toBe("#/team/agents");
+    expect(href({ view: "chat", id: "c1" })).toBe("#/team/chats/c1");
   });
 });
 
@@ -138,16 +139,6 @@ suite("markdown", () => {
       '<div class="markdown"><p>&lt;script&gt;alert(1)&lt;/script&gt; [x](javascript:alert(1)) '
         + '<a href="https://example.org" target="_blank" rel="noopener noreferrer">ok</a></p></div>',
     );
-  });
-});
-
-suite("company sections", () => {
-  it("routes each section and falls back to the mission", () => {
-    expect(parse("#/c/lab/company")).toEqual({ view: "company", slug: "lab", section: "mission" });
-    expect(parse("#/c/lab/company/audit")).toEqual({ view: "company", slug: "lab", section: "audit" });
-    expect(parse("#/c/lab/company/nope")).toEqual({ view: "company", slug: "lab", section: "mission" });
-    expect(href({ view: "company", slug: "lab", section: "mission" })).toBe("#/c/lab/company");
-    expect(parse(href({ view: "company", slug: "lab", section: "gates" }))).toEqual({ view: "company", slug: "lab", section: "gates" });
   });
 });
 

@@ -12,14 +12,14 @@ const DOT: Record<string, string> = { in_progress: "sky", in_review: "vio", bloc
 const PRIO: Record<string, [string, string]> = { urgent: ["!!", "warn"], high: ["!", "vio"], normal: ["·", "muted"], low: ["↓", "muted"] };
 
 /// Kanban in one pane: a card cursor (h/j/k/l), H/L or drag to move a card, a filter; one column at a time on phones.
-export function Board({ slug }: { slug: string }) {
-  const call = co(slug);
+export function Board() {
+  const call = co;
   const { newTask, role } = useShell();
   const viewer = role === "viewer";
   const toast = useToast();
   const [showCancelled, setShowCancelled] = useState(false);
   const [project, setProject] = useState("");
-  const [q, setQ] = useDraft(`board-filter:${slug}`);
+  const [q, setQ] = useDraft(`board-filter`);
   const { data, error, reload } = usePoll(
     async () => {
       const [tasks, agents, members, projects] = await Promise.all([
@@ -31,7 +31,7 @@ export function Board({ slug }: { slug: string }) {
       return { tasks, agents, members, projects };
     },
     10_000,
-    [slug, project],
+    [project],
   );
   const names = new Map(data?.agents.map((a) => [a.id, a.name]));
   const people = new Map(data?.members.map((m) => [m.user_id, m.name]));
@@ -112,7 +112,7 @@ export function Board({ slug }: { slug: string }) {
     { key: "h/l", text: "column", status: true, run: (k) => { const p = moveCursor(sizes, pos, k === "l" ? 1 : -1, 0); pick(p.c, p.r, true); } },
     { key: "j/k", text: "card", status: true, run: (k) => { const p = moveCursor(sizes, pos, 0, k === "j" ? 1 : -1); pick(p.c, p.r, true); } },
     ...(viewer ? [] : [{ key: "H/L", text: "move card", status: true, run: (k: string) => shift(k === "L" ? 1 : -1) }]),
-    { key: "enter", text: "open", status: true, run: () => { if (cur) location.hash = href({ view: "task", slug, id: cur.id }); } },
+    { key: "enter", text: "open", status: true, run: () => { if (cur) location.hash = href({ view: "task", id: cur.id }); } },
     { key: "/", text: "filter", status: true, run: () => filter.current?.focus() },
     { key: "n", text: "new task", status: true, run: () => newTask(project) },
   ]);
@@ -122,7 +122,7 @@ export function Board({ slug }: { slug: string }) {
     const due = dueState(t);
     const name = who(t);
     return (
-      <a key={t.id} className="kcard" href={href({ view: "task", slug, id: t.id })} data-card={t.id} aria-current={t === cur}
+      <a key={t.id} className="kcard" href={href({ view: "task", id: t.id })} data-card={t.id} aria-current={t === cur}
         draggable={!viewer} onDragStart={(e) => e.dataTransfer.setData("text/plain", t.id)} onFocus={() => setSel({ id: t.id, c, r })}>
         <span className="row">
           <span className={tone} aria-hidden="true">{glyph}</span>

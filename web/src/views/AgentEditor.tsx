@@ -67,13 +67,13 @@ export function summaries(f: Front) {
 /// Panes for everything in an agent's AGENT.md; saved as one new revision. The draft (with the revision it
 /// started from) lives in useDraft, so switching tabs or a reload keeps it.
 export function AgentEditor(
-  { slug, agent, doc, base, agents, saved }:
-  { slug: string; agent: Agent; doc: Doc; base: number | undefined; agents: Agent[]; saved: () => unknown },
+  { agent, doc, base, agents, saved }:
+  { agent: Agent; doc: Doc; base: number | undefined; agents: Agent[]; saved: () => unknown },
 ) {
-  const call = co(slug);
+  const call = co;
   const viewer = useShell().role === "viewer";
   // `from`: the revision the draft started from; a newer one makes the save fail instead of undoing it.
-  const [draft, setDraft] = useJsonDraft<{ doc: Doc; from: number | undefined }>(`agent-doc:${slug}:${agent.id}`);
+  const [draft, setDraft] = useJsonDraft<{ doc: Doc; from: number | undefined }>(`agent-doc:${agent.id}`);
   const act = useAction();
   const lists = usePoll(
     async () => {
@@ -82,7 +82,7 @@ export function AgentEditor(
       return { skills, connectors, secrets };
     },
     0,
-    [slug],
+    [],
   ).data;
   const d = draft?.doc ?? doc;
   const f = d.front;

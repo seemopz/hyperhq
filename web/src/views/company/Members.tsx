@@ -10,13 +10,13 @@ const ROLES = ["viewer", "member", "admin"];
 /// Members with role and team lead. Admins change both in place and remove people (with undo);
 /// instance admins also add people of the instance, create logins and reset local passwords.
 export function Members(
-  { slug, members, users, me, error, done }:
-  { slug: string; members: Member[]; users: InstanceUser[] | null; me: string; error: string | null; done: () => unknown },
+  { members, users, me, error, done }:
+  { members: Member[]; users: InstanceUser[] | null; me: string; error: string | null; done: () => unknown },
 ) {
   const admin = useShell().role === "admin";
   const toast = useToast();
   const act = useAction();
-  const call = co(slug);
+  const call = co;
   const [popup, setPopup] = useState<"add" | "login" | null>(null);
   const [reset, setReset] = useState<Member | null>(null);
   const names = new Map(members.map((m) => [m.user_id, m.name]));
@@ -33,7 +33,7 @@ export function Members(
   const canAdd = admin && users !== null;
   useHotkeys(canAdd ? [{ key: "n", text: "add person", status: true, run: () => setPopup("add") }] : []);
   return (
-    <SectionPane slug={slug} title={`members ${members.length}`} className="flush">
+    <SectionPane title={`members ${members.length}`} className="flush">
       <div className="tools">
         {canAdd ? <>
           <Button variant="primary" onClick={() => setPopup("add")}>[n] Add person</Button>
@@ -72,7 +72,7 @@ export function Members(
           )}
         </div>
       ))}
-      {popup === "add" && users && <AddPerson slug={slug} candidates={users.filter((u) => !u.disabled && !names.has(u.id))} newLogin={() => setPopup("login")} close={() => setPopup(null)} done={done} />}
+      {popup === "add" && users && <AddPerson candidates={users.filter((u) => !u.disabled && !names.has(u.id))} newLogin={() => setPopup("login")} close={() => setPopup(null)} done={done} />}
       {popup === "login" && <NewLogin close={() => setPopup(null)} done={done} />}
       {reset && <ResetPassword member={reset} close={() => setReset(null)} />}
     </SectionPane>
@@ -80,8 +80,8 @@ export function Members(
 }
 
 function AddPerson(
-  { slug, candidates, newLogin, close, done }:
-  { slug: string; candidates: InstanceUser[]; newLogin: () => void; close: () => void; done: () => unknown },
+  { candidates, newLogin, close, done }:
+  { candidates: InstanceUser[]; newLogin: () => void; close: () => void; done: () => unknown },
 ) {
   const [pick, setPick] = useState("");
   const [role, setRole] = useState("member");
@@ -89,7 +89,7 @@ function AddPerson(
   const toast = useToast();
   const add = () => {
     const u = candidates.find((x) => x.id === pick)!;
-    act.run(() => co(slug)("PUT", `/members/${encodeURIComponent(u.id)}`, { name: u.name, role }), async () => { await done(); toast(`${u.name} is a ${role} now.`); close(); });
+    act.run(() => co("PUT", `/members/${encodeURIComponent(u.id)}`, { name: u.name, role }), async () => { await done(); toast(`${u.name} is a ${role} now.`); close(); });
   };
   return (
     <Modal title="add a person" onClose={close} narrow>

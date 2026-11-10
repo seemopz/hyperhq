@@ -37,7 +37,7 @@ export interface Entry {
   decide?: (yes: boolean, reason: string) => Promise<unknown>;
 }
 
-type Call = ReturnType<typeof co>;
+type Call = typeof co;
 interface Sources { items: InboxItem[]; approvals: Approval[]; plans: Plan[]; mails: Mail[]; gates: GateRequest[]; proposals: Proposal[] }
 
 /// The seven sources as one list of entries.
@@ -99,8 +99,8 @@ const kindColor = (e: Entry) =>
 const UNDO_MS = 6000;
 
 /// Everything waiting for a person: a list (needs you, for info) and the selected entry's detail with its decision.
-export function Inbox({ slug }: { slug: string }) {
-  const call = co(slug);
+export function Inbox() {
+  const call = co;
   const { role } = useShell();
   const toast = useToast();
   const phone = usePhone();
@@ -129,7 +129,7 @@ export function Inbox({ slug }: { slug: string }) {
       return { entries, mine, tasks: new Map(tasks.map((t) => [t.id, t])) };
     },
     10_000,
-    [slug],
+    [],
   );
   const reloadRef = useRef(reload);
   reloadRef.current = reload;
@@ -213,7 +213,7 @@ export function Inbox({ slug }: { slug: string }) {
     ]),
     { key: "enter", text: "open task", status: true, run: () => {
       if (!cur || !inList()) return;
-      if (cur.task) location.hash = href({ view: "task", slug, id: cur.task });
+      if (cur.task) location.hash = href({ view: "task", id: cur.task });
       else toast("No task is linked to this item.");
     } },
   ]);
@@ -250,7 +250,7 @@ export function Inbox({ slug }: { slug: string }) {
     <Pane name="mine" title={`my tasks ${data.mine.length}`} className="flush">
       <div className="list">
         {data.mine.map((t) => (
-          <a key={t.id} className="item" href={href({ view: "task", slug, id: t.id })}>
+          <a key={t.id} className="item" href={href({ view: "task", id: t.id })}>
             <span className="fill">{t.title}<br /><span className="muted">{t.status.replace(/_/g, " ")} · {t.due_ms ? `due ${when(t.due_ms)}` : "no due date"}</span></span>
           </a>
         ))}
@@ -259,7 +259,7 @@ export function Inbox({ slug }: { slug: string }) {
   );
   const detailPane = cur ? (
     <Pane name="detail" title={`${cur.label}${cur.from ? ` · ${cur.from}` : ""}`} className="grow ibx-detail">
-      <Detail key={cur.id} slug={slug} e={cur} task={cur.task ? data?.tasks.get(cur.task) : undefined} viewer={viewer}
+      <Detail key={cur.id} e={cur} task={cur.task ? data?.tasks.get(cur.task) : undefined} viewer={viewer}
         reason={reason} setReason={setReason} decide={(yes) => decide(cur, yes)} back={phone ? () => setOpen(false) : undefined} />
     </Pane>
   ) : !phone && data ? (
@@ -279,10 +279,10 @@ export function Inbox({ slug }: { slug: string }) {
 }
 
 function Detail(
-  { slug, e, task, viewer, reason, setReason, decide, back }:
-  { slug: string; e: Entry; task?: Task; viewer: boolean; reason: string; setReason: (v: string) => void; decide: (yes: boolean) => void; back?: () => void },
+  { e, task, viewer, reason, setReason, decide, back }:
+  { e: Entry; task?: Task; viewer: boolean; reason: string; setReason: (v: string) => void; decide: (yes: boolean) => void; back?: () => void },
 ) {
-  const taskUrl = e.task ? href({ view: "task", slug, id: e.task }) : null;
+  const taskUrl = e.task ? href({ view: "task", id: e.task }) : null;
   const head = useRef<HTMLHeadingElement>(null);
   // Phone: the detail replaces the list, so its heading takes the focus.
   useEffect(() => {
@@ -342,9 +342,9 @@ function Detail(
 }
 
 /// Lets an agent's task through to the person it is for, or rejects it.
-export function Release({ slug, task, done }: { slug: string; task: string; done: () => void }) {
+export function Release({ task, done }: { task: string; done: () => void }) {
   const act = useAction();
-  const release = (approve: boolean) => act.run(() => co(slug)("POST", `/tasks/${task}/release`, { approve }), done);
+  const release = (approve: boolean) => act.run(() => co("POST", `/tasks/${task}/release`, { approve }), done);
   return (
     <>
       <Button variant="primary" size="sm" onClick={() => release(true)} disabled={act.busy}>Let through</Button>
