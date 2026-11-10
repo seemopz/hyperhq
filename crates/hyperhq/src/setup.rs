@@ -510,6 +510,8 @@ pub async fn run(cfg: &Config, config_path: &Path) -> anyhow::Result<()> {
         "{}",
         t.paint("2", "   a workplace for people and Claude agents · first-run setup\n")
     );
+    // Before any question: with the sandbox off (and no `dev`) the company's worker would not start.
+    cfg.check_sandbox()?;
     anyhow::ensure!(nix::unistd::geteuid().is_root(), "run it as root: sudo hyperhq setup");
     let config_path =
         std::fs::canonicalize(config_path).with_context(|| format!("reading {}", config_path.display()))?;
@@ -549,14 +551,14 @@ pub async fn run(cfg: &Config, config_path: &Path) -> anyhow::Result<()> {
     t.ok(&format!("OS user {user} and {}", cfg.company_dir(&a.slug).display()));
     if cfg.sandbox == SandboxMode::Bwrap {
         let out = run_cmd(Command::new("sh").args(["-s", "--", &user]), Some(SANDBOX_CHECK))
-            .context("the sandbox check failed; fix it (see ops/README.md) or set sandbox = \"off\" in the config")?;
+            .context("the sandbox check failed; fix the host (see ops/README.md, Install)")?;
         anyhow::ensure!(
             out.contains("RESULT: sandbox feasible"),
             "the sandbox check did not pass:\n{out}"
         );
         t.ok("sandbox (bubblewrap) works for this company");
     } else {
-        t.warn("sandbox = \"off\" in the config: this company's agents are not isolated from each other");
+        t.warn("dev = true with sandbox = \"off\": this company's agents are not isolated (development machines only)");
     }
     println!("   … a short test run with your token (up to a few minutes)");
     let mut cli = match &a.cli_version {
@@ -677,6 +679,16 @@ mod tests {
             dir.join("run")
         ))
         .unwrap()
+    }
+
+    /// A company set up with the sandbox off (and no `dev`) would get a worker that never starts.
+    #[tokio::test]
+    async fn setup_refuses_sandbox_off_before_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = run(&cfg(dir.path()), &dir.path().join("hyperhq.toml"))
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("dev = true"), "{e:#}");
     }
 
     fn answers() -> Answers {
