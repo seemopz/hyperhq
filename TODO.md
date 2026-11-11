@@ -10,7 +10,7 @@
 - [ ] Cutover from Paperclip (`ops/CUTOVER.md`, acceptance checklist in `ops/README.md`)
   - [x] Acceptance checklist on vm-hyperhq (2026-11-11, company `test`): health, watchdog/exit 78, login throttle (429 on the sixth), haiku "Reply with: ok" with its report in the thread (after this fix; before it the run was stopped by its own `set_status done`), file permissions, the view inside a run, restart during a run (`interrupted`, requeued as `resume_after_shutdown`), worker keeps its queue with the front stopped, `admin update`/`rollback`, routine disabled/run now/webhook, password change logs out other sessions
   - [ ] Recheck `/health` snapshot ages after a day of running (instance installed 2026-11-11 10:01 UTC)
-  - [ ] Notification channel "Send test" with a real Telegram or SMTP target
+  - [x] Notification channel "Send test" with a real Telegram target (bot token file `/etc/hyperhq/telegram.token`, test message received)
   - [ ] Merge-less `GITHUB_TOKEN` check with real `GITHUB_TOKEN` / `GITHUB_TOKEN_NO_MERGE` secrets
   - [ ] An external `/health` monitor (none on vm-hyperhq yet): check that it alarms on `systemctl stop hyperhq-front`
   - [ ] The view inside a run with a project: its repository mounted read-only
