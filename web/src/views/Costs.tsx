@@ -138,7 +138,7 @@ export function Costs() {
             <CostTable title="Name" what="project" rows={r.projects} name={(u) => u.name ?? (u.key ? u.key.slice(-6) : "no project")} />
           </Pane>
           <Pane name="departments" title="by department" className="half">
-            <CostTable title="Name" what="department" rows={r.departments} name={(u) => u.name ?? "deleted department"} />
+            <CostTable title="Name" what="department" rows={r.departments} name={(u) => u.name ?? (u.key ? "deleted department" : "no department")} />
           </Pane>
           <Pane name="models" title="by model" className="half">
             <CostTable title="Model" what="model" rows={r.models} name={(u) => u.name ?? u.key ?? "unknown"} />

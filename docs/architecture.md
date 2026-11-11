@@ -518,7 +518,7 @@ gets only `get_task`, `get_comments`, `read_knowledge`, `approve` (`CHAT_TOOLS`,
 7. Claims with `store::mark_running` (`UPDATE … WHERE status='queued'`), which also stores the
    task's department in `runs.department_id`, and `start()`s it. Chats store their agent's
    department when their run row is written.
-7. Records `last_tick_ms` (shown by `/health`).
+8. Records `last_tick_ms` (shown by `/health`).
 
 **Rate limits and the fallback key.** The worker learns its account and pause from the front every
 minute. When a run ends `rate_limited`, `finish` clamps the reset time to 1 min – 8 days

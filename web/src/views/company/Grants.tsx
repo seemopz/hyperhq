@@ -11,7 +11,7 @@ export function Grants({ scope, id }: { scope: "department" | "project"; id: str
     async () => {
       const [grants, connectors, secrets] = await Promise.all([
         co("GET", "/grants") as Promise<Grant[]>,
-        (co("GET", "/connectors") as Promise<Connector[]>).catch(() => [] as Connector[]),
+        co("GET", "/connectors") as Promise<Connector[]>,
         admin ? (co("GET", "/secrets") as Promise<Secret[]>).catch(() => [] as Secret[]) : [],
       ]);
       return { grants, connectors, secrets };

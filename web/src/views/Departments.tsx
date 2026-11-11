@@ -81,7 +81,7 @@ function DepartmentForm(
       const body: Record<string, string | number> = { name: name.trim(), description };
       if (lead && who !== was) body[who.startsWith("a:") ? "lead_agent_id" : "lead_user_id"] = who.slice(2);
       // 0 lifts the limit.
-      if (lead && limit !== String(department?.run_limit ?? "")) body.run_limit = Number(limit);
+      if (lead && limit !== String(department?.run_limit ?? "")) body.run_limit = Math.trunc(Number(limit));
       await (department ? co("PATCH", `/departments/${department.id}`, body) : co("POST", "/departments", body));
     }, async () => { await done(); close(); });
   return (
@@ -99,7 +99,7 @@ function DepartmentForm(
           </Field>
         )}
         {lead && (
-          <Field label="Runs at once" hint="How many of the department's tasks agents may work on at the same time. Empty: only the company's limit.">
+          <Field label="Runs at once" hint="How many of the department's tasks agents may work on at the same time. Empty or 0: only the company's limit.">
             <input type="number" min={0} step={1} value={limit} onChange={(e) => setLimit(e.target.value)} />
           </Field>
         )}

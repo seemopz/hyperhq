@@ -83,7 +83,8 @@ pub struct Granted {
 }
 
 /// The grants of the run's department and of its task's project. A connector the project lists
-/// for every run counts as granted to the project.
+/// for every run counts as granted to the project, except for personal agents (see
+/// `connectors::for_run`).
 pub fn for_run(c: &Connection, run_id: &str) -> anyhow::Result<Granted> {
     let mut out = Granted::default();
     let mut st = c.prepare(
@@ -93,6 +94,7 @@ pub fn for_run(c: &Connection, run_id: &str) -> anyhow::Result<Granted> {
          WHERE r.id=?1
          UNION ALL
          SELECT 'connector', j.value FROM runs r JOIN tasks t ON t.id=r.task_id
+         JOIN agents a ON a.id=r.agent_id AND a.owner_user_id IS NULL
          JOIN projects p ON p.id=t.project_id, json_each(p.connectors) j WHERE r.id=?1",
     )?;
     let rows = st.query_map([run_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
@@ -173,6 +175,10 @@ mod tests {
         let g = for_run(&c, &run).unwrap();
         assert_eq!(g.secrets, HashSet::from(["A".to_owned(), "B".to_owned()]));
         assert_eq!(g.connectors, HashSet::from(["gh".to_owned(), "docs".to_owned()]));
+        // A personal agent needs a real grant: the project's own list does not count for it.
+        c.execute("UPDATE agents SET owner_user_id='u' WHERE id=?1", [&a])
+            .unwrap();
+        assert_eq!(for_run(&c, &run).unwrap().connectors, HashSet::from(["gh".to_owned()]));
         // A chat has no task: the agent's department.
         c.execute(
             "INSERT INTO runs(id, agent_id, kind, trigger, status, not_before_ms, created_ms, department_id)
