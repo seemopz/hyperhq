@@ -3445,7 +3445,7 @@ use super::grants::{self, Grant};
 /// Everyone sees what a department or project was granted (names only).
 async fn list_grants(State(st): S, actor: Actor) -> ApiResult<Json<Vec<Grant>>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Company)?;
         Ok(Json(grants::list(c)?))
     })
     .await
@@ -4790,6 +4790,7 @@ mod tests {
         ("/me", 403),
         ("/members", 404),
         ("/departments", 404),
+        ("/grants", 404),
         ("/projects", 404),
         ("/projects/{id}", 404),
         ("/projects/{id}/rights", 404),
