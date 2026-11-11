@@ -17,8 +17,8 @@ Restart=on-failure
 RestartSec=5
 # The scheduler pings systemd after every successful tick (tick_ms, default 1 s). A worker whose
 # tick hangs or keeps failing for 60 s is killed and restarted (Restart=on-failure).
-# A tick_ms above half of WatchdogSec would get a healthy worker killed: it exits with 78 at start
-# and stays down until the config is fixed.
+# A tick_ms above half of WatchdogSec would get a healthy worker killed: like every
+# configuration error at start, it exits with 78 and stays down until the config is fixed.
 WatchdogSec=60
 NotifyAccess=main
 RestartPreventExitStatus=78
