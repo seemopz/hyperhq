@@ -108,7 +108,7 @@ suite("new login", () => {
 });
 
 suite("rename", () => {
-  const user = (id: string, directory: boolean) => ({ id, username: `u-${id}`, email: "", name: id, instance_admin: false, disabled: false, directory });
+  const user = (id: string, directory: boolean, directory_missing = false) => ({ id, username: `u-${id}`, email: "", name: id, instance_admin: false, disabled: false, directory, directory_missing });
   const member = (id: string) => ({ user_id: id, name: id, role: "member", reports_to: null });
   const render = (el: ReturnType<typeof createElement>) =>
     renderToStaticMarkup(createElement(ShellContext.Provider, { value: { newTask: () => undefined, role: "admin", own: [], leads: [], refreshUser: () => undefined } }, el));
@@ -120,6 +120,15 @@ suite("rename", () => {
     }));
     expect(html.match(/>Rename</g)).toHaveLength(2);
     expect(html.match(/>Reset password</g)).toHaveLength(1);
+  });
+
+  it("marks a directory account that is missing from the directory, and only that one", () => {
+    const html = render(createElement(Members, {
+      members: [member("me"), member("dir"), member("gone")] as never, users: [user("me", false), user("dir", true), user("gone", true, true)],
+      me: "me", error: null, done: () => undefined,
+    }));
+    expect(html.match(/missing from the directory/g)).toHaveLength(1);
+    expect(html.indexOf("missing from the directory")).toBeGreaterThan(html.indexOf("gone"));
   });
 
   it("starts the modal with the current username and limits it to 32 characters", () => {
