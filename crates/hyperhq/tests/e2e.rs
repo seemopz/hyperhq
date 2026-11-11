@@ -307,7 +307,8 @@ async fn agent_delegates_through_mcp() {
     );
 }
 
-/// A run that set the status itself is left alone.
+/// A run that set the status itself is left alone: closing its own task does not stop it, so its
+/// final answer still reaches the thread.
 #[tokio::test]
 async fn a_status_the_agent_set_stays() {
     let s = Stack::start("").await;
@@ -316,6 +317,7 @@ async fn a_status_the_agent_set_stays() {
     assert_eq!(s.wait_run_outcome(&t).await["outcome"], "success");
     let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
     assert_eq!(view["task"]["status"], "done");
+    assert_eq!(view["comments"][0]["body"], "Done.", "{view}");
     assert_eq!(s.api("GET", "/inbox", Value::Null).await, json!([]));
 }
 

@@ -1950,6 +1950,8 @@ pub(crate) async fn update_task_as(
     {
         return Err(bad(format!("status must be one of {}", STATUSES.join(", "))));
     }
+    // An agent that closes a task from its run keeps that run: it still writes its final answer.
+    let closer = (actor.kind == ActorKind::Agent).then(|| actor.id.clone());
     let (before, after, wakes, waiting) = db(st, move |c| {
         let before = task_or_404(c, &id)?;
         check(c, &actor, Permission::WriteTasks, before.project_id.as_deref())?;
@@ -2140,7 +2142,7 @@ pub(crate) async fn update_task_as(
             .await;
     }
     if matches!(after.status.as_str(), "done" | "cancelled") && after.status != before.status {
-        st.sched.stop_task_runs(&after.id, None).await;
+        st.sched.stop_task_runs(&after.id, closer.as_deref()).await;
     }
     let reopened = after.status == "open" && before.status != "open";
     if let Some(a) = after

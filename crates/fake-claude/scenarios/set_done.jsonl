@@ -1,3 +1,5 @@
 {"emit":{"type":"system","subtype":"init","session_id":"fake-session","model":"fake"}}
 {"mcp_call":{"name":"set_status","arguments":{"status":"done"}}}
+{"comment":"The real CLI takes a model turn after the tool call before its final answer."}
+{"sleep_ms":500}
 {"emit":{"type":"result","subtype":"success","is_error":false,"result":"Done.","num_turns":1,"session_id":"fake-session"}}
