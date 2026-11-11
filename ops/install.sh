@@ -8,12 +8,12 @@ set -eu
 
 binary=""
 web=""
-companies=""
+slug=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --binary) binary=$2; shift 2 ;;
         --web) web=$2; shift 2 ;;
-        --company) [ -z "$companies" ] || { echo "one company per instance: --company may be given once" >&2; exit 2; }; companies=" $2"; shift 2 ;;
+        --company) [ -z "$slug" ] || { echo "one company per instance: --company may be given once" >&2; exit 2; }; slug=$2; shift 2 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -73,10 +73,10 @@ install -m 0644 "$here/systemd/hyperhq-worker@.service" /etc/systemd/system/hype
 install -m 0644 "$here/systemd/hyperhq.tmpfiles.conf" /etc/tmpfiles.d/hyperhq.conf
 systemd-tmpfiles --create /etc/tmpfiles.d/hyperhq.conf
 
-for slug in $companies; do
+if [ -n "$slug" ]; then
     case "$slug" in
         # As hyperhq checks them: a-z first, then a-z, 0-9 and -, at most 32 characters.
-        [!a-z]*|*[!a-z0-9-]*|"") echo "invalid company slug: $slug" >&2; exit 2 ;;
+        [!a-z]*|*[!a-z0-9-]*) echo "invalid company slug: $slug" >&2; exit 2 ;;
     esac
     [ "${#slug}" -le 32 ] || { echo "invalid company slug: $slug (at most 32 characters)" >&2; exit 2; }
     user="hq-$slug"
@@ -86,7 +86,7 @@ for slug in $companies; do
     usermod --append --groups "$user" hyperhq
     install -d -m 0700 -o "$user" -g "$user" "/var/lib/hyperhq/companies/$slug"
     echo "company $slug: user $user ready"
-done
+fi
 
 systemctl daemon-reload
 if command -v systemd-analyze >/dev/null; then

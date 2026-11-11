@@ -51,7 +51,7 @@ The claude CLI: the wizard installs it. By hand: store the probe token once (`su
 sudo hyperhq setup
 ```
 
-The wizard asks for the first company, the Claude account, your admin login (username [admin], e-mail, full name, password), the agent token (from `claude setup-token`) and a first agent (name, title, role, model). Nothing is written before you confirm; then it creates the company's OS user, runs the sandbox check, tests the claude CLI with your token (installing one if none is active; it suggests the newest version), writes everything (the token also becomes the probe token for later CLI updates under System), and starts front and worker. It refuses an instance that already has people or companies. Afterwards: `sudo tailscale serve --bg --https=443 http://127.0.0.1:8470`.
+The wizard asks for the first company, the Claude account, your admin login (username [admin], e-mail, full name, password), the agent token (from `claude setup-token`) and a first agent (name, title, role, model). Nothing is written before you confirm; then it creates the company's OS user, runs the sandbox check, tests the claude CLI with your token (installing one if none is active; it suggests the newest version), writes everything (the token also becomes the probe token for later CLI updates under System), and starts front and worker. It refuses an instance that already has people or a company. Afterwards: `sudo tailscale serve --bg --https=443 http://127.0.0.1:8470`.
 
 By hand, the same (before it, install the CLI as in "Install"; afterwards store the agent token, see "Subscription login for agent runs"):
 
