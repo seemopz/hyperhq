@@ -97,7 +97,7 @@ function AddPerson(
   const toast = useToast();
   const add = () => {
     const u = candidates.find((x) => x.id === pick)!;
-    act.run(() => co("PUT", `/members/${encodeURIComponent(u.id)}`, { name: u.name, role }), async () => { await done(); toast(`${u.name} is a ${role} now.`); close(); });
+    act.run(() => co("PUT", `/members/${encodeURIComponent(u.id)}`, { name: u.name, role }), async () => { await done(); toast(`Added ${u.name} as ${role}.`); close(); });
   };
   return (
     <Modal title="add a person" onClose={close} narrow>

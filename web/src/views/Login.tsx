@@ -4,8 +4,16 @@ import { parse } from "../router";
 import { Button, ErrorLine, Spinner } from "./common";
 import "./Login.css";
 
-// Static lines only: before the login nothing about companies, agents or connectors may show (and the front has no version to name).
-export const BOOT = ["Started hyperhq-server", "Opened the database", "Started the sandbox for agent runs", "Reached target login"];
+/// The boot lines: before the login nothing about companies, agents or connectors may show (and the front has no version to name).
+/// `sandbox` is what the public /health reports for the worker: "bwrap" is on, anything else off; unknown prints no sandbox line.
+export function bootLines(sandbox?: string): { text: string; warn?: boolean }[] {
+  return [
+    { text: "Started hyperhq-server" },
+    { text: "Opened the database" },
+    ...(sandbox === "bwrap" ? [{ text: "Started the sandbox for agent runs" }] : sandbox ? [{ text: "Sandbox is off (dev)", warn: true }] : []),
+    { text: "Reached target login" },
+  ];
+}
 const LOGO = [
   "██╗  ██╗██╗   ██╗██████╗ ███████╗██████╗ ██╗  ██╗ ██████╗ ",
   "██║  ██║╚██╗ ██╔╝██╔══██╗██╔════╝██╔══██╗██║  ██║██╔═══██╗",
@@ -111,8 +119,14 @@ function Terminal({ onLogin }: { onLogin: (u: User) => void }) {
     const wait = seq.start();
     setLines([]);
     (async () => {
-      for (const b of BOOT) {
-        add(<><span className="ok">[  OK  ]</span> {b}</>, "boot");
+      // /health answers 503 with the same body when degraded (as without a sandbox), so the status is not checked.
+      const sandbox = await Promise.race([
+        fetch("/health").then((r) => r.json()).then((h) => h?.worker?.sandbox as string | undefined, () => undefined),
+        new Promise<undefined>((r) => setTimeout(r, 1000)),
+      ]);
+      if (!(await wait(0))) return;
+      for (const b of bootLines(sandbox)) {
+        add(<>{b.warn ? <span className="warn">[ WARN ]</span> : <span className="ok">[  OK  ]</span>} {b.text}</>, "boot");
         if (!(await wait(120))) return;
       }
       add("");
