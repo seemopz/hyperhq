@@ -161,6 +161,24 @@ export interface Member {
   reports_to: string | null;
 }
 
+export interface Share {
+  kind: "department" | "project" | "user";
+  id: string;
+}
+
+/// A person's note: private until shared; agents never see one.
+export interface Note {
+  id: string;
+  author_id: string;
+  author: string;
+  body: string;
+  task_id: string | null;
+  updated_ms: number;
+  /// You wrote it: only then `shares` is filled and you may change it.
+  own: boolean;
+  shares: Share[];
+}
+
 export interface DocSummary {
   id: string;
   project_id: string | null;

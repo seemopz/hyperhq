@@ -240,6 +240,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `nextcloud_folders`, `doc_files` | 022 | Document ↔ Nextcloud file mirror. |
 | `skills`, `skill_files` | 023 | Company skill library (text files per skill). |
 | (indexes) | 026 | Board and reminder indexes on `tasks`. |
+| `notes`, `note_shares` | 027 | A person's private notes (Markdown `body`, `author_id`, `task_id` once turned into a task) and with whom each is shared: `(note_id, kind, target_id)` with kind `department`/`project`/`user`. No MCP tool reads them. |
 
 ---
 
@@ -291,7 +292,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 |---|---|
 | `src/worker/departments.rs` | Departments: CRUD, members, merge, the default department of new things (`default_for`), the lead of a task's department, the `reports_to` rule. |
 | `src/worker/mod.rs` | Worker start-up: open DB, bind sockets, build the scheduler (env allow-list, secrets, MCP, sandbox), recover, spawn loops, serve, drain on stop. |
-| `src/worker/api.rs` | The company HTTP API (91 route paths), the `Actor` extractor, `check()`, service-key scopes, task/comment/wake helpers used by MCP too. |
+| `src/worker/api.rs` | The company HTTP API (103 route paths), the `Actor` extractor, `check()`, service-key scopes, task/comment/wake helpers used by MCP too. |
 | `src/worker/authz.rs` | `Role`, `ProjectRight`, `Permission`, `Actor::can` (rights); `Object`, `visible` (who sees what). |
 | `src/worker/scheduler.rs` | The run queue: tick, limits, start/execute/finish, process setup (secrets, settings, skills), MCP config, sandbox plan, recovery, shutdown/drain, cleanup. Every successful tick pings systemd's watchdog (`src/sdnotify.rs`; `WatchdogSec=60` in the worker unit). |
 | `src/worker/chat.rs` | Live chats: one CLI with open stdin per chat, chat pool, idle close, chat → task. |
@@ -313,6 +314,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/worker/usage.rs` | Token/cost accounting, monthly budgets, 80 % warnings and 100 % stops, usage report. |
 | `src/worker/ratelimit.rs` | `AccountState`: the billing account's pause (extend-only, clamped). |
 | `src/worker/audit.rs` | Append-only audit log: `Who`, `record`, paging. |
+| `src/worker/notes.rs` | Private notes: storage, and for which reader a note is shared (the `shared` input of `visible`). |
 | `src/worker/documents.rs` | Documents with revisions (optimistic `base_revision`), passage comments, attachments, search. |
 | `src/worker/artifacts.rs` | Result files: list, open without following links (`O_NOFOLLOW` per component), content types. |
 
@@ -334,7 +336,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `main.tsx` | Mounts `<App/>`. |
 | `App.tsx` | Session check (`/auth/me`), login form, re-login overlay on `SESSION_ENDED`, the shell (`navBlocks`: work, team, company and, for admins, admin; keys 1-9) and view selection by route. |
 | `api.ts` | `api()` fetch wrapper (always JSON, raises `ApiError`, fires `SESSION_ENDED` on 401), `apiText()`, `co(method, path)` for company calls (`/api/company/…`), shared types. |
-| `router.ts` | Hash routes without a company: `#/inbox`, `#/tasks/<id>`, `#/team/agents`, `#/team/people`, `#/company/mission|costs`, `#/admin/<section>` (`ADMIN_SECTIONS`) and `#/me`: `parse`, `href`, `useRoute`. |
+| `router.ts` | Hash routes without a company: `#/inbox`, `#/tasks/<id>`, `#/notes/<id>`, `#/team/agents`, `#/team/people`, `#/company/mission|costs`, `#/admin/<section>` (`ADMIN_SECTIONS`) and `#/me`: `parse`, `href`, `useRoute`. |
 | `poll.ts` | `usePoll`: load now and every N ms while the tab is visible; only the newest answer wins. |
 | `events.ts` | Turns stored stream-json lines into readable lines for the live run view. |
 | `board.ts` | Board columns and sorting. |
@@ -350,6 +352,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `views/Company.tsx` | Mission, goals, projects and rights, members and logins, settings, secrets, service keys, connectors, gates, Nextcloud. |
 | `views/Costs.tsx` | Monthly usage report and budgets. |
 | `views/Docs.tsx` | Documents: search, list, page with revisions and passage comments. |
+| `views/Notes.tsx` | Private notes: list, note page with editor, sharing and turn into a task. |
 | `views/Notifications.tsx` | The person's profile: notification channels (incl. Web Push via `public/sw.js`), password change. |
 | `views/common.tsx` | `ErrorLine`, `useAction`, `when`, `Badge`. |
 
@@ -805,13 +808,13 @@ not a permission: it is decided by `visible` alone.
 that decides it. `Object` names what is read and carries where it lives: `Company`,
 `Department(id)`, `Project(id)`, `Agent(id)`, `Task { department, project }` (also its comments,
 runs, results, approvals, plans and mail drafts), `Document { project }`, `Inbox { to }`,
-`Chat { by }` (also the chat's run). The v1 rules:
+`Chat { by }` (also the chat's run), `Note { by, shared }`. The v1 rules:
 
 | Actor | Sees |
 |---|---|
 | Human without a company role | nothing |
-| Human `member` or `admin` | everything, except inbox items addressed to someone else; a chat only if they started it or are an admin |
-| Agent, service key, system (the Nextcloud mirror) | everything except personal inbox items and chats (keys are further limited by `KEY_ROUTES`) |
+| Human `member` or `admin` | everything, except inbox items addressed to someone else; a chat only if they started it or are an admin; a note only if they wrote it or it is shared with them (admins too) |
+| Agent, service key, system (the Nextcloud mirror) | everything except personal inbox items, chats and notes (keys are further limited by `KEY_ROUTES`) |
 
 Every GET handler of the people API calls `api::see` (or `seen_task`, `seen_document`, `seen_run`,
 `seen_chat`), and lists are filtered row by row; a "no" is a 404, also for a person who is not in
@@ -824,6 +827,18 @@ route of `api::router`; a route missing from its table fails it). Not routed yet
 holds only the run's own task) and notifications (pushed to recipients picked by role in
 `notify::queue`). "Restricted" departments and projects are later one rule in `visible` plus the
 actor's departments.
+
+**Notes** (org model spec §9) are the first object agents must not see. `visible` stays pure: the
+query that loads a note (`notes::load`) also computes whether it is shared with the reader (named
+as a person, member or lead of a shared department, or, for a shared project, in its department or
+holding a right on it), and `api::seen_note` hands that to `visible` as `Note { by, shared }`. A
+hidden note and a missing one give the same 404. Changes go through `own_note` (author only, 403
+for a reader). No `/notes` route is in `KEY_ROUTES`, the MCP socket has no notes tool and `mcp.rs`
+never names the tables; audit entries (`note.create`, `note.update`, `note.delete`) carry no text
+and no share targets, because admins read the log. "Turn into a task" (`POST /notes/{id}/task`)
+copies the text into a task's description, which is then as visible as any task.
+`api::tests::a_note_is_private` and `a_shared_note_is_read_only` call the routes as another member,
+an admin, a stranger, a service key and a live run (people API and every MCP read tool).
 Rights come from roles, never from who created something. Personal agents (`owner_user_id`) can be
 given work only by their owner, an agent manager or the agent itself (`may_use_agent`,
 `src/worker/api.rs:2506`). The front's own calls (`system_request`, `src/front.rs:706`) use the

@@ -27,7 +27,7 @@
 8. **No notification on share, no events, no Nextcloud export.** The reader finds a shared note in their Notes list, marked with its author.
 9. **Service keys:** no `/notes` route is in `KEY_ROUTES`, so a key gets 403 before any handler runs. Agents have no identity on the people API (401) and no MCP tool for notes.
 10. **Nav:** Notes is the fifth item of Work (spec §10), so the number keys of the later items move by one and Costs (tenth) has none.
-11. **A merged department takes the shares of the old one** along; shares of a deleted department, project or removed member stay as dead rows that reach nobody.
+11. **A merged department takes the shares of the old one** along; shares of a deleted department or project stay as dead rows that reach nobody. A removed member's notes and the shares naming them stay too (hidden while they are out, back if the same login is added again): the members API is being changed elsewhere tonight.
 
 ## Review Focus
 1. Any path that returns a note's text without `seen_note` / `visible`: list, get, the task route, error messages, audit details.
@@ -45,18 +45,18 @@
 
 ### Task 2: Storage and routes
 
-**Files:** `crates/hyperhq/src/db/migrations/company/027_notes.sql`, `db/mod.rs`, `worker/notes.rs` (new), `worker/mod.rs`, `worker/api.rs`, `worker/departments.rs` (merge), `worker/mcp.rs` (test only)
+**Files:** `crates/hyperhq/src/db/migrations/company/027_notes.sql`, `db/mod.rs`, `worker/notes.rs` (new), `worker/mod.rs`, `worker/api.rs`, `worker/departments.rs` (merge)
 
-- [ ] **Step 1: Failing tests** in `api.rs`: rows in `READS` (seeded by the admin); `a_note_is_private` (another member, an admin, a stranger, a service key and a run token cannot read or list it; only the author edits and deletes); `a_shared_note_is_read_only` (user, department and project shares; unshare hides it again); `a_note_becomes_a_task`. In `mcp.rs`: `no_tool_reads_a_note`.
+- [ ] **Step 1: Failing tests** in `api.rs`: rows in `READS` (seeded by the admin); `a_note_is_private` (another member, an admin, a stranger, a service key and a run token cannot read or list it; only the author edits and deletes); `a_shared_note_is_read_only` (user, department and project shares; unshare hides it again); `a_note_becomes_a_task`. The run-token part (people API and every MCP read tool) lives in `a_note_is_private`, so one test covers every actor.
 - [ ] **Step 2: Implement** `notes.rs` (`get`, `list`, `create`, `update`, `delete`) and the routes `GET/POST /notes`, `GET/PATCH/DELETE /notes/{id}`, `POST /notes/{id}/task`.
 - [ ] **Step 3: Run** `cargo test --workspace`, fmt, clippy → PASS. Commit `feat(org): private notes`.
 
 ### Task 3: UI
 
-**Files:** `web/src/views/Notes.tsx` (new), `Notes.css` (new), `Notes.test.ts` (new), `router.ts`, `App.tsx`, `api.ts`, `logic.test.ts`
+**Files:** `web/src/views/Notes.tsx` (new, styled by the doc page's classes in `Docs.css`), `Notes.test.ts` (new), `router.ts`, `App.tsx`, `api.ts`, `logic.test.ts`
 
 - [ ] **Step 1: Failing tests:** routes round-trip, nav order, the list row (first line as title, author of a shared note, "turned into task").
-- [ ] **Step 2: Implement** the list (j/k, enter, n) and the note page (e edit, s share, t turn into task, esc back) with the `Markdown` component and CSS variables only.
+- [ ] **Step 2: Implement** the list (j/k, enter, n) and the note page (e edit, esc back; sharing and "turn into a task" in side panes) with the `Markdown` component and CSS variables only.
 - [ ] **Step 3: Run** `pnpm test`, `pnpm typecheck` → PASS.
 
 ### Task 4: Docs

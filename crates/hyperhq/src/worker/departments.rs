@@ -192,6 +192,10 @@ pub fn merge(c: &Connection, from: &str, into: &str) -> anyhow::Result<()> {
          SELECT ?2, user_id, joined_ms FROM department_members WHERE department_id=?1",
         params![from, into],
     )?;
+    c.execute(
+        "UPDATE OR IGNORE note_shares SET target_id=?2 WHERE kind='department' AND target_id=?1",
+        params![from, into],
+    )?;
     delete(c, from)
 }
 
