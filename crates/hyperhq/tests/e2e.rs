@@ -28,11 +28,17 @@ async fn task_run_succeeds_and_stores_events() {
         .await;
     assert!(events.as_array().unwrap().len() >= 3);
     let task = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+    let comments = task["comments"].as_array().unwrap();
     assert_eq!(
-        task["comments"].as_array().unwrap().last().unwrap()["body"],
+        comments[comments.len() - 2]["body"],
         "Done.",
         "report posted to the thread"
     );
+    // The agent never set a status: the task does not stay in progress, a person is asked to check.
+    assert_eq!(task["task"]["status"], "in_review");
+    assert_eq!(comments.last().unwrap()["author_kind"], "system");
+    let inbox = s.api("GET", "/inbox", Value::Null).await;
+    assert_eq!((&inbox[0]["kind"], &inbox[0]["task_id"]), (&json!("review"), &json!(t)));
     let (status, health) = s.front_get("/health").await;
     assert_eq!(
         (status, health["problems"].clone()),
@@ -293,6 +299,23 @@ async fn agent_delegates_through_mcp() {
             .any(|c| c["body"] == "Delegated to helper.")
     );
     assert_eq!(s.wait_run_outcome(&sub).await["outcome"], "success", "the helper ran");
+    let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+    assert_eq!(
+        view["task"]["status"], "in_progress",
+        "the lead's task waits for its sub-task"
+    );
+}
+
+/// A run that set the status itself is left alone.
+#[tokio::test]
+async fn a_status_the_agent_set_stays() {
+    let s = Stack::start("").await;
+    let a = s.agent("worker", "fake:set_done", Value::Null).await;
+    let t = s.task(Some(&a)).await;
+    assert_eq!(s.wait_run_outcome(&t).await["outcome"], "success");
+    let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+    assert_eq!(view["task"]["status"], "done");
+    assert_eq!(s.api("GET", "/inbox", Value::Null).await, json!([]));
 }
 
 /// Spec §6.9: a question ends the run (no slot held); the answer wakes a fresh run.

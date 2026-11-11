@@ -48,7 +48,12 @@ pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
              decide who in your department should, and give it to them with the triage tool (list_inbox shows \
              everything that waits).\n",
         ),
-        _ => None,
+        // A mentioned agent only answers; it cannot set the status.
+        ("mention" | "agent_mention" | "mention_retry", _) => None,
+        _ => Some(
+            "# When you are finished\n\nSet the status to done with the set_status tool. If you end without it, \
+             a person has to check the task before it moves on.\n",
+        ),
     }
 }
 

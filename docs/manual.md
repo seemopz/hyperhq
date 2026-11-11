@@ -38,7 +38,7 @@ The list is fixed. Labels are free-form on top.
 |---|---|
 | `open` | Not started. Moving a task back to `open` wakes its agent. |
 | `in_progress` | Being worked on. A run sets this when it starts. |
-| `in_review` | Finished by an agent, waiting for a reviewer (see [Review gates](#6-reviews-and-approvals)). |
+| `in_review` | Finished by an agent, waiting for a reviewer (see [Review gates](#6-reviews-and-approvals)). Also where a task lands when its agent's run ended without setting a status. |
 | `blocked` | Waiting for a person: a question, an approval, a failing run or a cancelled dependency. |
 | `done` | Finished. Running runs stop. |
 | `cancelled` | Dropped. Running runs stop. Tasks that depend on it become `blocked`. |
@@ -176,7 +176,7 @@ Notices show a kind, a message, a count if it happened several times, **Open tas
 | **delivery review** | An agent wants to give a task to a person (see [Review before delivery](#review-before-delivery)). | Click **Let through** or **Reject**. Rejecting cancels the task. |
 | **task assigned** | Someone gave you a task. | Open it. |
 | **reminder** | A task of yours is due within a day, or due now. | Open it. |
-| **review** | A task waits for your review. | Set it to `done`, or back to `open` with a comment. |
+| **review** | A task waits for your review: the review gate asks for it, or the agent's run ended without setting a status. | Set it to `done`, or back to `open` with a comment. |
 | **run failing** | An agent's run failed several times in a row. Retries continue. | Look at the run protocol. Fix the cause or stop the work. |
 | **run failed** | The runs failed as often as the agent's retry rule allows. The task is `blocked`. | Fix the cause, then set the task to `open` or comment to wake the agent. |
 | **auth failure** | The `claude` CLI is not logged in, or its token expired. The task is `blocked`. | An admin renews the token (see [Secrets](#secrets)), then reopens the task. |
@@ -303,13 +303,15 @@ Task folders are removed 14 days after `done` or `cancelled` (instance setting).
 
 | Outcome | Meaning | What happens next |
 |---|---|---|
-| `success` | The run finished. Its report goes into the thread. | Nothing. |
+| `success` | The run finished. Its report goes into the thread. | Nothing, if the agent set a status. If the task is still `in_progress`, it goes to `in_review` with a **review** notice (see below). |
 | `waiting_human` | The agent asked a person. | It is woken by the answer. |
 | `stopped` | Someone stopped it. | Nothing. |
 | `interrupted` | The worker restarted. | Queued again; does not count as a failure. |
 | `rate_limited` | The subscription hit its limit. | Queued again after the reset, or sooner with a fallback key. |
 | `auth_failure` | The CLI could not log in. | Task `blocked`, **auth failure** notice. |
 | `error`, `crashed`, `timeout_silence`, `timeout_max_runtime` | The run failed. | Retried by the agent's retry rule. |
+
+A task does not stay `in_progress` with nothing running. The briefing tells the agent to set `done` when it is finished. If its run succeeds and the task is still `in_progress`, the task goes to `in_review`, the thread gets a system note, and the person who created the task gets a **review** notice (without one, the notice is shared). This always goes to a person, whatever the review gate says. The task is left alone while another run is queued or running, or while it has unfinished sub-tasks.
 
 ### Stop a run
 
@@ -901,7 +903,7 @@ Webhook messages are JSON with `company`, `kind`, `text`, `task_id` and `link`. 
 
 ### What a run gets
 
-- **A briefing**: the mission and goal chain, the task, and the last 10 comments, capped at 32 KB. Older comments are fetched with `get_comments`.
+- **A briefing**: the mission and goal chain, the task, the last 10 comments and what to do at the end (set the status), capped at 32 KB. Older comments are fetched with `get_comments`.
 - **A task folder.** In a repository project it is the task's own clone. In a folder project the folder is linked in.
 - **A `results/` folder** for files meant for people.
 - **Its secrets, skills and connectors**, as listed in its `AGENT.md`.

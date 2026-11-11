@@ -703,6 +703,22 @@ pub fn notify_user(c: &Connection, user: &str, kind: &str, task_id: Option<&str>
     Ok(())
 }
 
+/// A `review` notice for the person who created the task; without one it is shared.
+pub fn notify_review(c: &Connection, task_id: &str, run_id: Option<&str>, message: &str) -> anyhow::Result<()> {
+    let creator: Option<String> = c
+        .query_row(
+            "SELECT created_by_id FROM tasks WHERE id=?1 AND created_by_kind='human'",
+            [task_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    match creator {
+        Some(u) => notify_user(c, &u, "review", Some(task_id), message),
+        None => upsert_inbox(c, "review", Some(task_id), run_id, message),
+    }
+}
+
 /// Every open item; who sees which is `authz::visible`'s call.
 pub fn open_inbox(c: &Connection) -> anyhow::Result<Vec<InboxItem>> {
     let mut st = c.prepare(

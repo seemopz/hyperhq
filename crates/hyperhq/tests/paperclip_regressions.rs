@@ -107,7 +107,11 @@ async fn login_text_in_tool_output_is_not_an_auth_failure() {
     let a = s.agent("a", "fake:login_text_in_tool_output", Value::Null).await;
     let t = s.task(Some(&a)).await;
     assert_eq!(s.wait_run_outcome(&t).await["outcome"], "success");
-    assert_eq!(s.api("GET", "/inbox", Value::Null).await, json!([]));
+    let inbox = s.api("GET", "/inbox", Value::Null).await;
+    assert!(
+        inbox.as_array().unwrap().iter().all(|i| i["kind"] == "review"),
+        "{inbox}"
+    );
 }
 
 /// A service stop hit its timeout and left Postgres' `postmaster.pid` behind: a stopped worker
@@ -288,7 +292,13 @@ async fn the_report_and_the_full_protocol_are_kept() {
         .await;
     assert!(events.as_array().unwrap().len() >= 3, "every stream line is stored");
     let task = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
-    assert_eq!(task["comments"].as_array().unwrap().last().unwrap()["body"], "Done.");
+    assert!(
+        task["comments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["body"] == "Done.")
+    );
 }
 
 /// There was no uptime monitor: `/health` answers 503 when a worker is gone and reports the

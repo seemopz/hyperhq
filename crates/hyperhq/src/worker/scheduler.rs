@@ -1042,6 +1042,23 @@ impl Scheduler {
                         if let Some(text) = text.as_deref().filter(|t| !t.trim().is_empty()) {
                             store::insert_comment(&tx, tid, "agent", Some(&run.agent_id), text)?;
                         }
+                        // A run that ended without a word about the status must not leave the task
+                        // looking alive: a person checks it, unless something will still move it
+                        // (another run, open sub-tasks; a question or approval has blocked it).
+                        let left: Option<(String, String)> = rusqlite::OptionalExtension::optional(tx.query_row(
+                            "SELECT a.name, t.title FROM tasks t JOIN agents a ON a.id=t.assignee_agent_id
+                             WHERE t.id=?1 AND t.status='in_progress' AND a.id=?2
+                               AND NOT EXISTS(SELECT 1 FROM runs WHERE task_id=t.id AND status<>'finished')
+                               AND NOT EXISTS(SELECT 1 FROM tasks WHERE parent_task_id=t.id AND status NOT IN ('done', 'cancelled'))",
+                            [tid, &run.agent_id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        ))?;
+                        if let Some((agent, title)) = left {
+                            store::set_task_status(&tx, Who::SYSTEM, tid, "in_review")?;
+                            store::insert_comment(&tx, tid, "system", None, "The run ended without setting a status; the task waits for a person's review.")?;
+                            let msg = format!("{agent} ended its run on {title:?} without setting a status; check the result and set it to done or back to open.");
+                            store::notify_review(&tx, tid, Some(&run.id), &msg)?;
+                        }
                     }
                     Outcome::AuthFailure => {
                         block_unless_finished(&tx, tid)?;
@@ -1474,7 +1491,14 @@ mod tests {
         assert!(r.briefing_bytes.unwrap() > 0);
         let tt = t.clone();
         let comments = f.s.db.call(move |c| store::recent_comments(c, &tt, 10)).await.unwrap();
-        assert_eq!(comments.last().unwrap().body, "Done.");
+        assert_eq!(comments[comments.len() - 2].body, "Done.");
+        // The agent set no status: the task goes to a person instead of staying in progress.
+        assert_eq!(comments.last().unwrap().author_kind, "system");
+        let tt = t.clone();
+        let task = f.s.db.call(move |c| store::get_task(c, &tt)).await.unwrap().unwrap();
+        assert_eq!(task.status, "in_review");
+        let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
+        assert_eq!((items.len(), items[0].kind.as_str()), (1, "review"));
         let rid = r.id.clone();
         let ev =
             f.s.db
@@ -1841,7 +1865,7 @@ mod tests {
         assert_eq!(runs(&f.s, &t).await[1].outcome.as_deref(), Some("success"));
         let tt = t.clone();
         let task = f.s.db.call(move |c| store::get_task(c, &tt)).await.unwrap().unwrap();
-        assert_eq!(task.status, "in_progress", "a person's answer unblocks the task");
+        assert_eq!(task.status, "in_review", "a person's answer unblocks the task");
     }
 
     #[tokio::test]
@@ -2405,6 +2429,9 @@ mod tests {
             ]
         );
         let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
-        assert!(items.is_empty(), "a resume failure is not a run failure");
+        assert!(
+            items.iter().all(|i| i.kind == "review"),
+            "a resume failure is not a run failure"
+        );
     }
 }
