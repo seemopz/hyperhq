@@ -534,12 +534,29 @@ pub fn prune_protocols(c: &Connection, before_ms: i64, limit: i64) -> anyhow::Re
     )?)
 }
 
-/// Claims a queued run. Returns false if something else claimed it first.
+/// Claims a queued run and notes the department it runs for (org model §8): its task's, so work
+/// for another department counts there. Returns false if something else claimed it first.
 pub fn mark_running(c: &Connection, run_id: &str) -> anyhow::Result<bool> {
     Ok(c.execute(
-        "UPDATE runs SET status='running', started_ms=?2 WHERE id=?1 AND status='queued'",
+        "UPDATE runs SET status='running', started_ms=?2,
+                department_id=(SELECT department_id FROM tasks WHERE id=runs.task_id)
+         WHERE id=?1 AND status='queued'",
         params![run_id, now_ms()],
     )? == 1)
+}
+
+/// Whether the department of a queued run's task already runs as many task runs as it may.
+pub fn department_full(c: &Connection, run_id: &str) -> anyhow::Result<bool> {
+    Ok(c.query_row(
+        "SELECT d.run_limit <= (SELECT COUNT(*) FROM runs x
+                                WHERE x.status='running' AND x.kind='task' AND x.department_id=d.id)
+         FROM runs r JOIN tasks t ON t.id=r.task_id JOIN departments d ON d.id=t.department_id WHERE r.id=?1",
+        [run_id],
+        |r| r.get::<_, Option<bool>>(0),
+    )
+    .optional()?
+    .flatten()
+    .unwrap_or(false))
 }
 
 pub fn set_run_pid(c: &Connection, run_id: &str, pid: u32, briefing_bytes: usize) -> anyhow::Result<()> {

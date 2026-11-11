@@ -274,7 +274,7 @@ impl Scheduler {
                     names.push((*n).to_owned());
                 }
             }
-            let (vault, d, aid) = (setup.vault.clone(), dir.clone(), agent_id.to_owned());
+            let (vault, d, aid, rid) = (setup.vault.clone(), dir.clone(), agent_id.to_owned(), run_id.to_owned());
             let (secret_env, missing) = self
                 .db
                 .call(move |c| {
@@ -282,6 +282,7 @@ impl Scheduler {
                         &vault,
                         c,
                         &names,
+                        &super::grants::for_run(c, &rid)?.secrets,
                         &d,
                         Who {
                             kind: "agent",
@@ -323,7 +324,7 @@ impl Scheduler {
             }
             let missing: Vec<&String> = missing.iter().filter(|m| secret_names.contains(m)).collect();
             if !missing.is_empty() {
-                tracing::warn!(run = %run_id, ?missing, "agent lists secrets that do not exist");
+                tracing::warn!(run = %run_id, ?missing, "agent lists secrets that do not exist or are not granted");
             }
         }
         // In the sandbox the CLI gets a fresh config dir and home of its own (spike recipe): no
@@ -404,8 +405,14 @@ impl Scheduler {
                     kind: "agent",
                     id: &aid,
                 };
-                let names = super::connectors::for_run(c, &aid, &names, tid.as_deref())?;
-                let r = super::connectors::render(c, vault.as_deref(), &names, who, may_merge)?;
+                let granted = super::grants::for_run(c, &rid)?.connectors;
+                let (names, not_granted) = super::connectors::for_run(c, &aid, &names, &granted, tid.as_deref())?;
+                let mut r = super::connectors::render(c, vault.as_deref(), &names, who, may_merge)?;
+                r.problems.extend(
+                    not_granted
+                        .iter()
+                        .map(|n| format!("{n}: not granted to the task's department or project")),
+                );
                 if !r.problems.is_empty() {
                     let msg = format!(
                         "Some connectors of this agent are not available: {}",
@@ -638,6 +645,10 @@ impl Scheduler {
                     if let Some(t) = &task
                         && super::usage::exhausted(c, &agent, Some(t), now_ms())?.is_some()
                     {
+                        return Ok(false);
+                    }
+                    // One busy department must not hold every run slot (org model §8).
+                    if store::department_full(c, &id)? {
                         return Ok(false);
                     }
                     store::mark_running(c, &id)
@@ -1903,16 +1914,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_gets_only_listed_secrets_and_they_vanish() {
+    async fn run_gets_only_listed_and_granted_secrets_and_they_vanish() {
         let f = fixture(Limits::default());
-        let md = "---\nname: ops\nmodel: fake:success\nsecrets: [github:token, CLAUDE_CODE_OAUTH_TOKEN]\n---\np";
+        let md = "---\nname: ops\nmodel: fake:success\nsecrets: [github:token, other:token, CLAUDE_CODE_OAUTH_TOKEN]\n---\np";
         let vault = f.s.vault().unwrap().clone();
         let a =
             f.s.db
                 .call(move |c| {
                     vault.put(c, "github:token", "ghp", Who::SYSTEM)?;
                     vault.put(c, "mail:password", "pw", Who::SYSTEM)?;
+                    vault.put(c, "other:token", "x", Who::SYSTEM)?;
                     vault.put(c, "CLAUDE_CODE_OAUTH_TOKEN", "sk-oauth", Who::SYSTEM)?;
+                    // The task's department may use one of the agent's two secrets.
+                    c.execute(
+                        "INSERT INTO grants(scope, scope_id, kind, name) VALUES('department', 'general', 'secret', 'github:token')",
+                        [],
+                    )?;
                     let doc = crate::worker::agents::parse(md).map_err(|e| anyhow::anyhow!(e))?;
                     Ok(crate::worker::agents::save(c, None, &doc, Who::SYSTEM)
                         .map_err(|e| anyhow::anyhow!("{e:?}"))?
@@ -1955,6 +1972,10 @@ mod tests {
         assert!(
             !reads.contains(&"mail:password".to_owned()),
             "unlisted secrets are never read"
+        );
+        assert!(
+            !reads.contains(&"other:token".to_owned()),
+            "nor are listed ones the department was not granted"
         );
     }
 
@@ -2046,6 +2067,37 @@ mod tests {
         assert_eq!(rs.last().unwrap().status, "queued", "waiting, not failed");
         let inbox = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
         assert!(inbox.iter().any(|i| i.kind.starts_with("budget_exhausted:company")));
+    }
+
+    #[tokio::test]
+    async fn a_full_department_waits_while_others_run() {
+        let f = fixture(Limits::default());
+        let mut tasks = Vec::new();
+        for i in 0..3 {
+            let a = agent(&f.s, &format!("a{i}"), "fake:silence", RetryPolicy::default()).await;
+            tasks.push((a.clone(), task(&f.s, &a).await));
+        }
+        // Two tasks in General, which may run one at a time; the third belongs to Ops.
+        let third = tasks[2].1.clone();
+        f.s.db
+            .call(move |c| {
+                c.execute_batch(
+                    "UPDATE departments SET run_limit=1 WHERE id='general';
+                     INSERT INTO departments(id, name, created_ms) VALUES('ops', 'Ops', 1);",
+                )?;
+                Ok(c.execute("UPDATE tasks SET department_id='ops' WHERE id=?1", [third])?)
+            })
+            .await
+            .unwrap();
+        for (a, t) in &tasks {
+            f.s.enqueue(a, t, "assignment").await.unwrap();
+        }
+        assert_eq!(f.s.tick().await.unwrap(), 2);
+        assert_eq!(f.s.tick().await.unwrap(), 0);
+        assert_eq!(runs(&f.s, &tasks[0].1).await[0].status, "running");
+        assert_eq!(runs(&f.s, &tasks[1].1).await[0].status, "queued", "General is full");
+        assert_eq!(runs(&f.s, &tasks[2].1).await[0].status, "running", "Ops is not held up");
+        f.s.shutdown(Duration::ZERO).await;
     }
 
     async fn chat_messages(s: &Scheduler, chat: &str) -> Vec<(String, String)> {

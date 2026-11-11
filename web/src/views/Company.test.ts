@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createElement } from "react";
 import { ShellContext } from "./common";
 import type { Goal } from "../api";
-import { auditKind, connectorSecrets, cronText, descendants, filterAudit, goalTree, missingSecrets, secretUsers, step, type AuditEntry } from "./company/model";
+import { auditKind, connectorSecrets, cronText, descendants, filterAudit, goalTree, grantsOf, missingSecrets, secretUsers, step, type AuditEntry } from "./company/model";
 import { Goals } from "./company/Basics";
 import { NewLogin, Rename, Members } from "./company/Members";
 import { connectorTarget } from "./company/Connectors";
@@ -57,6 +57,15 @@ suite("connectors and secrets", () => {
     expect(secretUsers("docs", [github, docs], gates)).toEqual(["connector docs"]);
     expect(secretUsers("gate:deploy", [github, docs], gates)).toEqual(["gate deploy"]);
     expect(secretUsers("CLAUDE_CODE_OAUTH_TOKEN", [], [])).toEqual(["every run"]);
+  });
+
+  it("picks the grants of one department or project by kind", () => {
+    const g = (scope: string, scope_id: string, kind: string, name: string) => ({ scope, scope_id, kind, name });
+    const all = [g("department", "ops", "secret", "a"), g("department", "ops", "connector", "gh"), g("department", "dev", "secret", "b"), g("project", "ops", "secret", "c")];
+    expect(grantsOf(all, "department", "ops", "secret")).toEqual(["a"]);
+    expect(grantsOf(all, "department", "ops", "connector")).toEqual(["gh"]);
+    expect(grantsOf(all, "project", "ops", "secret")).toEqual(["c"]);
+    expect(grantsOf(all, "project", "dev", "secret")).toEqual([]);
   });
 
   it("lists referenced secrets that nobody has set", () => {

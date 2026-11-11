@@ -10,6 +10,8 @@ export interface Key { id: string; name: string; scopes: string[]; created_ms: n
 export interface Gate { name: string; url: string; token_secret: string }
 /// Admins get the whole connector; others only name and kind.
 export interface Connector { name: string; kind: string; command?: string | null; args?: string[]; env?: Record<string, string>; url?: string | null; headers?: Record<string, string> }
+/// A secret or connector (`kind`) a department or project (`scope`) may use.
+export interface Grant { scope: string; scope_id: string; kind: string; name: string }
 export interface Routine {
   id: string;
   name: string;
@@ -85,6 +87,10 @@ export function cronText(cron: string | null | undefined): string {
 /// The secrets a connector needs: "secret:NAME" values in its env or headers.
 export const connectorSecrets = (k: Connector) =>
   Object.values({ ...k.env, ...k.headers }).filter((v) => typeof v === "string" && v.startsWith("secret:")).map((v) => v.slice(7));
+
+/// Names of the secrets or connectors (`kind`) granted to one department or project.
+export const grantsOf = (grants: Grant[], scope: string, id: string, kind: string) =>
+  grants.filter((g) => g.scope === scope && g.scope_id === id && g.kind === kind).map((g) => g.name);
 
 /// Who points to a secret by name: connectors (secret:NAME) and gates (token secret). Agents' AGENT.md lists are not in the API.
 export function secretUsers(name: string, connectors: Connector[], gates: Gate[]): string[] {

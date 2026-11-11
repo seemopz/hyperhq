@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { co, type Project } from "../api";
+import { co, type Department, type Project } from "../api";
 import { useHotkeys } from "../hotkeys";
 import { href } from "../router";
 import { usePoll } from "../poll";
@@ -8,7 +8,7 @@ import "./Costs.css";
 
 export interface Usage { key: string | null; name: string | null; tokens: number; cost_usd: number; runs: number }
 export interface Budget { scope: string; id: string; name?: string | null; monthly_tokens: number; used: number }
-export interface Report { month: string; total: Usage | null; agents: Usage[]; projects: Usage[]; models: Usage[]; budgets: Budget[] }
+export interface Report { month: string; total: Usage | null; agents: Usage[]; projects: Usage[]; departments: Usage[]; models: Usage[]; budgets: Budget[] }
 
 /// 950 → "950", 12_345 → "12.3k", 5_000_000 → "5.0M": short enough for a phone row; the exact count is in the title.
 export const tok = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
@@ -31,7 +31,7 @@ export function months(start: string, n: number): string[] {
 export const monthName = (m: string, style: "long" | "short" = "long") =>
   new Date(`${m}-01T00:00:00Z`).toLocaleDateString("en-US", style === "long" ? { month: "long", year: "numeric", timeZone: "UTC" } : { month: "short", timeZone: "UTC" });
 
-/// Usage is always visible (anti-goal 3): key figures, budgets, and tokens and cost by agent, project and model.
+/// Usage is always visible (anti-goal 3): key figures, budgets, and tokens and cost by agent, project, department and model.
 export function Costs() {
   const call = co;
   const toast = useToast();
@@ -137,6 +137,9 @@ export function Costs() {
           <Pane name="projects" title="by project" className="half">
             <CostTable title="Name" what="project" rows={r.projects} name={(u) => u.name ?? (u.key ? u.key.slice(-6) : "no project")} />
           </Pane>
+          <Pane name="departments" title="by department" className="half">
+            <CostTable title="Name" what="department" rows={r.departments} name={(u) => u.name ?? (u.key ? "deleted department" : "no department")} />
+          </Pane>
           <Pane name="models" title="by model" className="half">
             <CostTable title="Model" what="model" rows={r.models} name={(u) => u.name ?? u.key ?? "unknown"} />
           </Pane>
@@ -175,17 +178,19 @@ export function CostTable({ title, what, rows, name }: { title: string; what: st
   );
 }
 
-/// Monthly token limits for the company or a project (spec §13); agents' limits live in their AGENT.md.
+/// Monthly token limits for the company, a department or a project (spec §13); agents' limits live in their AGENT.md.
 function BudgetForm({ close, done }: { close: () => void; done: () => void }) {
   const [projects, setProjects] = useState<Project[]>([]);
+  const [departments, setDepartments] = useState<Department[]>([]);
   const [scope, setScope] = useDraft(`budget-scope`, "company/company");
   const [tokens, setTokens] = useDraft(`budget-tokens`);
   const [bad, setBad] = useState(false);
   const act = useAction();
   const toast = useToast();
-  // Projects load only once the form opens.
+  // Projects and departments load only once the form opens.
   useEffect(() => {
     (co("GET", "/projects") as Promise<Project[]>).then(setProjects).catch(() => {});
+    (co("GET", "/departments") as Promise<Department[]>).then(setDepartments).catch(() => {});
   }, []);
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -205,6 +210,7 @@ function BudgetForm({ close, done }: { close: () => void; done: () => void }) {
         <Field label="For">
           <select value={scope} onChange={(e) => setScope(e.target.value)}>
             <option value="company/company">the company</option>
+            {departments.map((d) => <option key={d.id} value={`department/${d.id}`}>department {d.name}</option>)}
             {projects.map((p) => <option key={p.id} value={`project/${p.id}`}>project {p.name}</option>)}
           </select>
         </Field>

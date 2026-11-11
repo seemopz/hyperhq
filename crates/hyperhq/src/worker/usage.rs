@@ -1,5 +1,5 @@
-//! Usage and budgets (spec §13): tokens and API-equivalent cost per run, monthly limits per agent,
-//! project and company; warn at 80 %, stop starting runs at 100 %.
+//! Usage and budgets (spec §13, org model §8): tokens and API-equivalent cost per run, monthly
+//! limits per agent, project, department and company; warn at 80 %, stop starting runs at 100 %.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -77,10 +77,11 @@ pub fn limits_for(c: &Connection, agent: &str, task: Option<&str>) -> anyhow::Re
             monthly_tokens: t as i64,
         });
     }
-    // A chat has no task, so only the agent and company budgets apply to it.
-    let project = match task {
-        Some(t) => store::get_task(c, t)?.and_then(|t| t.project_id),
-        None => None,
+    // A chat has no task: no project budget, and its agent's department pays. Work on a task is
+    // paid by the task's department, which asked for it.
+    let (project, department) = match task.map(|t| store::get_task(c, t)).transpose()?.flatten() {
+        Some(t) => (t.project_id, Some(t.department_id)),
+        None => (None, store::get_agent(c, agent)?.map(|a| a.department_id)),
     };
     let budget = |scope: &str, id: &str| -> anyhow::Result<Option<i64>> {
         Ok(c.query_row(
@@ -96,6 +97,15 @@ pub fn limits_for(c: &Connection, agent: &str, task: Option<&str>) -> anyhow::Re
         out.push(Limit {
             scope: "project",
             id: p,
+            monthly_tokens: t,
+        });
+    }
+    if let Some(d) = department
+        && let Some(t) = budget("department", &d)?
+    {
+        out.push(Limit {
+            scope: "department",
+            id: d,
             monthly_tokens: t,
         });
     }
@@ -117,6 +127,9 @@ pub fn spent(c: &Connection, l: &Limit, from: i64, to: i64) -> anyhow::Result<i6
             "SELECT COALESCE(SUM(r.tokens),0) FROM runs r JOIN tasks t ON t.id=r.task_id
              WHERE t.project_id=?1 AND r.ended_ms>=?2 AND r.ended_ms<?3"
         }
+        "department" => {
+            "SELECT COALESCE(SUM(tokens),0) FROM runs WHERE department_id=?1 AND ended_ms>=?2 AND ended_ms<?3"
+        }
         _ => "SELECT COALESCE(SUM(tokens),0) FROM runs WHERE ?1 IS NOT NULL AND ended_ms>=?2 AND ended_ms<?3",
     };
     Ok(c.query_row(sql, params![l.id, from, to], |r| r.get(0))?)
@@ -136,6 +149,7 @@ fn describe(c: &Connection, l: &Limit) -> anyhow::Result<String> {
     let table = match l.scope {
         "agent" => "agents",
         "project" => "projects",
+        "department" => "departments",
         _ => return Ok("the company".into()),
     };
     let name: Option<String> = c
@@ -181,7 +195,7 @@ pub fn warn_if_close(c: &Connection, agent: &str, task: Option<&str>, now: i64) 
     Ok(())
 }
 
-/// Totals for a month: company, per agent, per project, per model; plus the budgets.
+/// Totals for a month: company, per agent, per project, per department, per model; plus the budgets.
 pub fn report(c: &Connection, y: i64, m: i64) -> anyhow::Result<Value> {
     let (from, to) = month_range(y, m);
     let group = |sql: &str| -> anyhow::Result<Vec<Value>> {
@@ -206,20 +220,29 @@ pub fn report(c: &Connection, y: i64, m: i64) -> anyhow::Result<Value> {
         "SELECT t.project_id, p.name, {sum} FROM runs r JOIN tasks t ON t.id=r.task_id LEFT JOIN projects p ON p.id=t.project_id
          WHERE {window} GROUP BY t.project_id ORDER BY 3 DESC"
     ))?;
+    let departments = group(&format!(
+        "SELECT r.department_id, d.name, {sum} FROM runs r LEFT JOIN departments d ON d.id=r.department_id
+         WHERE {window} GROUP BY r.department_id ORDER BY 3 DESC"
+    ))?;
     let models = group(&format!(
         "SELECT r.model, r.model, {sum} FROM runs r WHERE {window} AND r.model IS NOT NULL GROUP BY r.model ORDER BY 3 DESC"
     ))?;
     let mut budgets = Vec::new();
     let mut q = c.prepare(
-        "SELECT b.scope, b.scope_id, b.monthly_tokens, p.name FROM budgets b
-         LEFT JOIN projects p ON b.scope='project' AND p.id=b.scope_id ORDER BY b.scope, b.scope_id",
+        "SELECT b.scope, b.scope_id, b.monthly_tokens, COALESCE(p.name, d.name) FROM budgets b
+         LEFT JOIN projects p ON b.scope='project' AND p.id=b.scope_id
+         LEFT JOIN departments d ON b.scope='department' AND d.id=b.scope_id ORDER BY b.scope, b.scope_id",
     )?;
     let rows: Vec<(String, String, i64, Option<String>)> = q
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<Result<_, _>>()?;
     for (scope, id, limit, name) in rows {
         let l = Limit {
-            scope: if scope == "project" { "project" } else { "company" },
+            scope: match scope.as_str() {
+                "project" => "project",
+                "department" => "department",
+                _ => "company",
+            },
             id: id.clone(),
             monthly_tokens: limit,
         };
@@ -242,6 +265,7 @@ pub fn report(c: &Connection, y: i64, m: i64) -> anyhow::Result<Value> {
         "total": total.into_iter().next(),
         "agents": agents,
         "projects": projects,
+        "departments": departments,
         "models": models,
         "budgets": budgets,
     }))
@@ -324,5 +348,41 @@ mod tests {
         assert_eq!(r["total"]["tokens"], 1050);
         assert_eq!(r["agents"][0]["name"], "a");
         assert_eq!(r["budgets"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn department_budget_counts_the_tasks_department() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        c.execute_batch(
+            "INSERT INTO departments(id, name, created_ms) VALUES('ops', 'Ops', 1);
+             INSERT INTO budgets(scope, scope_id, monthly_tokens) VALUES('department', 'ops', 100), ('department', 'general', 100);",
+        )
+        .unwrap();
+        // An agent of General works on a task of Ops: Ops asked for it, Ops pays.
+        let cfg = store::AgentConfig::default();
+        let a = store::insert_agent(&c, "a", "m", "low", "p", &cfg).unwrap().id;
+        let theirs = store::insert_simple_task(&c, "theirs", "", Some(&a)).unwrap().id;
+        let own = store::insert_simple_task(&c, "own", "", Some(&a)).unwrap().id;
+        c.execute("UPDATE tasks SET department_id='ops' WHERE id=?1", [&theirs])
+            .unwrap();
+        let now = month_range(2026, 10).0 + 1000;
+        run_with_tokens(&c, &a, &theirs, 100, now);
+        let why = exhausted(&c, &a, Some(&theirs), now).unwrap().unwrap();
+        assert!(why.contains("department Ops"), "{why}");
+        assert_eq!(exhausted(&c, &a, Some(&own), now).unwrap(), None);
+        assert_eq!(
+            exhausted(&c, &a, None, now).unwrap(),
+            None,
+            "a chat: the agent's department"
+        );
+        let r = report(&c, 2026, 10).unwrap();
+        assert_eq!(r["departments"][0]["name"], "Ops");
+        assert_eq!(r["departments"][0]["tokens"], 100);
+        let used = |id: &str| {
+            let b = r["budgets"].as_array().unwrap().iter().find(|b| b["id"] == id).unwrap();
+            (b["name"].clone(), b["used"].clone())
+        };
+        assert_eq!(used("ops"), (json!("Ops"), json!(100)));
+        assert_eq!(used("general"), (json!("General"), json!(0)));
     }
 }

@@ -11,6 +11,7 @@ pub mod departments;
 pub mod documents;
 pub mod domain;
 pub mod gates;
+pub mod grants;
 pub mod mail;
 pub mod mcp;
 pub mod nextcloud;

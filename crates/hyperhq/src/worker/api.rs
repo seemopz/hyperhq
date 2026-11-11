@@ -274,6 +274,11 @@ pub fn router(state: Arc<WorkerState>) -> Router {
             put(add_department_member).delete(remove_department_member),
         )
         .route("/departments/{id}/merge", post(merge_department))
+        .route("/grants", get(list_grants))
+        .route(
+            "/grants/{scope}/{scope_id}/{kind}/{name}",
+            put(put_grant).delete(delete_grant),
+        )
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/{id}", get(get_project).patch(update_project))
         .route("/projects/{id}/rights", get(list_project_rights))
@@ -688,11 +693,11 @@ async fn update_department(
     Path(id): Path<String>,
     Json(f): Json<DepartmentFields>,
 ) -> ApiResult<Json<departments::Department>> {
-    db(&st, move |c| {
+    let d = db(&st, move |c| {
         department_or_404(c, &id)?;
         check_leads(c, &actor, &id)?;
-        // Who leads a department is the company's call.
-        if f.lead_user_id.is_some() || f.lead_agent_id.is_some() {
+        // Who leads a department and how many runs it may hold are the company's call.
+        if f.lead_user_id.is_some() || f.lead_agent_id.is_some() || f.run_limit.is_some() {
             check(c, &actor, Permission::ManageCompany, None)?;
         }
         let tx = c.transaction()?;
@@ -702,12 +707,15 @@ async fn update_department(
             actor.who(),
             "department.update",
             &id,
-            &json!({"name": f.name, "lead_user": f.lead_user_id, "lead_agent": f.lead_agent_id}),
+            &json!({"name": f.name, "lead_user": f.lead_user_id, "lead_agent": f.lead_agent_id, "run_limit": f.run_limit}),
         )?;
         tx.commit()?;
         Ok(Json(d))
     })
-    .await
+    .await?;
+    // A higher limit lets waiting runs start.
+    st.sched.poke();
+    Ok(d)
 }
 
 async fn delete_department(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
@@ -3384,6 +3392,68 @@ async fn delete_connector(State(st): S, actor: Actor, Path(name): Path<String>) 
     .await
 }
 
+// ---- grants (org model spec §7) ------------------------------------------------------------------
+
+use super::grants::{self, Grant};
+
+/// Everyone sees what a department or project was granted (names only).
+async fn list_grants(State(st): S, actor: Actor) -> ApiResult<Json<Vec<Grant>>> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::Read, None)?;
+        Ok(Json(grants::list(c)?))
+    })
+    .await
+}
+
+/// `{scope}/{scope_id}/{kind}/{name}`.
+type GrantPath = Path<(String, String, String, String)>;
+
+async fn put_grant(
+    State(st): S,
+    actor: Actor,
+    Path((scope, scope_id, kind, name)): GrantPath,
+) -> ApiResult<StatusCode> {
+    let g = Grant {
+        scope,
+        scope_id,
+        kind,
+        name,
+    };
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let tx = c.transaction()?;
+        grants::add(&tx, &g).map_err(|e| bad(format!("{e:#}")))?;
+        audit::record(&tx, actor.who(), "grant.add", &g.name, &json!(g))?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn delete_grant(
+    State(st): S,
+    actor: Actor,
+    Path((scope, scope_id, kind, name)): GrantPath,
+) -> ApiResult<StatusCode> {
+    let g = Grant {
+        scope,
+        scope_id,
+        kind,
+        name,
+    };
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let tx = c.transaction()?;
+        if !grants::remove(&tx, &g)? {
+            return Err(ApiError::NotFound(format!("grant of {}", g.name)));
+        }
+        audit::record(&tx, actor.who(), "grant.remove", &g.name, &json!(g))?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
 // ---- artifacts (spec §12) ----------------------------------------------------------------------
 
 use super::artifacts;
@@ -3809,7 +3879,7 @@ struct BudgetBody {
     monthly_tokens: i64,
 }
 
-/// `scope` is `company` (id `company`) or `project` (a project id). Agent budgets live in AGENT.md.
+/// `scope` is `company` (id `company`), `department` or `project` (with its id). Agent budgets live in AGENT.md.
 async fn set_budget(
     State(st): S,
     actor: Actor,
@@ -3826,9 +3896,13 @@ async fn set_budget(
                 domain::get_project(c, &id)?.ok_or_else(|| ApiError::NotFound(format!("project {id}")))?;
                 check(c, &actor, Permission::ManageCompany, None)?
             }
+            "department" => {
+                department_or_404(c, &id)?;
+                check(c, &actor, Permission::ManageCompany, None)?
+            }
             _ => {
                 return Err(bad(
-                    "scope is company/company or project/<id>; agent budgets are set in AGENT.md",
+                    "scope is company/company, department/<id> or project/<id>; agent budgets are set in AGENT.md",
                 ));
             }
         }
@@ -5256,6 +5330,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grants_are_admin_only() {
+        let (app, _st, _d) = app();
+        member(&app, "m", "member").await;
+        let m = Some(("m", false));
+        call(&app, "PUT", "/secrets/github:token", json!({"value": "ghp"})).await;
+        let uri = "/grants/department/general/secret/github:token";
+        assert_eq!(call_as(&app, m, "PUT", uri, json!(null)).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "PUT", uri, json!(null)).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(
+            call(&app, "PUT", "/grants/department/general/secret/nope", json!(null))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        // Everyone sees what a department may use.
+        let (_, list) = call_as(&app, m, "GET", "/grants", json!(null)).await;
+        assert_eq!(
+            list,
+            json!([{"scope": "department", "scope_id": "general", "kind": "secret", "name": "github:token"}])
+        );
+        assert_eq!(
+            call_as(&app, m, "DELETE", uri, json!(null)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(call(&app, "DELETE", uri, json!(null)).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(call(&app, "DELETE", uri, json!(null)).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn connectors_are_admin_only_and_hide_their_setup() {
         let (app, _st, _d) = app();
         member(&app, "m", "member").await;
@@ -6387,10 +6490,23 @@ mod tests {
                 .0,
             StatusCode::NOT_FOUND
         );
+        assert_eq!(
+            call(&app, "PUT", "/budgets/department/nope", json!({"monthly_tokens": 5}))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(&app, "PUT", "/budgets/department/general", json!({"monthly_tokens": 5}))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
         let (s, u) = call(&app, "GET", "/usage?month=2026-10", json!(null)).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(u["month"], "2026-10");
         assert_eq!(u["budgets"][0]["monthly_tokens"], 1000);
+        assert_eq!(u["budgets"][1]["name"], "General");
         assert_eq!(
             call(&app, "GET", "/usage?month=oct", json!(null)).await.0,
             StatusCode::BAD_REQUEST
@@ -6589,6 +6705,19 @@ mod tests {
                 .await
                 .0,
             StatusCode::FORBIDDEN
+        );
+        // Nor how many runs it may hold at once: that is the admins' call. 0 lifts the limit.
+        assert_eq!(
+            call_as(&app, lea, "PATCH", &uri, json!({"run_limit": 2})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let (_, d) = call(&app, "PATCH", &uri, json!({"run_limit": 2})).await;
+        assert_eq!(d["run_limit"], 2);
+        let (_, d) = call(&app, "PATCH", &uri, json!({"run_limit": 0})).await;
+        assert_eq!(d["run_limit"], json!(null));
+        assert_eq!(
+            call(&app, "PATCH", &uri, json!({"run_limit": -1})).await.0,
+            StatusCode::BAD_REQUEST
         );
         assert_eq!(
             call_as(&app, lea, "PUT", &format!("{uri}/members/max"), json!(null))
