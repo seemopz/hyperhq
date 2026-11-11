@@ -179,6 +179,7 @@ Notices show a kind, a message, a count if it happened several times, **Open tas
 | **run failed** | The runs failed as often as the agent's retry rule allows. The task is `blocked`. | Fix the cause, then set the task to `open` or comment to wake the agent. |
 | **auth failure** | The `claude` CLI is not logged in, or its token expired. The task is `blocked`. | An admin renews the token (see [Secrets](#secrets)), then reopens the task. |
 | **connector missing** | A connector an agent should get is not available. | An admin fixes the connector or the agent. |
+| **secret not granted** | An agent lists a secret that the task's department or project was not granted. The run started without it. | An admin grants it on the department's page under **secrets and connectors** (see [Grants](#grants)), or removes it from the agent. |
 | **dependency cancelled** | A task this one waits for was cancelled. This task is `blocked`. | Remove the dependency or cancel this task. |
 | **assignee without rights** | A person's rights changed and they can no longer work on this task. | Reassign the task. |
 | **member left** | A member was removed. Their personal agents were paused. | Reassign their open tasks. |
@@ -710,7 +711,7 @@ A secret or connector reaches a run only if an admin **granted** it to the task'
 - A connector brings the secrets it refers to (`secret:NAME`); the list names them. They need no grant of their own, but an agent gets them as secret files only with a secret grant.
 - A connector listed on a project for every run counts as granted to that project.
 - A chat has no task: the grants of the agent's department apply.
-- Something an agent lists without a grant is skipped. For a connector a **connector missing** notice appears; a skipped secret is in the worker's log.
+- Something an agent lists without a grant is skipped. A **connector missing** or **secret not granted** notice appears in the inbox.
 - The CLI's own credential (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`) needs no grant.
 - Deleting a secret or connector removes its grants.
 - Grants decide what a run receives, not where a run may send it.
