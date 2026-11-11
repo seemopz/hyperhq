@@ -17,7 +17,7 @@ use serde_json::json;
 
 use super::agents;
 use super::audit;
-use super::authz::{self, Actor, ActorKind, Permission, ProjectRight, Role};
+use super::authz::{self, Actor, ActorKind, Object, Permission, ProjectRight, Role, visible};
 use super::departments::{self, DepartmentFields};
 use super::domain::{self, GoalFields, ProjectFields};
 use super::ratelimit::MAX_PAUSE_MS;
@@ -183,6 +183,22 @@ fn check(c: &Connection, actor: &Actor, p: Permission, project: Option<&str>) ->
 
 pub(crate) fn task_or_404(c: &Connection, id: &str) -> ApiResult<store::Task> {
     store::get_task(c, id)?.ok_or_else(|| ApiError::NotFound(format!("task {id}")))
+}
+
+/// Every read asks `authz::visible`. What the caller may not see does not exist for them.
+pub(crate) fn see(actor: &Actor, object: &Object) -> ApiResult<()> {
+    if visible(actor, object) {
+        Ok(())
+    } else {
+        Err(ApiError::NotFound("not found".into()))
+    }
+}
+
+/// The task, for reading.
+pub(crate) fn seen_task(c: &Connection, actor: &Actor, id: &str) -> ApiResult<store::Task> {
+    let task = task_or_404(c, id)?;
+    see(actor, &Object::task(&task))?;
+    Ok(task)
 }
 
 /// Routes a service key may use, with the scope each needs. Every other route is people-only.
@@ -417,7 +433,7 @@ async fn me(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::Value>> {
 
 async fn list_members(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::Value>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Company)?;
         let mut s = c.prepare("SELECT user_id, name, role, reports_to FROM members ORDER BY name")?;
         let rows: Vec<serde_json::Value> = s
             .query_map([], |r| {
@@ -660,8 +676,10 @@ fn department_or_404(c: &Connection, id: &str) -> ApiResult<departments::Departm
 
 async fn list_departments(State(st): S, actor: Actor) -> ApiResult<Json<Vec<departments::Department>>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
-        Ok(Json(departments::list(c)?))
+        see(&actor, &Object::Company)?;
+        let mut all = departments::list(c)?;
+        all.retain(|d| visible(&actor, &Object::Department(&d.id)));
+        Ok(Json(all))
     })
     .await
 }
@@ -824,15 +842,17 @@ async fn remove_department_member(
 
 async fn list_projects(State(st): S, actor: Actor) -> ApiResult<Json<Vec<domain::Project>>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
-        Ok(Json(domain::list_projects(c)?))
+        see(&actor, &Object::Company)?;
+        let mut all = domain::list_projects(c)?;
+        all.retain(|p| visible(&actor, &Object::Project(&p.id)));
+        Ok(Json(all))
     })
     .await
 }
 
 async fn get_project(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<domain::Project>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, Some(&id))?;
+        see(&actor, &Object::Project(&id))?;
         domain::get_project(c, &id)?
             .map(Json)
             .ok_or(ApiError::NotFound(format!("project {id}")))
@@ -930,7 +950,7 @@ struct RightRow {
 
 async fn list_project_rights(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<Vec<RightRow>>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, Some(&id))?;
+        see(&actor, &Object::Project(&id))?;
         let rows = c
             .prepare("SELECT user_id, right FROM project_rights WHERE project_id=?1 ORDER BY user_id")?
             .query_map([&id], |r| {
@@ -1005,7 +1025,7 @@ async fn remove_project_right(
 
 async fn get_mission(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::Value>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Company)?;
         Ok(Json(json!({ "text": domain::mission(c)? })))
     })
     .await
@@ -1031,7 +1051,7 @@ async fn set_mission(State(st): S, actor: Actor, Json(b): Json<MissionBody>) -> 
 
 async fn list_goals(State(st): S, actor: Actor) -> ApiResult<Json<Vec<domain::Goal>>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Company)?;
         Ok(Json(domain::list_goals(c)?))
     })
     .await
@@ -1098,8 +1118,10 @@ struct NewAgent {
 
 async fn list_agents(State(st): S, actor: Actor) -> ApiResult<Json<Vec<store::Agent>>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
-        Ok(Json(store::list_agents(c)?))
+        see(&actor, &Object::Company)?;
+        let mut all = store::list_agents(c)?;
+        all.retain(|a| visible(&actor, &Object::Agent(&a.id)));
+        Ok(Json(all))
     })
     .await
 }
@@ -1178,7 +1200,7 @@ async fn import_agent(
 
 async fn get_agent(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<store::Agent>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Agent(&id))?;
         store::get_agent(c, &id)?
             .map(Json)
             .ok_or(ApiError::NotFound(format!("agent {id}")))
@@ -1189,7 +1211,7 @@ async fn get_agent(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiRes
 /// The agent as an AGENT.md file (export).
 async fn get_agent_md(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Response> {
     let doc = db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Agent(&id))?;
         agents::doc_of(c, &id)?.ok_or(ApiError::NotFound(format!("agent {id}")))
     })
     .await?;
@@ -1209,7 +1231,7 @@ async fn put_agent_md(
 /// The agent's AGENT.md as fields, for the form editor.
 async fn get_agent_doc(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
     let doc = db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Agent(&id))?;
         agents::doc_of(c, &id)?.ok_or(ApiError::NotFound(format!("agent {id}")))
     })
     .await?;
@@ -1242,7 +1264,7 @@ async fn put_agent_doc(
 
 async fn agent_revisions(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<Vec<agents::Revision>>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Agent(&id))?;
         Ok(Json(agents::revisions(c, &id)?))
     })
     .await
@@ -1380,8 +1402,10 @@ struct TaskQuery {
 
 async fn list_tasks(State(st): S, actor: Actor, Query(q): Query<TaskQuery>) -> ApiResult<Json<Vec<store::Task>>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, q.project_id.as_deref())?;
-        Ok(Json(store::list_tasks(c, q.project_id.as_deref())?))
+        see(&actor, &Object::Company)?;
+        let mut all = store::list_tasks(c, q.project_id.as_deref())?;
+        all.retain(|t| visible(&actor, &Object::task(t)));
+        Ok(Json(all))
     })
     .await
 }
@@ -1566,12 +1590,11 @@ pub(crate) async fn handover_as(
 
 async fn get_task(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
     db(&st, move |c| {
-        let task = task_or_404(c, &id)?;
-        check(c, &actor, Permission::Read, task.project_id.as_deref())?;
+        let task = seen_task(c, &actor, &id)?;
         let comments = store::recent_comments(c, &id, 1000)?;
         let deps = domain::dependencies(c, &id)?;
         let children = domain::children(c, &id)?;
-        let documents = documents::attached(c, &id)?;
+        let documents = seen_documents(&actor, documents::attached(c, &id)?);
         Ok(Json(
             json!({ "task": task, "comments": comments, "depends_on": deps, "children": children, "documents": documents }),
         ))
@@ -1593,9 +1616,8 @@ async fn release_task(
     Json(r): Json<Release>,
 ) -> ApiResult<StatusCode> {
     let wakes = db(&st, move |c| {
-        let task = task_or_404(c, &id)?;
         // Leads decide for their reports, but must still be members who can see the task.
-        check(c, &actor, Permission::Read, task.project_id.as_deref())?;
+        let task = seen_task(c, &actor, &id)?;
         if !task.held {
             return Err(bad("this task is not waiting for approval"));
         }
@@ -1650,7 +1672,7 @@ async fn release_task(
 
 async fn get_settings(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::Value>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Company)?;
         let mut company = serde_json::Map::new();
         for (k, _, _) in domain::SETTINGS {
             company.insert((*k).to_owned(), json!(domain::setting(c, k, None)?));
@@ -2209,7 +2231,6 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
 /// and approvals are answered, not dismissed.
 async fn dismiss_inbox(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
         let row: Option<(Option<String>, String)> = c
             .query_row(
                 "SELECT user_id, kind FROM inbox WHERE id=?1 AND resolved_ms IS NULL",
@@ -2218,16 +2239,15 @@ async fn dismiss_inbox(State(st): S, actor: Actor, Path(id): Path<String>) -> Ap
             )
             .optional()?;
         let (user, kind) = row.ok_or_else(|| ApiError::NotFound(format!("inbox item {id}")))?;
+        see(&actor, &Object::Inbox { to: user.as_deref() })?;
         if matches!(
             kind.as_str(),
             "question" | "approval" | "plan" | "delivery_review" | "agent_change"
         ) {
             return Err(bad("answer or decide this one instead"));
         }
-        match user {
-            Some(u) if u == actor.id => {}
-            None => check(c, &actor, Permission::ManageCompany, None)?,
-            Some(_) => return Err(ApiError::NotFound(format!("inbox item {id}"))),
+        if user.is_none() {
+            check(c, &actor, Permission::ManageCompany, None)?;
         }
         c.execute("UPDATE inbox SET resolved_ms=?2 WHERE id=?1", params![id, now_ms()])?;
         Ok(StatusCode::NO_CONTENT)
@@ -2245,22 +2265,35 @@ fn run_project(c: &Connection, run_id: &str) -> ApiResult<(store::Run, Option<St
     Ok((run, project))
 }
 
+/// The run, for reading: it is seen as the task or the chat it belongs to.
+fn seen_run(c: &Connection, actor: &Actor, run_id: &str) -> ApiResult<store::Run> {
+    let run = store::get_run(c, run_id)?.ok_or_else(|| ApiError::NotFound(format!("run {run_id}")))?;
+    match &run.task_id {
+        Some(t) => drop(seen_task(c, actor, t)?),
+        None => {
+            let by: Option<String> = c
+                .query_row(
+                    "SELECT c.created_by FROM runs r JOIN chats c ON c.id=r.chat_id WHERE r.id=?1",
+                    [run_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            see(actor, &by.as_deref().map_or(Object::Company, |by| Object::Chat { by }))?;
+        }
+    }
+    Ok(run)
+}
+
 async fn task_runs(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<Vec<store::Run>>> {
     db(&st, move |c| {
-        let task = task_or_404(c, &id)?;
-        check(c, &actor, Permission::Read, task.project_id.as_deref())?;
+        seen_task(c, &actor, &id)?;
         Ok(Json(store::runs_for_task(c, &id)?))
     })
     .await
 }
 
 async fn get_run(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<store::Run>> {
-    db(&st, move |c| {
-        let (run, project) = run_project(c, &id)?;
-        check(c, &actor, Permission::Read, project.as_deref())?;
-        Ok(Json(run))
-    })
-    .await
+    db(&st, move |c| Ok(Json(seen_run(c, &actor, &id)?))).await
 }
 
 #[derive(Deserialize)]
@@ -2277,8 +2310,7 @@ async fn run_events(
 ) -> ApiResult<Json<Vec<store::RunEvent>>> {
     let (after, limit) = (q.after.unwrap_or(-1), q.limit.unwrap_or(500).clamp(1, 5000));
     db(&st, move |c| {
-        let (_, project) = run_project(c, &id)?;
-        check(c, &actor, Permission::Read, project.as_deref())?;
+        seen_run(c, &actor, &id)?;
         Ok(Json(store::events_after(c, &id, after, limit)?))
     })
     .await
@@ -2310,9 +2342,18 @@ async fn stop_run(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResu
 
 async fn inbox(State(st): S, actor: Actor) -> ApiResult<Json<Vec<store::InboxItem>>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Company)?;
         // A person sees their own items and the shared ones (spec §12: "waiting for me").
-        Ok(Json(store::inbox_for(c, &actor.id)?))
+        let mut all = store::open_inbox(c)?;
+        all.retain(|i| {
+            visible(
+                &actor,
+                &Object::Inbox {
+                    to: i.user_id.as_deref(),
+                },
+            )
+        });
+        Ok(Json(all))
     })
     .await
 }
@@ -2364,6 +2405,22 @@ pub(crate) fn document_or_404(c: &Connection, id: &str) -> ApiResult<documents::
     documents::get(c, id)?.ok_or_else(|| ApiError::NotFound(format!("document {id}")))
 }
 
+/// The document, for reading.
+pub(crate) fn seen_document(c: &Connection, actor: &Actor, id: &str) -> ApiResult<documents::Document> {
+    let d = document_or_404(c, id)?;
+    let project = d.project_id.as_deref();
+    see(actor, &Object::Document { project })?;
+    Ok(d)
+}
+
+pub(crate) fn seen_documents(actor: &Actor, mut all: Vec<documents::Summary>) -> Vec<documents::Summary> {
+    all.retain(|d| {
+        let project = d.project_id.as_deref();
+        visible(actor, &Object::Document { project })
+    });
+    all
+}
+
 #[derive(Deserialize)]
 struct DocQuery {
     q: Option<String>,
@@ -2375,18 +2432,12 @@ async fn list_documents(
     Query(q): Query<DocQuery>,
 ) -> ApiResult<Json<Vec<documents::Summary>>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Company)?;
         let all = match q.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
             Some(q) => documents::search(c, q, 100)?,
             None => documents::list(c)?,
         };
-        let mut out = Vec::new();
-        for d in all {
-            if check(c, &actor, Permission::Read, d.project_id.as_deref()).is_ok() {
-                out.push(d);
-            }
-        }
-        Ok(Json(out))
+        Ok(Json(seen_documents(&actor, all)))
     })
     .await
 }
@@ -2423,8 +2474,7 @@ async fn create_document(
 
 async fn get_document(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
     db(&st, move |c| {
-        let d = document_or_404(c, &id)?;
-        check(c, &actor, Permission::Read, d.project_id.as_deref())?;
+        let d = seen_document(c, &actor, &id)?;
         let comments = documents::comments(c, &id)?;
         let tasks: Vec<serde_json::Value> = documents::tasks_of(c, &id)?
             .into_iter()
@@ -2474,8 +2524,7 @@ async fn document_revisions(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<documents::Revision>>> {
     db(&st, move |c| {
-        let d = document_or_404(c, &id)?;
-        check(c, &actor, Permission::Read, d.project_id.as_deref())?;
+        seen_document(c, &actor, &id)?;
         Ok(Json(documents::revisions(c, &id)?))
     })
     .await
@@ -2487,8 +2536,7 @@ async fn document_revision(
     Path((id, rev)): Path<(String, i64)>,
 ) -> ApiResult<Json<documents::Revision>> {
     db(&st, move |c| {
-        let d = document_or_404(c, &id)?;
-        check(c, &actor, Permission::Read, d.project_id.as_deref())?;
+        seen_document(c, &actor, &id)?;
         documents::revision(c, &id, rev)?
             .map(Json)
             .ok_or_else(|| ApiError::NotFound(format!("revision {rev}")))
@@ -2559,9 +2607,8 @@ async fn attach_document(
     db(&st, move |c| {
         let task = task_or_404(c, &id)?;
         check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
-        let d = document_or_404(c, &a.document_id)?;
         // Attaching shows the page to everyone on the task, so it must be readable already.
-        check(c, &actor, Permission::Read, d.project_id.as_deref())?;
+        let d = seen_document(c, &actor, &a.document_id)?;
         documents::attach(c, &id, &d.id)?;
         audit::record(c, actor.who(), "task.attach_document", &id, &json!({"document": d.id}))?;
         Ok(StatusCode::NO_CONTENT)
@@ -2592,7 +2639,7 @@ fn source_or_404(c: &Connection, id: &str) -> ApiResult<templates::Source> {
 
 async fn list_template_sources(State(st): S, actor: Actor) -> ApiResult<Json<Vec<templates::Source>>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Company)?;
         Ok(Json(templates::list(c)?))
     })
     .await
@@ -2714,7 +2761,7 @@ async fn template_text(st: &WorkerState, source: &templates::Source, path: &str)
 
 async fn list_templates(State(st): S, actor: Actor) -> ApiResult<Json<Vec<templates::Template>>> {
     let sources = db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Company)?;
         Ok(templates::list(c)?)
     })
     .await?;
@@ -2758,7 +2805,7 @@ async fn get_template(
     Query(q): Query<TemplatePath>,
 ) -> ApiResult<Response> {
     let source = db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Company)?;
         source_or_404(c, &id)
     })
     .await?;
@@ -3058,11 +3105,10 @@ async fn delete_gate(State(st): S, actor: Actor, Path(name): Path<String>) -> Ap
 
 async fn list_gate_requests(State(st): S, actor: Actor) -> ApiResult<Json<Vec<gates::Request>>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Company)?;
         let mut out = Vec::new();
         for r in gates::requests(c, false)? {
-            let project = store::get_task(c, &r.task_id)?.and_then(|t| t.project_id);
-            if check(c, &actor, Permission::Read, project.as_deref()).is_ok() {
+            if seen_task(c, &actor, &r.task_id).is_ok() {
                 out.push(r);
             }
         }
@@ -3134,11 +3180,10 @@ use super::mail;
 
 async fn list_mails(State(st): S, actor: Actor) -> ApiResult<Json<Vec<mail::Mail>>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Company)?;
         let mut out = Vec::new();
         for m in mail::list(c)? {
-            let project = store::get_task(c, &m.task_id)?.and_then(|t| t.project_id);
-            if check(c, &actor, Permission::Read, project.as_deref()).is_ok() {
+            if seen_task(c, &actor, &m.task_id).is_ok() {
                 out.push(m);
             }
         }
@@ -3256,7 +3301,7 @@ use super::skills;
 
 async fn list_skills(State(st): S, actor: Actor) -> ApiResult<Json<Vec<skills::Skill>>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Company)?;
         Ok(Json(skills::list(c)?))
     })
     .await
@@ -3264,7 +3309,7 @@ async fn list_skills(State(st): S, actor: Actor) -> ApiResult<Json<Vec<skills::S
 
 async fn get_skill(State(st): S, actor: Actor, Path(name): Path<String>) -> ApiResult<Json<serde_json::Value>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Company)?;
         let files = skills::files(c, &name)?;
         if files.is_empty() {
             return Err(ApiError::NotFound(format!("skill {name}")));
@@ -3330,7 +3375,7 @@ use super::connectors;
 /// Everyone sees which connectors exist; only company managers see how they are set up.
 async fn list_connectors(State(st): S, actor: Actor) -> ApiResult<Json<Vec<serde_json::Value>>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Company)?;
         let full = actor.can(Permission::ManageCompany, None);
         Ok(Json(
             connectors::list(c)?
@@ -3389,12 +3434,7 @@ async fn delete_connector(State(st): S, actor: Actor, Path(name): Path<String>) 
 use super::artifacts;
 
 async fn task_results_dir(st: &WorkerState, actor: Actor, id: String) -> ApiResult<std::path::PathBuf> {
-    let task = db(st, move |c| {
-        let task = task_or_404(c, &id)?;
-        check(c, &actor, Permission::Read, task.project_id.as_deref())?;
-        Ok(task)
-    })
-    .await?;
+    let task = db(st, move |c| seen_task(c, &actor, &id)).await?;
     Ok(artifacts::results_dir(&st.sched.layout(), &task))
 }
 
@@ -3483,26 +3523,25 @@ async fn create_chat(State(st): S, actor: Actor, Json(b): Json<NewChat>) -> ApiR
     .await
 }
 
-/// A chat belongs to the person who started it; agent managers may look in for oversight.
-fn own_chat(c: &Connection, actor: &Actor, id: &str, p: Permission) -> ApiResult<chat::Chat> {
-    check(c, actor, p, None)?;
+/// The chat, for reading.
+fn seen_chat(c: &Connection, actor: &Actor, id: &str) -> ApiResult<chat::Chat> {
     let chat = chat::get(c, id)?.ok_or_else(|| ApiError::NotFound(format!("chat {id}")))?;
-    if chat.created_by != actor.id && !actor.can(Permission::ManageAgents, None) {
-        return Err(ApiError::NotFound(format!("chat {id}")));
-    }
+    see(actor, &Object::Chat { by: &chat.created_by })?;
     Ok(chat)
+}
+
+/// The chat, for writing to it.
+fn own_chat(c: &Connection, actor: &Actor, id: &str) -> ApiResult<chat::Chat> {
+    check(c, actor, Permission::WriteTasks, None)?;
+    seen_chat(c, actor, id)
 }
 
 async fn list_chats(State(st): S, actor: Actor) -> ApiResult<Json<Vec<chat::Chat>>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
-        let all = actor.can(Permission::ManageAgents, None);
-        Ok(Json(
-            chat::list(c)?
-                .into_iter()
-                .filter(|ch| all || ch.created_by == actor.id)
-                .collect(),
-        ))
+        see(&actor, &Object::Company)?;
+        let mut all = chat::list(c)?;
+        all.retain(|ch| visible(&actor, &Object::Chat { by: &ch.created_by }));
+        Ok(Json(all))
     })
     .await
 }
@@ -3510,7 +3549,7 @@ async fn list_chats(State(st): S, actor: Actor) -> ApiResult<Json<Vec<chat::Chat
 async fn get_chat(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
     let i = id.clone();
     let (c, msgs) = db(&st, move |c| {
-        let chat = own_chat(c, &actor, &i, Permission::Read)?;
+        let chat = seen_chat(c, &actor, &i)?;
         Ok((chat, chat::messages(c, &i)?))
     })
     .await?;
@@ -3534,7 +3573,7 @@ async fn post_chat_message(
         return Err(bad("body is required"));
     }
     let (a, i) = (actor.clone(), id.clone());
-    db(&st, move |c| own_chat(c, &a, &i, Permission::WriteTasks)).await?;
+    db(&st, move |c| own_chat(c, &a, &i)).await?;
     match st.sched.chat_send(&id, &actor.id, &b.body).await {
         Ok(()) => Ok(StatusCode::ACCEPTED),
         Err(ChatError::Busy) => Err(bad("all chat slots are busy; try again in a moment")),
@@ -3546,7 +3585,7 @@ async fn post_chat_message(
 
 async fn close_chat(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
     let i = id.clone();
-    db(&st, move |c| own_chat(c, &actor, &i, Permission::WriteTasks)).await?;
+    db(&st, move |c| own_chat(c, &actor, &i)).await?;
     st.sched.chat_close(&id).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -3558,7 +3597,7 @@ async fn chat_task(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiRes
     let _turning = TURNING.lock().await;
     let (i, a) = (id.clone(), actor.clone());
     let fields = db(&st, move |c| {
-        let chat = own_chat(c, &a, &i, Permission::WriteTasks)?;
+        let chat = own_chat(c, &a, &i)?;
         if chat.task_id.is_some() {
             return Err(ApiError::Conflict("this chat is already a task".into()));
         }
@@ -3581,8 +3620,10 @@ use super::routines::{self, Fired, RoutineFields};
 
 async fn list_routines(State(st): S, actor: Actor) -> ApiResult<Json<Vec<routines::Routine>>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
-        Ok(Json(routines::list(c)?))
+        see(&actor, &Object::Company)?;
+        let mut all = routines::list(c)?;
+        all.retain(|r| visible(&actor, &Object::Department(&r.department_id)));
+        Ok(Json(all))
     })
     .await
 }
@@ -3797,7 +3838,7 @@ async fn usage_report(State(st): S, actor: Actor, Query(q): Query<UsageQuery>) -
         None => super::usage::year_month(now_ms()),
     };
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Company)?;
         Ok(Json(super::usage::report(c, y, m)?))
     })
     .await
@@ -3874,12 +3915,12 @@ async fn delete_budget(State(st): S, actor: Actor, Path((scope, id)): Path<(Stri
 
 async fn list_approvals(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::Value>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Company)?;
         let mut q = c.prepare(
             "SELECT a.id, a.task_id, a.agent_id, g.name, a.tool_name, a.input, a.status, a.reason, a.created_ms
              FROM approvals a JOIN agents g ON g.id=a.agent_id ORDER BY a.created_ms DESC LIMIT 200",
         )?;
-        let rows: Vec<serde_json::Value> = q
+        let mut rows: Vec<serde_json::Value> = q
             .query_map([], |r| {
                 Ok(json!({
                     "id": r.get::<_, String>(0)?, "task_id": r.get::<_, String>(1)?, "agent_id": r.get::<_, String>(2)?,
@@ -3889,6 +3930,7 @@ async fn list_approvals(State(st): S, actor: Actor) -> ApiResult<Json<serde_json
                 }))
             })?
             .collect::<Result<_, _>>()?;
+        rows.retain(|r| seen_task(c, &actor, r["task_id"].as_str().unwrap_or_default()).is_ok());
         Ok(Json(json!(rows)))
     })
     .await
@@ -3958,30 +4000,25 @@ async fn decide_approval(
 
 async fn list_plans(State(st): S, actor: Actor) -> ApiResult<Json<Vec<serde_json::Value>>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Company)?;
         let mut q = c.prepare(
-            "SELECT p.id, p.task_id, t.title, t.project_id, a.name, p.summary, p.steps, p.status, p.reason, p.created_ms
+            "SELECT p.id, p.task_id, t.title, a.name, p.summary, p.steps, p.status, p.reason, p.created_ms
              FROM plans p JOIN tasks t ON t.id=p.task_id JOIN agents a ON a.id=p.agent_id
              ORDER BY p.status='pending' DESC, p.created_ms DESC LIMIT 100",
         )?;
-        let rows: Vec<(serde_json::Value, Option<String>)> = q
+        let mut rows: Vec<serde_json::Value> = q
             .query_map([], |r| {
-                let steps: String = r.get(6)?;
-                Ok((
+                let steps: String = r.get(5)?;
+                Ok(
                     json!({"id": r.get::<_, String>(0)?, "task_id": r.get::<_, String>(1)?, "task_title": r.get::<_, String>(2)?,
-                           "agent": r.get::<_, String>(4)?, "summary": r.get::<_, String>(5)?,
+                           "agent": r.get::<_, String>(3)?, "summary": r.get::<_, String>(4)?,
                            "steps": serde_json::from_str::<serde_json::Value>(&steps).unwrap_or_default(),
-                           "status": r.get::<_, String>(7)?, "reason": r.get::<_, Option<String>>(8)?, "created_ms": r.get::<_, i64>(9)?}),
-                    r.get(3)?,
-                ))
+                           "status": r.get::<_, String>(6)?, "reason": r.get::<_, Option<String>>(7)?, "created_ms": r.get::<_, i64>(8)?}),
+                )
             })?
             .collect::<Result<_, _>>()?;
-        Ok(Json(
-            rows.into_iter()
-                .filter(|(_, p)| check(c, &actor, Permission::Read, p.as_deref()).is_ok())
-                .map(|(v, _)| v)
-                .collect(),
-        ))
+        rows.retain(|r| seen_task(c, &actor, r["task_id"].as_str().unwrap_or_default()).is_ok());
+        Ok(Json(rows))
     })
     .await
 }
@@ -4140,7 +4177,7 @@ async fn create_plan_steps(
 
 async fn list_proposals(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::Value>> {
     db(&st, move |c| {
-        check(c, &actor, Permission::Read, None)?;
+        see(&actor, &Object::Company)?;
         let mut q = c.prepare(
             "SELECT p.id, a.name, t.name, p.body, p.reason, p.status, p.created_ms FROM proposals p
              JOIN agents a ON a.id=p.agent_id LEFT JOIN agents t ON t.id=p.target_agent_id
@@ -4226,10 +4263,14 @@ fn memory_file(st: &WorkerState, agent: &str, file: &str) -> ApiResult<std::path
     Ok(st.sched.agent_memory_dir(agent).join(file))
 }
 
-async fn agent_exists(st: &WorkerState, actor: Actor, id: &str, p: Permission) -> ApiResult<()> {
+/// The agent, for reading its memory; writing it needs `manage` as well.
+async fn agent_exists(st: &WorkerState, actor: Actor, id: &str, manage: bool) -> ApiResult<()> {
     let id = id.to_owned();
     db(st, move |c| {
-        check(c, &actor, p, None)?;
+        see(&actor, &Object::Agent(&id))?;
+        if manage {
+            check(c, &actor, Permission::ManageAgents, None)?;
+        }
         store::get_agent(c, &id)?
             .map(|_| ())
             .ok_or(ApiError::NotFound(format!("agent {id}")))
@@ -4265,7 +4306,7 @@ async fn write_no_follow(path: &std::path::Path, data: Vec<u8>) -> ApiResult<()>
 }
 
 async fn list_memory(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<Vec<serde_json::Value>>> {
-    agent_exists(&st, actor, &id, Permission::Read).await?;
+    agent_exists(&st, actor, &id, false).await?;
     let mut out = Vec::new();
     if let Ok(mut rd) = tokio::fs::read_dir(st.sched.agent_memory_dir(&id)).await {
         while let Ok(Some(e)) = rd.next_entry().await {
@@ -4280,7 +4321,7 @@ async fn list_memory(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiR
 }
 
 async fn read_memory(State(st): S, actor: Actor, Path((id, file)): Path<(String, String)>) -> ApiResult<Response> {
-    agent_exists(&st, actor, &id, Permission::Read).await?;
+    agent_exists(&st, actor, &id, false).await?;
     let path = memory_file(&st, &id, &file)?;
     // The agent can write this directory: open without following a link it planted (also not
     // one swapped in after a check), and only a regular file.
@@ -4320,7 +4361,7 @@ async fn write_memory(
     Json(b): Json<MemoryBody>,
 ) -> ApiResult<StatusCode> {
     let who = (actor.kind, actor.id.clone());
-    agent_exists(&st, actor, &id, Permission::ManageAgents).await?;
+    agent_exists(&st, actor, &id, true).await?;
     let path = memory_file(&st, &id, &file)?;
     tokio::fs::create_dir_all(st.sched.agent_memory_dir(&id))
         .await
@@ -4645,7 +4686,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_identity_is_401_and_non_member_403() {
+    async fn missing_identity_is_401_and_a_stranger_sees_nothing() {
         let (app, _st, _d) = app();
         assert_eq!(
             call_as(&app, None, "GET", "/tasks", json!(null)).await.0,
@@ -4655,7 +4696,7 @@ mod tests {
             call_as(&app, Some(("stranger", false)), "GET", "/tasks", json!(null))
                 .await
                 .0,
-            StatusCode::FORBIDDEN
+            StatusCode::NOT_FOUND
         );
         assert_eq!(
             call_as(&app, Some(("stranger", false)), "GET", "/me", json!(null))
@@ -4665,6 +4706,151 @@ mod tests {
         );
         let (s, me) = call(&app, "GET", "/me", json!(null)).await;
         assert_eq!((s, me["role"].clone()), (StatusCode::OK, json!("admin")));
+    }
+
+    /// Every GET route, with what a person who is not in the company gets: 404 means the route
+    /// asks `authz::visible`, 403 is an admin page (a right, not visibility) or `/me`.
+    const READS: &[(&str, u16)] = &[
+        ("/health", 200),
+        ("/me", 403),
+        ("/members", 404),
+        ("/departments", 404),
+        ("/projects", 404),
+        ("/projects/{id}", 404),
+        ("/projects/{id}/rights", 404),
+        ("/mission", 404),
+        ("/goals", 404),
+        ("/agents", 404),
+        ("/templates", 404),
+        ("/templates/sources", 404),
+        ("/templates/sources/{id}/file", 404),
+        ("/agents/{id}", 404),
+        ("/agents/{id}/agent.md", 404),
+        ("/agents/{id}/doc", 404),
+        ("/agents/{id}/revisions", 404),
+        ("/agents/{id}/memory", 404),
+        ("/agents/{id}/memory/{file}", 404),
+        ("/tasks", 404),
+        ("/tasks/{id}", 404),
+        ("/settings", 404),
+        ("/documents", 404),
+        ("/documents/{id}", 404),
+        ("/documents/{id}/revisions", 404),
+        ("/documents/{id}/revisions/{rev}", 404),
+        ("/tasks/{id}/runs", 404),
+        ("/tasks/{id}/artifacts", 404),
+        ("/tasks/{id}/artifacts/{*path}", 404),
+        ("/runs/{id}", 404),
+        ("/runs/{id}/events", 404),
+        ("/inbox", 404),
+        ("/approvals", 404),
+        ("/proposals", 404),
+        ("/plans", 404),
+        ("/audit", 403),
+        ("/usage", 404),
+        ("/chats", 404),
+        ("/chats/{id}", 404),
+        ("/routines", 404),
+        ("/nextcloud", 403),
+        ("/gates", 403),
+        ("/gate-requests", 404),
+        ("/mails", 404),
+        ("/skills", 404),
+        ("/skills/{name}", 404),
+        ("/connectors", 404),
+        ("/secrets", 403),
+        ("/service-keys", 403),
+    ];
+    /// Nothing is seeded for these, so the admin gets 404 too; they ask `visible` before they look.
+    const UNSEEDED: &[&str] = &[
+        "/templates/sources/{id}/file",
+        "/agents/{id}/memory/{file}",
+        "/tasks/{id}/artifacts/{*path}",
+        "/skills/{name}",
+    ];
+
+    /// The table the org model spec (§6) asks for. A GET route that is missing here fails it.
+    #[tokio::test]
+    async fn every_read_route_asks_visible() {
+        let src = include_str!("api.rs");
+        let src = &src[src.find("pub fn router(").unwrap()..];
+        let routed: Vec<&str> = src[..src.find(".route_layer(").unwrap()]
+            .split(".route(")
+            .skip(1)
+            .filter(|r| r.contains(" get("))
+            .map(|r| r.split('"').nth(1).unwrap())
+            .collect();
+        let listed: Vec<&str> = READS.iter().map(|(p, _)| *p).collect();
+        assert_eq!(
+            routed, listed,
+            "every GET route of the router has a row in READS, in order"
+        );
+
+        let (app, st, _d) = app();
+        member(&app, "m", "member").await;
+        let agent = agent_id(&app, "a").await;
+        let id = |v: (StatusCode, serde_json::Value)| v.1["id"].as_str().unwrap().to_owned();
+        let project = id(call(&app, "POST", "/projects", json!({"name": "infra"})).await);
+        let task = id(call(
+            &app,
+            "POST",
+            "/tasks",
+            json!({"title": "t", "assignee_agent_id": agent}),
+        )
+        .await);
+        let doc = id(call(&app, "POST", "/documents", json!({"title": "Handbook"})).await);
+        let chat = id(call(&app, "POST", "/chats", json!({"agent_id": agent})).await);
+        let run = call(&app, "GET", &format!("/tasks/{task}/runs"), json!(null)).await.1[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for (route, stranger) in READS {
+            let own = match route.split('/').nth(1).unwrap() {
+                "projects" => &project,
+                "agents" => &agent,
+                "tasks" => &task,
+                "documents" => &doc,
+                "chats" => &chat,
+                "runs" => &run,
+                _ => "x",
+            };
+            let path = route
+                .replace("{id}", own)
+                .replace("{rev}", "1")
+                .replace("{file}", "notes.md")
+                .replace("{*path}", "a.txt")
+                .replace("/file", "/file?path=a.md");
+            let seeded = if UNSEEDED.contains(route) { 404 } else { 200 };
+            assert_eq!(call(&app, "GET", &path, json!(null)).await.0, seeded, "admin, {route}");
+            let s = call_as(&app, Some(("stranger", false)), "GET", &path, json!(null))
+                .await
+                .0;
+            assert_eq!(s, *stranger, "stranger, {route}");
+        }
+
+        // A chat's run is the chat: the admin's is not for another member, whatever the route.
+        let (a, ch) = (agent.clone(), chat.clone());
+        st.sched
+            .db()
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO runs(id, agent_id, kind, trigger, status, attempt, not_before_ms, created_ms, chat_id)
+                     VALUES('r-chat', ?1, 'chat', 'chat', 'finished', 1, 0, 0, ?2)",
+                    params![a, ch],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        for path in [
+            format!("/chats/{chat}"),
+            "/runs/r-chat".into(),
+            "/runs/r-chat/events".into(),
+        ] {
+            assert_eq!(call(&app, "GET", &path, json!(null)).await.0, StatusCode::OK, "{path}");
+            let s = call_as(&app, Some(("m", false)), "GET", &path, json!(null)).await.0;
+            assert_eq!(s, StatusCode::NOT_FOUND, "member, {path}");
+        }
     }
 
     #[tokio::test]

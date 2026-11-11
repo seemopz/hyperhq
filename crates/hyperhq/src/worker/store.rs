@@ -682,13 +682,6 @@ pub fn notify_user(c: &Connection, user: &str, kind: &str, task_id: Option<&str>
 }
 
 /// Open items for `user`: their own and the shared ones.
-pub fn inbox_for(c: &Connection, user: &str) -> anyhow::Result<Vec<InboxItem>> {
-    Ok(open_inbox(c)?
-        .into_iter()
-        .filter(|i| i.user_id.as_deref().is_none_or(|u| u == user))
-        .collect())
-}
-
 pub fn open_inbox(c: &Connection) -> anyhow::Result<Vec<InboxItem>> {
     let mut st = c.prepare(
         "SELECT id,kind,task_id,run_id,message,count,created_ms,updated_ms,resolved_ms,user_id FROM inbox

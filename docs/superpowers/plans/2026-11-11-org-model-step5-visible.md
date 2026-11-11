@@ -17,7 +17,7 @@
 - Do not edit `crates/fake-claude/fixtures/`, `target/`, `web/dist/`, `web/node_modules/`, the spec, `run/sandbox.rs`, `Vault`, `Budget` or the run queue limits.
 
 ## Decisions
-1. **Signature:** `visible(actor: &Actor, object: &Object) -> bool`, pure, no database. `Object` names the kind and carries what a rule needs: `Company`, `Department(id)`, `Project(id)`, `Agent(id)`, `Task(&Task)` (department and project are on the task), `Run(Option<&Task>)`, `Document(project)`, `Inbox(addressee)`, `Chat(starter)`.
+1. **Signature:** `visible(actor: &Actor, object: &Object) -> bool`, pure, no database. `Object` names the kind and carries what a rule needs: `Company`, `Department(id)`, `Project(id)`, `Agent(id)`, `Task { department, project }`, `Document { project }`, `Inbox { to }`, `Chat { by }`. A run is read as its task or, for a chat run, as its chat (this closes a gap: any member who knew a chat run's id could read its events).
 2. **The actor carries no department memberships yet.** No v1 rule reads them; loading them on every request would be dead weight. "Restricted" (later) adds them to `Actor` in the one extractor, plus a rule in `visible`.
 3. **v1 rules** (today's behaviour, now in one place): a person without a company role sees nothing; a personal inbox item is seen by its addressee only; a chat by the person who started it and by admins; agents and service keys see no personal items; everything else is open.
 4. **Hidden means 404**, also for a person who is not in the company (was 403). `GET /me` keeps its 403, which the UI uses to tell "not a member".

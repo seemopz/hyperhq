@@ -271,7 +271,7 @@ async fn unauthenticated_and_non_member_access_is_refused() {
         .raw_request("GET", "/api/company/tasks", Value::Null, Some(&eve))
         .await
         .unwrap();
-    assert_eq!(status, 403);
+    assert_eq!(status, 404, "a stranger sees nothing");
 }
 
 /// An agent delegates through HyperHQ's MCP tools; the helper is woken on the sub-task.

@@ -52,6 +52,8 @@ Every person has one role in the company.
 | **member** | Read tasks, runs, agents, documents and costs, plus: create and edit tasks, comment, assign work, decide approvals, plans and mail drafts, stop runs, write documents, chat with agents, run routines by hand, create personal agents (when allowed). |
 | **admin** | Everything. Also: agents, skills, settings, members, departments, projects, goals, mission, routines, connectors, gates, secrets, service keys, budgets, Nextcloud mirror, audit log. |
 
+Reading is open: everyone in the company sees every department, project, task, run, document and the costs. Only two things are personal: inbox items addressed to you (nobody else sees them, admins included) and your chats (you and admins). Someone who is not in the company sees nothing.
+
 A **department lead** additionally manages their department's projects, routines and people, and triages its inbox. See [Departments](#departments).
 
 The **Owner** (the login that runs the instance) is an admin of the company. In the UI, only the Owner creates logins, adds people to the company and resets passwords. The member list shows the Owner with the badge **owner**.
@@ -60,7 +62,7 @@ The **Owner** (the login that runs the instance) is an admin of the company. In 
 
 | Project right | Inside that project |
 |---|---|
-| **read** | Read only. |
+| **read** | Read only: no changes in this project. Reading itself is open to everyone in the company. |
 | **write** | Create and change tasks, comment, decide approvals, write documents. |
 | **manage** | As write, plus: rename the project, edit its description, set rights, override project settings, let held tasks through. |
 
