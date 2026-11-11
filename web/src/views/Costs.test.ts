@@ -34,6 +34,12 @@ suite("costs", () => {
     expect(html).toMatch(/<tfoot><tr><td>Total<\/td><td class="num" data-th="tokens"[^>]*>10\.0M<\/td><td data-th="share">100 %<\/td><td class="num" data-th="cost">\$11\.00<\/td><td class="num" data-th="runs">4<\/td>/);
     expect(renderToStaticMarkup(createElement(CostTable, { title: "Name", what: "agent", rows: [], name: () => "" }))).toContain("No runs in this month.");
   });
+
+  it("shows no shares when the group has no tokens", () => {
+    const html = renderToStaticMarkup(createElement(CostTable, { title: "Name", what: "agent", rows: [u("odin", 0, 0, 2)], name: (r: Usage) => r.name }));
+    expect(html).not.toContain(" %");
+    expect(html.match(/<td data-th="share">—<\/td>/g)).toHaveLength(2);
+  });
 });
 
 suite("notifications", () => {
