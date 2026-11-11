@@ -199,7 +199,7 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let model = arg_value(&args, "--model").unwrap_or_default();
     let Some(name) = model.strip_prefix("fake:") else {
-        eprintln!("fake-claude: --model must be fake:<scenario>, got {model:?}");
+        eprintln!("fake-claude: --model must be fake:<scenario> (e.g. fake:success or fake:crash), got {model:?}");
         std::process::exit(2);
     };
     // Fails whenever asked to resume a session; otherwise behaves like `success`.
