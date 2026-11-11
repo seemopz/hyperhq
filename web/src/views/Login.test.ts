@@ -2,7 +2,7 @@ import { describe as suite, expect, it } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ApiError } from "../api";
-import { Login, loginError, openCommand, summaryLines } from "./Login";
+import { bootLines, Login, loginError, openCommand, summaryLines } from "./Login";
 
 const noop = () => undefined;
 
@@ -26,6 +26,14 @@ suite("terminal login", () => {
       "3 items wait in your inbox",
       "25 % of this month's token budget used",
     ]);
+  });
+
+  it("claims a sandbox only when the worker reports one", () => {
+    const texts = (sandbox?: string) => bootLines(sandbox).map((l) => l.text);
+    expect(texts("bwrap")).toContain("Started the sandbox for agent runs");
+    expect(bootLines("off")).toContainEqual({ text: "Sandbox is off (dev)", warn: true });
+    expect(texts("off").join()).not.toMatch(/Started the sandbox/);
+    expect(texts().join()).not.toMatch(/sandbox/i);
   });
 
   it("starts as a terminal with a heading, the tty pane and a live output", () => {

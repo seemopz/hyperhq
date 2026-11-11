@@ -150,14 +150,14 @@ export function Costs() {
   );
 }
 
-/// One usage group as a table with a share bar and a sum line; on phones each row is a compact card (Costs.css).
+/// One usage group as a table with a share bar and a sum line (no shares when the group has no tokens); on phones each row is a compact card (Costs.css).
 export function CostTable({ title, what, rows, name }: { title: string; what: string; rows: Usage[]; name: (u: Usage) => React.ReactNode }) {
   if (!rows.length) return <Empty title="No runs in this month." />;
   const sum = rows.reduce((a, u) => ({ tokens: a.tokens + u.tokens, cost_usd: a.cost_usd + u.cost_usd, runs: a.runs + u.runs }), { tokens: 0, cost_usd: 0, runs: 0 });
   const cells = (u: Omit<Usage, "key" | "name">, share: React.ReactNode) => (
     <>
       <td className="num" data-th="tokens" title={`${u.tokens.toLocaleString()} tokens`}>{tok(u.tokens)}</td>
-      <td data-th="share">{share}</td>
+      <td data-th="share">{sum.tokens > 0 ? share : "—"}</td>
       <td className="num" data-th="cost">{usd(u.cost_usd)}</td>
       <td className="num" data-th="runs">{u.runs}</td>
     </>
