@@ -737,13 +737,10 @@ mod tests {
         assert_eq!(send_reminders(&c, 9 * 86_400_000 + 2).unwrap(), 0, "once");
         assert_eq!(send_reminders(&c, 10 * 86_400_000).unwrap(), 1);
         assert_eq!(send_reminders(&c, 11 * 86_400_000).unwrap(), 0);
-        let items = crate::worker::store::inbox_for(&c, "u1").unwrap();
+        let items = crate::worker::store::open_inbox(&c).unwrap();
         assert_eq!(items.len(), 1, "one open reminder item, updated");
         assert_eq!(items[0].count, 2);
-        assert!(
-            crate::worker::store::inbox_for(&c, "u2").unwrap().is_empty(),
-            "personal"
-        );
+        assert_eq!(items[0].user_id.as_deref(), Some("u1"), "personal");
     }
 
     #[test]

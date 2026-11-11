@@ -278,18 +278,36 @@ impl Scheduler {
             let (secret_env, missing) = self
                 .db
                 .call(move |c| {
-                    super::secrets::materialize(
-                        &vault,
-                        c,
-                        &names,
-                        &super::grants::for_run(c, &rid)?.secrets,
-                        &d,
-                        Who {
-                            kind: "agent",
-                            id: &aid,
-                        },
-                        may_merge,
-                    )
+                    let granted = super::grants::for_run(c, &rid)?.secrets;
+                    let who = Who {
+                        kind: "agent",
+                        id: &aid,
+                    };
+                    let out = super::secrets::materialize(&vault, c, &names, &granted, &d, who, may_merge)?;
+                    // Secrets that exist and only lack a grant: tell people, like a missing connector.
+                    let mut ungranted = Vec::new();
+                    for n in out.1.iter().filter(|n| !granted.contains(*n)) {
+                        let exists: bool =
+                            c.query_row("SELECT EXISTS(SELECT 1 FROM secrets WHERE name=?1)", [n], |r| r.get(0))?;
+                        if exists && !super::secrets::worker_only(c, n)? {
+                            ungranted.push(n.as_str());
+                        }
+                    }
+                    if !ungranted.is_empty() {
+                        let (tid, agent, dept): (Option<String>, String, String) = c.query_row(
+                            "SELECT r.task_id, a.name, d.name FROM runs r JOIN agents a ON a.id=r.agent_id
+                             JOIN departments d ON d.id=r.department_id WHERE r.id=?1",
+                            [&rid],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )?;
+                        let msg = format!(
+                            "Agent {agent} ran without secrets it lists: {}. The department {dept} was not granted them. \
+                             An admin grants them on the department's page under \"secrets and connectors\".",
+                            ungranted.join(", ")
+                        );
+                        store::upsert_inbox(c, "secret_not_granted", tid.as_deref(), Some(&rid), &msg)?;
+                    }
+                    Ok(out)
                 })
                 .await?;
             env.extend(secret_env);
@@ -1977,6 +1995,27 @@ mod tests {
             !reads.contains(&"other:token".to_owned()),
             "nor are listed ones the department was not granted"
         );
+        // The withheld secret is one open notice, however often the agent runs; the granted one is none.
+        f.s.enqueue(&a, &t, "comment").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let notices: Vec<(String, i64)> =
+            f.s.db
+                .call(|c| {
+                    let mut q = c.prepare("SELECT message, count FROM inbox WHERE kind='secret_not_granted'")?;
+                    Ok(q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<Result<_, _>>()?)
+                })
+                .await
+                .unwrap();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        let (msg, count) = &notices[0];
+        assert_eq!(*count, 2);
+        assert!(
+            msg.contains("other:token") && msg.contains("Agent ops") && msg.contains("General"),
+            "{msg}"
+        );
+        assert!(!msg.contains("github:token"), "{msg}");
     }
 
     #[tokio::test]

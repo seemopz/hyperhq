@@ -1,7 +1,7 @@
 //! HyperHQ's own tools for agents (spec §8), served on the worker socket under `/mcp/*` and
 //! reached by the CLI through `hyperhq mcp-stdio`. Every call carries the run's token; the tools
 //! act as that agent. Changes are limited to its run's task, its sub-tasks and tasks it created;
-//! reading tasks, comments and documents covers the whole company, like a member's view.
+//! reading tasks, comments and documents covers what `authz::visible` shows the agent.
 
 use std::sync::Arc;
 
@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::agents;
 use super::api::{self, ApiError, ApiResult, TaskUpdate, WorkerState, db, task_or_404};
 use super::audit::{self, Who};
-use super::authz::{Actor, ActorKind};
+use super::authz::{Actor, ActorKind, Object};
 use super::documents;
 use super::domain;
 use super::store::{self, NewTask};
@@ -243,11 +243,12 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
     let task_id = arg_str(&args, "task_id").unwrap_or_else(|| caller.task_id.clone());
     match name {
         "get_task" => {
+            let actor = caller.actor();
             db(st, move |c| {
-                let task = task_or_404(c, &task_id)?;
+                let task = api::seen_task(c, &actor, &task_id)?;
                 let deps = domain::dependencies(c, &task_id)?;
                 let children = domain::children(c, &task_id)?;
-                let documents = documents::attached(c, &task_id)?;
+                let documents = api::seen_documents(&actor, documents::attached(c, &task_id)?);
                 Ok(json!({ "task": task, "depends_on": deps, "children": children, "documents": documents }))
             })
             .await
@@ -258,6 +259,7 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                 // A chat has no task: its agent reads company-wide pages by title, any page by id.
                 let project = if caller.chat { None } else { task_or_404(c, &caller.task_id)?.project_id };
                 api::documents_on(c, project.as_deref())?;
+                let actor = caller.actor();
                 let doc = match (arg_str(&args, "id"), arg_str(&args, "title")) {
                     (Some(id), _) => Some(api::document_or_404(c, &id)?),
                     // The task's project first, then the company-wide page of that title.
@@ -271,6 +273,8 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                     (None, None) => None,
                 };
                 if let Some(d) = doc {
+                    let project = d.project_id.as_deref();
+                    api::see(&actor, &Object::Document { project })?;
                     // The page's own project decides whether documents are on there.
                     api::documents_on(c, d.project_id.as_deref())?;
                     let open: Vec<Value> = documents::comments(c, &d.id)?
@@ -285,7 +289,7 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                     Some(q) => documents::search(c, &q, 30)?,
                     None => documents::list(c)?,
                 };
-                Ok(json!(pages))
+                Ok(json!(api::seen_documents(&actor, pages)))
             })
             .await
         }
@@ -355,8 +359,9 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             let before_ms = args.get("before_ms").and_then(Value::as_i64).unwrap_or(i64::MAX);
             let before_id = arg_str(&args, "before");
             let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(20).clamp(1, 50);
+            let actor = caller.actor();
             db(st, move |c| {
-                task_or_404(c, &task_id)?;
+                api::seen_task(c, &actor, &task_id)?;
                 // A comment id is an exact cursor: comments in the same millisecond are not skipped.
                 let (before, id) = match before_id {
                     Some(id) => {
@@ -488,18 +493,19 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             Ok(json!({ "task_id": t.id }))
         }
         "list_inbox" => {
-            let agent = caller.agent_id.clone();
+            let actor = caller.actor();
             db(st, move |c| {
-                let d = led_department(c, &agent)?;
+                let d = led_department(c, &actor.id)?;
                 let mut q = c.prepare(
                     "SELECT id, title FROM tasks WHERE department_id=?1 AND triage=1
                        AND status NOT IN ('done', 'cancelled') ORDER BY created_ms",
                 )?;
-                let rows: Vec<Value> = q
+                let mut rows: Vec<Value> = q
                     .query_map([d], |r| {
                         Ok(json!({"task_id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?}))
                     })?
                     .collect::<Result<_, _>>()?;
+                rows.retain(|r| api::seen_task(c, &actor, r["task_id"].as_str().unwrap_or_default()).is_ok());
                 Ok(json!(rows))
             })
             .await
@@ -578,6 +584,7 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             let private = st.sched.run_private_dir(&caller.run_id);
             let wanted = arg_str(&args, "request_id");
             db(st, move |c| {
+                api::seen_task(c, &c2.actor(), &c2.task_id)?;
                 // Without an id: this agent's latest request on this task.
                 let req = match wanted {
                     Some(id) => super::gates::get_request(c, &id)?,

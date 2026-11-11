@@ -52,6 +52,8 @@ Every person has one role in the company.
 | **member** | Read tasks, runs, agents, documents and costs, plus: create and edit tasks, comment, assign work, decide approvals, plans and mail drafts, stop runs, write documents, chat with agents, run routines by hand, create personal agents (when allowed). |
 | **admin** | Everything. Also: agents, skills, settings, members, departments, projects, goals, mission, routines, connectors, gates, secrets, service keys, budgets, Nextcloud mirror, audit log. |
 
+Reading is open: everyone in the company sees every department, project, task, run, document and the costs. Only two things are personal: inbox items addressed to you (nobody else sees them, admins included) and your chats (you and admins). Someone who is not in the company sees nothing.
+
 A **department lead** additionally manages their department's projects, routines and people, and triages its inbox. See [Departments](#departments).
 
 The **Owner** (the login that runs the instance) is an admin of the company. In the UI, only the Owner creates logins, adds people to the company and resets passwords. The member list shows the Owner with the badge **owner**.
@@ -60,7 +62,7 @@ The **Owner** (the login that runs the instance) is an admin of the company. In 
 
 | Project right | Inside that project |
 |---|---|
-| **read** | Read only. |
+| **read** | Read only: no changes in this project. Reading itself is open to everyone in the company. |
 | **write** | Create and change tasks, comment, decide approvals, write documents. |
 | **manage** | As write, plus: rename the project, edit its description, set rights, override project settings, let held tasks through. |
 
@@ -179,6 +181,7 @@ Notices show a kind, a message, a count if it happened several times, **Open tas
 | **run failed** | The runs failed as often as the agent's retry rule allows. The task is `blocked`. | Fix the cause, then set the task to `open` or comment to wake the agent. |
 | **auth failure** | The `claude` CLI is not logged in, or its token expired. The task is `blocked`. | An admin renews the token (see [Secrets](#secrets)), then reopens the task. |
 | **connector missing** | A connector an agent should get is not available. | An admin fixes the connector or the agent. |
+| **secret not granted** | An agent lists a secret that the task's department or project was not granted. The run started without it. | An admin grants it on the department's page under **secrets and connectors** (see [Grants](#grants)), or removes it from the agent. |
 | **dependency cancelled** | A task this one waits for was cancelled. This task is `blocked`. | Remove the dependency or cancel this task. |
 | **assignee without rights** | A person's rights changed and they can no longer work on this task. | Reassign the task. |
 | **member left** | A member was removed. Their personal agents were paused. | Reassign their open tasks. |
@@ -710,7 +713,7 @@ A secret or connector reaches a run only if an admin **granted** it to the task'
 - A connector brings the secrets it refers to (`secret:NAME`); the list names them. They need no grant of their own, but an agent gets them as secret files only with a secret grant.
 - A connector listed on a project for every run counts as granted to that project.
 - A chat has no task: the grants of the agent's department apply.
-- Something an agent lists without a grant is skipped. For a connector a **connector missing** notice appears; a skipped secret is in the worker's log.
+- Something an agent lists without a grant is skipped. A **connector missing** or **secret not granted** notice appears in the inbox.
 - The CLI's own credential (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`) needs no grant.
 - Deleting a secret or connector removes its grants.
 - Grants decide what a run receives, not where a run may send it.
