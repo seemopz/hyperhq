@@ -260,7 +260,12 @@ pub fn insert_task(c: &Connection, n: &NewTask) -> anyhow::Result<Task> {
     let id = new_id();
     let department = match &n.department_id {
         Some(d) => d.clone(),
-        None => super::departments::default_for(c, n.project_id.as_deref(), Who::SYSTEM)?,
+        None => super::departments::default_for_task(
+            c,
+            n.project_id.as_deref(),
+            n.assignee_agent_id.as_deref(),
+            Who::SYSTEM,
+        )?,
     };
     c.execute(
         "INSERT INTO tasks(id,title,description,status,assignee_agent_id,project_id,goal_id,parent_task_id,labels,

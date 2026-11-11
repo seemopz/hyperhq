@@ -1458,7 +1458,14 @@ pub(crate) async fn create_task_as(st: &WorkerState, actor: Actor, mut n: NewTas
                 }
                 triage = n.assignee_agent_id.is_none() && n.assignee_user_id.is_none() && !belongs(c, &actor, d)?;
             }
-            None => n.department_id = Some(departments::default_for(c, n.project_id.as_deref(), actor.who())?),
+            None => {
+                n.department_id = Some(departments::default_for_task(
+                    c,
+                    n.project_id.as_deref(),
+                    n.assignee_agent_id.as_deref(),
+                    actor.who(),
+                )?)
+            }
         }
         check(c, &actor, Permission::WriteTasks, n.project_id.as_deref())?;
         validate_refs(c, &n)?;
@@ -7814,6 +7821,26 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
+        // No department named: the task follows its agent assignee, and can still be handed over.
+        call(&app, "PATCH", &format!("/agents/{a}"), json!({"department_id": ops})).await;
+        let (_, t) = call_as(
+            &app,
+            max,
+            "POST",
+            "/tasks",
+            json!({"title": "g", "assignee_agent_id": a}),
+        )
+        .await;
+        assert_eq!(
+            (t["department_id"].clone(), t["triage"].clone()),
+            (json!(ops), json!(false))
+        );
+        let uri = format!("/tasks/{}/handover", t["id"].as_str().unwrap());
+        let (s, t) = call(&app, "POST", &uri, json!({"department_id": "general"})).await;
+        assert_eq!(
+            (s, t["department_id"].clone(), t["triage"].clone()),
+            (StatusCode::OK, json!("general"), json!(true))
+        );
         // A person in no department: the oldest one takes their tasks.
         call(&app, "DELETE", "/departments/general/members/max", json!(null)).await;
         let (_, t) = call_as(&app, max, "POST", "/tasks", json!({"title": "f"})).await;

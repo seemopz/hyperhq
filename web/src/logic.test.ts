@@ -6,9 +6,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createElement } from "react";
 import { Markdown } from "./markdown";
 import { describe } from "./events";
-import { annotate, type DocComment, type Task } from "./api";
+import { annotate, type Agent, type DocComment, type Project, type Task } from "./api";
 import { findKey, keyList } from "./hotkeys";
-import { draftTitle } from "./views/NewTask";
+import { draftTitle, landsIn } from "./views/NewTask";
 import { Pane } from "./views/common";
 import { fyi, toEntries } from "./views/Inbox";
 import { navBlocks, shellState } from "./App";
@@ -173,6 +173,15 @@ suite("new task", () => {
     expect(t.endsWith("…")).toBe(true);
     expect(t.length).toBeLessThanOrEqual(61);
     expect(long.startsWith(t.slice(0, -1))).toBe(true);
+  });
+  it("names the department a task lands in: picked, project's, agent assignee's, mine", () => {
+    const project = { department_id: "dev" } as Project;
+    const nova = { department_id: "ops" } as Agent;
+    expect(landsIn("hr", project, nova, ["general"])).toBe("hr");
+    expect(landsIn("", project, nova, ["general"])).toBe("dev");
+    expect(landsIn("", undefined, nova, ["general"])).toBe("ops");
+    expect(landsIn("", undefined, undefined, ["general", "ops"])).toBe("general");
+    expect(landsIn("", undefined, undefined, [])).toBeUndefined();
   });
 });
 
