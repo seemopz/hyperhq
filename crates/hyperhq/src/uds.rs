@@ -12,6 +12,16 @@ use tokio::net::{UnixListener, UnixStream};
 
 /// Binds `path`, refusing if another process is serving it. A stale socket file is replaced.
 pub fn bind_exclusive(path: &Path) -> anyhow::Result<UnixListener> {
+    // Size of `sockaddr_un.sun_path`, which also holds the closing NUL.
+    let limit = if cfg!(target_os = "linux") { 108 } else { 104 };
+    let len = path.as_os_str().len();
+    if len >= limit {
+        bail!(
+            "socket path {} is {len} bytes long, the system allows at most {}: use a shorter run_dir",
+            path.display(),
+            limit - 1
+        );
+    }
     if path.exists() {
         if std::os::unix::net::UnixStream::connect(path).is_ok() {
             bail!("{} is in use: another process is already serving it", path.display());
@@ -121,6 +131,14 @@ mod tests {
         let _live = bind_exclusive(&p).unwrap();
         let err = bind_exclusive(&p).unwrap_err().to_string();
         assert!(err.contains("in use"), "{err}");
+    }
+
+    #[test]
+    fn bind_exclusive_names_the_limit_for_a_too_long_path() {
+        let p = Path::new("/tmp").join("d".repeat(110)).join("w.sock");
+        let err = bind_exclusive(&p).unwrap_err().to_string();
+        assert!(err.contains("w.sock") && err.contains("at most 10"), "{err}");
+        assert!(!p.parent().unwrap().exists(), "nothing is created for a refused path");
     }
 
     #[tokio::test]
