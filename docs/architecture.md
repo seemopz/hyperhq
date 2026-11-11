@@ -564,7 +564,8 @@ subscription pause is not extended. `admin account-unpause` clears the pause eve
    - environment = the worker's allow-listed variables (`PASS_ENV`, `src/worker/mod.rs:38`) plus
      secrets: the agent's `secrets:` list, limited to what the run's department or the task's
      project was granted (`grants::for_run`), plus the CLI credential (`ENV_SECRETS`), materialised
-     by `secrets::materialize` (§7.4);
+     by `secrets::materialize` (§7.4); an existing secret withheld for lack of a grant files a
+     `secret_not_granted` inbox item;
    - in the sandbox a fresh `CLAUDE_CONFIG_DIR` and `HOME` inside the private dir;
    - the agent's `skills:` copied to `skills/.claude/skills/<name>/` (passed with `--add-dir`);
    - `settings.json`: permission rules from AGENT.md flags (`agents::permission_rules`,
