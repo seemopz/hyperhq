@@ -20,9 +20,12 @@ echo "Building HyperHQ and its web UI (the first build takes a few minutes)…"
 (cd "$root/web" && pnpm install --frozen-lockfile --silent && pnpm build >/dev/null)
 
 mkdir -p "$dir"
+# Sockets get a short path of their own: a Unix socket path is limited to about 100 bytes.
+run=$(mktemp -d /tmp/hyperhq-run.XXXXXX)
+trap 'rm -rf "$run"' EXIT
 cat > "$dir/hyperhq.toml" <<TOML
 data_dir = "$dir/data"
-run_dir = "$dir/run"
+run_dir = "$run"
 claude_bin = "$claude"
 web_dir = "$root/web/dist"
 # No bubblewrap on macOS: agents are not isolated (never on a server).
@@ -67,7 +70,7 @@ front=$!
 sleep 1
 hyperhq worker --company home &
 worker=$!
-trap 'kill $worker $front 2>/dev/null' EXIT INT TERM
+trap 'kill $worker $front 2>/dev/null; rm -rf "$run"' EXIT INT TERM
 # Ready when the worker is up and the missing sandbox is /health's only problem (503 by design on
 # this machine). A process that died says why above.
 tries=0

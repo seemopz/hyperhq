@@ -7,9 +7,12 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 dir=${HYPERHQ_DEV_DIR:-/tmp/hyperhq-dev}
 bin="$root/target/debug/hyperhq"
 mkdir -p "$dir"
+# Sockets get a short path of their own: a Unix socket path is limited to about 100 bytes.
+run=$(mktemp -d /tmp/hyperhq-run.XXXXXX)
+trap 'rm -rf "$run"' EXIT
 cat > "$dir/hyperhq.toml" <<TOML
 data_dir = "$dir/data"
-run_dir = "$dir/run"
+run_dir = "$run"
 claude_bin = "$root/target/debug/fake-claude"
 web_dir = "$root/web/dist"
 # No bubblewrap on macOS: agents are not isolated (never on a server).
@@ -30,5 +33,5 @@ front=$!
 sleep 1
 "$bin" --config "$dir/hyperhq.toml" worker --company lab &
 worker=$!
-trap 'kill $worker $front 2>/dev/null' EXIT INT TERM
+trap 'kill $worker $front 2>/dev/null; rm -rf "$run"' EXIT INT TERM
 wait
