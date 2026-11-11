@@ -234,6 +234,26 @@ pub fn default_for(c: &Connection, project: Option<&str>, creator: Who) -> anyho
     }
 }
 
+/// Where a new task belongs: like `default_for`, but without a project a person's (or the
+/// system's) task follows its agent assignee. An agent's own task stays in its department: work
+/// for another department is a handover (org model spec §4).
+pub fn default_for_task(
+    c: &Connection,
+    project: Option<&str>,
+    assignee_agent: Option<&str>,
+    creator: Who,
+) -> anyhow::Result<String> {
+    if let (None, Some(a)) = (project, assignee_agent)
+        && creator.kind != "agent"
+        && let Some(d) = c
+            .query_row("SELECT department_id FROM agents WHERE id=?1", [a], |r| r.get(0))
+            .optional()?
+    {
+        return Ok(d);
+    }
+    default_for(c, project, creator)
+}
+
 pub fn add_member(c: &Connection, department: &str, user: &str) -> anyhow::Result<()> {
     c.execute(
         "INSERT OR IGNORE INTO department_members(department_id, user_id, joined_ms) VALUES(?1, ?2, ?3)",
@@ -388,6 +408,37 @@ mod tests {
             default_for(&c, None, Who { kind: "human", id: "x" }).unwrap(),
             "general"
         );
+    }
+
+    #[test]
+    fn a_task_defaults_to_project_then_agent_assignee_then_creator() {
+        let c = db();
+        let (dev, ops) = (dept(&c, "Dev"), dept(&c, "Ops"));
+        c.execute(
+            "INSERT INTO projects(id, name, created_ms, department_id) VALUES('p', 'p', 0, ?1)",
+            [&dev],
+        )
+        .unwrap();
+        member(&c, "u");
+        add_member(&c, &dev, "u").unwrap();
+        let (nova, devon) = (agent(&c, "nova", &ops), agent(&c, "devon", &dev));
+        let human = Who { kind: "human", id: "u" };
+        let task = |project, assignee, creator| default_for_task(&c, project, assignee, creator).unwrap();
+        // The project wins over the assignee.
+        assert_eq!(task(Some("p"), Some(&nova), human), dev);
+        // No project: the agent assignee's department, for a person and for the system.
+        assert_eq!(task(None, Some(&nova), human), ops);
+        assert_eq!(task(None, Some(&nova), SYSTEM), ops);
+        // No agent assignee: the creator's.
+        assert_eq!(task(None, None, human), dev);
+        // An agent's task stays in its own department, whoever it is for.
+        let devon = Who {
+            kind: "agent",
+            id: &devon,
+        };
+        assert_eq!(task(None, Some(&nova), devon), dev);
+        // Nothing to go by: the oldest department.
+        assert_eq!(task(None, None, SYSTEM), "general");
     }
 
     #[test]
