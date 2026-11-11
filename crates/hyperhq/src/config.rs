@@ -161,6 +161,23 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Configuration errors the front would otherwise only hit while starting (and retry forever).
+    pub fn check_front(&self) -> anyhow::Result<()> {
+        crate::uds::check_path_len(&self.front_socket())?;
+        if let Some(name) = &self.front_socket_group {
+            // A failing lookup (e.g. NSS down) may heal: only a group that is not there is an error here.
+            if matches!(nix::unistd::Group::from_name(name), Ok(None)) {
+                bail!("front_socket_group {name:?} does not exist");
+            }
+        }
+        let n = &self.notify;
+        let smtp_pw = n.smtp.as_ref().and_then(|s| s.password_file.as_deref());
+        for file in [n.telegram_bot_token_file.as_deref(), smtp_pw].into_iter().flatten() {
+            crate::notify::read_secret(file)?;
+        }
+        Ok(())
+    }
+
     /// Spec §11: an unsandboxed run can read `company.db` and `secret.key`, so a worker runs
     /// without the sandbox only on a machine marked `dev`.
     pub fn check_sandbox(&self) -> anyhow::Result<()> {

@@ -6,7 +6,7 @@
 - [ ] Choose a license
 - [x] Sandbox check on the Debian host (`ops/spikes/sandbox-check.sh`): feasible on vm-hyperhq (bwrap 0.12.0)
 - [x] Setup wizard and systemd units on vm-hyperhq: `hyperhq setup` end to end with the real CLI; worker `Type=notify` with `WatchdogUSec=1min`, a stopped worker is killed by the watchdog and restarted; exit 78 without restart for sandbox off, `tick_ms` too long and a broken `hyperhq.toml` (worker and front)
-- [ ] Exit 78 for the remaining start-time config errors: a missing `front_socket_group` makes the front exit 1 and restart every 5 s (seen on vm-hyperhq); also a too-long `run_dir` and unreadable notify secrets (PR #36)
+- [x] Exit 78 for the remaining start-time config errors: a missing `front_socket_group`, a too-long `run_dir` and unreadable notify secrets (checked on vm-hyperhq)
 - [ ] Cutover from Paperclip (`ops/CUTOVER.md`, acceptance checklist in `ops/README.md`)
 - [ ] Release 1.0 (`Release-As: 1.0.0` after the test company's week)
 

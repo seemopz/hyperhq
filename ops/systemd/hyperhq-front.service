@@ -12,7 +12,8 @@ SupplementaryGroups=hyperhq-sock
 ExecStart=/usr/local/bin/hyperhq --config /etc/hyperhq/hyperhq.toml front
 Restart=on-failure
 RestartSec=5
-# 78 = an unreadable or invalid config file: stay down until it is fixed.
+# 78 = a configuration error at start (config file, socket group, notify secrets, run_dir):
+# stay down until it is fixed.
 RestartPreventExitStatus=78
 UMask=0007
 

@@ -151,6 +151,7 @@ async fn main() -> anyhow::Result<()> {
     let cfg = Config::load(&cli.config).unwrap_or_else(|e| hyperhq::config::exit(e));
     match cli.cmd {
         Cmd::Front => {
+            cfg.check_front().unwrap_or_else(|e| hyperhq::config::exit(e));
             let db = hyperhq::front::open_instance(&cfg)?;
             hyperhq::front::serve(Arc::new(hyperhq::front::FrontState::new(cfg, db)?), shutdown_signal()).await
         }
