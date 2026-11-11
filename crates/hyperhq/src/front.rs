@@ -479,13 +479,14 @@ async fn list_users(State(st): S, headers: HeaderMap) -> Response {
         .db
         .call(|c| {
             let mut q = c.prepare(
-                "SELECT id, username, email, name, instance_admin, disabled, directory FROM users ORDER BY name",
+                "SELECT id, username, email, name, instance_admin, disabled, directory, directory_missing
+                 FROM users ORDER BY name",
             )?;
             Ok(q.query_map([], |r| {
                 Ok(json!({"id": r.get::<_, String>(0)?, "username": r.get::<_, String>(1)?,
                           "email": r.get::<_, String>(2)?, "name": r.get::<_, String>(3)?,
                           "instance_admin": r.get::<_, bool>(4)?, "disabled": r.get::<_, bool>(5)?,
-                          "directory": r.get::<_, bool>(6)?}))
+                          "directory": r.get::<_, bool>(6)?, "directory_missing": r.get::<_, bool>(7)?}))
             })?
             .collect::<Result<Vec<_>, _>>()?)
         })
@@ -1936,6 +1937,38 @@ mod tests {
             .map(|c| c.to_str().unwrap().split(';').next().unwrap().to_owned())
             .unwrap_or_default();
         (s, v, cookie)
+    }
+
+    #[tokio::test]
+    async fn instance_admins_see_who_is_missing_from_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path()).await;
+        let ada = session(&st).await;
+        add_user(&st.cfg, "root", "root@example.org", "Root", PW, true).unwrap();
+        let c = open(&st.cfg.instance_db(), INSTANCE_MIGRATIONS).unwrap();
+        c.execute(
+            "UPDATE users SET directory=1, directory_id='id-ada', directory_missing=1 WHERE username='ada'",
+            [],
+        )
+        .unwrap();
+        let root = sign_in(&st, "root", PW).await.2;
+        let ((s, users), _) = send_with(public_router(st.clone()), "GET", "/api/users", "", &[("cookie", &root)]).await;
+        assert_eq!(s, StatusCode::OK);
+        let missing = |name: &str| {
+            users
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|u| u["username"] == name)
+                .unwrap()["directory_missing"]
+                .clone()
+        };
+        assert_eq!((missing("ada"), missing("root")), (json!(true), json!(false)));
+        let ((s, v), _) = send_with(public_router(st), "GET", "/api/users", "", &[("cookie", &ada)]).await;
+        assert!(
+            s != StatusCode::OK && !v.to_string().contains("directory_missing"),
+            "{s} {v}"
+        );
     }
 
     #[tokio::test]

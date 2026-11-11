@@ -659,6 +659,7 @@ Admins see all members with:
 
 The Owner also sees:
 
+- **missing from the directory** next to a directory person whose LDAP entry is gone. They cannot sign in until the entry is back.
 - **add a person…** and **Add as member**: add an existing login to this company as a member.
 - **Create a login for someone new**: enter **Username**, **E-mail**, **Name** and a **First password (at least 12 characters)**, then click **Create login**. Then add the person as a member. Tell them to change their password.
 - **reset password**: see [Signing in](#reset-someones-password-the-owner).
