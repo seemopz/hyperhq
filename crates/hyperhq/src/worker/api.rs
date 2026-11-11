@@ -2271,14 +2271,15 @@ fn seen_run(c: &Connection, actor: &Actor, run_id: &str) -> ApiResult<store::Run
     match &run.task_id {
         Some(t) => drop(seen_task(c, actor, t)?),
         None => {
-            let by: Option<String> = c
+            let by: String = c
                 .query_row(
                     "SELECT c.created_by FROM runs r JOIN chats c ON c.id=r.chat_id WHERE r.id=?1",
                     [run_id],
                     |r| r.get(0),
                 )
-                .optional()?;
-            see(actor, &by.as_deref().map_or(Object::Company, |by| Object::Chat { by }))?;
+                .optional()?
+                .ok_or_else(|| ApiError::NotFound(format!("run {run_id}")))?;
+            see(actor, &Object::Chat { by: &by })?;
         }
     }
     Ok(run)
@@ -4761,7 +4762,7 @@ mod tests {
         ("/secrets", 403),
         ("/service-keys", 403),
     ];
-    /// Nothing is seeded for these, so the admin gets 404 too; they ask `visible` before they look.
+    /// Nothing is seeded for these, so the admin gets 404 too and their rows prove nothing.
     const UNSEEDED: &[&str] = &[
         "/templates/sources/{id}/file",
         "/agents/{id}/memory/{file}",
@@ -4777,7 +4778,7 @@ mod tests {
         let routed: Vec<&str> = src[..src.find(".route_layer(").unwrap()]
             .split(".route(")
             .skip(1)
-            .filter(|r| r.contains(" get("))
+            .filter(|r| [" get(", ".get(", "::get("].iter().any(|g| r.contains(g)))
             .map(|r| r.split('"').nth(1).unwrap())
             .collect();
         let listed: Vec<&str> = READS.iter().map(|(p, _)| *p).collect();

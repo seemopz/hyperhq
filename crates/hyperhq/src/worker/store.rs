@@ -681,7 +681,7 @@ pub fn notify_user(c: &Connection, user: &str, kind: &str, task_id: Option<&str>
     Ok(())
 }
 
-/// Open items for `user`: their own and the shared ones.
+/// Every open item; who sees which is `authz::visible`'s call.
 pub fn open_inbox(c: &Connection) -> anyhow::Result<Vec<InboxItem>> {
     let mut st = c.prepare(
         "SELECT id,kind,task_id,run_id,message,count,created_ms,updated_ms,resolved_ms,user_id FROM inbox

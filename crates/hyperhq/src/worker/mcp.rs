@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::agents;
 use super::api::{self, ApiError, ApiResult, TaskUpdate, WorkerState, db, task_or_404};
 use super::audit::{self, Who};
-use super::authz::{Actor, ActorKind, Object, visible};
+use super::authz::{Actor, ActorKind, Object};
 use super::documents;
 use super::domain;
 use super::store::{self, NewTask};
@@ -261,7 +261,7 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                 api::documents_on(c, project.as_deref())?;
                 let actor = caller.actor();
                 let doc = match (arg_str(&args, "id"), arg_str(&args, "title")) {
-                    (Some(id), _) => Some(api::seen_document(c, &actor, &id)?),
+                    (Some(id), _) => Some(api::document_or_404(c, &id)?),
                     // The task's project first, then the company-wide page of that title.
                     (None, Some(t)) => Some(
                         match documents::by_title(c, project.as_deref(), &t)? {
@@ -497,22 +497,16 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             db(st, move |c| {
                 let d = led_department(c, &actor.id)?;
                 let mut q = c.prepare(
-                    "SELECT id, title, project_id FROM tasks WHERE department_id=?1 AND triage=1
+                    "SELECT id, title FROM tasks WHERE department_id=?1 AND triage=1
                        AND status NOT IN ('done', 'cancelled') ORDER BY created_ms",
                 )?;
-                let rows: Vec<(Value, Option<String>)> = q
-                    .query_map([&d], |r| {
-                        Ok((
-                            json!({"task_id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?}),
-                            r.get(2)?,
-                        ))
+                let mut rows: Vec<Value> = q
+                    .query_map([d], |r| {
+                        Ok(json!({"task_id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?}))
                     })?
                     .collect::<Result<_, _>>()?;
-                let seen = |project: &Option<String>| {
-                    let (department, project) = (d.as_str(), project.as_deref());
-                    visible(&actor, &Object::Task { department, project })
-                };
-                Ok(rows.into_iter().filter(|(_, p)| seen(p)).map(|(v, _)| v).collect())
+                rows.retain(|r| api::seen_task(c, &actor, r["task_id"].as_str().unwrap_or_default()).is_ok());
+                Ok(json!(rows))
             })
             .await
         }
