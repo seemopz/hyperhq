@@ -170,7 +170,7 @@ pub fn starter_agent(a: &Answers) -> String {
     agents::render(&AgentDoc { front, prompt })
 }
 
-/// Refuses an instance that already has people or companies; `Ok(active CLI path)` otherwise.
+/// Refuses an instance that already has people or a company; `Ok(active CLI path)` otherwise.
 pub fn fresh_instance(cfg: &Config) -> anyhow::Result<Option<String>> {
     let path = cfg.instance_db();
     if !path.exists() {
@@ -186,8 +186,8 @@ pub fn fresh_instance(cfg: &Config) -> anyhow::Result<Option<String>> {
     };
     if count("users") > 0 || count("companies") > 0 {
         bail!(
-            "this instance is set up already (it has people or companies); `hyperhq setup` only runs on a fresh one. \
-             Further companies: ops/README.md"
+            "this instance is set up already (it has people or a company); `hyperhq setup` only runs on a fresh one. \
+             Add people in the UI; another company is another instance on its own host"
         );
     }
     Ok(crate::cli::active(&c).unwrap_or(None))

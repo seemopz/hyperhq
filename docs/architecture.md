@@ -75,7 +75,7 @@ user's socket).
 
 | Name | Kind | Members / purpose |
 |---|---|---|
-| `hyperhq` | user | Runs the front. Member of `hyperhq-sock` and of every `hq-<slug>` group (`install.sh` adds it), so it can reach each worker socket. |
+| `hyperhq` | user | Runs the front. Member of `hyperhq-sock` and of the `hq-<slug>` group (`install.sh` adds it), so it can reach the worker socket. |
 | `hq-<slug>` | user + group | Runs one company's worker and its agent runs. Member of `hyperhq-sock`. |
 | `hyperhq-sock` | group | Lets workers reach `front.sock`; owns `/etc/hyperhq` (config readable by workers). |
 
@@ -902,7 +902,7 @@ Idempotent, run as root; never starts services or touches nftables. Creates grou
 user `hyperhq` (home `/var/lib/hyperhq`, locked), installs the binary to `/usr/local/bin/hyperhq`
 (`--binary`), swaps the whole web UI directory `/usr/local/share/hyperhq/web` (`--web`), creates
 `/var/lib/hyperhq` 0751, `companies/` 0755 root, `/etc/hyperhq` 0750 root:hyperhq-sock, writes the
-example config if missing (0640), installs the two units and the tmpfiles rule. Per `--company`:
+example config if missing (0640), installs the two units and the tmpfiles rule. With `--company`:
 user `hq-<slug>`, added to `hyperhq-sock`, `hyperhq` added to group `hq-<slug>`, directory 0700.
 The front joins a new worker group only on restart.
 

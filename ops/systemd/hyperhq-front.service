@@ -14,7 +14,7 @@ Restart=on-failure
 RestartSec=5
 UMask=0007
 
-# Hardening, as for the Paperclip units on the same host.
+# Hardening: the front needs no privileges, only its sockets and its data directory.
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 RestrictSUIDSGID=yes

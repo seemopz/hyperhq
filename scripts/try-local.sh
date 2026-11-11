@@ -58,7 +58,7 @@ if ! has "SELECT 1 FROM users LIMIT 1"; then
         [ "${#password}" -ge 12 ] && break
         echo "That is ${#password} characters; at least 12, please."
     done
-    # As instance admin you may act in every company, `home` included.
+    # As instance admin you may act in the company `home`.
     printf '%s\n' "$password" | hyperhq admin user-add "${username:-admin}" --email "$email" --name "$name" --instance-admin
 fi
 
