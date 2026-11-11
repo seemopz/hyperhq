@@ -11,6 +11,7 @@ import { Costs } from "./views/Costs";
 import { Departments, DepartmentView } from "./views/Departments";
 import { ChatView } from "./views/Chat";
 import { Docs, DocView } from "./views/Docs";
+import { Notes, NoteView } from "./views/Notes";
 import { Notifications, PasswordForm } from "./views/Notifications";
 import { openNotices, System } from "./views/System";
 import { NewTask } from "./views/NewTask";
@@ -63,7 +64,7 @@ type Block = { title: "work" | "team" | "company" | "admin"; items: { key: strin
 /// The nav blocks for a role. Keys 1-9 number the items in order (0 is the notifications); admins get the Admin block, System only for the Owner.
 export function navBlocks(role: string, owner: boolean): Block[] {
   const blocks: { title: Block["title"]; items: [Route, string][] }[] = [
-    { title: "work", items: [[{ view: "inbox" }, "Inbox"], [{ view: "board" }, "Board"], [{ view: "projects" }, "Projects"], [{ view: "docs" }, "Docs"]] },
+    { title: "work", items: [[{ view: "inbox" }, "Inbox"], [{ view: "board" }, "Board"], [{ view: "projects" }, "Projects"], [{ view: "docs" }, "Docs"], [{ view: "notes" }, "Notes"]] },
     { title: "team", items: [[{ view: "departments" }, "Departments"], [{ view: "agents" }, "Agents"], [{ view: "people" }, "People"]] },
     { title: "company", items: [[{ view: "mission" }, "Mission & goals"], [{ view: "costs" }, "Costs"]] },
   ];
@@ -175,7 +176,7 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
 
   // The nav item a page belongs to.
   const current: string =
-    route.view === "task" ? "board" : route.view === "department" ? "departments" : route.view === "agent" || route.view === "chat" ? "agents" : route.view === "doc" ? "docs" : route.view === "admin" ? `admin/${route.section}` : route.view;
+    route.view === "task" ? "board" : route.view === "department" ? "departments" : route.view === "agent" || route.view === "chat" ? "agents" : route.view === "doc" ? "docs" : route.view === "note" ? "notes" : route.view === "admin" ? `admin/${route.section}` : route.view;
   const itemId = (r: Route) => (r.view === "admin" ? `admin/${r.section}` : r.view);
   const runs = new Map(usage?.agents.map((u) => [u.key, u.runs]));
   return (
@@ -246,6 +247,8 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
                   {route.view === "projects" && <CompanyView section="projects" />}
                   {route.view === "docs" && <Docs />}
                   {route.view === "doc" && <DocView key={route.id} id={route.id} />}
+                  {route.view === "notes" && <Notes />}
+                  {route.view === "note" && <NoteView key={route.id} id={route.id} />}
                   {route.view === "departments" && <Departments />}
                   {route.view === "department" && <DepartmentView key={route.id} id={route.id} />}
                   {route.view === "agents" && <Agents />}

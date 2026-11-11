@@ -15,8 +15,8 @@ export type AdminSection = (typeof ADMIN_SECTIONS)[number][0];
 const isSection = (s: string | undefined): s is AdminSection => ADMIN_SECTIONS.some(([id]) => id === s);
 
 export type Route =
-  | { view: "me" | "inbox" | "board" | "docs" | "projects" | "departments" | "agents" | "people" | "mission" | "costs" }
-  | { view: "task" | "department" | "agent" | "chat" | "doc"; id: string }
+  | { view: "me" | "inbox" | "board" | "docs" | "notes" | "projects" | "departments" | "agents" | "people" | "mission" | "costs" }
+  | { view: "task" | "department" | "agent" | "chat" | "doc" | "note"; id: string }
   | { view: "admin"; section: AdminSection };
 
 export function parse(hash: string): Route {
@@ -30,6 +30,8 @@ export function parse(hash: string): Route {
       return b ? { view: "task", id: b } : { view: "board" };
     case "docs":
       return b ? { view: "doc", id: b } : { view: "docs" };
+    case "notes":
+      return b ? { view: "note", id: b } : { view: "notes" };
     case "team":
       if (b === "people") return { view: "people" };
       if (b === "departments") return c ? { view: "department", id: c } : { view: "departments" };
@@ -52,6 +54,8 @@ export function href(route: Route): string {
       return `#/tasks/${id}`;
     case "doc":
       return `#/docs/${id}`;
+    case "note":
+      return `#/notes/${id}`;
     case "agent":
       return `#/team/agents/${id}`;
     case "chat":
