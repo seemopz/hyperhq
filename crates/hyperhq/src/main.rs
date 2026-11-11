@@ -148,7 +148,7 @@ async fn main() -> anyhow::Result<()> {
     if let Cmd::McpStdio { socket, token_file } = &cli.cmd {
         return hyperhq::mcp_stdio::run(socket, token_file).await;
     }
-    let cfg = Config::load(&cli.config)?;
+    let cfg = Config::load(&cli.config).unwrap_or_else(|e| hyperhq::config::exit(e));
     match cli.cmd {
         Cmd::Front => {
             let db = hyperhq::front::open_instance(&cfg)?;

@@ -51,13 +51,13 @@ const PASS_ENV: &[&str] = &[
 ];
 
 pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> + Send + 'static) -> anyhow::Result<()> {
-    validate_slug(&slug)?;
-    cfg.check_sandbox()?;
     let watchdog_usec = std::env::var("WATCHDOG_USEC").ok().and_then(|v| v.parse().ok());
-    if let Err(e) = crate::sdnotify::check_tick(cfg.tick_ms, watchdog_usec) {
-        eprintln!("Error: {e}");
-        // 78 (EX_CONFIG): the unit's RestartPreventExitStatus= keeps systemd from restarting.
-        std::process::exit(78);
+    // Configuration errors end here; what fails further down may heal and is retried by systemd.
+    if let Err(e) = validate_slug(&slug)
+        .and_then(|()| cfg.check_sandbox())
+        .and_then(|()| crate::sdnotify::check_tick(cfg.tick_ms, watchdog_usec).map_err(anyhow::Error::msg))
+    {
+        crate::config::exit(e);
     }
     let db = Db::new(open(&cfg.company_db(&slug), COMPANY_MIGRATIONS)?);
     let listener = uds::bind_exclusive(&cfg.worker_socket(&slug))?;

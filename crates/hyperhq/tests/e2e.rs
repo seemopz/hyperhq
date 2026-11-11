@@ -117,7 +117,8 @@ async fn garbage_lines_do_not_break_run() {
 async fn second_worker_for_same_company_refuses_to_start() {
     let s = Stack::start("").await;
     let out = s.spawn(&["worker", "--company", "lab"]).wait_with_output().unwrap();
-    assert!(!out.status.success());
+    // Not 78: the predecessor may be stopping, so systemd must retry.
+    assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("in use"));
 }
 
@@ -520,7 +521,8 @@ fn worker_refuses_to_run_unsandboxed_without_dev() {
     }
     let out = child.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{stderr}");
+    // 78: a configuration error, which the unit's RestartPreventExitStatus= does not restart.
+    assert_eq!(out.status.code(), Some(78), "{stderr}");
     assert!(stderr.contains("dev = true"), "{stderr}");
 }
 

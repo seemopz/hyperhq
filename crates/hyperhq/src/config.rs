@@ -218,6 +218,13 @@ impl Config {
     }
 }
 
+/// Ends the process over a configuration the operator must fix: 78 (EX_CONFIG), which the units'
+/// `RestartPreventExitStatus=` keeps systemd from restarting.
+pub fn exit(e: impl std::fmt::Display) -> ! {
+    eprintln!("Error: {e:#}");
+    std::process::exit(78)
+}
+
 /// Company slugs become paths and OS user names, so they are kept strict.
 pub fn validate_slug(slug: &str) -> anyhow::Result<()> {
     let mut chars = slug.chars();
