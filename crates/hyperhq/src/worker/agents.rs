@@ -261,14 +261,25 @@ impl From<anyhow::Error> for SaveError {
 /// Creates (`id = None`) or updates an agent from a document, writes a revision and an audit row.
 /// Call inside a transaction.
 pub fn save(c: &Connection, id: Option<&str>, doc: &AgentDoc, who: Who) -> Result<Agent, SaveError> {
+    save_in(c, id, doc, who, None)
+}
+
+/// `save`, with the department a new agent starts in (it must exist); an update keeps the agent's.
+pub fn save_in(
+    c: &Connection,
+    id: Option<&str>,
+    doc: &AgentDoc,
+    who: Who,
+    department: Option<&str>,
+) -> Result<Agent, SaveError> {
     validate(doc).map_err(SaveError::Invalid)?;
     check_reports_to(c, &doc.front.name, doc.front.reports_to.as_deref()).map_err(SaveError::Invalid)?;
-    // A new agent starts in its creator's department; `move_agent` changes it later.
+    // Without one, a new agent starts in its creator's department; `move_agent` changes it later.
     let department = match id {
         Some(id) => c
             .query_row("SELECT department_id FROM agents WHERE id=?1", [id], |r| r.get(0))
             .optional()?,
-        None => None,
+        None => department.map(str::to_owned),
     };
     let department: String = match department {
         Some(d) => d,

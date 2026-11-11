@@ -1,9 +1,30 @@
 import { describe as suite, expect, it } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { Agent, Task } from "../api";
-import { blocks, orgOrder, OrgRows, shortModel, spend, tokens } from "./Agents";
+import type { Agent, Department, Task } from "../api";
+import { blocks, defaultDepartment, DepartmentField, inDepartment, orgOrder, OrgRows, shortModel, spend, tokens } from "./Agents";
 import { summaries, type Front } from "./AgentEditor";
+
+suite("new agent department", () => {
+  const dept = (id: string, created_ms: number) => ({ id, name: id, created_ms }) as Department;
+  const two = [dept("ops", 2), dept("general", 1)];
+  const field = (departments: Department[], value: string) =>
+    renderToStaticMarkup(createElement(DepartmentField, { departments, value, onChange: () => undefined }));
+
+  it("shows the select only with more than one department, on the creator's own or the oldest", () => {
+    expect(field([two[1]], "general")).toBe("");
+    expect(defaultDepartment(two, ["ops"])).toBe("ops");
+    expect(defaultDepartment(two, ["gone"])).toBe("general");
+    const html = field(two, defaultDepartment(two, ["ops"]));
+    expect(html).toContain("<label>Department<select>");
+    expect(html).toContain('<option value="ops" selected="">ops</option>');
+  });
+
+  it("sends the picked department", () => {
+    expect(inDepartment({ name: "a" }, "ops")).toEqual({ name: "a", department_id: "ops" });
+    expect(inDepartment({ name: "a" }, "").department_id).toBeUndefined();
+  });
+});
 
 const agent = (name: string, reports_to: string | null = null, extra: Partial<Agent> = {}): Agent => ({
   id: `id-${name}`, name, model: "claude-sonnet-5-5", effort: "medium", title: null, role: null, reports_to,

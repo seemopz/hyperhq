@@ -84,6 +84,7 @@ export interface Department {
   lead_user_id: string | null;
   lead_agent_id: string | null;
   members: string[];
+  created_ms: number;
   /// Task runs of the department that may run at once; null: only the global limit.
   run_limit: number | null;
 }

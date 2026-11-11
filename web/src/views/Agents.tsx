@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { api, apiText, co, type Agent, type Department, type Task, type Template } from "../api";
 import { href } from "../router";
 import { usePoll } from "../poll";
@@ -185,8 +185,38 @@ role: worker
 ---
 You are …`;
 
+/// Where a new agent starts unless another department is picked: the creator's own, else the oldest ("General").
+export const defaultDepartment = (departments: Department[], own: string[]): string =>
+  own.find((o) => departments.some((d) => d.id === o)) ?? [...departments].sort((a, b) => a.created_ms - b.created_ms)[0]?.id ?? "";
+
+/// A create-agent request body with the picked department; none picked leaves the choice to the server.
+export const inDepartment = <T extends object>(body: T, department: string) => ({ ...body, department_id: department || undefined });
+
+/// The department select of the new-agent dialogs; a company with one department has nothing to pick.
+export function DepartmentField({ departments, value, onChange }: { departments: Department[]; value: string; onChange: (id: string) => void }) {
+  if (departments.length < 2) return null;
+  return (
+    <label>Department
+      <select value={value} onChange={(e) => onChange(e.target.value)}>
+        {departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+      </select>
+    </label>
+  );
+}
+
+/// The department to send and its select, for a new-agent dialog.
+function useDepartment(preset?: string): [string, ReactNode] {
+  const { own } = useShell();
+  const departments = usePoll(() => co("GET", "/departments") as Promise<Department[]>, 0, []).data ?? [];
+  const [picked, setPicked] = useState(preset ?? "");
+  const value = picked || defaultDepartment(departments, own);
+  return [value, <DepartmentField departments={departments} value={value} onChange={setPicked} />];
+}
+
 /// A name and a model are enough to start; everything else is set on the agent's page. Or a whole AGENT.md.
-function NewAgent({ close, done }: { close: () => void; done: () => unknown }) {
+/// `department` presets the department select (the department's own page).
+export function NewAgent({ department: preset, close, done }: { department?: string; close: () => void; done: () => unknown }) {
+  const [department, departmentField] = useDepartment(preset);
   const [mode, setMode] = useState<"form" | "md">("form");
   const [name, setName] = useDraft(`new-agent-name`);
   const [model, setModel] = useDraft(`new-agent-model`, "sonnet");
@@ -203,8 +233,9 @@ function NewAgent({ close, done }: { close: () => void; done: () => unknown }) {
   if (mode === "md") {
     return (
       <Modal title="new agent from AGENT.md" onClose={close}>
-        <form className="stack" onSubmit={(e) => { e.preventDefault(); act.run(async () => opened(await co("POST", "/agents/import", { agent_md: md })), done); }}>
+        <form className="stack" onSubmit={(e) => { e.preventDefault(); act.run(async () => opened(await co("POST", "/agents/import", inDepartment({ agent_md: md }, department))), done); }}>
           <label>AGENT.md<textarea className="ag-code" rows={14} spellCheck={false} value={md} onChange={(e) => setMd(e.target.value)} autoFocus /></label>
+          {departmentField}
           <ErrorLine error={act.error} />
           <div className="row wrap">
             <Button variant="primary" type="submit" disabled={act.busy}>Import</Button>
@@ -221,7 +252,7 @@ function NewAgent({ close, done }: { close: () => void; done: () => unknown }) {
       <form className="grid2" noValidate onSubmit={(e) => {
         e.preventDefault();
         setTried(true);
-        if (!bad && model.trim()) act.run(async () => opened(await co("POST", "/agents", { name, model: model.trim(), prompt: "" })), done);
+        if (!bad && model.trim()) act.run(async () => opened(await co("POST", "/agents", inDepartment({ name, model: model.trim(), prompt: "" }, department))), done);
       }}>
         <label>Name<input value={name} onChange={(e) => setName(e.target.value.toLowerCase())} placeholder="e.g. heimdall" autoComplete="off" spellCheck={false} autoFocus aria-invalid={tried && bad} />
           <span className="hint">a–z, 0–9 and “-”. People mention it as @{name || "name"}.</span>
@@ -230,6 +261,7 @@ function NewAgent({ close, done }: { close: () => void; done: () => unknown }) {
         <label>Model<input list="new-agent-models" value={model} onChange={(e) => setModel(e.target.value)} autoComplete="off" aria-invalid={tried && !model.trim()} />
           <datalist id="new-agent-models"><option value="opus" /><option value="sonnet" /><option value="haiku" /></datalist>
         </label>
+        {departmentField}
         <div className="full"><ErrorLine error={act.error} /></div>
         <div className="row wrap full">
           <Button variant="primary" type="submit" disabled={act.busy}>Create and set up</Button>
@@ -268,9 +300,10 @@ function FromTemplate({ t, close }: { t: Template; close: () => void }) {
   const key = `${t.source_id}:${t.path}`;
   const [name, setName] = useDraft(`tpl-name:${key}`);
   const [personal, setPersonal] = useState(false);
+  const [department, departmentField] = useDepartment();
   const act = useAction();
   const create = () => act.run(async () => {
-    const a = (await co("POST", "/agents/from-template", { source_id: t.source_id, path: t.path, name: name.trim() || undefined, personal })) as Agent;
+    const a = (await co("POST", "/agents/from-template", inDepartment({ source_id: t.source_id, path: t.path, name: name.trim() || undefined, personal }, department))) as Agent;
     setName("");
     close();
     location.hash = href({ view: "agent", id: a.id });
@@ -281,6 +314,7 @@ function FromTemplate({ t, close }: { t: Template; close: () => void }) {
         <label>Name<input value={name} onChange={(e) => setName(e.target.value.toLowerCase())} placeholder={t.name ?? "e.g. heimdall"} autoComplete="off" spellCheck={false} autoFocus />
           <span className="hint">Empty takes the template's name. a–z, 0–9 and “-”.</span>
         </label>
+        {departmentField}
         {t.personal && <label className="inline"><input type="checkbox" checked={personal} onChange={(e) => setPersonal(e.target.checked)} /> Personal agent, only for me</label>}
         <ErrorLine error={act.error} />
         <div className="row wrap">
