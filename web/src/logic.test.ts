@@ -16,8 +16,8 @@ import { navBlocks, shellState } from "./App";
 suite("router", () => {
   it("round-trips every route", () => {
     const routes: Route[] = [
-      ...(["me", "inbox", "board", "docs", "projects", "departments", "agents", "people", "mission", "costs"] as const).map((view) => ({ view })),
-      ...(["task", "department", "agent", "chat", "doc"] as const).map((view) => ({ view, id: "x/1" })),
+      ...(["me", "inbox", "board", "docs", "notes", "projects", "departments", "agents", "people", "mission", "costs"] as const).map((view) => ({ view })),
+      ...(["task", "department", "agent", "chat", "doc", "note"] as const).map((view) => ({ view, id: "x/1" })),
       ...ADMIN_SECTIONS.map(([section]) => ({ view: "admin" as const, section })),
     ];
     for (const r of routes) expect(parse(href(r))).toEqual(r);
@@ -220,7 +220,7 @@ suite("nav", () => {
   const adminTexts = ADMIN_SECTIONS.map(([, t]) => t);
   it("gives members work, team and company", () => {
     expect(texts("member", false)).toEqual([
-      ["work", ["Inbox", "Board", "Projects", "Docs"]],
+      ["work", ["Inbox", "Board", "Projects", "Docs", "Notes"]],
       ["team", ["Departments", "Agents", "People"]],
       ["company", ["Mission & goals", "Costs"]],
     ]);
@@ -233,8 +233,8 @@ suite("nav", () => {
   it("numbers the items 1-9 in order", () => {
     const items = navBlocks("admin", true).flatMap((b) => b.items);
     expect(items.slice(0, 9).map((i) => [i.key, i.text])).toEqual([
-      ["1", "Inbox"], ["2", "Board"], ["3", "Projects"], ["4", "Docs"], ["5", "Departments"], ["6", "Agents"],
-      ["7", "People"], ["8", "Mission & goals"], ["9", "Costs"],
+      ["1", "Inbox"], ["2", "Board"], ["3", "Projects"], ["4", "Docs"], ["5", "Notes"], ["6", "Departments"],
+      ["7", "Agents"], ["8", "People"], ["9", "Mission & goals"],
     ]);
     expect(items.slice(9).every((i) => i.key === " ")).toBe(true);
   });

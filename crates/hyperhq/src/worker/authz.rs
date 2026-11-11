@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::audit::Who;
+use super::notes::Note;
 use super::store::Task;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -129,6 +130,11 @@ pub enum Object<'a> {
     Chat {
         by: &'a str,
     },
+    /// A person's note (spec §9). `shared`: its author shared it with the person asking.
+    Note {
+        by: &'a str,
+        shared: bool,
+    },
 }
 
 impl<'a> Object<'a> {
@@ -138,11 +144,18 @@ impl<'a> Object<'a> {
             project: t.project_id.as_deref(),
         }
     }
+
+    pub fn note(n: &'a Note) -> Self {
+        Object::Note {
+            by: &n.author_id,
+            shared: n.shared,
+        }
+    }
 }
 
 /// May `actor` see `object`? The one place that decides it, for the people API, the agents' MCP
 /// tools and the Nextcloud mirror. v1 is open: everyone in the company sees everything except
-/// what is addressed to one person.
+/// what is addressed to one person, and notes, which are their author's until shared.
 pub fn visible(actor: &Actor, object: &Object) -> bool {
     let person = actor.kind == ActorKind::Human;
     if person && actor.role.is_none() {
@@ -151,6 +164,8 @@ pub fn visible(actor: &Actor, object: &Object) -> bool {
     match *object {
         Object::Inbox { to: Some(to) } => person && actor.id == to,
         Object::Chat { by } => person && (actor.id == by || actor.role == Some(Role::Admin)),
+        // No arm for admins, and none for agents: a note reaches an agent only as a task.
+        Object::Note { by, shared } => person && (actor.id == by || shared),
         _ => true,
     }
 }
@@ -294,6 +309,27 @@ mod tests {
             (&system, "a person's chat", mos_chat, false),
             (&stranger, "own chat, not in the company", sams_chat, false),
         ]);
+        let note = |by, shared| Object::Note { by, shared };
+        rows.extend([
+            (&member, "own note", note("mo", false), true),
+            (&member, "a note shared with them", note("ada", true), true),
+            (&member, "another person's note", note("ada", false), false),
+            (&admin, "another person's note", note("mo", false), false),
+            (&admin, "a note shared with them", note("mo", true), true),
+            (&stranger, "own note, not in the company", note("sam", false), false),
+            (
+                &stranger,
+                "a note shared with them, not in the company",
+                note("mo", true),
+                false,
+            ),
+        ]);
+        for a in [&agent, &key, &system] {
+            rows.push((a, "a person's note", note("mo", false), false));
+            rows.push((a, "a shared note", note("mo", true), false));
+            // Not even one that carries their own id as its author.
+            rows.push((a, "a note under their id", note(&a.id, true), false));
+        }
         for (a, name, o, want) in rows {
             assert_eq!(visible(a, &o), want, "{} ({:?}) sees {name}", a.id, a.kind);
         }
