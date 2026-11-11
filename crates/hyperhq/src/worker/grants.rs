@@ -198,7 +198,7 @@ mod tests {
         let g = grant("department", &ops, "secret", "A");
         add(&c, &g).unwrap();
         add(&c, &g).unwrap();
-        assert_eq!(list(&c).unwrap(), [g.clone()]);
+        assert_eq!(list(&c).unwrap(), std::slice::from_ref(&g));
         assert!(remove(&c, &g).unwrap());
         assert!(!remove(&c, &g).unwrap());
     }

@@ -4,7 +4,9 @@ import { co, type Agent, type Department, type Member, type Project, type Task }
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { orgOrder } from "./Agents";
+import { percent, tok, type Report } from "./Costs";
 import { Button, Empty, ErrorLine, Field, Leader, Modal, Pane, useAction, useShell, useToast } from "./common";
+import { Grants } from "./company/Grants";
 import { Routines } from "./company/Routines";
 import { Confirm, FormActions, SectionPane } from "./company/parts";
 import "./Company.css";
@@ -62,7 +64,7 @@ export function Departments() {
   );
 }
 
-/// Name and description; with `lead` (admins) also who leads it: one person or one agent.
+/// Name and description; with `lead` (admins) also who leads it (one person or one agent) and how many runs it may hold.
 function DepartmentForm(
   { department, lead, members = [], agents = [], close, done }:
   { department?: Department; lead?: boolean; members?: Member[]; agents?: Agent[]; close: () => void; done: () => unknown },
@@ -72,11 +74,14 @@ function DepartmentForm(
   // "u:<id>" a person, "a:<id>" an agent, "" nobody.
   const was = department?.lead_user_id ? `u:${department.lead_user_id}` : department?.lead_agent_id ? `a:${department.lead_agent_id}` : "";
   const [who, setWho] = useState(was);
+  const [limit, setLimit] = useState(String(department?.run_limit ?? ""));
   const act = useAction();
   const save = () =>
     act.run(async () => {
-      const body: Record<string, string> = { name: name.trim(), description };
+      const body: Record<string, string | number> = { name: name.trim(), description };
       if (lead && who !== was) body[who.startsWith("a:") ? "lead_agent_id" : "lead_user_id"] = who.slice(2);
+      // 0 lifts the limit.
+      if (lead && limit !== String(department?.run_limit ?? "")) body.run_limit = Number(limit);
       await (department ? co("PATCH", `/departments/${department.id}`, body) : co("POST", "/departments", body));
     }, async () => { await done(); close(); });
   return (
@@ -93,6 +98,11 @@ function DepartmentForm(
             </select>
           </Field>
         )}
+        {lead && (
+          <Field label="Runs at once" hint="How many of the department's tasks agents may work on at the same time. Empty: only the company's limit.">
+            <input type="number" min={0} step={1} value={limit} onChange={(e) => setLimit(e.target.value)} />
+          </Field>
+        )}
         <ErrorLine error={act.error} />
         <FormActions busy={act.busy} save={department ? "Save" : "Create"} close={close} />
       </form>
@@ -100,20 +110,21 @@ function DepartmentForm(
   );
 }
 
-/// One department: its lead, inbox (handed-over tasks nobody took yet), people, agents, projects and routines.
+/// One department: its lead, limits, inbox (handed-over tasks nobody took yet), people, agents, projects, grants and routines.
 export function DepartmentView({ id }: { id: string }) {
   const { role, leads } = useShell();
   const toast = useToast();
   const { data, error, reload } = usePoll(
     async () => {
-      const [departments, agents, members, projects, tasks] = await Promise.all([
+      const [departments, agents, members, projects, tasks, usage] = await Promise.all([
         co("GET", "/departments") as Promise<Department[]>,
         co("GET", "/agents") as Promise<Agent[]>,
         (co("GET", "/members") as Promise<Member[]>).catch(() => [] as Member[]),
         (co("GET", "/projects") as Promise<Project[]>).catch(() => [] as Project[]),
         co("GET", "/tasks") as Promise<Task[]>,
+        (co("GET", "/usage") as Promise<Report>).catch(() => null),
       ]);
-      return { departments, agents, members, projects, tasks };
+      return { departments, agents, members, projects, tasks, usage };
     },
     15_000,
     [id],
@@ -133,6 +144,7 @@ export function DepartmentView({ id }: { id: string }) {
   const inbox = untriaged(data.tasks, id);
   const others = data.departments.filter((x) => x.id !== id);
   const outside = data.members.filter((m) => !d.members.includes(m.user_id));
+  const budget = data.usage?.budgets.find((b) => b.scope === "department" && b.id === id);
   const call = (method: string, path: string, body?: unknown) => act.run(() => co(method, path, body), reload);
   const gone = () => (location.hash = href({ view: "departments" }));
   return (
@@ -141,6 +153,11 @@ export function DepartmentView({ id }: { id: string }) {
         <div className="stack">
           {d.description ? <p>{d.description}</p> : <p className="muted">No description.</p>}
           <Leader label="lead">{leadName(d, data.agents, people) ?? <span className="muted">nobody: approvals go to the admins</span>}</Leader>
+          <Leader label="budget this month">
+            {budget ? `${tok(budget.used)} / ${tok(budget.monthly_tokens)} tokens (${percent(budget.used, budget.monthly_tokens)} %)` : <span className="muted">none</span>}
+            {admin && <> · <a href={href({ view: "costs" })}>set on Costs</a></>}
+          </Leader>
+          <Leader label="runs at once">{d.run_limit ?? <span className="muted">no limit of its own</span>}</Leader>
           <ErrorLine error={error ?? act.error} />
           <div className="row wrap">
             {runs && <Button onClick={() => setPopup("edit")}>Edit</Button>}
@@ -198,12 +215,13 @@ export function DepartmentView({ id }: { id: string }) {
         {projects.length === 0 && <p className="muted">No projects. An admin moves one here on the Projects page.</p>}
         {projects.map((p) => <div key={p.id} className="co-line">{p.name} <span className="muted">{p.description}</span></div>)}
       </Pane>
+      <Pane name="grants" title="secrets and connectors" className="full co"><Grants scope="department" id={id} /></Pane>
       <Routines projects={projects} department={id} edit={runs} />
       {popup === "edit" && <DepartmentForm department={d} lead={admin} members={data.members} agents={data.agents} close={() => setPopup(null)} done={reload} />}
       {popup === "merge" && (
         <Confirm title={`merge ${d.name}`} yes="Merge" onClose={() => setPopup(null)}
           onYes={async () => { await co("POST", `/departments/${id}/merge`, { into }); toast(`${d.name} merged.`); gone(); }}>
-          <p>Its agents, projects, routines, tasks and people move to the department you pick; then {d.name} is deleted.</p>
+          <p>Its agents, projects, routines, tasks, people and grants move to the department you pick; then {d.name} is deleted, with its budget.</p>
           <Field label="Into">
             <select value={into} onChange={(e) => setInto(e.target.value)}>
               {others.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}

@@ -205,13 +205,13 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 
 | Table | Migration | Purpose |
 |---|---|---|
-| `departments`, `department_members` | 001 | The level between company and project: name, description, lead (`lead_user_id` or `lead_agent_id`, at most one), and which people are in it. Seeded with `general` ("General"). `agents`, `projects`, `routines` and `tasks` each carry a required `department_id`; moving and merging are plain updates (`src/worker/departments.rs`). |
+| `departments`, `department_members` | 001 | The level between company and project: name, description, lead (`lead_user_id` or `lead_agent_id`, at most one), `run_limit` (task runs at once, NULL = none), and which people are in it. Seeded with `general` ("General"). `agents`, `projects`, `routines` and `tasks` each carry a required `department_id`; moving and merging are plain updates (`src/worker/departments.rs`). |
 | `agents` | 001, 004, 016 | Agent rows: model, effort, prompt, config JSON, `front` (full AGENT.md frontmatter as JSON), `paused`, `owner_user_id` (personal agents), `template`, `department_id` (a column, not frontmatter). |
 | `agent_revisions` | 004 | Every saved AGENT.md body, with actor; restorable. |
 | `tasks` | 001, 002, 006, 009, 012 | Work items: status (fixed list), assignee agent or person, project, goal, parent, labels, priority, due date, `held` (review before delivery), creator, routine, `department_id`, `triage` (1 = waits in its department's inbox). |
 | `task_deps` | 003 | Task → task dependencies. |
 | `comments` | 001 | Task thread (human, agent or system). |
-| `runs` | 001, 006, 008, 010, 011 | One row per CLI process: kind `task`/`chat`, trigger, `queued`/`running`/`finished`, attempt, `not_before_ms`, pid, outcome, usage, report, `token_hash` (MCP token while running), `agent_report`, tokens/cost/model, `session_id`, `resumed_from`, `chat_id`. |
+| `runs` | 001, 006, 008, 010, 011 | One row per CLI process: kind `task`/`chat`, trigger, `queued`/`running`/`finished`, attempt, `not_before_ms`, pid, outcome, usage, report, `token_hash` (MCP token while running), `agent_report`, tokens/cost/model, `department_id` (set at start: the task's department, a chat: the agent's; what budgets, costs by department and the run limit count), `session_id`, `resumed_from`, `chat_id`. |
 | `run_events` | 001 | The run's protocol: every stdout line with sequence number. Pruned after `protocol_keep_days`. |
 | `inbox` | 001, 012 | Items for people: shared (`user_id` NULL) or personal, coalesced with a `count`; `escalated` marks approvals the admins were told about after a day. |
 | `meta` | 001 | Key/value scratch. |
@@ -224,7 +224,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `approvals` | 006 | CLI permission prompts waiting for / decided by a person, keyed per task by `sha256(agent, tool, input)`. |
 | `proposals` | 006 | Proposed AGENT.md changes waiting for a person. |
 | `secrets` | 007 | Encrypted secrets: name, nonce, ciphertext. |
-| `budgets` | 008 | Monthly token budgets per project or for the company (agent budgets live in AGENT.md). |
+| `budgets` | 008 | Monthly token budgets per project, per department or for the company (agent budgets live in AGENT.md). |
 | `routines` | 009 | Cron/manual/webhook routines: task template, overlap policy, `webhook_hash`, `enabled`, next/last fire. |
 | `chats`, `chat_messages` | 010 | Live chats with an agent and their transcript. |
 | `settings` | 013 | Company settings; a row with a `project_id` overrides for that project. |
@@ -233,6 +233,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `template_sources`, `template_approvals` | 016 | Git sources of agent templates pinned to a commit; templates approved for personal agents. |
 | `notifications` | 017 | Outbox of messages to people (written with the inbox item). |
 | `connectors` | 018 | Connector library (MCP servers) as JSON. |
+| `grants` | 018 | What a department or project may use: `(scope, scope_id, kind, name)` with scope `department`/`project` and kind `secret`/`connector`. |
 | `mails` | 019 | Agent mail drafts and their fate (`draft`/`sending`/`sent`/`discarded`). |
 | `gates`, `gate_requests` | 020 | External approval gates and requests sent to them. |
 | `nextcloud_config`, `deck_boards`, `deck_cards` | 021, 024 | Deck mirror configuration and card ↔ task mapping with fingerprints. |
@@ -302,6 +303,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/worker/secrets.rs` | The vault (XChaCha20-Poly1305), hard-lock names, per-run materialisation. |
 | `src/worker/connectors.rs` | Connector library; which connectors a run gets; render into `mcp.json` with `secret:` values resolved. |
 | `src/worker/skills.rs` | Skill library; copy an agent's skills into the run's private dir. |
+| `src/worker/grants.rs` | Grants of secrets and connectors to departments and projects; `for_run` gives what one run may receive. |
 | `src/worker/gates.rs` | External approval gates (`docs/approval-gate-interface.md`): submit, poll, decide, store credentials. |
 | `src/worker/mail.rs` | Agent mail drafts and sending them after a person decides. |
 | `src/worker/nextcloud.rs` | Deck board ↔ tasks and WebDAV folder ↔ documents mirror. |
@@ -344,7 +346,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `views/Task.tsx` | Task detail: thread, edit, dependencies, documents, runs with live protocol (polls `/runs/{id}/events?after=`), stop, artifacts. |
 | `views/Agents.tsx` | Org chart; agent detail with AGENT.md editor, revisions, memory, skills, templates, start chat. |
 | `views/Chat.tsx` | A live chat: messages, close, turn into task. |
-| `views/Departments.tsx` | Department list with org chart, and one department's page: lead, inbox (triage), people, agents, projects, routines. |
+| `views/Departments.tsx` | Department list with org chart, and one department's page: lead, inbox (triage), people, agents, projects, grants (`company/Grants.tsx`), budget and run limit, routines. |
 | `views/Company.tsx` | Mission, goals, projects and rights, members and logins, settings, secrets, service keys, connectors, gates, Nextcloud. |
 | `views/Costs.tsx` | Monthly usage report and budgets. |
 | `views/Docs.tsx` | Documents: search, list, page with revisions and passage comments. |
@@ -506,10 +508,16 @@ gets only `get_task`, `get_comments`, `read_knowledge`, `approve` (`CHAT_TOOLS`,
    `per_agent` (default 1) counts only task runs, so an open chat never blocks task work;
    `global_tasks` (default 4; the example config sets 2) caps running task runs; `chat_pool`
    (default 2) caps chats (enforced in `chat_send`, `src/worker/chat.rs:240`).
-5. **Budgets**: `usage::exhausted` (`src/worker/usage.rs:134`) checks the agent's AGENT.md budget,
-   the task's project budget and the company budget for the current month; a used-up budget leaves
-   the run queued and files one inbox item per scope and month.
-6. Claims with `store::mark_running` (`UPDATE … WHERE status='queued'`) and `start()`s it.
+5. **Budgets**: `usage::exhausted` (`src/worker/usage.rs`) checks the agent's AGENT.md budget,
+   the task's project budget, the budget of the task's department (a chat: the agent's) and the
+   company budget for the current month; a used-up budget leaves the run queued and files one
+   inbox item per scope and month. A department's spending is the tokens of the runs with its
+   `runs.department_id`.
+6. **Department limit**: `store::department_full` leaves a task run queued while the task's
+   department already has `departments.run_limit` task runs running (NULL: no limit of its own).
+7. Claims with `store::mark_running` (`UPDATE … WHERE status='queued'`), which also stores the
+   task's department in `runs.department_id`, and `start()`s it. Chats store their agent's
+   department when their run row is written.
 7. Records `last_tick_ms` (shown by `/health`).
 
 **Rate limits and the fallback key.** The worker learns its account and pause from the front every
@@ -553,8 +561,9 @@ subscription pause is not extended. `admin account-unpause` clears the pause eve
    never put in the environment.
 4. **Process setup** (`process_setup`, line 233) in `run-secrets/<run>/` (0700):
    - environment = the worker's allow-listed variables (`PASS_ENV`, `src/worker/mod.rs:38`) plus
-     secrets: the agent's `secrets:` list plus the CLI credential (`ENV_SECRETS`), materialised by
-     `secrets::materialize` (§7.4);
+     secrets: the agent's `secrets:` list, limited to what the run's department or the task's
+     project was granted (`grants::for_run`), plus the CLI credential (`ENV_SECRETS`), materialised
+     by `secrets::materialize` (§7.4);
    - in the sandbox a fresh `CLAUDE_CONFIG_DIR` and `HOME` inside the private dir;
    - the agent's `skills:` copied to `skills/.claude/skills/<name>/` (passed with `--add-dir`);
    - `settings.json`: permission rules from AGENT.md flags (`agents::permission_rules`,
@@ -563,9 +572,11 @@ subscription pause is not extended. `admin account-unpause` clears the pause eve
    `agent_language`) + where results go + the git branch note. Passed with
    `--append-system-prompt-file`.
 6. **MCP config** `mcp.json` (`write_mcp_config`, line 367): the `hyperhq` server
-   (`<exe> mcp-stdio --socket <slug>.mcp.sock --token-file <private>/token`) plus the agent's and
-   the project's connectors (personal agents get only their own; `connectors::for_run`), with
-   `secret:NAME` values resolved. Missing connectors file a `connector_missing` inbox item.
+   (`<exe> mcp-stdio --socket <slug>.mcp.sock --token-file <private>/token`) plus the agent's
+   connectors that the run's department or the task's project was granted, and the project's
+   connectors (personal agents get only their own; `connectors::for_run`), with `secret:NAME`
+   values resolved: a granted connector carries its secrets, they need no grant of their own.
+   Missing and ungranted connectors file a `connector_missing` inbox item.
 7. **Resume**: with `session: resume` in AGENT.md, the last successful session of this agent on this
    task is passed as `--resume` (`src/run/resume.rs:16`).
 8. **Command** (`src/adapter/claude.rs:11`):
@@ -746,8 +757,13 @@ Soft rules (CLI permission rules from AGENT.md flags, `src/worker/agents.rs:392`
   ciphertexts cannot be swapped between names.
 - Every `put`, `read` and `delete` writes an audit row (`secret.write`/`secret.read`/`secret.delete`), except HyperHQ's own reads as `system` (the Nextcloud mirror and gate polls).
 - API: `GET /secrets` lists names only; `PUT/DELETE /secrets/{name}` need `ManageCompany`.
-- Per run (`materialize`, line 190): names from the agent's `secrets:` plus `CLAUDE_CODE_OAUTH_TOKEN`
-  and `ANTHROPIC_API_KEY`; worker-only and invalid names are skipped; the two CLI credentials go
+- Grants (`src/worker/grants.rs`): `GET /grants` (everyone, names only),
+  `PUT/DELETE /grants/{scope}/{scope_id}/{kind}/{name}` (`ManageCompany`, audit `grant.add` /
+  `grant.remove`). Only existing, not worker-only secrets and existing connectors can be granted;
+  deleting a secret, connector or department deletes its grants, merging a department moves them.
+- Per run (`materialize`): names from the agent's `secrets:` plus `CLAUDE_CODE_OAUTH_TOKEN`
+  and `ANTHROPIC_API_KEY`; names without a grant for the run's department or the task's project
+  (the two CLI credentials need none), worker-only and invalid names are skipped; the two CLI credentials go
   into the environment, everything else into `<private>/secrets/<NAME>` (0600, dir 0700) and the
   prompt tells the agent where. The private dir is removed when the run ends and on worker start.
 - `WORKER_ONLY_SECRETS` (line 142): `MAIL_SMTP_URL`, `MAIL_FROM`, `NEXTCLOUD_MIRROR_PASSWORD`,

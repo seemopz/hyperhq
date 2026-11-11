@@ -83,13 +83,13 @@ pub fn for_run(c, run_id) -> Result<Granted>; // department ∪ project grants �
 
 **Files:**
 - Create: `web/src/views/company/Grants.tsx`
-- Modify: `web/src/api.ts` (`Department.run_limit`), `views/company/model.ts` (`Grant`, `grantable`), `views/Departments.tsx` (grants pane, budget and run limit), `views/company/Basics.tsx` (grants in the project popup), `views/Costs.tsx` (by department, department budgets), `views/Company.test.ts`
+- Modify: `web/src/api.ts` (`Department.run_limit`), `views/company/model.ts` (`Grant`, `grantsOf`), `views/Departments.tsx` (grants pane, budget and run limit), `views/company/Basics.tsx` (grants in the project popup), `views/Costs.tsx` (by department, department budgets), `views/Company.test.ts`
 
 **Interfaces:**
-- `model.ts`: `export interface Grant { scope: string; scope_id: string; kind: string; name: string }` and `export const grantable: (all: string[], grants: Grant[], scope: string, id: string, kind: string) => string[]` (what is not yet granted to that scope).
+- `model.ts`: `export interface Grant { scope: string; scope_id: string; kind: string; name: string }` and `export const grantsOf: (grants: Grant[], scope: string, id: string, kind: string) => string[]` (the names granted to that scope).
 - `<Grants scope="department" | "project" id={…} />`: granted secrets and connectors with Remove, and for admins two "grant…" selects; each connector names the secrets it brings (`connectorSecrets`).
 
-- [ ] **Step 1: Failing test** for `grantable` in `Company.test.ts`. **Step 2: Implement.** **Step 3: Run** `(cd web && pnpm test && pnpm typecheck)` → PASS. Commit `feat(web): grants, department budgets and run limit`.
+- [ ] **Step 1: Failing test** for `grantsOf` in `Company.test.ts`. **Step 2: Implement.** **Step 3: Run** `(cd web && pnpm test && pnpm typecheck)` → PASS. Commit `feat(web): grants, department budgets and run limit`.
 
 ### Task 4: Docs
 

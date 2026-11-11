@@ -574,7 +574,7 @@ Click **Show revisions**, then **rev N** to read an old version. **Close** hides
 
 - Pick a **Month**.
 - The top line shows tokens, cost and runs.
-- Tables show usage **By agent**, **By project** and **By model**.
+- Tables show usage **By agent**, **By project**, **By department** and **By model**. A run counts for the department of its task, also when an agent of another department did the work; a chat counts for the agent's department.
 
 Tokens count input, output and cache writes of every model, sub-agents included. Cost is the CLI's API-equivalent estimate, not a bill.
 
@@ -586,23 +586,26 @@ Budgets are monthly token limits.
 |---|---|---|
 | Agent | `budget.monthly_tokens` in its `AGENT.md` | Admins |
 | Project | **Costs** → **Set a budget** | Admins |
+| Department | **Costs** → **Set a budget** | Admins |
 | Company | **Costs** → **Set a budget** | Admins |
 
-To set a project or company budget:
+To set a project, department or company budget:
 
 1. Click **Set a budget**.
-2. Pick **the company** or a project.
+2. Pick **the company**, a department or a project.
 3. Enter **tokens a month**.
 4. Click **Save**.
 
-**remove** deletes a project or company budget.
+**remove** deletes a project, department or company budget.
 
 What budgets do:
 
 - Each budget shows a bar of used / limit.
 - At 80 % a **budget warning** notice appears, once per month.
 - At 100 % runs stay queued, and chats are refused, until next month or a higher budget. A **budget exhausted** notice appears. Nothing fails.
-- A run counts against its agent's, its project's and the company's budget.
+- A run counts against its agent's, its project's, its department's and the company's budget. Each one stops runs on its own.
+- Department budgets are independent of the company budget; they need not add up to it.
+- Work for another department counts against the department the **task** belongs to, because that department asked for it.
 
 ---
 
@@ -684,16 +687,33 @@ A department's page has:
 
 - **lead**: one person or one agent (an agent leads at most one department). The lead triages the inbox, has manage right on the department's projects, and edits its routines and people. A person who leads is also asked first about the department's approvals. An agent lead is woken for each new inbox card and assigns it with its `triage` tool; it never decides approvals.
 - **inbox**: tasks handed to the department that nobody has been given yet. Pick a project and **give to…** an agent or person of the department. Anyone with write right can do this, not only the lead.
+- **budget this month** and **runs at once**: the department's token budget (see [Costs](#9-costs-and-budgets)) and how many of its tasks agents may work on at the same time. Without a limit of its own only the company's limit applies. A run over the limit waits; other departments' runs still start.
 - **people**, **agents**, **projects**: who and what belongs to it.
+- **secrets and connectors**: what the department was granted (see [Grants](#grants)).
 - **routines**: see below.
 
 What admins do:
 
-- **New department**, **Edit** (name, description, lead), add and remove people.
+- **New department**, **Edit** (name, description, lead, runs at once), add and remove people.
 - Move an agent: pick the department on the agent's page. Its `reports_to` must name someone in the new department or that department's lead; a department's lead agent may report to anyone, which links the departments in the org chart. The owner of a personal agent can move it between their own departments.
 - Move a project: **edit** it on **Projects** and pick the department. Its open tasks move along; finished tasks keep their department.
-- **Merge into…**: agents, projects, routines, tasks and people move to the other department, then this one is deleted.
+- **Merge into…**: agents, projects, routines, tasks, people and grants move to the other department, then this one is deleted, with its budget.
 - **Delete**: only for an empty department, and never the last one.
+
+### Grants
+
+A secret or connector reaches a run only if an admin **granted** it to the task's department or project. An agent's `secrets:` and `connectors:` lists say what the agent wants; the grants say what the department or project may use. A run gets what is in both.
+
+1. Open the department's page, or **edit** the project on **Projects**.
+2. Under **secrets and connectors**, pick from **grant a secret…** or **grant a connector…**. It saves at once. **Remove** takes a grant back.
+
+- A connector brings the secrets it refers to (`secret:NAME`); the list names them. They need no grant of their own, but an agent gets them as secret files only with a secret grant.
+- A connector listed on a project for every run counts as granted to that project.
+- A chat has no task: the grants of the agent's department apply.
+- Something an agent lists without a grant is skipped. For a connector a **connector missing** notice appears; a skipped secret is in the worker's log.
+- The CLI's own credential (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`) needs no grant.
+- Deleting a secret or connector removes its grants.
+- Grants decide what a run receives, not where a run may send it.
 
 ### Routines
 
@@ -753,7 +773,7 @@ Connectors are MCP servers agents may use. Admins manage them.
 - A value `secret:NAME` is replaced by the company secret `NAME` for each run. The `may_merge` lock applies here too.
 - Names use `a-z`, `0-9`, `-`. `hyperhq` is reserved.
 
-Agents get the connectors listed under `connectors:`, plus their project's. **Edit** and **Remove** change or delete one.
+Agents get the connectors listed under `connectors:` that the task's department or project was granted (see [Grants](#grants)), plus their project's. **Edit** and **Remove** change or delete one.
 
 ### Approval gates
 
@@ -790,7 +810,7 @@ Values go in and never come out. Admins manage them.
 
 **delete** removes a secret.
 
-Agents get the secrets their `AGENT.md` lists under `secrets:`. Each run gets them as files in a private folder that only this run can read; the agent is told where. Missing secrets are skipped.
+Agents get the secrets their `AGENT.md` lists under `secrets:`, if the task's department or project was granted them (see [Grants](#grants)). Each run gets them as files in a private folder that only this run can read; the agent is told where. Missing and ungranted secrets are skipped.
 
 These names have a fixed meaning:
 

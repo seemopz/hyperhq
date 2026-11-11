@@ -3,6 +3,7 @@ import { co, type Department, type Goal, type Project } from "../../api";
 import { useHotkeys } from "../../hotkeys";
 import { Button, Empty, ErrorLine, Field, Modal, useAction, useDraft, useShell } from "../common";
 import { descendants, GOAL_STATES, goalTree, type CompanySettings, type Member } from "./model";
+import { Grants } from "./Grants";
 import { FormActions, SectionPane, useCursor } from "./parts";
 
 /// The mission every agent reads at the start of a run; admins edit it with e.
@@ -255,6 +256,10 @@ function ProjectEdit({ project, members, close, done }: { project: Project; memb
             </select>
           </div>
         ))}
+      </div>
+      <div className="stack gap2 co-rights">
+        <h3>Secrets and connectors of this project</h3>
+        <Grants scope="project" id={project.id} />
       </div>
     </Modal>
   );

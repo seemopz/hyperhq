@@ -86,6 +86,12 @@ Runs authenticate with a long-lived token, not with a shared login file (see `do
 
 Import existing Claude Code skills once, with front and worker running. The import runs as `hyperhq`, which cannot read your home folder, so copy them first: `sudo cp -r ~/.claude/skills /var/lib/hyperhq/skills-import && sudo chown -R hyperhq: /var/lib/hyperhq/skills-import`, then `sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin skills-import /var/lib/hyperhq/skills-import` (text files only; links and binaries are skipped and listed) and remove the copy. Agents use the skills listed under `skills:` in their AGENT.md; each run gets its own copy.
 
+### Grants
+
+A stored secret or connector reaches no agent run by itself. An admin grants it to a department (Team → Departments → the department → "secrets and connectors") or to a project (Projects → edit); a run then gets what its agent lists **and** the task's department or project was granted. `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_API_KEY` need no grant. After a fresh install, grant "General" what its agents need, or they run without secrets and connectors.
+
+Each department can also get a monthly token budget (Costs → "Set a budget") and a limit on concurrent runs (the department's page → Edit → "Runs at once"), so one department cannot use every run slot of `[limits] global_tasks`.
+
 ### GitHub tokens (hard lock)
 
 Store two fine-grained tokens as company secrets: `GITHUB_TOKEN` (may merge) and `GITHUB_TOKEN_NO_MERGE` (contents and pull requests write, no merge or administration). Agents without `may_merge: true` that list `GITHUB_TOKEN` (as a secret or through a connector's `secret:GITHUB_TOKEN`) receive the merge-less one under the same name; if it is missing they get none.
