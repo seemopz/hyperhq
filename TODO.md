@@ -2,9 +2,11 @@
 
 ## Open from the v1 shift (SLEEPLESS-REPORT.md → Next)
 
-- [ ] Linux check on vm-devbox: `cargo test --workspace` and a release build
+- [x] Linux check (vm-hyperhq, Debian 13, 2026-11-11 at `145cd92`): `cargo test --workspace`, clippy, fmt, `pnpm test`/`build` and a release build pass
 - [ ] Choose a license
-- [ ] Sandbox check on the Debian host (`ops/spikes/sandbox-check.sh`)
+- [x] Sandbox check on the Debian host (`ops/spikes/sandbox-check.sh`): feasible on vm-hyperhq (bwrap 0.12.0)
+- [x] Setup wizard and systemd units on vm-hyperhq: `hyperhq setup` end to end with the real CLI; worker `Type=notify` with `WatchdogUSec=1min`, a stopped worker is killed by the watchdog and restarted; exit 78 without restart for sandbox off, `tick_ms` too long and a broken `hyperhq.toml` (worker and front)
+- [ ] Exit 78 for the remaining start-time config errors: a missing `front_socket_group` makes the front exit 1 and restart every 5 s (seen on vm-hyperhq); also a too-long `run_dir` and unreadable notify secrets (PR #36)
 - [ ] Cutover from Paperclip (`ops/CUTOVER.md`, acceptance checklist in `ops/README.md`)
 - [ ] Release 1.0 (`Release-As: 1.0.0` after the test company's week)
 
