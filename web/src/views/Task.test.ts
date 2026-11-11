@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Run } from "../api";
-import { backTo, Composer, grouped, numbered, Thread, type Msg } from "./Task";
+import { backTo, Composer, grouped, numbered, queuedNote, Thread, type Msg } from "./Task";
+import { when } from "./common";
 
 const msg = (id: string, who: string, ms: number, extra: Partial<Msg> = {}): Msg => ({ id, who, agent: false, me: false, ms, body: id, ...extra });
 
@@ -28,6 +29,13 @@ describe("task page", () => {
   it("numbers runs from the oldest and lists the newest first", () => {
     const run = (id: string) => ({ id }) as Run;
     expect(numbered([run("r1"), run("r2"), run("r3")]).map(({ run, n }) => `${n}:${run.id}`)).toEqual(["3:r3", "2:r2", "1:r1"]);
+  });
+
+  it("says when a queued retry is due, and that a due one still waits", () => {
+    const run = (status: string, not_before_ms: number) => ({ status, not_before_ms }) as Run;
+    expect(queuedNote(run("queued", 2000), 1000)).toBe(`retry at ${when(2000)}`);
+    expect(queuedNote(run("queued", 1000), 1000)).toBe("waiting to start");
+    expect(queuedNote(run("running", 2000), 1000)).toBeNull();
   });
 
   it("renders bubbles, events and the typing line as text", () => {
