@@ -15,19 +15,26 @@ export function draftTitle(description: string): string {
   return `${sp > 20 ? cut.slice(0, sp) : cut}…`;
 }
 
+/// The department a new task lands in: the picked one, else the project's, else the agent
+/// assignee's, else the creator's first (the backend's `departments::default_for_task`).
+export function landsIn(picked: string, project: Project | undefined, agent: Agent | undefined, mine: string[]): string | undefined {
+  return picked || project?.department_id || agent?.department_id || mine[0];
+}
+
 /// The New task popup: no title field, the description has the focus; assignee and project small below, the rest folded.
 export function NewTask({ project: initial, close }: { project?: string; close: () => void }) {
   const call = co;
   const { data } = usePoll(
     async () => {
-      const [agents, members, projects, goals, departments] = await Promise.all([
+      const [agents, members, projects, goals, departments, me] = await Promise.all([
         call("GET", "/agents") as Promise<Agent[]>,
         (call("GET", "/members") as Promise<Member[]>).catch(() => [] as Member[]),
         (call("GET", "/projects") as Promise<Project[]>).catch(() => [] as Project[]),
         (call("GET", "/goals") as Promise<Goal[]>).catch(() => [] as Goal[]),
         call("GET", "/departments") as Promise<Department[]>,
+        call("GET", "/me") as Promise<{ departments: string[] }>,
       ]);
-      return { agents, members, projects, goals, departments };
+      return { agents, members, projects, goals, departments, me };
     },
     0,
     [],
@@ -72,6 +79,11 @@ export function NewTask({ project: initial, close }: { project?: string; close: 
   };
   const projects = data?.projects ?? [];
   const goals = (data?.goals ?? []).filter((g) => g.status === "active");
+  // One department: nothing to tell.
+  const lands = data && data.departments.length > 1
+    ? landsIn(department, projects.find((p) => p.id === project), data.agents.find((a) => `a:${a.id}` === assignee), data.me.departments)
+    : undefined;
+  const landsName = data?.departments.find((d) => d.id === lands)?.name;
   return (
     <Modal title="new task" onClose={close}>
       <form className="stack" onSubmit={submit}>
@@ -100,6 +112,7 @@ export function NewTask({ project: initial, close }: { project?: string; close: 
               </select>
             </label>
           )}
+          {landsName && <span className="row hint">lands in {landsName}</span>}
         </div>
         <details className="more">
           <summary>More details</summary>
@@ -114,7 +127,7 @@ export function NewTask({ project: initial, close }: { project?: string; close: 
               <label>Department
                 <select value={department} onChange={(e) => setDepartment(e.target.value)}
                   title="Another department than yours: the task lands in its inbox, without a project of your department.">
-                  <option value="">the project's, else mine</option>
+                  <option value="">the project's, the assignee's, else mine</option>
                   {data?.departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
                 </select>
               </label>
