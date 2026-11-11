@@ -4940,6 +4940,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_crashed_runs_retry_carries_its_due_time() {
+        let (app, st, _d) = app();
+        let a = agent_id(&app, "a").await;
+        let (_, task) = call(&app, "POST", "/tasks", json!({"title":"t","assignee_agent_id": a})).await;
+        let before = now_ms();
+        // The test CLI does not exist: the run crashes at start and the retry policy queues the next one.
+        assert_eq!(st.sched.tick().await.unwrap(), 1);
+        let uri = format!("/tasks/{}/runs", task["id"].as_str().unwrap());
+        let mut runs = json!([]);
+        for _ in 0..500 {
+            runs = call(&app, "GET", &uri, json!(null)).await.1;
+            if runs.as_array().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            (&runs[0]["outcome"], &runs[1]["status"]),
+            (&json!("crashed"), &json!("queued"))
+        );
+        assert!(runs[1]["not_before_ms"].as_i64().unwrap() > before, "{runs}");
+    }
+
+    #[tokio::test]
     async fn missing_identity_is_401_and_a_stranger_sees_nothing() {
         let (app, _st, _d) = app();
         assert_eq!(
