@@ -1122,6 +1122,8 @@ struct NewAgent {
     effort: Option<String>,
     prompt: String,
     config: Option<AgentConfig>,
+    /// Where the agent starts; without it, in its creator's department.
+    department_id: Option<String>,
 }
 
 async fn list_agents(State(st): S, actor: Actor) -> ApiResult<Json<Vec<store::Agent>>> {
@@ -1152,7 +1154,7 @@ async fn create_agent(
         front,
         prompt: a.prompt,
     };
-    save_agent(&st, actor, None, doc, None)
+    save_agent(&st, actor, None, doc, None, a.department_id)
         .await
         .map(|a| (StatusCode::CREATED, Json(a)))
 }
@@ -1163,6 +1165,7 @@ async fn save_agent(
     id: Option<String>,
     doc: agents::AgentDoc,
     base_revision: Option<i64>,
+    department: Option<String>,
 ) -> ApiResult<store::Agent> {
     db(st, move |c| {
         check(c, &actor, Permission::ManageAgents, None)?;
@@ -1179,7 +1182,11 @@ async fn save_agent(
                 ));
             }
         }
-        let agent = agents::save(&tx, id.as_deref(), &doc, actor.who()).map_err(save_error)?;
+        if let Some(d) = &department {
+            department_or_404(&tx, d)?;
+        }
+        let agent =
+            agents::save_in(&tx, id.as_deref(), &doc, actor.who(), department.as_deref()).map_err(save_error)?;
         tx.commit()?;
         Ok(agent)
     })
@@ -1195,13 +1202,20 @@ struct AgentMdBody {
     base_revision: Option<i64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportAgent {
+    agent_md: String,
+    department_id: Option<String>,
+}
+
 async fn import_agent(
     State(st): S,
     actor: Actor,
-    Json(b): Json<AgentMdBody>,
+    Json(b): Json<ImportAgent>,
 ) -> ApiResult<(StatusCode, Json<store::Agent>)> {
     let doc = agents::parse(&b.agent_md).map_err(bad)?;
-    save_agent(&st, actor, None, doc, None)
+    save_agent(&st, actor, None, doc, None, b.department_id)
         .await
         .map(|a| (StatusCode::CREATED, Json(a)))
 }
@@ -1233,7 +1247,9 @@ async fn put_agent_md(
     Json(b): Json<AgentMdBody>,
 ) -> ApiResult<Json<store::Agent>> {
     let doc = agents::parse(&b.agent_md).map_err(bad)?;
-    save_agent(&st, actor, Some(id), doc, b.base_revision).await.map(Json)
+    save_agent(&st, actor, Some(id), doc, b.base_revision, None)
+        .await
+        .map(Json)
 }
 
 /// The agent's AGENT.md as fields, for the form editor.
@@ -1267,7 +1283,9 @@ async fn put_agent_doc(
         front: b.front,
         prompt: b.prompt.trim().to_owned(),
     };
-    save_agent(&st, actor, Some(id), doc, b.base_revision).await.map(Json)
+    save_agent(&st, actor, Some(id), doc, b.base_revision, None)
+        .await
+        .map(Json)
 }
 
 async fn agent_revisions(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<Vec<agents::Revision>>> {
@@ -1290,7 +1308,7 @@ async fn restore_revision(
     })
     .await?;
     let doc = agents::parse(&body).map_err(bad)?;
-    save_agent(&st, actor, Some(id), doc, None).await.map(Json)
+    save_agent(&st, actor, Some(id), doc, None, None).await.map(Json)
 }
 
 #[derive(Deserialize)]
@@ -2865,6 +2883,7 @@ struct FromTemplate {
     name: Option<String>,
     #[serde(default)]
     personal: bool,
+    department_id: Option<String>,
 }
 
 /// A company agent from any template (agent managers), or a personal agent from an approved
@@ -2926,7 +2945,14 @@ async fn agent_from_template(
             // A personal agent sits outside the org chart.
             doc.front.reports_to = None;
         }
-        let agent = agents::save(&tx, None, &doc, actor.who()).map_err(save_error)?;
+        if let Some(d) = &f.department_id {
+            department_or_404(&tx, d)?;
+            // A personal agent belongs to one of its person's departments, as when it is moved.
+            if f.personal && !departments::of_user(&tx, &actor.id)?.contains(d) {
+                return Err(bad("a personal agent belongs to one of your departments"));
+            }
+        }
+        let agent = agents::save_in(&tx, None, &doc, actor.who(), f.department_id.as_deref()).map_err(save_error)?;
         let owner = f.personal.then(|| actor.id.clone());
         tx.execute(
             "UPDATE agents SET owner_user_id=?2, template=?3 WHERE id=?1",
@@ -6850,6 +6876,30 @@ mod tests {
     async fn one_department(app: &Router, id: &str) -> serde_json::Value {
         let (_, all) = call(app, "GET", "/departments", json!(null)).await;
         all.as_array().unwrap().iter().find(|d| d["id"] == id).unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_new_agent_starts_in_the_named_department() {
+        let (app, _st, _d) = app();
+        let ops = department(&app, "Ops").await;
+        let md = "---\nname: pasted\nmodel: m\n---\np";
+        for (uri, body) in [
+            ("/agents", json!({"name": "plain", "model": "m", "prompt": "p"})),
+            ("/agents/import", json!({"agent_md": md})),
+        ] {
+            let mut unknown = body.clone();
+            unknown["department_id"] = json!("nope");
+            assert_eq!(call(&app, "POST", uri, unknown).await.0, StatusCode::NOT_FOUND);
+            let mut named = body;
+            named["department_id"] = json!(ops);
+            let (s, a) = call(&app, "POST", uri, named).await;
+            assert_eq!(s, StatusCode::CREATED, "{a}");
+            assert_eq!(a["department_id"], ops.as_str());
+        }
+        // Without one it is still the creator's department, here the first.
+        let id = agent_id(&app, "default").await;
+        let (_, a) = call(&app, "GET", &format!("/agents/{id}"), json!(null)).await;
+        assert_ne!(a["department_id"], ops.as_str());
     }
 
     #[tokio::test]

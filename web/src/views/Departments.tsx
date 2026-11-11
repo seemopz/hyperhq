@@ -3,7 +3,7 @@ import { untriaged } from "../board";
 import { co, type Agent, type Department, type Member, type Project, type Task } from "../api";
 import { href } from "../router";
 import { usePoll } from "../poll";
-import { orgOrder } from "./Agents";
+import { NewAgent, orgOrder } from "./Agents";
 import { percent, tok, type Report } from "./Costs";
 import { Button, Empty, ErrorLine, Field, Leader, Modal, Pane, useAction, useShell, useToast } from "./common";
 import { Grants } from "./company/Grants";
@@ -130,7 +130,7 @@ export function DepartmentView({ id }: { id: string }) {
     [id],
   );
   const act = useAction();
-  const [popup, setPopup] = useState<null | "edit" | "merge" | "delete">(null);
+  const [popup, setPopup] = useState<null | "edit" | "merge" | "delete" | "agent">(null);
   const [into, setInto] = useState("");
   const d = data?.departments.find((x) => x.id === id);
   if (!data || !d) {
@@ -201,7 +201,8 @@ export function DepartmentView({ id }: { id: string }) {
         )}
       </Pane>
       <Pane name="agents" title={`agents ${agents.length}`} className="full co">
-        {agents.length === 0 && <p className="muted">No agents. Move one here from its page.</p>}
+        {admin && <div className="tools"><Button onClick={() => setPopup("agent")}>New agent</Button></div>}
+        {agents.length === 0 && <p className="muted">No agents. {admin ? "Create one here, or move" : "An admin creates one here, or moves"} one here from its page.</p>}
         {orgOrder(agents).map(({ agent: a, branch }) => (
           <div key={a.id} className="co-line">
             <span className="muted" aria-hidden="true">{branch}</span>
@@ -218,6 +219,7 @@ export function DepartmentView({ id }: { id: string }) {
       <Pane name="grants" title="secrets and connectors" className="full co"><Grants scope="department" id={id} /></Pane>
       <Routines projects={projects} department={id} edit={runs} />
       {popup === "edit" && <DepartmentForm department={d} lead={admin} members={data.members} agents={data.agents} close={() => setPopup(null)} done={reload} />}
+      {popup === "agent" && <NewAgent department={id} close={() => setPopup(null)} done={reload} />}
       {popup === "merge" && (
         <Confirm title={`merge ${d.name}`} yes="Merge" onClose={() => setPopup(null)}
           onYes={async () => { await co("POST", `/departments/${id}/merge`, { into }); toast(`${d.name} merged.`); gone(); }}>
