@@ -18,9 +18,11 @@ pub struct Department {
     pub lead_agent_id: Option<String>,
     pub members: Vec<String>,
     pub created_ms: i64,
+    /// Task runs of the department that may run at once; `None`: only the global limit.
+    pub run_limit: Option<i64>,
 }
 
-/// An empty lead clears it; setting one kind of lead clears the other.
+/// An empty lead clears it; setting one kind of lead clears the other. A run limit of 0 clears it.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DepartmentFields {
@@ -28,6 +30,7 @@ pub struct DepartmentFields {
     pub description: Option<String>,
     pub lead_user_id: Option<String>,
     pub lead_agent_id: Option<String>,
+    pub run_limit: Option<i64>,
 }
 
 /// What belongs to a department besides its people.
@@ -36,7 +39,7 @@ const OWNED: &[&str] = &["agents", "projects", "routines", "tasks"];
 pub fn get(c: &Connection, id: &str) -> anyhow::Result<Option<Department>> {
     let d = c
         .query_row(
-            "SELECT id, name, description, lead_user_id, lead_agent_id, created_ms FROM departments WHERE id=?1",
+            "SELECT id, name, description, lead_user_id, lead_agent_id, created_ms, run_limit FROM departments WHERE id=?1",
             [id],
             |r| {
                 Ok(Department {
@@ -47,6 +50,7 @@ pub fn get(c: &Connection, id: &str) -> anyhow::Result<Option<Department>> {
                     lead_agent_id: r.get(4)?,
                     members: Vec::new(),
                     created_ms: r.get(5)?,
+                    run_limit: r.get(6)?,
                 })
             },
         )
@@ -100,6 +104,13 @@ pub fn save(c: &Connection, id: Option<&str>, f: &DepartmentFields) -> anyhow::R
     if let Some(d) = &f.description {
         c.execute("UPDATE departments SET description=?2 WHERE id=?1", params![id, d])?;
     }
+    if let Some(n) = f.run_limit {
+        anyhow::ensure!(n >= 0, "the run limit is a number of runs, or 0 for none");
+        c.execute(
+            "UPDATE departments SET run_limit=NULLIF(?2, 0) WHERE id=?1",
+            params![id, n],
+        )?;
+    }
     if let Some(u) = f.lead_user_id.as_deref() {
         let known: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM members WHERE user_id=?1)", [u], |r| {
             r.get(0)
@@ -149,12 +160,14 @@ pub fn delete(c: &Connection, id: &str) -> anyhow::Result<()> {
         );
     }
     c.execute("DELETE FROM department_members WHERE department_id=?1", [id])?;
+    c.execute("DELETE FROM grants WHERE scope='department' AND scope_id=?1", [id])?;
+    c.execute("DELETE FROM budgets WHERE scope='department' AND scope_id=?1", [id])?;
     c.execute("DELETE FROM departments WHERE id=?1", [id])?;
     Ok(())
 }
 
-/// Moves everything of `from` into `into` and deletes `from`. Finished tasks move too: their
-/// department stops existing.
+/// Moves everything of `from` into `into` and deletes `from`. Finished tasks and runs move too:
+/// their department stops existing. Its budget goes with it; `into` keeps its own.
 pub fn merge(c: &Connection, from: &str, into: &str) -> anyhow::Result<()> {
     anyhow::ensure!(from != into, "a department cannot be merged into itself");
     anyhow::ensure!(get(c, from)?.is_some(), "no department {from}");
@@ -165,6 +178,15 @@ pub fn merge(c: &Connection, from: &str, into: &str) -> anyhow::Result<()> {
             params![from, into],
         )?;
     }
+    c.execute(
+        "UPDATE runs SET department_id=?2 WHERE department_id=?1",
+        params![from, into],
+    )?;
+    c.execute(
+        "INSERT OR IGNORE INTO grants(scope, scope_id, kind, name)
+         SELECT scope, ?2, kind, name FROM grants WHERE scope='department' AND scope_id=?1",
+        params![from, into],
+    )?;
     c.execute(
         "INSERT OR IGNORE INTO department_members(department_id, user_id, joined_ms)
          SELECT ?2, user_id, joined_ms FROM department_members WHERE department_id=?1",

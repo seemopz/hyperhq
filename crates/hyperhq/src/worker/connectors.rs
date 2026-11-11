@@ -3,7 +3,7 @@
 //! written into the run's own `mcp.json` next to HyperHQ's server. Values of the form
 //! `secret:NAME` are company secrets, resolved per run and never stored in the clear.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Context, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -92,10 +92,18 @@ pub fn save(c: &Connection, k: &Connector) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The connectors a run gets: the agent's own, then its task's project defaults, each once.
+/// The connectors a run gets: the agent's own that are in `granted` (org model §7: granted to the
+/// task's department or project), then its task's project defaults, each once. Also returns the
+/// agent's connectors that were dropped for want of a grant.
 /// Personal agents get only their own: a project manager could otherwise let a member's agent
 /// into the project and so hand it the secrets of the company's connectors.
-pub fn for_run(c: &Connection, agent_id: &str, agent: &[String], task_id: Option<&str>) -> anyhow::Result<Vec<String>> {
+pub fn for_run(
+    c: &Connection,
+    agent_id: &str,
+    agent: &[String],
+    granted: &HashSet<String>,
+    task_id: Option<&str>,
+) -> anyhow::Result<(Vec<String>, Vec<String>)> {
     let personal: bool = c
         .query_row(
             "SELECT owner_user_id IS NOT NULL FROM agents WHERE id=?1",
@@ -114,7 +122,7 @@ pub fn for_run(c: &Connection, agent_id: &str, agent: &[String], task_id: Option
             .optional()?,
         None => None,
     };
-    let mut names = agent.to_vec();
+    let (mut names, not_granted): (Vec<String>, Vec<String>) = agent.iter().cloned().partition(|n| granted.contains(n));
     for n in project
         .and_then(|p| serde_json::from_str::<Vec<String>>(&p).ok())
         .unwrap_or_default()
@@ -123,7 +131,7 @@ pub fn for_run(c: &Connection, agent_id: &str, agent: &[String], task_id: Option
             names.push(n);
         }
     }
-    Ok(names)
+    Ok((names, not_granted))
 }
 
 pub fn get(c: &Connection, name: &str) -> anyhow::Result<Option<Connector>> {
@@ -143,6 +151,8 @@ pub fn list(c: &Connection) -> anyhow::Result<Vec<Connector>> {
 }
 
 pub fn delete(c: &Connection, name: &str) -> anyhow::Result<bool> {
+    // A later connector of the same name starts without grants.
+    c.execute("DELETE FROM grants WHERE kind='connector' AND name=?1", [name])?;
     Ok(c.execute("DELETE FROM connectors WHERE name=?1", [name])? > 0)
 }
 
@@ -257,7 +267,13 @@ mod tests {
         c.execute("UPDATE agents SET owner_user_id='u' WHERE id=?1", [&mine])
             .unwrap();
         let t = crate::worker::store::insert_simple_task(&c, "t", "", None).unwrap().id;
-        assert_eq!(for_run(&c, &a, &["docs".into()], Some(&t)).unwrap(), ["docs"]);
+        let granted = HashSet::from(["docs".to_owned()]);
+        assert_eq!(
+            for_run(&c, &a, &["docs".into(), "github".into()], &granted, Some(&t)).unwrap(),
+            (vec!["docs".to_owned()], vec!["github".to_owned()]),
+            "the agent's own connectors need a grant"
+        );
+        let names = |agent: &str, task: Option<&str>| for_run(&c, agent, &["docs".into()], &granted, task).unwrap().0;
         let p = crate::worker::domain::insert_project(
             &c,
             &crate::worker::domain::ProjectFields {
@@ -274,20 +290,12 @@ mod tests {
         c.execute("UPDATE tasks SET project_id=?2 WHERE id=?1", params![t, p.id])
             .unwrap();
         assert_eq!(
-            for_run(&c, &a, &["docs".into()], Some(&t)).unwrap(),
+            names(&a, Some(&t)),
             ["docs", "github"],
             "project defaults join the agent's own, once"
         );
-        assert_eq!(
-            for_run(&c, &a, &["docs".into()], None).unwrap(),
-            ["docs"],
-            "chats have no project"
-        );
-        assert_eq!(
-            for_run(&c, &mine, &["docs".into()], Some(&t)).unwrap(),
-            ["docs"],
-            "personal agents: their own only"
-        );
+        assert_eq!(names(&a, None), ["docs"], "chats have no project");
+        assert_eq!(names(&mine, Some(&t)), ["docs"], "personal agents: their own only");
         let bad = crate::worker::domain::ProjectFields {
             connectors: Some(vec!["nope".into()]),
             ..Default::default()

@@ -285,9 +285,9 @@ impl Scheduler {
                 let history = messages(c, &cid)?;
                 let run_id = new_id();
                 c.execute(
-                    "INSERT INTO runs(id, agent_id, task_id, kind, trigger, status, attempt, not_before_ms, started_ms, created_ms, chat_id)
-                     VALUES(?1, ?2, NULL, 'chat', 'chat', 'running', 1, 0, ?3, ?3, ?4)",
-                    params![run_id, aid, now_ms(), cid],
+                    "INSERT INTO runs(id, agent_id, task_id, kind, trigger, status, attempt, not_before_ms, started_ms, created_ms, chat_id, department_id)
+                     VALUES(?1, ?2, NULL, 'chat', 'chat', 'running', 1, 0, ?3, ?3, ?4, ?5)",
+                    params![run_id, aid, now_ms(), cid, agent.department_id],
                 )?;
                 Ok((agent, history, run_id))
             })

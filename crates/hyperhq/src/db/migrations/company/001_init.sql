@@ -7,6 +7,8 @@ CREATE TABLE departments (
     lead_user_id TEXT,
     lead_agent_id TEXT,
     created_ms INTEGER NOT NULL,
+    -- Task runs of this department that may run at once; NULL: only the global limit.
+    run_limit INTEGER CHECK (run_limit > 0),
     CHECK (lead_user_id IS NULL OR lead_agent_id IS NULL)
 );
 INSERT INTO departments(id, name, created_ms) VALUES('general', 'General', 0);
@@ -72,7 +74,10 @@ CREATE TABLE runs (
     briefing_bytes INTEGER,
     usage TEXT,
     report TEXT,
-    created_ms INTEGER NOT NULL
+    created_ms INTEGER NOT NULL,
+    -- Set when the run starts: its task's department (a chat: its agent's). Budgets, the run limit
+    -- and grants read it. No foreign key: cost history outlives a deleted department.
+    department_id TEXT
 );
 CREATE INDEX runs_status ON runs(status, not_before_ms);
 CREATE INDEX runs_agent_task ON runs(agent_id, task_id, created_ms);
