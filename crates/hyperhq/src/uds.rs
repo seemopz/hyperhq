@@ -10,8 +10,8 @@ use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::net::{UnixListener, UnixStream};
 
-/// Binds `path`, refusing if another process is serving it. A stale socket file is replaced.
-pub fn bind_exclusive(path: &Path) -> anyhow::Result<UnixListener> {
+/// Refuses a socket path the system cannot bind (too long for `sockaddr_un`): a configuration error.
+pub fn check_path_len(path: &Path) -> anyhow::Result<()> {
     // Size of `sockaddr_un.sun_path`, which also holds the closing NUL.
     let limit = if cfg!(target_os = "linux") { 108 } else { 104 };
     let len = path.as_os_str().len();
@@ -22,6 +22,12 @@ pub fn bind_exclusive(path: &Path) -> anyhow::Result<UnixListener> {
             limit - 1
         );
     }
+    Ok(())
+}
+
+/// Binds `path`, refusing if another process is serving it. A stale socket file is replaced.
+pub fn bind_exclusive(path: &Path) -> anyhow::Result<UnixListener> {
+    check_path_len(path)?;
     if path.exists() {
         if std::os::unix::net::UnixStream::connect(path).is_ok() {
             bail!("{} is in use: another process is already serving it", path.display());

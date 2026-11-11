@@ -221,7 +221,7 @@ pub struct Notifier {
     vapid_contact: String,
 }
 
-fn read_secret(path: &std::path::Path) -> anyhow::Result<String> {
+pub(crate) fn read_secret(path: &std::path::Path) -> anyhow::Result<String> {
     Ok(std::fs::read_to_string(path)
         .with_context(|| format!("reading {}", path.display()))?
         .trim()

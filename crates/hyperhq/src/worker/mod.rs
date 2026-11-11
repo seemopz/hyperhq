@@ -56,6 +56,8 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
     if let Err(e) = validate_slug(&slug)
         .and_then(|()| cfg.check_sandbox())
         .and_then(|()| crate::sdnotify::check_tick(cfg.tick_ms, watchdog_usec).map_err(anyhow::Error::msg))
+        .and_then(|()| uds::check_path_len(&cfg.worker_socket(&slug)))
+        .and_then(|()| uds::check_path_len(&cfg.worker_mcp_socket(&slug)))
     {
         crate::config::exit(e);
     }

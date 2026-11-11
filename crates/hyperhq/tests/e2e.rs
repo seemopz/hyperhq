@@ -549,6 +549,71 @@ fn worker_refuses_to_run_unsandboxed_without_dev() {
     assert!(stderr.contains("dev = true"), "{stderr}");
 }
 
+/// Starts `hyperhq <args>` with `extra` appended to a minimal config; its exit code and stderr.
+fn exit_of(extra: &str, args: &[&str]) -> (Option<i32>, String) {
+    let dir = tempfile::Builder::new().prefix("ghq").tempdir_in("/tmp").unwrap();
+    let config = dir.path().join("hyperhq.toml");
+    let run_dir = extra.lines().find(|l| l.starts_with("run_dir")).map_or_else(
+        || format!("run_dir = {:?}\n", dir.path().join("run")),
+        |_| String::new(),
+    );
+    std::fs::write(
+        &config,
+        format!("data_dir = {:?}\n{run_dir}{extra}\n", dir.path().join("data"))
+            .replace("$DIR", &dir.path().to_string_lossy()),
+    )
+    .unwrap();
+    let mut child = std::process::Command::new(support::hyperhq_bin())
+        .arg("--config")
+        .arg(&config)
+        .args(args)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("hyperhq {args:?} started despite: {extra}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = child.wait_with_output().unwrap();
+    (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// Configuration errors the front and the worker would otherwise only hit while starting end with
+/// 78, which the units' RestartPreventExitStatus= does not restart.
+#[test]
+fn start_time_config_errors_exit_78() {
+    let long = format!("run_dir = \"$DIR/{}\"", "r".repeat(110));
+    let front = ["front"];
+    let worker = ["worker", "--company", support::COMPANY];
+    for (extra, args, says) in [
+        (
+            "front_socket_group = \"nosuchgroup-hyperhq-test\"",
+            &front[..],
+            "does not exist",
+        ),
+        (long.as_str(), &front[..], "shorter run_dir"),
+        (&format!("dev = true\n{long}"), &worker[..], "shorter run_dir"),
+        (
+            "[notify]\ntelegram_bot_token_file = \"$DIR/missing.token\"",
+            &front[..],
+            "missing.token",
+        ),
+        (
+            "[notify.smtp]\nhost = \"localhost\"\nusername = \"u\"\npassword_file = \"$DIR/missing.pw\"\nfrom = \"a@b.c\"",
+            &front[..],
+            "missing.pw",
+        ),
+    ] {
+        let (code, stderr) = exit_of(extra, args);
+        assert_eq!(code, Some(78), "{extra}: {stderr}");
+        assert!(stderr.contains(says), "{extra}: {stderr}");
+    }
+}
+
 /// Spec §11: the one worker is a single point of failure, so its scheduler tick pings systemd's
 /// watchdog (`WatchdogSec=` in the unit restarts a worker whose ticks stop). Before the first tick
 /// it reports `READY=1` (`Type=notify`).
