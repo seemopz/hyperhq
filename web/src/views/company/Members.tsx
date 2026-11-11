@@ -26,6 +26,7 @@ export function Members(
   const fixed = (m: Member) => m.user_id === me || (m.role === "admin" && admins === 1);
   const local = (id: string) => users?.some((u) => u.id === id && !u.directory) ?? false;
   const directory = (id: string) => users?.some((u) => u.id === id && u.directory) ?? false;
+  const missing = (id: string) => users?.some((u) => u.id === id && u.directory_missing) ?? false;
   const owner = (id: string) => users?.some((u) => u.id === id && u.instance_admin) ?? false;
   // Only the changed field: another admin's change to the other one stays.
   const set = (m: Member, patch: { role?: string; reports_to?: string }) => act.run(() => call("PATCH", `/members/${encodeURIComponent(m.user_id)}`, patch), done);
@@ -52,6 +53,7 @@ export function Members(
             {m.user_id === me && <span className="muted"> · you</span>}
             {owner(m.user_id) && <> <span className="chip vio">owner</span></>}
             {directory(m.user_id) && <> <span className="chip">directory</span></>}
+            {missing(m.user_id) && <> <span className="chip warn">missing from the directory</span></>}
           </span>
           {admin && !fixed(m) ? (
             <label className="mini"><span className="muted">role</span>
