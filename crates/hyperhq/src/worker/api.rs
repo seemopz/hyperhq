@@ -1933,18 +1933,7 @@ fn review_gate(
                 "{} {what} {:?}; review it and set it to done or back to open.",
                 actor.name, before.title
             );
-            let creator: Option<String> = c
-                .query_row(
-                    "SELECT created_by_id FROM tasks WHERE id=?1 AND created_by_kind='human'",
-                    [&before.id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .flatten();
-            match creator {
-                Some(u) => store::notify_user(c, &u, "review", Some(&before.id), &msg)?,
-                None => store::upsert_inbox(c, "review", Some(&before.id), None, &msg)?,
-            }
+            store::notify_review(c, &before.id, None, &msg)?;
             Ok((in_review, None))
         }
     }

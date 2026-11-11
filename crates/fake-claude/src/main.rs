@@ -42,6 +42,7 @@ scenarios!(
     "spawn_grandchild",
     "result_then_linger",
     "delegate",
+    "set_done",
     "ask_then_finish",
     "approval_then_finish",
 );
