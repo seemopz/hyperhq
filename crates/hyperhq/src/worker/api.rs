@@ -369,6 +369,9 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/chats/{id}/messages", post(post_chat_message))
         .route("/chats/{id}/close", post(close_chat))
         .route("/chats/{id}/task", post(chat_task))
+        .route("/notes", get(list_notes).post(create_note))
+        .route("/notes/{id}", get(get_note).patch(update_note).delete(delete_note))
+        .route("/notes/{id}/task", post(note_task))
         .route("/routines", get(list_routines).post(create_routine))
         .route(
             "/routines/{id}",
@@ -3718,6 +3721,149 @@ async fn chat_task(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiRes
     Ok((StatusCode::CREATED, Json(task)))
 }
 
+// ---- notes (org model spec §9) -----------------------------------------------------------------
+
+use super::notes::{self, Note, Share};
+
+/// The note, for reading. A hidden note and a missing one answer alike.
+fn seen_note(c: &Connection, actor: &Actor, id: &str) -> ApiResult<Note> {
+    let note = notes::load(c, &actor.id, Some(id))?
+        .pop()
+        .ok_or_else(|| ApiError::NotFound("not found".into()))?;
+    see(actor, &Object::note(&note))?;
+    Ok(note)
+}
+
+/// The note, for changing it: only its author does, also when it is shared.
+fn own_note(c: &Connection, actor: &Actor, id: &str) -> ApiResult<Note> {
+    let note = seen_note(c, actor, id)?;
+    if note.author_id != actor.id {
+        return Err(ApiError::Forbidden);
+    }
+    Ok(note)
+}
+
+async fn list_notes(State(st): S, actor: Actor) -> ApiResult<Json<Vec<Note>>> {
+    db(&st, move |c| {
+        see(&actor, &Object::Company)?;
+        let mut all = notes::load(c, &actor.id, None)?;
+        all.retain(|n| visible(&actor, &Object::note(n)));
+        Ok(Json(all))
+    })
+    .await
+}
+
+async fn get_note(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<Note>> {
+    db(&st, move |c| seen_note(c, &actor, &id).map(Json)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoteFields {
+    body: Option<String>,
+    shares: Option<Vec<Share>>,
+}
+
+async fn create_note(State(st): S, actor: Actor, Json(f): Json<NoteFields>) -> ApiResult<(StatusCode, Json<Note>)> {
+    db(&st, move |c| {
+        // Whoever could not read their own note writes none: people of the company only.
+        see(
+            &actor,
+            &Object::Note {
+                by: &actor.id,
+                shared: false,
+            },
+        )?;
+        let tx = c.transaction()?;
+        let id = notes::create(&tx, &actor.id, f.body.as_deref().unwrap_or_default())?;
+        save_note(&tx, &actor, &id, &f, "note.create")?;
+        tx.commit()?;
+        Ok((StatusCode::CREATED, Json(seen_note(c, &actor, &id)?)))
+    })
+    .await
+}
+
+/// Writes the given fields. The audit entry names the note only: admins read the log.
+fn save_note(c: &Connection, actor: &Actor, id: &str, f: &NoteFields, action: &str) -> ApiResult<()> {
+    for s in f.shares.iter().flatten() {
+        let known = match s.kind.as_str() {
+            "department" => departments::get(c, &s.id)?.is_some(),
+            "project" => domain::get_project(c, &s.id)?.is_some(),
+            "user" => s.id != actor.id && authz::member_role(c, &s.id)?.is_some(),
+            _ => false,
+        };
+        if !known {
+            return Err(bad("share with a department, a project or another member"));
+        }
+    }
+    notes::update(c, id, f.body.as_deref(), f.shares.as_deref())?;
+    audit::record(c, actor.who(), action, id, &json!({}))?;
+    Ok(())
+}
+
+async fn update_note(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(f): Json<NoteFields>,
+) -> ApiResult<Json<Note>> {
+    db(&st, move |c| {
+        own_note(c, &actor, &id)?;
+        let tx = c.transaction()?;
+        save_note(&tx, &actor, &id, &f, "note.update")?;
+        tx.commit()?;
+        seen_note(c, &actor, &id).map(Json)
+    })
+    .await
+}
+
+async fn delete_note(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        own_note(c, &actor, &id)?;
+        let tx = c.transaction()?;
+        notes::delete(&tx, &id)?;
+        audit::record(&tx, actor.who(), "note.delete", &id, &json!({}))?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoteTask {
+    department_id: Option<String>,
+    project_id: Option<String>,
+}
+
+/// Turns a note into a task: from here on its text is the task's, for everyone who sees the task.
+async fn note_task(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(t): Json<NoteTask>,
+) -> ApiResult<(StatusCode, Json<store::Task>)> {
+    // As for chats: one turn at a time, so two clicks make one task.
+    static TURNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turning = TURNING.lock().await;
+    let (i, a) = (id.clone(), actor.clone());
+    let note = db(&st, move |c| own_note(c, &a, &i)).await?;
+    if note.task_id.is_some() {
+        return Err(ApiError::Conflict("this note is already a task".into()));
+    }
+    let fields = NewTask {
+        title: notes::title(&note.body).ok_or_else(|| bad("the note is empty"))?,
+        description: note.body,
+        department_id: t.department_id,
+        project_id: t.project_id,
+        ..Default::default()
+    };
+    let task = create_task_as(&st, actor, fields).await?;
+    let tid = task.id.clone();
+    db(&st, move |c| Ok(notes::link_task(c, &id, &tid)?)).await?;
+    Ok((StatusCode::CREATED, Json(task)))
+}
+
 // ---- routines (spec §6.6) ----------------------------------------------------------------------
 
 use super::routines::{self, Fired, RoutineFields};
@@ -4883,6 +5029,8 @@ mod tests {
         ("/usage", 404),
         ("/chats", 404),
         ("/chats/{id}", 404),
+        ("/notes", 404),
+        ("/notes/{id}", 404),
         ("/routines", 404),
         ("/nextcloud", 403),
         ("/gates", 403),
@@ -4933,6 +5081,7 @@ mod tests {
         .await);
         let doc = id(call(&app, "POST", "/documents", json!({"title": "Handbook"})).await);
         let chat = id(call(&app, "POST", "/chats", json!({"agent_id": agent})).await);
+        let note = id(call(&app, "POST", "/notes", json!({"body": "idea"})).await);
         let run = call(&app, "GET", &format!("/tasks/{task}/runs"), json!(null)).await.1[0]["id"]
             .as_str()
             .unwrap()
@@ -4944,6 +5093,7 @@ mod tests {
                 "tasks" => &task,
                 "documents" => &doc,
                 "chats" => &chat,
+                "notes" => &note,
                 "runs" => &run,
                 _ => "x",
             };
@@ -6436,6 +6586,286 @@ mod tests {
             })
             .unwrap();
         app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    /// Who shares what, as (user, shares); everyone else must not get the note.
+    async fn note_readers(app: &Router, note: &str, readers: &[&str]) {
+        for user in ["mo", "eve", "pat", ADMIN, "stranger"] {
+            let who = Some((user, user == ADMIN));
+            let (s, n) = call_as(app, who, "GET", &format!("/notes/{note}"), json!(null)).await;
+            let reads = readers.contains(&user);
+            assert_eq!(s == StatusCode::OK, reads, "{user} reads, got {s}");
+            if !reads {
+                assert_eq!((s, n), (StatusCode::NOT_FOUND, json!({"error": "not found"})), "{user}");
+            }
+            let (_, list) = call_as(app, who, "GET", "/notes", json!(null)).await;
+            let listed = list.as_array().is_some_and(|l| l.iter().any(|n| n["id"] == note));
+            assert_eq!(listed, reads, "{user} lists");
+            assert!(reads || !list.to_string().contains("SECRET-IDEA"), "{user}");
+        }
+    }
+
+    /// Org model spec §9: a note is its author's. Not an admin, not another member, not a service
+    /// key and not an agent (neither on the people API nor through any MCP tool) gets it.
+    #[tokio::test]
+    async fn a_note_is_private() {
+        let (app, st, _d) = app();
+        for m in ["mo", "eve", "pat"] {
+            member(&app, m, "member").await;
+        }
+        let mo = Some(("mo", false));
+        let (s, note) = call_as(&app, mo, "POST", "/notes", json!({"body": "# SECRET-IDEA\nbuy a boat"})).await;
+        assert_eq!(s, StatusCode::CREATED);
+        assert_eq!(
+            (note["author"].clone(), note["shares"].clone()),
+            (json!("mo"), json!([]))
+        );
+        let id = note["id"].as_str().unwrap().to_owned();
+        let path = format!("/notes/{id}");
+        note_readers(&app, &id, &["mo"]).await;
+
+        // Nobody but the author changes, deletes or turns it; for them it does not exist.
+        for user in [("eve", false), (ADMIN, true), ("stranger", false)] {
+            for (m, p, body) in [
+                ("PATCH", path.clone(), json!({"body": "x"})),
+                ("DELETE", path.clone(), json!(null)),
+                ("POST", format!("{path}/task"), json!({})),
+            ] {
+                let s = call_as(&app, Some(user), m, &p, body).await.0;
+                assert_eq!(s, StatusCode::NOT_FOUND, "{} {m} {p}", user.0);
+            }
+        }
+        // A stranger writes no notes either.
+        let s = call_as(&app, Some(("stranger", false)), "POST", "/notes", json!({"body": "x"}))
+            .await
+            .0;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+
+        // A service key with every scope: no note route is open to keys.
+        let scopes: Vec<&str> = KEY_ROUTES.iter().map(|(_, _, s)| *s).collect();
+        let (_, k) = call(&app, "POST", "/service-keys", json!({"name": "k", "scopes": scopes})).await;
+        let key = k["token"].as_str().unwrap();
+        for (m, p) in [("GET", "/notes"), ("GET", path.as_str()), ("PATCH", path.as_str())] {
+            assert_eq!(
+                call_bearer(&app, key, m, p, json!({})).await,
+                StatusCode::FORBIDDEN,
+                "key {m} {p}"
+            );
+        }
+
+        // An agent in a live run: no identity on the people API, and no tool returns the note.
+        let (token, hash) = crate::auth::new_token();
+        st.sched
+            .db()
+            .call(move |c| {
+                let agent = store::insert_agent(c, "a", "m", "medium", "p", &Default::default())?;
+                let t = store::insert_simple_task(c, "main", "d", Some(&agent.id))?;
+                let run = store::enqueue_run(c, &agent.id, &t.id, "assignment", 1, 0)?.unwrap();
+                store::mark_running(c, &run)?;
+                c.execute("UPDATE runs SET token_hash=?2 WHERE id=?1", params![run, hash])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let both = app.clone().merge(mcp_router(st.clone()));
+        let as_run = |method: &str, uri: &str, body: serde_json::Value| {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Run {token}"))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let both = both.clone();
+            async move {
+                let resp = both.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                (status, String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+        for p in ["/notes", path.as_str()] {
+            assert_eq!(
+                as_run("GET", p, json!(null)).await.0,
+                StatusCode::UNAUTHORIZED,
+                "run token, {p}"
+            );
+        }
+        for (tool, args) in [
+            ("get_task", json!({"task_id": id})),
+            ("get_comments", json!({"task_id": id})),
+            ("read_knowledge", json!({"id": id})),
+            ("read_knowledge", json!({"query": "SECRET-IDEA"})),
+            ("read_knowledge", json!({})),
+            ("list_inbox", json!({})),
+            ("get_approval", json!({"request_id": id})),
+            ("get_note", json!({"id": id})),
+        ] {
+            let (s, out) = as_run("POST", "/mcp/call", json!({"name": tool, "arguments": args})).await;
+            assert_eq!(s, StatusCode::OK, "{tool}");
+            assert!(!out.contains("SECRET-IDEA") && !out.contains("boat"), "{tool}: {out}");
+        }
+        // The tools' code never names the tables.
+        let mcp = include_str!("mcp.rs");
+        assert!(!mcp[..mcp.find("mod tests").unwrap()].contains("notes"));
+
+        // The audit log, which admins read, names the note but not its text.
+        let (_, log) = call(&app, "GET", "/audit", json!(null)).await;
+        assert!(log.to_string().contains("note.create") && !log.to_string().contains("SECRET-IDEA"));
+
+        // The author edits and deletes.
+        let (s, n) = call_as(&app, mo, "PATCH", &path, json!({"body": "SECRET-IDEA 2"})).await;
+        assert_eq!((s, n["body"].clone()), (StatusCode::OK, json!("SECRET-IDEA 2")));
+        assert_eq!(
+            call_as(&app, mo, "DELETE", &path, json!(null)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        note_readers(&app, &id, &[]).await;
+    }
+
+    #[tokio::test]
+    async fn a_shared_note_is_read_only() {
+        let (app, _st, _d) = app();
+        for m in ["mo", "eve", "pat"] {
+            member(&app, m, "member").await;
+        }
+        let id = |v: (StatusCode, serde_json::Value)| v.1["id"].as_str().unwrap().to_owned();
+        // eve is in Ops; pat has a right on a project of Lab, which leo leads.
+        let ops = id(call(&app, "POST", "/departments", json!({"name": "Ops"})).await);
+        let (s, _) = call(&app, "PUT", &format!("/departments/{ops}/members/eve"), json!(null)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let lab = id(call(&app, "POST", "/departments", json!({"name": "Lab"})).await);
+        let project = id(call(
+            &app,
+            "POST",
+            "/projects",
+            json!({"name": "rocket", "department_id": lab}),
+        )
+        .await);
+        let (s, _) = call(
+            &app,
+            "PUT",
+            &format!("/projects/{project}/rights/pat"),
+            json!({"right": "read"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+
+        let mo = Some(("mo", false));
+        let note = id(call_as(&app, mo, "POST", "/notes", json!({"body": "SECRET-IDEA"})).await);
+        let path = format!("/notes/{note}");
+        let share = |shares: serde_json::Value| call_as(&app, mo, "PATCH", &path, json!({"shares": shares}));
+
+        for (shares, readers) in [
+            (json!([{"kind": "user", "id": "eve"}]), vec!["mo", "eve"]),
+            (json!([{"kind": "department", "id": ops}]), vec!["mo", "eve"]),
+            (json!([{"kind": "project", "id": project}]), vec!["mo", "pat"]),
+            (
+                json!([{"kind": "department", "id": ops}, {"kind": "user", "id": "pat"}]),
+                vec!["mo", "eve", "pat"],
+            ),
+        ] {
+            let (s, n) = share(shares.clone()).await;
+            assert_eq!(
+                (s, n["shares"].clone()),
+                (StatusCode::OK, shares),
+                "the author sees the shares"
+            );
+            note_readers(&app, &note, &readers).await;
+        }
+        // A reader reads: no shares list, no edit, no delete, no task.
+        let pat = Some(("pat", false));
+        let (_, n) = call_as(&app, pat, "GET", &path, json!(null)).await;
+        assert_eq!(
+            (n["body"].clone(), n["shares"].clone()),
+            (json!("SECRET-IDEA"), json!([]))
+        );
+        for (m, p, body) in [
+            ("PATCH", path.clone(), json!({"body": "x"})),
+            ("PATCH", path.clone(), json!({"shares": []})),
+            ("DELETE", path.clone(), json!(null)),
+            ("POST", format!("{path}/task"), json!({})),
+        ] {
+            assert_eq!(
+                call_as(&app, pat, m, &p, body).await.0,
+                StatusCode::FORBIDDEN,
+                "{m} {p}"
+            );
+        }
+        // The lead of a department it is shared with reads too.
+        let (s, _) = call(
+            &app,
+            "PATCH",
+            &format!("/departments/{ops}"),
+            json!({"lead_user_id": "pat"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        share(json!([{"kind": "department", "id": ops}])).await;
+        note_readers(&app, &note, &["mo", "eve", "pat"]).await;
+
+        for bad in [
+            json!([{"kind": "user", "id": "mo"}]),
+            json!([{"kind": "user", "id": "nobody"}]),
+            json!([{"kind": "department", "id": "nope"}]),
+            json!([{"kind": "project", "id": ops}]),
+            json!([{"kind": "agent", "id": "a"}]),
+        ] {
+            assert_eq!(share(bad.clone()).await.0, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        // Unshared, it is the author's alone again.
+        assert_eq!(share(json!([])).await.0, StatusCode::OK);
+        note_readers(&app, &note, &["mo"]).await;
+    }
+
+    #[tokio::test]
+    async fn a_note_becomes_a_task() {
+        let (app, _st, _d) = app();
+        member(&app, "mo", "member").await;
+        let mo = Some(("mo", false));
+        let (_, empty) = call_as(&app, mo, "POST", "/notes", json!({})).await;
+        let turn = async |id: &serde_json::Value, body| {
+            call_as(&app, mo, "POST", &format!("/notes/{}/task", id.as_str().unwrap()), body).await
+        };
+        assert_eq!(turn(&empty["id"], json!({})).await.0, StatusCode::BAD_REQUEST);
+
+        let (_, ops) = call(&app, "POST", "/departments", json!({"name": "Ops"})).await;
+        let (_, note) = call_as(
+            &app,
+            mo,
+            "POST",
+            "/notes",
+            json!({"body": "## Buy a boat\n\nA red one."}),
+        )
+        .await;
+        let (s, task) = turn(&note["id"], json!({"department_id": ops["id"]})).await;
+        assert_eq!(s, StatusCode::CREATED);
+        assert_eq!(
+            (
+                task["title"].clone(),
+                task["description"].clone(),
+                task["department_id"].clone()
+            ),
+            (
+                json!("Buy a boat"),
+                json!("## Buy a boat\n\nA red one."),
+                ops["id"].clone()
+            )
+        );
+        // The note stays and links to its task; it becomes one only once.
+        let (_, n) = call_as(
+            &app,
+            mo,
+            "GET",
+            &format!("/notes/{}", note["id"].as_str().unwrap()),
+            json!(null),
+        )
+        .await;
+        assert_eq!(
+            (n["task_id"].clone(), n["body"].clone()),
+            (task["id"].clone(), json!("## Buy a boat\n\nA red one."))
+        );
+        assert_eq!(turn(&note["id"], json!({})).await.0, StatusCode::CONFLICT);
     }
 
     #[tokio::test]

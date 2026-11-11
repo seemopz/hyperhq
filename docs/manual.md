@@ -52,7 +52,7 @@ Every person has one role in the company.
 | **member** | Read tasks, runs, agents, documents and costs, plus: create and edit tasks, comment, assign work, decide approvals, plans and mail drafts, stop runs, write documents, chat with agents, run routines by hand, create personal agents (when allowed). |
 | **admin** | Everything. Also: agents, skills, settings, members, departments, projects, goals, mission, routines, connectors, gates, secrets, service keys, budgets, Nextcloud mirror, audit log. |
 
-Reading is open: everyone in the company sees every department, project, task, run, document and the costs. Only two things are personal: inbox items addressed to you (nobody else sees them, admins included) and your chats (you and admins). Someone who is not in the company sees nothing.
+Reading is open: everyone in the company sees every department, project, task, run, document and the costs. Only three things are personal: inbox items addressed to you (nobody else sees them, admins included), your chats (you and admins) and your [notes](#notes) (you, and whoever you share one with; not admins, never agents). Someone who is not in the company sees nothing.
 
 A **department lead** additionally manages their department's projects, routines and people, and triages its inbox. See [Departments](#departments).
 
@@ -76,12 +76,12 @@ The left column has up to four blocks. Admins see all four, members the first th
 
 | Block | Entries (key) | URL |
 |---|---|---|
-| **work** | **Inbox** (`1`), **Board** (`2`), **Projects** (`3`), **Docs** (`4`) | `#/inbox`, `#/board`, `#/projects`, `#/docs` |
-| **team** | **Departments** (`5`), **Agents** (`6`), **People** (`7`) | `#/team/departments`, `#/team/agents`, `#/team/people` |
-| **company** | **Mission & goals** (`8`), **Costs** (`9`) | `#/company/mission`, `#/company/costs` |
+| **work** | **Inbox** (`1`), **Board** (`2`), **Projects** (`3`), **Docs** (`4`), **Notes** (`5`) | `#/inbox`, `#/board`, `#/projects`, `#/docs`, `#/notes` |
+| **team** | **Departments** (`6`), **Agents** (`7`), **People** (`8`) | `#/team/departments`, `#/team/agents`, `#/team/people` |
+| **company** | **Mission & goals** (`9`), **Costs** | `#/company/mission`, `#/company/costs` |
 | **admin** | **Settings**, **Secrets**, **Connectors**, **Agent templates**, **Approval gates**, **Nextcloud mirror**, **Audit log**, and **System** (Owner only) | `#/admin/<section>`, e.g. `#/admin/secrets` |
 
-Single pages: `#/tasks/<id>`, `#/docs/<id>`, `#/team/departments/<id>`, `#/team/agents/<id>`, `#/team/chats/<id>`. Routines are on each department's page. Your notifications are under `0` (`#/me`). `q` logs out, `[` and `]` move between panes, `?` lists the keys of the page.
+Single pages: `#/tasks/<id>`, `#/docs/<id>`, `#/notes/<id>`, `#/team/departments/<id>`, `#/team/agents/<id>`, `#/team/chats/<id>`. Routines are on each department's page. Your notifications are under `0` (`#/me`). `q` logs out, `[` and `]` move between panes, `?` lists the keys of the page.
 
 If the Board or Docs are switched off, their links disappear. Until the Owner has set up the company, the page says so and only your notifications work.
 
@@ -568,6 +568,16 @@ Comments list the quoted passage, author, time and revision. **passage changed**
 Click **Show revisions**, then **rev N** to read an old version. **Close** hides it. Old revisions cannot be restored from the UI; copy the text into a new edit instead.
 
 **Attached to** lists the tasks the page is attached to.
+
+### Notes
+
+**Notes** is for an idea that is not a task yet. A note is plain Markdown, without a due date or checkboxes; the list shows its first line.
+
+- **Private.** Only you see your note. Admins and the Owner do not see it in the UI or the API, and it is not in the audit log (the log only records that a note was created, changed or deleted). Whoever runs the server can still read the database.
+- **Agents never see notes**, shared or not: no agent tool reads them. A note reaches an agent only as a task.
+- **New note** (`n`): write the text, click **Save**. On the note's page, **Edit** (`e`) changes it and **Delete** removes it for good.
+- **Share with…**: pick a department, a project or a person. A department means its members and its lead; a project means the people of its department and everyone with a right on the project. They find the note in their **Notes** list as **shared by** you and can read it. Only you edit, share, delete or turn it into a task, and only you see with whom it is shared. **×** next to a name stops sharing.
+- **Turn into a task**: pick a department or project (or leave **in your department**) and click the button. The task gets the note's first line as its title and the whole text as its description, so from then on everyone who sees the task reads that text. The note stays and shows **Turned into a task →**; it becomes a task only once.
 
 ---
 

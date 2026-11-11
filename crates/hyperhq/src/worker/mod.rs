@@ -15,6 +15,7 @@ pub mod grants;
 pub mod mail;
 pub mod mcp;
 pub mod nextcloud;
+pub mod notes;
 pub mod notify;
 pub mod ratelimit;
 pub mod routines;
