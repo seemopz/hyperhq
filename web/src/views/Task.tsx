@@ -44,6 +44,9 @@ export const numbered = (runs: Run[]) => runs.map((run, i) => ({ run, n: i + 1 }
 
 const failed = (r: Run) => r.status === "finished" && r.outcome !== "success";
 const runState = (r: Run) => (r.status === "finished" ? (r.outcome ?? "finished") : r.status).replace(/_/g, " ");
+/// What a queued run waits for: its backoff, or, once due, whatever holds it (a run limit, a pause, a used-up budget).
+export const queuedNote = (r: Run, now: number) =>
+  r.status !== "queued" ? null : r.not_before_ms > now ? `retry at ${when(r.not_before_ms)}` : "waiting to start";
 const runTone = (r: Run) => (r.status === "running" ? "sky" : failed(r) ? "warn" : "muted");
 const PRIO: Record<string, [string, string]> = { urgent: ["!!", "warn"], high: ["!", "vio"], low: ["↓", "muted"] };
 const TONE: Record<string, string> = { in_progress: "vio", in_review: "vio", blocked: "warn", done: "ok" };
@@ -519,7 +522,7 @@ function RunItem({ run, n, agent, done }: { run: Run; n: number; agent?: string;
         <span>#{n}</span>
         <span className={`tk-state ${runTone(run)}`}>{runState(run)}</span>
         <span className="muted fill">{run.trigger}</span>
-        <span className="muted tk-when">{when(run.started_ms ?? run.created_ms)}</span>
+        <span className="muted tk-when">{queuedNote(run, Date.now()) ?? when(run.started_ms ?? run.created_ms)}</span>
       </summary>
       {open && (
         <div className="stack gap6 tk-runbody">

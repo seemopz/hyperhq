@@ -127,6 +127,8 @@ export interface Run {
   ended_ms: number | null;
   created_ms: number;
   attempt: number;
+  /// Earliest start of a queued run: a retry waits here for its backoff.
+  not_before_ms: number;
 }
 
 export interface Agent {
