@@ -64,6 +64,12 @@ if ! has "SELECT 1 FROM users LIMIT 1"; then
     # As instance admin you may act in the company `home`.
     printf '%s\n' "$password" | hyperhq admin user-add "${username:-admin}" --email "$email" --name "$name" --instance-admin
 fi
+# As in the setup wizard: the first user is a member and admin of `home` and leads "General".
+cdb="$dir/data/companies/home/company.db"
+if [ ! -e "$cdb" ] || [ -z "$(sqlite3 "$cdb" "SELECT 1 FROM members LIMIT 1" 2>/dev/null)" ]; then
+    first() { sqlite3 "$dir/data/instance.db" "SELECT $1 FROM users ORDER BY created_ms LIMIT 1"; }
+    hyperhq admin member-add home "$(first id)" --name "$(first name)" --role admin
+fi
 
 hyperhq front &
 front=$!
