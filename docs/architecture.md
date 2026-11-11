@@ -292,7 +292,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/worker/departments.rs` | Departments: CRUD, members, merge, the default department of new things (`default_for`), the lead of a task's department, the `reports_to` rule. |
 | `src/worker/mod.rs` | Worker start-up: open DB, bind sockets, build the scheduler (env allow-list, secrets, MCP, sandbox), recover, spawn loops, serve, drain on stop. |
 | `src/worker/api.rs` | The company HTTP API (91 route paths), the `Actor` extractor, `check()`, service-key scopes, task/comment/wake helpers used by MCP too. |
-| `src/worker/authz.rs` | `Role`, `ProjectRight`, `Permission`, `Actor::can`. |
+| `src/worker/authz.rs` | `Role`, `ProjectRight`, `Permission`, `Actor::can` (rights); `Object`, `visible` (who sees what). |
 | `src/worker/scheduler.rs` | The run queue: tick, limits, start/execute/finish, process setup (secrets, settings, skills), MCP config, sandbox plan, recovery, shutdown/drain, cleanup. Every successful tick pings systemd's watchdog (`src/sdnotify.rs`; `WatchdogSec=60` in the worker unit). |
 | `src/worker/chat.rs` | Live chats: one CLI with open stdin per chat, chat pool, idle close, chat → task. |
 | `src/worker/mcp.rs` | HyperHQ's MCP tools for agents: `RunCaller` (run-token auth), tool schemas, dispatch, permission prompts (`approve`), questions, plans, proposals. |
@@ -418,7 +418,8 @@ Example: `PATCH /api/company/tasks/<id>`.
    (`learn_account`, `src/worker/mod.rs:196`). The role comes from `members`; the Owner is
    `Admin`.
 9. **Handler**: runs inside `api::db(...)` on the blocking pool; calls
-   `check(c, &actor, Permission::…, project)` (`src/worker/api.rs:171`), opens a transaction,
+   `see(&actor, &Object::…)` to read or `check(c, &actor, Permission::…, project)` to change
+   (`src/worker/api.rs`), opens a transaction,
    changes data, writes `audit::record` in the same transaction, commits. Wakes (agent runs) are
    enqueued after the commit (`st.sched.enqueue`, which also `poke()`s the tick loop).
 10. **Response**: the front copies status, content type, `content-disposition` and
@@ -715,7 +716,7 @@ refuses while stopping, for a paused agent or an exhausted agent/company budget,
 |---|---|
 | A | Session cookie (`HttpOnly`, `SameSite=Lax`, `Secure`), `csrf_ok`, login throttle, argon2 (`src/auth.rs`, `src/front.rs`). |
 | B | Workers accept a person's identity only with the front's secret, whose sha256 they learn from `front.sock` (`WorkerState::is_front_secret`, `src/worker/api.rs:50`). Needed because agent processes share the worker's OS user. Service keys are checked against `service_keys` and limited to `KEY_ROUTES`. |
-| C | Run tokens valid only while the run is `running`; tools act as the agent and `may_write` (`src/worker/mcp.rs:195`) limits writes to the run's task, its sub-tasks and tasks the agent created; mentioned runs may only read and comment in that thread. Reads (`get_task`, `get_comments`, `read_knowledge` by id) are not limited to the agent's own task. |
+| C | Run tokens valid only while the run is `running`; tools act as the agent and `may_write` (`src/worker/mcp.rs:195`) limits writes to the run's task, its sub-tasks and tasks the agent created; mentioned runs may only read and comment in that thread. Reads (`get_task`, `get_comments`, `read_knowledge`, `list_inbox`, `get_approval`) are not limited to the agent's own task: they go through `authz::visible` as the agent (§7.6), which is open in v1. |
 | D | bubblewrap plan (§6.4), `.claude/` masks, secrets only in the run's private dir, hardened git, `O_NOFOLLOW` for result files and memory files, symlink-safe cleanup. |
 | E | One OS user and one 0700 directory per company; the front cannot read company dirs (`InaccessiblePaths`); `speaks_for` on `front.sock`; notifications from a worker only reach that company's members (`src/notify.rs:559`). |
 
@@ -790,13 +791,38 @@ given and calls `Actor::can`:
 | Human, no membership | nothing |
 | Human `admin` (or the Owner) | everything |
 | Human leading the project's department | `manage` on that project, whatever `project_rights` says (`authz::project_right`). Leads (and admins) also edit the department's routines, name, description and people (`check_leads`, `src/worker/api.rs`). |
-| Human with a project right (inside that project) | `manage` → Read, WriteTasks, ManageProject; `write` → Read, WriteTasks; `read` → Read. Replaces the company role up or down. |
-| Human `member` | Read + WriteTasks |
-| Service key | Read + WriteTasks, further limited per route by `KEY_ROUTES` + scopes (`tasks:read`, `tasks:write`, `comments:write`, `agents:read`, `runs:read`) |
-| Agent (MCP) | Read + WriteTasks, further limited by `may_write` |
+| Human with a project right (inside that project) | `manage` → WriteTasks, ManageProject; `write` → WriteTasks; `read` → nothing. Replaces the company role up or down. |
+| Human `member` | WriteTasks |
+| Service key | WriteTasks, further limited per route by `KEY_ROUTES` + scopes (`tasks:read`, `tasks:write`, `comments:write`, `agents:read`, `runs:read`) |
+| Agent (MCP) | WriteTasks, further limited by `may_write` |
 | System | everything |
 
-`Permission` values: `Read`, `WriteTasks`, `ManageProject`, `ManageAgents`, `ManageCompany`.
+`Permission` values: `WriteTasks`, `ManageProject`, `ManageAgents`, `ManageCompany`. Reading is
+not a permission: it is decided by `visible` alone.
+
+**Who sees what** (org model spec §6): `authz::visible(actor, object) -> bool` is the one place
+that decides it. `Object` names what is read and carries where it lives: `Company`,
+`Department(id)`, `Project(id)`, `Agent(id)`, `Task { department, project }` (also its comments,
+runs, results, approvals, plans and mail drafts), `Document { project }`, `Inbox { to }`,
+`Chat { by }` (also the chat's run). The v1 rules:
+
+| Actor | Sees |
+|---|---|
+| Human without a company role | nothing |
+| Human `member` or `admin` | everything, except inbox items addressed to someone else; a chat only if they started it or are an admin |
+| Agent, service key, system (the Nextcloud mirror) | everything except personal inbox items and chats (keys are further limited by `KEY_ROUTES`) |
+
+Every GET handler of the people API calls `api::see` (or `seen_task`, `seen_document`, `seen_run`,
+`seen_chat`), and lists are filtered row by row; a "no" is a 404, also for a person who is not in
+the company (only `GET /me` answers 403, which the UI shows as "not a member"). The agents' MCP
+read tools use the same helpers, and the Nextcloud mirror asks `visible` for the tasks and
+documents it exports. Admin pages (audit log, secrets, service keys, gates, Nextcloud settings) are
+a right, `ManageCompany`, and answer 403. Two tests pin this: `authz::tests::visible_table` (every
+actor kind against every object kind) and `api::tests::every_read_route_asks_visible` (every GET
+route of `api::router`; a route missing from its table fails it). Not routed yet: the briefing (it
+holds only the run's own task) and notifications (pushed to recipients picked by role in
+`notify::queue`). "Restricted" departments and projects are later one rule in `visible` plus the
+actor's departments.
 Rights come from roles, never from who created something. Personal agents (`owner_user_id`) can be
 given work only by their owner, an agent manager or the agent itself (`may_use_agent`,
 `src/worker/api.rs:2506`). The front's own calls (`system_request`, `src/front.rs:706`) use the

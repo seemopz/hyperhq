@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::api::{TaskUpdate, WorkerState, create_task_as, update_task_as};
-use super::authz::{Actor, ActorKind};
+use super::authz::{Actor, ActorKind, Object, visible};
 use super::store::{self, NewTask};
 use crate::db::now_ms;
 
@@ -355,7 +355,7 @@ async fn sync_board(st: &WorkerState, deck: &Deck, project: &str, map: &BoardMap
         .await?;
     let tasks: HashMap<String, store::Task> = tasks
         .into_iter()
-        .filter(|t| !t.held)
+        .filter(|t| !t.held && visible(&mirror_actor(), &Object::task(t)))
         .map(|t| (t.id.clone(), t))
         .collect();
     let mut changed = 0;
@@ -733,7 +733,7 @@ async fn sync_folder(st: &WorkerState, deck: &Deck, project: Option<&str>, folde
         .call(move |c| {
             let docs: Vec<super::documents::Document> = super::documents::list(c)?
                 .into_iter()
-                .filter(|d| d.project_id == p)
+                .filter(|d| d.project_id == p && visible(&mirror_actor(), &Object::Document { project: p.as_deref() }))
                 .filter_map(|d| super::documents::get(c, &d.id).ok().flatten())
                 .collect();
             let mut q = c.prepare(
