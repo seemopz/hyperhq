@@ -474,10 +474,7 @@ async fn chat_answers_and_gets_hyperhq_tools() {
 #[tokio::test]
 async fn company_add_refuses_a_second_company() {
     let s = Stack::start("").await;
-    let out = s
-        .spawn(&["admin", "company-add", "two", "--account", "acc"])
-        .wait_with_output()
-        .unwrap();
+    let out = s.spawn(&["admin", "company-add", "two"]).wait_with_output().unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("already runs company"));
 }

@@ -1,4 +1,4 @@
-//! The front server: public API and `/health` on TCP, account coordination for workers on a Unix
+//! The front server: public API and `/health` on TCP, the link for workers on a Unix
 //! socket. It owns the instance database; company data stays with the workers.
 
 use std::sync::Arc;
@@ -642,8 +642,7 @@ async fn update_user(State(st): S, headers: HeaderMap, Path(id): Path<String>, J
 
 pub fn internal_router(st: Arc<FrontState>) -> Router {
     Router::new()
-        .route("/internal/companies/{slug}/account", get(company_account))
-        .route("/internal/accounts/{id}/pause", post(pause_account))
+        .route("/internal/companies/{slug}/link", get(company_link))
         .merge(crate::notify::internal_routes())
         .with_state(st)
 }
@@ -769,7 +768,7 @@ async fn health(State(st): S) -> Response {
                 }
                 json!({
                     "reachable": true, "tick_age_ms": tick_age,
-                    "queued": v["queued"], "running": v["running"], "paused_until_ms": v["paused_until_ms"],
+                    "queued": v["queued"], "running": v["running"],
                     "sandbox": v["sandbox"],
                     // Informational: a monitor may alert when it exceeds ~13 h (two missed copies).
                     "snapshot_age_ms": v["last_snapshot_ms"].as_i64().map(|t| now_ms() - t),
@@ -904,7 +903,8 @@ pub(crate) fn speaks_for(peer: Peer, slug: &str) -> bool {
         .is_some_and(|u| u.name == format!("hq-{slug}"))
 }
 
-async fn company_account(
+/// What a worker learns from the front: the front's key hash and the CLI its company uses.
+async fn company_link(
     State(st): S,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<Peer>,
     Path(slug): Path<String>,
@@ -915,117 +915,29 @@ async fn company_account(
     let res = st
         .db
         .call(move |c| {
-            let row = c
-                .query_row(
-                    "SELECT a.id, COALESCE(a.paused_until_ms, 0) FROM companies c JOIN accounts a ON a.id=c.account_id
-                     WHERE c.slug=?1",
-                    [&slug],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-                )
-                .optional()?;
-            match row {
-                Some((id, until)) => Ok(Some((id, until, crate::cli::for_company(c, &slug)?))),
-                None => Ok(None),
+            let known = c
+                .query_row("SELECT 1 FROM companies WHERE slug=?1", [&slug], |_| Ok(()))
+                .optional()?
+                .is_some();
+            if known {
+                Ok(Some(crate::cli::for_company(c, &slug)?))
+            } else {
+                Ok(None)
             }
         })
         .await;
     match res {
-        Ok(Some((id, until, cli))) => Json(json!({
-            "account_id": id,
-            "paused_until_ms": until,
+        Ok(Some(cli)) => Json(json!({
             "front_auth_hash": auth::sha256_hex(&st.secret),
             "cli_path": cli,
         }))
         .into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
-            tracing::error!("account lookup: {e:#}");
+            tracing::error!("company lookup: {e:#}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Pause {
-    until_ms: i64,
-}
-
-/// Persists the pause (extend-only) and tells every worker of a company on that account.
-async fn pause_account(
-    State(st): S,
-    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<Peer>,
-    Path(id): Path<String>,
-    Json(p): Json<Pause>,
-) -> StatusCode {
-    // Only a worker of a company on this account may pause it.
-    let i = id.clone();
-    let slugs: Vec<String> = st
-        .db
-        .call(move |c| {
-            let mut q = c.prepare("SELECT slug FROM companies WHERE account_id=?1")?;
-            Ok(q.query_map([i], |r| r.get(0))?.collect::<Result<_, _>>()?)
-        })
-        .await
-        .unwrap_or_default();
-    if !slugs.iter().any(|s| speaks_for(peer, s)) {
-        return StatusCode::FORBIDDEN;
-    }
-    let p = Pause {
-        until_ms: p.until_ms.min(now_ms() + crate::worker::ratelimit::MAX_PAUSE_MS),
-    };
-    let i = id.clone();
-    let res = st
-        .db
-        .call(move |c| {
-            c.execute(
-                "UPDATE accounts SET paused_until_ms = MAX(COALESCE(paused_until_ms, 0), ?2) WHERE id=?1",
-                params![i, p.until_ms],
-            )?;
-            let mut s = c.prepare("SELECT slug FROM companies WHERE account_id=?1")?;
-            Ok(s.query_map([&i], |r| r.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?)
-        })
-        .await;
-    let slugs = match res {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!("pause: {e:#}");
-            return StatusCode::INTERNAL_SERVER_ERROR;
-        }
-    };
-    tracing::warn!(account = %id, until_ms = p.until_ms, "billing account paused by rate limit");
-    for slug in slugs {
-        let body = serde_json::to_vec(&json!({"until_ms": p.until_ms})).unwrap_or_default();
-        let st = st.clone();
-        tokio::spawn(async move {
-            let res = system_request(
-                &st,
-                &slug,
-                "front",
-                Method::POST,
-                "/internal/account-pause",
-                body.into(),
-            )
-            .await;
-            if !res.as_ref().is_ok_and(|r| r.status.is_success()) {
-                tracing::warn!(company = %slug, "could not forward pause");
-            }
-        });
-    }
-    StatusCode::NO_CONTENT
-}
-
-/// `hyperhq admin` commands write the instance database directly.
-pub fn add_account(cfg: &Config, id: &str, kind: &str) -> anyhow::Result<()> {
-    let c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
-    c.execute("INSERT INTO accounts(id, kind) VALUES(?1, ?2)", params![id, kind])
-        .context("adding account")?;
-    c.execute(
-        "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, 'system:admin-cli', 'account.add', ?2, ?3)",
-        params![now_ms(), id, json!({"kind": kind}).to_string()],
-    )?;
-    Ok(())
 }
 
 /// Returns the new user's id.
@@ -1066,46 +978,8 @@ pub fn rename_user(cfg: &Config, old: &str, new: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Ends a rate-limit pause now, in the instance DB and in every running worker on the account.
-pub async fn unpause_account(cfg: &Config, id: &str) -> anyhow::Result<()> {
-    let c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
-    let n = c.execute("UPDATE accounts SET paused_until_ms=NULL WHERE id=?1", [id])?;
-    if n == 0 {
-        anyhow::bail!("no account {id}");
-    }
-    c.execute(
-        "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, 'system:admin-cli', 'account.unpause', ?2, '{}')",
-        params![now_ms(), id],
-    )?;
-    let mut s = c.prepare("SELECT slug FROM companies WHERE account_id=?1")?;
-    let slugs: Vec<String> = s.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    // The worker only takes this from the front: speak with the front's key (run as its user).
-    let secret = std::fs::read_to_string(cfg.data_dir.join("front.secret")).context("reading the front's key")?;
-    let headers = [
-        ("x-hyperhq-front", secret.trim()),
-        ("x-hyperhq-user-id", "system:admin-cli"),
-        ("x-hyperhq-user-name", "admin cli"),
-        ("x-hyperhq-instance-admin", "1"),
-        ("content-type", "application/json"),
-    ];
-    for slug in slugs {
-        let res = Client::new(cfg.worker_socket(&slug))
-            .request(
-                Method::POST,
-                "/internal/account-unpause",
-                &headers,
-                Bytes::from_static(b"{}"),
-            )
-            .await;
-        match res {
-            Ok(r) if r.status.is_success() => println!("{slug}: resumed"),
-            _ => println!("{slug}: worker not reachable; it resumes on its next start"),
-        }
-    }
-    Ok(())
-}
-
-pub fn add_company(cfg: &Config, slug: &str, account: &str) -> anyhow::Result<()> {
+/// `hyperhq admin` commands write the instance database directly.
+pub fn add_company(cfg: &Config, slug: &str) -> anyhow::Result<()> {
     validate_slug(slug)?;
     let c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
     if let Some(existing) = c
@@ -1115,13 +989,13 @@ pub fn add_company(cfg: &Config, slug: &str, account: &str) -> anyhow::Result<()
         anyhow::bail!("this instance already runs company {existing}; run another company as its own instance");
     }
     c.execute(
-        "INSERT INTO companies(slug, account_id, created_ms) VALUES(?1, ?2, ?3)",
-        params![slug, account, now_ms()],
+        "INSERT INTO companies(slug, created_ms) VALUES(?1, ?2)",
+        params![slug, now_ms()],
     )
-    .context("adding company (does the account exist?)")?;
+    .context("adding company")?;
     c.execute(
-        "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, 'system:admin-cli', 'company.add', ?2, ?3)",
-        params![now_ms(), slug, json!({"account": account}).to_string()],
+        "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, 'system:admin-cli', 'company.add', ?2, '{}')",
+        params![now_ms(), slug],
     )?;
     Ok(())
 }
@@ -1182,7 +1056,7 @@ mod tests {
     fn fake_worker(path: std::path::PathBuf, healthy: bool) -> Arc<Mutex<Vec<String>>> {
         fake_worker_health(
             path,
-            json!({"company":"x","last_tick_ms": if healthy { now_ms() } else { 1 },"queued":0,"running":0,"paused_until_ms":0,"front_linked":true,"sandbox":"bwrap"}),
+            json!({"company":"x","last_tick_ms": if healthy { now_ms() } else { 1 },"queued":0,"running":0,"front_linked":true,"sandbox":"bwrap"}),
         )
     }
 
@@ -1194,7 +1068,7 @@ mod tests {
         let app = Router::new()
             .route("/health", get(move || async move { Json(health) }))
             .route(
-                "/internal/account-pause",
+                "/internal/routines/{id}/webhook",
                 post(move |body: String| {
                     let s = s.clone();
                     async move {
@@ -1228,9 +1102,7 @@ mod tests {
     async fn state(dir: &std::path::Path) -> Arc<FrontState> {
         let c = cfg(dir);
         add_user(&c, "ada", "ada@example.org", "Ada", PW, false).unwrap();
-        add_account(&c, "a", "subscription").unwrap();
-        add_account(&c, "b", "subscription").unwrap();
-        add_company(&c, "one", "a").unwrap();
+        add_company(&c, "one").unwrap();
         let db = open_instance(&c).unwrap();
         Arc::new(FrontState::new(c, db).unwrap())
     }
@@ -1247,7 +1119,7 @@ mod tests {
     async fn a_second_company_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path()).await;
-        let err = add_company(&st.cfg, "two", "a").unwrap_err();
+        let err = add_company(&st.cfg, "two").unwrap_err();
         assert!(format!("{err:#}").contains("already runs company one"), "{err:#}");
         let n: i64 = st
             .db
@@ -1329,8 +1201,11 @@ mod tests {
             })
             .await
             .unwrap();
-        for want in ["account.add:a", "account.add:b", "company.add:one"] {
-            assert!(actions.iter().any(|a| a == want), "{want} missing in {actions:?}");
+        for want in ["user.add:", "company.add:one"] {
+            assert!(
+                actions.iter().any(|a| a.starts_with(want)),
+                "{want} missing in {actions:?}"
+            );
         }
     }
 
@@ -1347,9 +1222,7 @@ mod tests {
         let st = state(dir.path()).await;
         // uid 1 is `daemon` on macOS and Debian: neither root, nor us, nor an hq-* user.
         let stranger = internal_router(st).layer(axum::extract::connect_info::MockConnectInfo(Peer { uid: 1 }));
-        let (s, _) = send(stranger.clone(), "GET", "/internal/companies/one/account", "").await;
-        assert_eq!(s, StatusCode::FORBIDDEN);
-        let (s, _) = send(stranger, "POST", "/internal/accounts/a/pause", r#"{"until_ms":123}"#).await;
+        let (s, _) = send(stranger, "GET", "/internal/companies/one/link", "").await;
         assert_eq!(s, StatusCode::FORBIDDEN);
     }
 
@@ -2235,40 +2108,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pause_reaches_the_company_on_the_account() {
+    async fn workers_learn_the_hash_and_their_cli() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path()).await;
-        let one = fake_worker(st.cfg.worker_socket("one"), true);
-        let (s, _) = send(
-            internal(st.clone()),
-            "POST",
-            "/internal/accounts/a/pause",
-            r#"{"until_ms":123}"#,
-        )
-        .await;
-        assert_eq!(s, StatusCode::NO_CONTENT);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(one.lock().unwrap().len(), 1);
-        let (_, acc) = send(internal(st.clone()), "GET", "/internal/companies/one/account", "").await;
+        let (s, v) = send(internal(st.clone()), "GET", "/internal/companies/one/link", "").await;
+        assert_eq!(s, StatusCode::OK);
         assert_eq!(
-            (acc["account_id"].clone(), acc["paused_until_ms"].clone()),
-            (json!("a"), json!(123))
-        );
-        assert_eq!(
-            acc["front_auth_hash"],
+            v["front_auth_hash"],
             json!(auth::sha256_hex(&st.secret)),
             "workers learn only the hash"
         );
-        // Extend-only.
-        send(
-            internal(st.clone()),
-            "POST",
-            "/internal/accounts/a/pause",
-            r#"{"until_ms":5}"#,
-        )
-        .await;
-        let (_, acc) = send(internal(st), "GET", "/internal/companies/one/account", "").await;
-        assert_eq!(acc["paused_until_ms"], 123);
+        assert_eq!(v["cli_path"], json!(null), "no CLI installed yet");
+        let (s, _) = send(internal(st), "GET", "/internal/companies/two/link", "").await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -2342,15 +2194,15 @@ mod tests {
             "encoded names reach the worker intact"
         );
         for path in [
-            "/api/company/tasks/%2e%2e/internal/account-pause",
-            "/api/company/%69nternal/account-pause",
+            "/api/company/tasks/%2e%2e/internal/routines/r/webhook",
+            "/api/company/%69nternal/routines/r/webhook",
         ] {
             assert_eq!(authed(&st, "POST", path, "{}").await.0, StatusCode::NOT_FOUND, "{path}");
         }
         for path in [
-            "/api/company/internal/account-pause",
-            "/api/company//internal/account-pause",
-            "/api/company/tasks/../internal/account-pause",
+            "/api/company/internal/routines/r/webhook",
+            "/api/company//internal/routines/r/webhook",
+            "/api/company/tasks/../internal/routines/r/webhook",
         ] {
             assert_eq!(authed(&st, "POST", path, "{}").await.0, StatusCode::NOT_FOUND, "{path}");
         }

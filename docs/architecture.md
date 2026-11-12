@@ -33,8 +33,8 @@ admin subcommands, plus a React single-page app served by the front.
                                                     │ owns instance.db, front.secret│
                                                     │ serves web/dist, /api, /auth  │
                                                     └──┬───────────────────────▲────┘
-                         HTTP/1.1 over Unix sockets    │ proxy, system calls   │ account lookup,
-                         (identity headers + secret)   │                       │ pause, notify
+                         HTTP/1.1 over Unix sockets    │ proxy, system calls   │ front key + CLI,
+                         (identity headers + secret)   │                       │ notify
                          ┌─────────────────────────────┴───┐     ┌────────────┴───────────┐
                          ▼                                       │  run_dir/front.sock     │
               run_dir/home.sock                                    └──────────▲──────────────┘
@@ -62,7 +62,7 @@ admin subcommands, plus a React single-page app served by the front.
 | `hyperhq worker --company <slug>` | `hyperhq-worker@<slug>.service` | `hq-<slug>` | Owns one company database; company API; scheduler and run supervision; background loops | `src/worker/` |
 | `claude` CLI (one per task run or live chat) | the worker (`src/run/supervisor.rs:127`) | `hq-<slug>`, inside bubblewrap when `sandbox = "bwrap"` | The agent | `src/adapter/claude.rs` |
 | `hyperhq mcp-stdio` | the CLI, from the run's `mcp.json` | same as the CLI, inside the sandbox | Bridges MCP JSON-RPC on stdio to the worker's MCP socket; needs no config file (`src/main.rs:152`) | `src/mcp_stdio.rs` |
-| `hyperhq admin …` | an operator | `hyperhq` or root (see §9) | Accounts, users, companies, CLI versions, update/rollback, snapshots, skill import | `src/main.rs:43`, `src/ops.rs`, `src/cli.rs` |
+| `hyperhq admin …` | an operator | `hyperhq` or root (see §9) | Users, the company, CLI versions, update/rollback, snapshots, skill import | `src/main.rs:43`, `src/ops.rs`, `src/cli.rs` |
 
 Logs go to stderr for every role (`src/main.rs:145`), because stdout is the JSON-RPC channel of
 `mcp-stdio`.
@@ -81,7 +81,7 @@ user's socket).
 
 | Socket | Bound by | Mode / group | Clients | Routes |
 |---|---|---|---|---|
-| `run_dir/front.sock` | front (`src/front.rs:667`) | 0660, chown to `front_socket_group` | workers | `internal_router` (`src/front.rs:653`): `/internal/companies/{slug}/account`, `/internal/accounts/{id}/pause`, `/internal/companies/{slug}/notify` |
+| `run_dir/front.sock` | front (`src/front.rs:667`) | 0660, chown to `front_socket_group` | workers | `internal_router` (`src/front.rs:653`): `/internal/companies/{slug}/link`, `/internal/companies/{slug}/notify` |
 | `run_dir/<slug>.sock` | worker (`src/worker/mod.rs:53`) | 0660, group `hq-<slug>` | front, `admin` commands | `api::router` (`src/worker/api.rs:256`) — the whole company API |
 | `run_dir/<slug>.mcp.sock` | worker (`src/worker/mod.rs:54`) | 0660, group `hq-<slug>` | `mcp-stdio` inside runs | `api::mcp_router` (`src/worker/api.rs:249`): `/mcp/tools`, `/mcp/call` only |
 
@@ -107,7 +107,7 @@ uid, or `hq-<slug>` for company `<slug>` only.
 | Loop | Process | Interval | Code |
 |---|---|---|---|
 | Scheduler tick (reminders, routines, start runs) | worker | `tick_ms` (1000 ms) or a `poke()` | `src/worker/scheduler.rs:1128` |
-| Account/CLI/front-key refresh | worker | 60 s (1 s while the front is down) | `src/worker/mod.rs:196` |
+| CLI/front-key refresh | worker | 60 s (1 s while the front is down) | `src/worker/mod.rs:196` |
 | Notification outbox drain | worker | 5 s | `src/worker/notify.rs:97` |
 | Approval-gate polling + credential housekeeping | worker | 10 s | `src/worker/gates.rs:409` |
 | Nextcloud mirror | worker | 60 s | `src/worker/nextcloud.rs:856` |
@@ -191,8 +191,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 
 | Table | Migration | Purpose |
 |---|---|---|
-| `accounts` | 001 | Billing accounts (`subscription` or `api_key`) and their rate-limit `paused_until_ms`. |
-| `companies` | 001, 006 | Slug → account; optional pinned `cli_version`. |
+| `companies` | 001, 006, 009 | The slug; optional pinned `cli_version`. (009 dropped the billing `accounts` table: credentials live per company, §6.2.) |
 | `users` | 002, 005 | People: `username` (lowercase, unique), `email` (contact only, not unique), `name`, `directory_id` (stable LDAP id), argon2 hash, `instance_admin`, `disabled`, `directory` (LDAP vouches). |
 | `sessions` | 002 | `sha256(token)` → user, expiry, last seen. |
 | `login_failures` | 002 | One row per failed (or in-flight) login, keyed by the throttle key. |
@@ -263,7 +262,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 
 | File | Responsibility |
 |---|---|
-| `src/front.rs` | `FrontState`; public router (UI files, `/auth/*`, `/api/users`, `/api/company/…` proxy, routine webhooks, `/health`); internal router for workers; CSRF rule; identity headers; admin functions that write the instance DB (`add_account`, `add_user`, `add_company`, `unpause_account`). |
+| `src/front.rs` | `FrontState`; public router (UI files, `/auth/*`, `/api/users`, `/api/company/…` proxy, routine webhooks, `/health`); internal router for workers; CSRF rule; identity headers; admin functions that write the instance DB (`add_user`, `add_company`). |
 | `src/auth.rs` | Argon2 passwords, session tokens (only hashes stored), login throttle, directory users. |
 | `src/ldap.rs` | LDAP (LLDAP) sign-in: service bind, search, user bind; group → role mapping. |
 | `src/notify.rs` | Notification channels (webhook, Telegram, e-mail, Web Push), per-person channel API, SSRF-safe resolver, delivery endpoint for workers. |
@@ -312,7 +311,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/worker/routines.rs` | Routines: cron next-fire, overlap policy, firing. |
 | `src/worker/templates.rs` | Agent templates from git sources pinned to a commit (bare clones, diff before re-pinning). |
 | `src/worker/usage.rs` | Token/cost accounting, monthly budgets, 80 % warnings and 100 % stops, usage report. |
-| `src/worker/ratelimit.rs` | `AccountState`: the billing account's pause (extend-only, clamped). |
+| `src/worker/ratelimit.rs` | How long a rate-limited credential is skipped (default, clamp). |
 | `src/worker/audit.rs` | Append-only audit log: `Who`, `record`, paging. |
 | `src/worker/notes.rs` | Private notes: storage, and for which reader a note is shared (the `shared` input of `visible`). |
 | `src/worker/documents.rs` | Documents with revisions (optimistic `base_revision`), passage comments, attachments, search. |
@@ -418,7 +417,7 @@ Example: `PATCH /api/company/tasks/<id>`.
    matched route must be in `KEY_ROUTES` with a scope the key has, else 403.
 8. **`Actor` extractor** (`src/worker/api.rs:115`): a bearer token is looked up in `service_keys`;
    otherwise `x-hyperhq-front` must hash to the `front_auth_hash` the worker learned from the front
-   (`learn_account`, `src/worker/mod.rs:196`). The role comes from `members`; the Owner is
+   (`learn_from_front`, `src/worker/mod.rs`). The role comes from `members`; the Owner is
    `Admin`.
 9. **Handler**: runs inside `api::db(...)` on the blocking pool; calls
    `see(&actor, &Object::…)` to read or `check(c, &actor, Permission::…, project)` to change
@@ -506,7 +505,7 @@ gets only `get_task`, `get_comments`, `read_knowledge`, `approve` (`CHAT_TOOLS`,
 
 1. Stops if shutting down.
 2. (No company-wide stop any more: whether a Claude credential is free is checked per run in
-   step 6, so a department with its own key keeps working while the subscription is paused.)
+   step 6, so a department with its own key keeps working while the company's credentials are blocked.)
 3. Loads queued runs with `not_before_ms ≤ now` and all running runs.
 4. **Limits** (`[limits]`, `src/config.rs:86`; counted per company worker):
    `per_agent` (default 1) counts only task runs, so an open chat never blocks task work;
@@ -536,17 +535,13 @@ subscription). The CLI itself would take a set `ANTHROPIC_API_KEY` over anything
 mode and has no fallback, so `process_setup` removes all credential variables from the run's
 environment and sets only `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` for the chosen one;
 `runs.credential` records its id. Blocks live in `credential_state` by id (`exhausted`, no end;
-`rate_limited` until a time). Subscriptions (and `login`) also wait for the account pause: the
-worker learns its account and pause from the front every minute; a `rate_limited` subscription run
-clamps the reset to 1 min – 8 days (`src/worker/ratelimit.rs`), extends the local pause and calls
-the `PauseSink`, which posts `/internal/accounts/{id}/pause` to the front; the front stores it
-(extend-only) and forwards `/internal/account-pause` to every worker of a company on that account
-(`src/front.rs`). All subscription tokens share that pause (a `shortcut:` in `blocked`). A run
+`rate_limited` until a time). A `rate_limited` run clamps the reset to 1 min – 8 days
+(`src/worker/ratelimit.rs`) and blocks only its own credential (extend-only, `mark_limited`);
+tokens of different Claude accounts have their own limits, so the next one in the list is used. A run
 whose `assistant` event carries `error: "billing_error"` (the CLI's synthetic "Credit balance is
 too low", read from CLI 2.1.312) ends `credit_exhausted`: the credential is marked exhausted, the
 first run to notice files one `credential_exhausted` notice, and the run is queued again with the
-same attempt. "Use again" (`POST /credentials/{id}/reset`) or a new value clears a block.
-`admin account-unpause` clears the account pause everywhere. At start `migrate_legacy` moves the
+same attempt. "Use again" (`POST /credentials/{id}/reset`) or a new value clears a block. At start `migrate_legacy` moves the
 old fixed secrets (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY_FALLBACK`,
 `ANTHROPIC_API_KEY:<dept>`) into the lists, re-encrypted under `claude:<id>` (the vault binds the
 name); with the fallback key the subscription stays first.
@@ -675,7 +670,7 @@ and ignored.
 | `crashed` | no `result` | retry policy (or resume fallback) |
 | `timeout_silence`, `timeout_max_runtime` | watchdog stop without success | retry policy |
 | `auth_failure` | `authentication_failed` in the stream | blocks the task, `auth_failure` inbox item, no retry |
-| `rate_limited` | rate-limit event or error without success | blocks the credential (subscription: account pause, §6.2); requeue now if another is free, else at the reset (`rate_limit_resume`) |
+| `rate_limited` | rate-limit event or error without success | blocks the credential (§6.2); requeue now if another is free, else at the reset (`rate_limit_resume`) |
 | `credit_exhausted` | `billing_error` in the stream without success | marks the credential exhausted, one `credential_exhausted` inbox item, requeue now with the same attempt (`credential_switch`) |
 | `interrupted` | shutdown stop | requeue now (`resume_after_shutdown`) |
 | `stopped` | stop by a person / reassignment | nothing |
@@ -868,8 +863,8 @@ identity `system:<who>` with instance-admin rights.
 - Company: `audit` table, append-only by trigger, written with `audit::record`
   (`src/worker/audit.rs:22`) **inside the same transaction** as the change; actor kinds `human`,
   `agent`, `service_key`, `system`. Read with `GET /audit`.
-- Instance: `instance_audit` for user creation, password changes, CLI activation/rollback, account
-  unpause (`src/front.rs`, `src/cli.rs`).
+- Instance: `instance_audit` for user creation, password changes, CLI activation/rollback
+  (`src/front.rs`, `src/cli.rs`).
 
 ---
 
@@ -995,13 +990,12 @@ The front joins a new worker group only on restart.
 
 | Command | What it does | Runs as |
 |---|---|---|
-| `account-add <id> --kind subscription\|api_key` | Insert into `accounts`. | `hyperhq` |
-| `account-unpause <id>` | Clear `paused_until_ms`, audit, tell each worker (`/internal/account-unpause` with the front key). | `hyperhq` |
-| `company-add <slug> --account <id>` | Insert into `companies`; refused when the instance already runs a company. | `hyperhq` |
+| `company-add <slug>` | Insert into `companies`; refused when the instance already runs a company. | `hyperhq` |
 | `user-add <username> --email … --name … [--instance-admin]` | Password from stdin's first line (≥ 12 chars); prints the new id. | `hyperhq` |
 | `user-rename <old> <new>` | Change a username (directory accounts refused). | `hyperhq` |
 | `member-add <company> <user-id> --name … --role member\|admin` | Upsert into the company's `members` (`src/setup.rs`); used by `hyperhq setup`, which runs it as `hq-<slug>` (that user cannot read `instance.db`, so the slug is passed). | `hq-<slug>` |
 | `secret-set <company> <name>` | Value from stdin's first line, encrypted with the company's `secret.key`. | `hq-<slug>` |
+| `credential-add <company> --kind subscription\|api_key` | Value from stdin's first line, appended to the company's Claude credentials (`credentials::add`); used by `hyperhq setup`. | `hq-<slug>` |
 | `agent-add <company>` | AGENT.md from stdin, saved with `agents::save`. | `hq-<slug>` |
 | `cli-probe` | Probe the active CLI with the token in the environment. | `hyperhq` |
 | `cli-latest` | Print the newest published version (`cli_latest`); the wizard's suggestion. | `hyperhq` |
@@ -1046,7 +1040,7 @@ otherwise 503 `degraded`. `problems` lists why, in this order: `no_company` (bef
 with `worker: null`), `worker_unreachable`, `scheduler_stale`, `worker_unlinked`, `sandbox_off`;
 it is `[]` when healthy. Besides this check, systemd restarts a worker whose ticks stop for 60 s:
 each successful tick sends `WATCHDOG=1` to `$NOTIFY_SOCKET` (`WatchdogSec=60`, `NotifyAccess=main`). The unit is `Type=notify`: the worker sends `READY=1` once `recover_on_start` has finished. At start it exits with 78 (`RestartPreventExitStatus=78`, no restart) on a configuration error: `2 × tick_ms` exceeds `$WATCHDOG_USEC`, `check_sandbox` fails, the slug is invalid, a socket path is too long for `run_dir` or the config file does not load (the last two also for the front, which also exits 78 when `front_socket_group` does not exist or a notify secret file cannot be read; `Config::check_front`). The `worker` object: `reachable`, `tick_age_ms`, `queued`, `running`,
-`paused_until_ms`, `sandbox`, `snapshot_age_ms`; plus `instance_snapshot_age_ms`. The company name is never shown. The worker's own `/health` (`src/worker/api.rs:374`) is
+`sandbox`, `snapshot_age_ms`; plus `instance_snapshot_age_ms`. The company name is never shown. The worker's own `/health` (`src/worker/api.rs:374`) is
 not reachable through the proxy.
 
 ---
@@ -1077,7 +1071,7 @@ directory. With `--input-format stream-json` it acts as a chat that echoes. Scen
 
 **E2E harness** (`tests/support/mod.rs`): `Stack::start` writes a config (temp `data_dir` and
 `run_dir`, `claude_bin` = fake-claude, `tick_ms = 100`, `limit_minute_ms = 500`, a free port), adds
-accounts/companies/an admin through the real `admin` commands, starts real `front` and `worker`
+the company and an admin through the real `admin` commands, starts real `front` and `worker`
 processes, logs in, and offers helpers (`agent`, `task`, `api`, `wait_run_outcome`,
 `stop_worker`/`start_worker`, `fake_records`). Requires `cargo test --workspace` so fake-claude is
 built.

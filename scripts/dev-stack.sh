@@ -29,8 +29,7 @@ listen = "127.0.0.1:${HYPERHQ_DEV_PORT:-8470}"
 secure_cookies = false
 TOML
 if [ ! -e "$dir/data/instance.db" ]; then
-    "$bin" --config "$dir/hyperhq.toml" admin account-add main --kind subscription
-    "$bin" --config "$dir/hyperhq.toml" admin company-add lab --account main
+    "$bin" --config "$dir/hyperhq.toml" admin company-add lab
     id=$(echo "development password" | "$bin" --config "$dir/hyperhq.toml" admin user-add dev --email dev@example.org --name Dev --instance-admin | tail -n 1)
     # As in the setup wizard: the first admin is a member of the company and leads "General".
     "$bin" --config "$dir/hyperhq.toml" admin member-add lab "$id" --name Dev --role admin

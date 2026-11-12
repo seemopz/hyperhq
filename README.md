@@ -17,7 +17,7 @@ Status: feature-complete against the design, not yet run on its target host. The
 
 One binary, two roles:
 
-- `hyperhq front` — the web UI, logins and the API on a loopback TCP port (published with `tailscale serve`), `/health` for a monitor, and a Unix socket for its workers. Owns the small instance database (users, companies, billing accounts).
+- `hyperhq front` — the web UI, logins and the API on a loopback TCP port (published with `tailscale serve`), `/health` for a monitor, and a Unix socket for its workers. Owns the small instance database (users, the company, CLI versions).
 - `hyperhq worker --company <slug>` — one per company, under that company's OS user. Owns the company's SQLite file, queues and supervises its agent runs (bubblewrap on Linux), serves the company API on `run_dir/<slug>.sock`. The front proxies `/api/company/…` to it.
 
 Operations — install, first start, updates with automatic rollback, snapshots, the acceptance checklist — are in [ops/README.md](ops/README.md); moving from Paperclip in [ops/CUTOVER.md](ops/CUTOVER.md). External approval gates speak [docs/approval-gate-interface.md](docs/approval-gate-interface.md).

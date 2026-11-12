@@ -861,11 +861,11 @@ A department's page has the same list under **claude access**. Its runs try the 
 A run takes the first credential from the top that is not
 
 - **used up**: a run got `Credit balance is too low`. It stays skipped until you add credit and click **Use again**, or replace the value. A **credential exhausted** notice says which one runs use now.
-- **rate-limited**: until its reset. A subscription's rate limit also pauses every company on the same account, as before; all subscription tokens wait for that pause together.
+- **rate-limited**: until its reset. Each credential has its own limit: a rate-limited subscription token does not hold back another one.
 
 The page says which one runs use now and why, e.g. "Runs use API key 2 since 14:02: API key 1: credit used up since 14:02." When none is free, runs and new chats wait. With no credential at all, runs use the CLI's own login.
 
-`hyperhq setup` asks for one credential; the worker puts it at the top of the list when it starts. Older installs: the secrets `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY_FALLBACK` and `ANTHROPIC_API_KEY:<department id>` move into the lists the same way (with the fallback key, the subscription stays first).
+`hyperhq setup` asks for one credential (subscription token or API key) and stores it as the first in the company's list. Older installs: the secrets `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY_FALLBACK` and `ANTHROPIC_API_KEY:<department id>` move into the lists the same way (with the fallback key, the subscription stays first).
 
 ### Service keys
 

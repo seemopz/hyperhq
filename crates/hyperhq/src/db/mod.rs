@@ -47,6 +47,7 @@ pub const INSTANCE_MIGRATIONS: &[&str] = &[
     include_str!("migrations/instance/006_company_cli.sql"),
     include_str!("migrations/instance/007_system_notices.sql"),
     include_str!("migrations/instance/008_usernames.sql"),
+    include_str!("migrations/instance/009_drop_accounts.sql"),
 ];
 
 pub fn open(path: &Path, migrations: &[&str]) -> anyhow::Result<Connection> {
@@ -261,13 +262,43 @@ mod tests {
         );
     }
 
+    /// An instance from before 009 (vm-hyperhq: account `main`, its company on a pinned CLI).
+    #[test]
+    fn dropping_accounts_keeps_the_company() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("i.db");
+        let c = open(&p, &INSTANCE_MIGRATIONS[..8]).unwrap();
+        c.execute_batch(
+            "INSERT INTO accounts(id, kind, paused_until_ms) VALUES('main', 'subscription', 5);
+             INSERT INTO cli_versions(version, path, status, installed_ms) VALUES('2.1.0', '/x', 'active', 0);
+             INSERT INTO companies(slug, account_id, created_ms, cli_version) VALUES('home', 'main', 7, '2.1.0');",
+        )
+        .unwrap();
+        drop(c);
+        let c = open(&p, INSTANCE_MIGRATIONS).unwrap();
+        let row: (String, i64, Option<String>) = c
+            .query_row("SELECT slug, created_ms, cli_version FROM companies", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(row, ("home".into(), 7, Some("2.1.0".into())));
+        let gone: i64 = c
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name='accounts'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(gone, 0);
+        // The pin still points at a known version.
+        assert!(c.execute("UPDATE companies SET cli_version='9.9.9'", []).is_err());
+    }
+
     #[test]
     fn database_files_are_private() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("i.db");
         let c = open(&p, INSTANCE_MIGRATIONS).unwrap();
-        c.execute("INSERT INTO accounts(id, kind) VALUES('a', 'subscription')", [])
+        c.execute("INSERT INTO companies(slug, created_ms) VALUES('a', 0)", [])
             .unwrap();
         for f in ["i.db", "i.db-wal"] {
             let mode = std::fs::metadata(dir.path().join(f)).unwrap().permissions().mode() & 0o777;

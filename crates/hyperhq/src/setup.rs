@@ -99,6 +99,15 @@ pub fn secret_set(cfg: &Config, company: &str, name: &str, value: &str) -> anyho
     Vault::open(&cfg.company_dir(company).join("secret.key"))?.put(&c, name, value, ADMIN_CLI)
 }
 
+/// Appends a Claude credential (`subscription` or `api_key`) to the end of the company's list.
+pub fn credential_add(cfg: &Config, company: &str, kind: &str, value: &str) -> anyhow::Result<()> {
+    validate_slug(company)?;
+    let c = open(&cfg.company_db(company), COMPANY_MIGRATIONS)?;
+    let vault = Vault::open(&cfg.company_dir(company).join("secret.key"))?;
+    crate::worker::credentials::add(&vault, &c, None, kind, None, value, ADMIN_CLI)?;
+    Ok(())
+}
+
 /// Creates an agent from an AGENT.md text; returns its name.
 pub fn agent_add(cfg: &Config, company: &str, text: &str) -> anyhow::Result<String> {
     validate_slug(company)?;
@@ -117,8 +126,7 @@ pub fn agent_add(cfg: &Config, company: &str, text: &str) -> anyhow::Result<Stri
 /// No Debug: it holds the password and the token.
 pub struct Answers {
     pub slug: String,
-    pub account: String,
-    /// `subscription` or `api_key`.
+    /// The token's kind: `subscription` or `api_key`.
     pub kind: String,
     /// Normalized by `auth::valid_username`.
     pub username: String,
@@ -135,7 +143,7 @@ pub struct Answers {
 }
 
 impl Answers {
-    /// The company secret the token is stored as, and the variable the CLI reads it from.
+    /// The variable the CLI reads the token from (the test run).
     pub fn token_name(&self) -> &'static str {
         if self.kind == "api_key" {
             "ANTHROPIC_API_KEY"
@@ -315,26 +323,11 @@ fn agent_name(v: &str) -> Result<(), String> {
 
 /// `latest_cli`: `None` when a CLI is active (nothing to install), else the suggested version.
 fn ask_all(t: &Term, latest_cli: Option<Option<String>>) -> anyhow::Result<Answers> {
-    t.step(1, 5, "Your company");
+    t.step(1, 4, "Your company");
     t.hint("The slug becomes the company's address, folder and OS user (hq-<slug>).");
     let slug = ask("Company slug", None, |v| validate_slug(v).map_err(|e| e.to_string()))?;
 
-    t.step(2, 5, "Claude account");
-    t.hint("The billing account the company's agents run on.");
-    let account = ask("Account name", Some("main"), |v| {
-        if v.is_empty() || v.contains(char::is_whitespace) {
-            Err("one word".into())
-        } else {
-            Ok(())
-        }
-    })?;
-    let kind = match ask("Kind: [1] subscription  [2] API key", Some("1"), one_of(&["1", "2"]))?.as_str() {
-        "2" => "api_key",
-        _ => "subscription",
-    }
-    .to_owned();
-
-    t.step(3, 5, "You, the admin");
+    t.step(2, 4, "You, the admin");
     t.hint("You administer the instance and this company.");
     t.hint("Username: your local login. It keeps working when LDAP is down.");
     let username = auth::valid_username(&ask("Username", Some("admin"), |v| {
@@ -358,13 +351,24 @@ fn ask_all(t: &Term, latest_cli: Option<Option<String>>) -> anyhow::Result<Answe
         println!("   ✗ the two passwords differ, again please");
     };
 
-    t.step(4, 5, "Agent token");
+    t.step(3, 4, "Agent token");
+    t.hint("What the company's agents run on: a Claude subscription token or an Anthropic API key.");
+    let kind = match ask(
+        "Kind: [1] subscription token  [2] API key",
+        Some("1"),
+        one_of(&["1", "2"]),
+    )?
+    .as_str()
+    {
+        "2" => "api_key",
+        _ => "subscription",
+    }
+    .to_owned();
     let token = if kind == "api_key" {
-        t.hint("An Anthropic API key (console.anthropic.com). Stored as company secret ANTHROPIC_API_KEY.");
+        t.hint("An Anthropic API key (console.anthropic.com). Stored encrypted.");
         ask_hidden("API key (hidden)", not_empty)?
     } else {
-        t.hint("On any machine with a browser run `claude setup-token` and paste the token here.");
-        t.hint("Stored encrypted as company secret CLAUDE_CODE_OAUTH_TOKEN.");
+        t.hint("On any machine with a browser run `claude setup-token` and paste the token here. Stored encrypted.");
         ask_hidden("Token (hidden)", not_empty)?
     };
     t.hint("You can add more credentials (API keys, subscription tokens) and set their order later under Admin → Claude access.");
@@ -376,7 +380,7 @@ fn ask_all(t: &Term, latest_cli: Option<Option<String>>) -> anyhow::Result<Answe
         }
     };
 
-    t.step(5, 5, "Your first agent");
+    t.step(4, 4, "Your first agent");
     t.hint("It reports to you. You can rewrite its AGENT.md later in the Agents view.");
     let agent = ask("Agent name", Some("atlas"), agent_name)?;
     let agent_title = ask("Title", Some("CEO"), not_empty)?;
@@ -389,7 +393,6 @@ fn ask_all(t: &Term, latest_cli: Option<Option<String>>) -> anyhow::Result<Answe
 
     Ok(Answers {
         slug,
-        account,
         kind,
         username,
         email,
@@ -528,7 +531,7 @@ pub async fn run(cfg: &Config, config_path: &Path) -> anyhow::Result<()> {
     let config_path =
         std::fs::canonicalize(config_path).with_context(|| format!("reading {}", config_path.display()))?;
     let active_cli = fresh_instance(cfg)?;
-    println!("   Five short steps: company, Claude account, you, the agent token, a first agent.");
+    println!("   Four short steps: company, you, the agent token, a first agent.");
     println!("   Nothing is written until you confirm at the end. Ctrl-C leaves without a trace.");
 
     let latest_cli = if active_cli.is_some() {
@@ -541,7 +544,11 @@ pub async fn run(cfg: &Config, config_path: &Path) -> anyhow::Result<()> {
     let a = ask_all(&t, latest_cli)?;
 
     println!("\n{}", t.paint("1", "   Summary"));
-    println!("   company {}  ·  account {} ({})", a.slug, a.account, a.kind);
+    println!(
+        "   company {}  ·  token: {}",
+        a.slug,
+        if a.kind == "api_key" { "API key" } else { "subscription" }
+    );
     println!("   admin   {} ({}) <{}>", a.name, a.username, a.email);
     println!(
         "   agent   {}, {} ({}, {})",
@@ -582,19 +589,7 @@ pub async fn run(cfg: &Config, config_path: &Path) -> anyhow::Result<()> {
 
     t.step(2, 3, "Writing");
     let written = (|| -> anyhow::Result<()> {
-        run_cmd(
-            &mut admin_as("hyperhq", &config_path, &["account-add", &a.account, "--kind", &a.kind]),
-            None,
-        )?;
-        t.ok(&format!("account {}", a.account));
-        run_cmd(
-            &mut admin_as(
-                "hyperhq",
-                &config_path,
-                &["company-add", &a.slug, "--account", &a.account],
-            ),
-            None,
-        )?;
+        run_cmd(&mut admin_as("hyperhq", &config_path, &["company-add", &a.slug]), None)?;
         t.ok(&format!("company {}", a.slug));
         let out = run_cmd(
             &mut admin_as(
@@ -617,10 +612,10 @@ pub async fn run(cfg: &Config, config_path: &Path) -> anyhow::Result<()> {
         )?;
         t.ok(&format!("you are admin of {}", a.slug));
         run_cmd(
-            &mut admin_as(&user, &config_path, &["secret-set", &a.slug, a.token_name()]),
+            &mut admin_as(&user, &config_path, &["credential-add", &a.slug, "--kind", &a.kind]),
             Some(&a.token),
         )?;
-        t.ok(&format!("secret {}", a.token_name()));
+        t.ok("token stored under Admin → Claude access");
         // The same credential tests future CLI updates (System → claude CLI).
         run_cmd(
             &mut admin_as("hyperhq", &config_path, &["cli-token-set"]),
@@ -706,7 +701,6 @@ mod tests {
     fn answers() -> Answers {
         Answers {
             slug: "home".into(),
-            account: "main".into(),
             kind: "subscription".into(),
             username: "admin".into(),
             email: "ada@example.org".into(),
@@ -752,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn token_name_follows_the_account_kind() {
+    fn token_name_follows_the_kind() {
         let mut a = answers();
         assert_eq!(a.token_name(), "CLAUDE_CODE_OAUTH_TOKEN");
         a.kind = "api_key".into();
@@ -764,9 +758,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = cfg(dir.path());
         assert_eq!(fresh_instance(&cfg).unwrap(), None, "no instance.db yet");
-        crate::front::add_account(&cfg, "main", "subscription").unwrap();
-        assert_eq!(fresh_instance(&cfg).unwrap(), None, "an account alone is still fresh");
-        crate::front::add_company(&cfg, "home", "main").unwrap();
+        crate::front::add_company(&cfg, "home").unwrap();
         assert!(fresh_instance(&cfg).is_err());
     }
 
@@ -785,7 +777,8 @@ mod tests {
         let a = answers();
         member_add(&cfg, "home", "u1", "Ada Lovelace", "admin").unwrap();
         assert!(member_add(&cfg, "home", "u1", "Ada", "boss").is_err());
-        secret_set(&cfg, "home", "CLAUDE_CODE_OAUTH_TOKEN", "sk-test").unwrap();
+        credential_add(&cfg, "home", "subscription", "sk-test").unwrap();
+        assert!(credential_add(&cfg, "home", "billing", "sk-test").is_err());
         assert_eq!(agent_add(&cfg, "home", &starter_agent(&a)).unwrap(), "atlas");
         assert!(agent_add(&cfg, "home", &starter_agent(&a)).is_err(), "names are unique");
 
@@ -802,9 +795,12 @@ mod tests {
             (Some("u1"), vec!["u1".to_owned(), "u2".to_owned()])
         );
         let vault = Vault::open(&cfg.company_dir("home").join("secret.key")).unwrap();
+        let creds = crate::worker::credentials::list(&c, None).unwrap();
+        assert_eq!(creds.len(), 1);
+        assert!(creds[0].is_subscription());
         assert_eq!(
             vault
-                .read(&c, "CLAUDE_CODE_OAUTH_TOKEN", Who::SYSTEM)
+                .read(&c, &crate::worker::credentials::secret_name(&creds[0].id), Who::SYSTEM)
                 .unwrap()
                 .as_deref(),
             Some("sk-test")

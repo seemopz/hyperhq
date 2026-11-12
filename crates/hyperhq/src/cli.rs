@@ -393,8 +393,7 @@ mod tests {
     async fn a_company_can_stay_on_its_own_version() {
         let dir = tempfile::tempdir().unwrap();
         let good = cfg(dir.path(), "fake:success");
-        crate::front::add_account(&good, "a", "subscription").unwrap();
-        crate::front::add_company(&good, "home", "a").unwrap();
+        crate::front::add_company(&good, "home").unwrap();
         let p1 = install(&good, "1.0.0", "test").await.unwrap();
         let p2 = install(&good, "2.0.0", "test").await.unwrap();
         pin(&good, "home", Some("1.0.0")).unwrap();

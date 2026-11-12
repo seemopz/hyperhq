@@ -1171,7 +1171,6 @@ mod tests {
             Arc::new(ClaudeCli {
                 bin: "/nonexistent".into(),
             }),
-            Arc::new(|_, _| {}),
         );
         let st = Arc::new(WorkerState::new("lab", sched));
         st.set_front_hash(Some(crate::auth::sha256_hex("front")));

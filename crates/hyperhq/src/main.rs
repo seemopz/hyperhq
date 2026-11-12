@@ -39,16 +39,8 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
-#[allow(clippy::enum_variant_names)] // the names are the CLI subcommands (account-add, …)
+#[allow(clippy::enum_variant_names)] // the names are the CLI subcommands (cli-install, …)
 enum AdminCmd {
-    /// Add a billing account (a subscription login or an API key).
-    AccountAdd {
-        id: String,
-        #[arg(long, value_parser = ["subscription", "api_key"])]
-        kind: String,
-    },
-    /// End a rate-limit pause of a billing account now.
-    AccountUnpause { id: String },
     /// Install a claude CLI version, probe it, and activate it if the probe passes.
     CliInstall { version: String },
     /// Run a short test against the active claude CLI with the token in the environment
@@ -75,12 +67,8 @@ enum AdminCmd {
     },
     /// Give a user a new username; their sessions stay.
     UserRename { old: String, new: String },
-    /// Add the company this instance runs (one per instance) on an existing billing account.
-    CompanyAdd {
-        slug: String,
-        #[arg(long)]
-        account: String,
-    },
+    /// Add the company this instance runs (one per instance).
+    CompanyAdd { slug: String },
     /// Make a person a member of a company (run as the company's user, hq-<slug>).
     MemberAdd {
         company: String,
@@ -93,6 +81,13 @@ enum AdminCmd {
     },
     /// Store a company secret; the value is read from the first line of stdin (run as hq-<slug>).
     SecretSet { company: String, name: String },
+    /// Append a Claude credential to the company's list; the value is read from the first line of
+    /// stdin (run as hq-<slug>).
+    CredentialAdd {
+        company: String,
+        #[arg(long, value_parser = ["subscription", "api_key"])]
+        kind: String,
+    },
     /// Create an agent from an AGENT.md read from stdin (run as hq-<slug>).
     AgentAdd { company: String },
     /// Install a new hyperhq binary: snapshot, swap, restart, and roll back if /health fails.
@@ -159,9 +154,6 @@ async fn main() -> anyhow::Result<()> {
         Cmd::McpStdio { .. } => unreachable!("handled above"),
         Cmd::Setup => hyperhq::setup::run(&cfg, &cli.config).await,
         Cmd::Admin {
-            cmd: AdminCmd::AccountAdd { id, kind },
-        } => hyperhq::front::add_account(&cfg, &id, &kind),
-        Cmd::Admin {
             cmd: AdminCmd::CliInstall { version },
         } => {
             let path = hyperhq::cli::install(&cfg, &version, "system:admin-cli").await?;
@@ -212,9 +204,6 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Admin {
-            cmd: AdminCmd::AccountUnpause { id },
-        } => hyperhq::front::unpause_account(&cfg, &id).await,
-        Cmd::Admin {
             cmd:
                 AdminCmd::UserAdd {
                     username,
@@ -246,6 +235,9 @@ async fn main() -> anyhow::Result<()> {
             cmd: AdminCmd::SecretSet { company, name },
         } => hyperhq::setup::secret_set(&cfg, &company, &name, &stdin_line()?),
         Cmd::Admin {
+            cmd: AdminCmd::CredentialAdd { company, kind },
+        } => hyperhq::setup::credential_add(&cfg, &company, &kind, &stdin_line()?),
+        Cmd::Admin {
             cmd: AdminCmd::AgentAdd { company },
         } => {
             let mut text = String::new();
@@ -255,8 +247,8 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Admin {
-            cmd: AdminCmd::CompanyAdd { slug, account },
-        } => hyperhq::front::add_company(&cfg, &slug, &account),
+            cmd: AdminCmd::CompanyAdd { slug },
+        } => hyperhq::front::add_company(&cfg, &slug),
         Cmd::Admin {
             cmd: AdminCmd::Update { binary, target },
         } => {

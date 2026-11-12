@@ -51,14 +51,13 @@ The claude CLI: the wizard installs it. By hand: store the probe token once (`su
 sudo hyperhq setup
 ```
 
-The wizard asks for the first company, the Claude account, your admin login (username [admin], e-mail, full name, password), the agent token (from `claude setup-token`) and a first agent (name, title, role, model). Nothing is written before you confirm; then it creates the company's OS user, runs the sandbox check, tests the claude CLI with your token (installing one if none is active; it suggests the newest version), writes everything (the token also becomes the probe token for later CLI updates under System), and starts front and worker. It refuses an instance that already has people or a company. Afterwards: `sudo tailscale serve --bg --https=443 http://127.0.0.1:8470`.
+The wizard asks for the first company, your admin login (username [admin], e-mail, full name, password), the agent token (a subscription token from `claude setup-token` or an API key; it becomes the first entry under Admin → Claude access) and a first agent (name, title, role, model). Nothing is written before you confirm; then it creates the company's OS user, runs the sandbox check, tests the claude CLI with your token (installing one if none is active; it suggests the newest version), writes everything (the token also becomes the probe token for later CLI updates under System), and starts front and worker. It refuses an instance that already has people or a company. Afterwards: `sudo tailscale serve --bg --https=443 http://127.0.0.1:8470`.
 
 By hand, the same (before it, install the CLI as in "Install"; afterwards store the agent token, see "Subscription login for agent runs"):
 
 ```bash
 sudo sh ops/install.sh --company home   # the OS user hq-home and its folder
-sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin account-add main --kind subscription
-sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin company-add home --account main
+sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin company-add home
 sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin user-add admin --email you@example.org --name "You" --instance-admin   # password on stdin; prints the user id
 sudo -u hq-home hyperhq --config /etc/hyperhq/hyperhq.toml admin member-add home <user-id> --name "You" --role admin
 sudo systemctl enable --now hyperhq-front hyperhq-worker@home

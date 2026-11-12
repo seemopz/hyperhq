@@ -217,11 +217,15 @@ impl Scheduler {
                     ))?)
                 })
                 .await?;
-            if !self.credential_free(dept).await? {
-                let paused = self.account.paused_until() - now_ms();
+            if !self.credential_free(dept.clone()).await? {
+                let free_at = self
+                    .db()
+                    .call(move |c| super::credentials::next_free_ms(c, dept.as_deref(), now_ms()))
+                    .await?;
+                let paused = free_at.map_or(0, |t| t - now_ms());
                 return Err(ChatError::Refused(if paused > 0 {
                     format!(
-                        "no Claude credential is free: the subscription is rate-limited for about {} more minutes; try again then",
+                        "no Claude credential is free: they are rate-limited for about {} more minutes; try again then",
                         paused / 60_000 + 1
                     )
                 } else {
@@ -437,12 +441,11 @@ impl Scheduler {
                 decide(&report)
             };
             let aid = agent_id.clone();
-            let paused = this.account.paused_until();
             let _ = this
                 .db()
                 .call(move |c| {
                     if outcome == Outcome::CreditExhausted {
-                        super::scheduler::credit_exhausted(c, &rid, &credential, paused)?;
+                        super::scheduler::credit_exhausted(c, &rid, &credential)?;
                     }
                     let f = Finish {
                         outcome: outcome.as_str(),
