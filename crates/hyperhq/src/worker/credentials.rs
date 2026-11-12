@@ -474,7 +474,7 @@ mod tests {
         reorder(&c, None, &[k2.id.clone(), sub.id.clone(), k1.id.clone()], Who::SYSTEM).unwrap();
         assert_eq!(chosen(&c, Some("ops"), 0, 0).as_deref(), Some("API key 2"));
         assert!(
-            reorder(&c, None, &[k2.id.clone()], Who::SYSTEM).is_err(),
+            reorder(&c, None, std::slice::from_ref(&k2.id), Who::SYSTEM).is_err(),
             "every credential, once"
         );
         add(&v, &c, Some("ops"), API_KEY, Some("Ops key"), "dk", Who::SYSTEM).unwrap();

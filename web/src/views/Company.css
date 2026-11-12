@@ -49,3 +49,7 @@
 @media (min-width: 721px) {
   .co-line.co-member { display: grid; grid-template-columns: minmax(0, 1fr) 24ch 26ch minmax(0, max-content); }
 }
+/* Claude access: a drag handle per credential (pointer events, so touch works too) and the drop place. */
+.cred-handle { flex: none; cursor: grab; touch-action: none; background: none; border: none; color: var(--fg3); font: inherit; padding: 4px 6px; }
+.cred-handle:active { cursor: grabbing; color: var(--vio); }
+.co-row[data-over="true"] { box-shadow: inset 0 2px var(--sky); }

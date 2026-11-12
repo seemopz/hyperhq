@@ -3,11 +3,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createElement } from "react";
 import { ShellContext } from "./common";
 import type { Goal } from "../api";
-import { activeText, auditKind, isCredential, connectorSecrets, cronText, descendants, filterAudit, goalTree, grantsOf, missingSecrets, secretUsers, step, type AuditEntry } from "./company/model";
+import { activeText, auditKind, isCredential, reorder, rowAt, type CredStatus, connectorSecrets, cronText, descendants, filterAudit, goalTree, grantsOf, missingSecrets, secretUsers, step, type AuditEntry } from "./company/model";
 import { Goals } from "./company/Basics";
 import { NewLogin, Rename, Members } from "./company/Members";
 import { connectorTarget } from "./company/Connectors";
-import { CredentialLine } from "./company/Credentials";
+import { CredentialList } from "./company/Credentials";
 
 // The modal portals into document.body, which a server render has not.
 vi.mock("./common", async (orig) => ({ ...(await orig<typeof import("./common")>()), Modal: ({ children }: { children: unknown }) => children }));
@@ -141,33 +141,31 @@ suite("rename", () => {
 
 suite("claude access", () => {
   const at = (ms: number) => `t${ms}`;
-  const st = (name: string, block: { state: "exhausted" | "rate_limited"; since_ms: number; until_ms: number | null } | null) => ({ name, stored: true, updated_ms: 1, block });
+  const st = (id: string, label: string, block: CredStatus["block"] = null): CredStatus =>
+    ({ id, label, kind: "api_key", department_id: null, position: 0, updated_ms: 1, block });
   it("says which credential runs use, since when and why", () => {
-    expect(activeText({ name: "ANTHROPIC_API_KEY", skipped: [] }, at)).toBe("Runs use the API key.");
-    expect(activeText({ name: "CLAUDE_CODE_OAUTH_TOKEN", skipped: [st("ANTHROPIC_API_KEY", { state: "exhausted", since_ms: 5, until_ms: null })] }, at))
-      .toBe("Runs use the subscription since t5: the API key: credit used up since t5.");
-    expect(activeText({ name: null, skipped: [st("CLAUDE_CODE_OAUTH_TOKEN", { state: "rate_limited", since_ms: 3, until_ms: 9 })] }, at))
-      .toBe("No credential is free: runs wait (the subscription: rate-limited until t9).");
+    expect(activeText({ credential: st("a", "API key 1"), skipped: [] }, at)).toBe("Runs use API key 1.");
+    expect(activeText({ credential: st("s", "Subscription"), skipped: [st("a", "API key 1", { state: "exhausted", since_ms: 5, until_ms: null })] }, at))
+      .toBe("Runs use Subscription since t5: API key 1: credit used up since t5.");
+    expect(activeText({ credential: null, skipped: [st("s", "Subscription", { state: "rate_limited", since_ms: 3, until_ms: 9 })] }, at))
+      .toBe("No credential is free: runs wait (Subscription: rate-limited until t9).");
   });
-});
-
-suite("claude access lines", () => {
-  const line = (status: Parameters<typeof CredentialLine>[0]["status"]) =>
-    renderToStaticMarkup(createElement(CredentialLine, { title: "API key", hint: "h", status, busy: false, set: () => undefined, remove: () => undefined, reset: () => undefined }));
-  it("offers Set when missing, Replace and Remove when set, Use again when used up", () => {
-    const missing = line({ name: "ANTHROPIC_API_KEY", stored: false, updated_ms: null, block: null });
-    expect(missing).toContain("not set");
-    expect(missing).toContain(">Set<");
-    expect(missing).not.toContain("Remove");
-    const set = line({ name: "ANTHROPIC_API_KEY", stored: true, updated_ms: 1, block: null });
-    expect(set).toContain("Replace");
-    expect(set).toContain("Remove");
-    expect(set).not.toContain("Use again");
-    const used = line({ name: "ANTHROPIC_API_KEY", stored: true, updated_ms: 1, block: { state: "exhausted", since_ms: 1, until_ms: null } });
-    expect(used).toContain("credit used up since");
-    expect(used).toContain("Use again");
+  it("moves a credential to any place, and finds the drop row under the pointer", () => {
+    expect(reorder(["k1", "sub", "k2", "k3", "k4"], 3, 0)).toEqual(["k3", "k1", "sub", "k2", "k4"]);
+    expect(reorder(["k1", "sub", "k2"], 0, 9)).toEqual(["sub", "k2", "k1"]);
+    const edges = [{ top: 0, bottom: 40 }, { top: 40, bottom: 80 }, { top: 80, bottom: 120 }];
+    expect([rowAt(edges, 5), rowAt(edges, 61), rowAt(edges, 500)]).toEqual([0, 2, 2]);
+  });
+  it("draws each credential with its place, move buttons and Use again when used up", () => {
+    const list = [st("a", "API key 1", { state: "exhausted", since_ms: 1, until_ms: null }), st("b", "API key 2")];
+    const html = renderToStaticMarkup(createElement(CredentialList, { list, dept: null, reload: () => undefined }));
+    expect(html).toContain("1.</span> API key 1");
+    expect(html).toContain('aria-label="Move API key 2 up"');
+    expect(html).toContain('aria-label="Drag API key 1"');
+    expect(html).toContain("credit used up since");
+    expect(html.match(/Use again/g)?.length).toBe(1);
   });
   it("keeps credentials out of the grant list", () => {
-    expect(["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY:ops", "github:token"].filter((n) => !isCredential(n))).toEqual(["github:token"]);
+    expect(["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "claude:0193", "ANTHROPIC_API_KEY:ops", "github:token"].filter((n) => !isCredential(n))).toEqual(["github:token"]);
   });
 });

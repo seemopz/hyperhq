@@ -526,28 +526,30 @@ gets only `get_task`, `get_comments`, `read_knowledge`, `approve` (`CHAT_TOOLS`,
    department when their run row is written.
 8. Records `last_tick_ms` (shown by `/health`).
 
-**Credentials, rate limits and used-up credit.** A run gets exactly one Claude credential, chosen
-by `credentials::choose` (`src/worker/credentials.rs`): the department's key
-(`ANTHROPIC_API_KEY:<dept>`), then `ANTHROPIC_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN` in the company
-setting `credential_order`, skipping stored ones that are blocked; with none stored, the CLI's own
-login (`login`, treated as the subscription). The CLI itself would take a set `ANTHROPIC_API_KEY`
-over anything else in `-p` mode and has no fallback, so `process_setup` removes all credential
-variables from the run's environment and sets only the chosen one; `runs.credential` records it.
-Credentials are worker-only for grants and `secrets:` lists. Blocks live in `credential_state`
-(`exhausted`, no end; `rate_limited` until a time). The subscription's rate limit is the account
-pause: the worker learns its account and pause from the front every minute; a `rate_limited`
-subscription run clamps the reset to 1 min – 8 days (`src/worker/ratelimit.rs`), extends the local
-pause and calls the `PauseSink`, which posts `/internal/accounts/{id}/pause` to the front; the front
-stores it (extend-only) and forwards `/internal/account-pause` to every worker of a company on that
-account (`src/front.rs`). An API-key run that hits its limit only marks that key. A run whose
-`assistant` event carries `error: "billing_error"` (the CLI's synthetic "Credit balance is too
-low", read from CLI 2.1.312) ends `credit_exhausted`: the key is marked exhausted, the first run to
-notice files one `credential_exhausted` notice, and the run is queued again with the same attempt.
-`tick` starts a queued run only when `choose` finds a credential for its department; a chat is
-refused the same way. "Use again" (`POST /credentials/reset`) or a new value clears a block.
-`admin account-unpause` clears the account pause everywhere. At start the worker moves an old
-`ANTHROPIC_API_KEY_FALLBACK` to `ANTHROPIC_API_KEY` (re-encrypted: the vault binds the name) and
-sets the order to subscription first.
+**Credentials, rate limits and used-up credit.** Claude credentials are rows of `credentials`
+(`department_id` NULL for the company's list, `kind` api_key/subscription, `label`, `position`);
+the value is the vault secret `claude:<id>`, reachable only through `credentials` and the
+`/credentials` API (the secrets API refuses and hides those names). A run gets exactly one, chosen
+by `credentials::choose` (`src/worker/credentials.rs`): its department's list top to bottom, then
+the company's, skipping blocked ones; with none stored, the CLI's own login (`login`, treated as a
+subscription). The CLI itself would take a set `ANTHROPIC_API_KEY` over anything else in `-p`
+mode and has no fallback, so `process_setup` removes all credential variables from the run's
+environment and sets only `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` for the chosen one;
+`runs.credential` records its id. Blocks live in `credential_state` by id (`exhausted`, no end;
+`rate_limited` until a time). Subscriptions (and `login`) also wait for the account pause: the
+worker learns its account and pause from the front every minute; a `rate_limited` subscription run
+clamps the reset to 1 min – 8 days (`src/worker/ratelimit.rs`), extends the local pause and calls
+the `PauseSink`, which posts `/internal/accounts/{id}/pause` to the front; the front stores it
+(extend-only) and forwards `/internal/account-pause` to every worker of a company on that account
+(`src/front.rs`). All subscription tokens share that pause (a `shortcut:` in `blocked`). A run
+whose `assistant` event carries `error: "billing_error"` (the CLI's synthetic "Credit balance is
+too low", read from CLI 2.1.312) ends `credit_exhausted`: the credential is marked exhausted, the
+first run to notice files one `credential_exhausted` notice, and the run is queued again with the
+same attempt. "Use again" (`POST /credentials/{id}/reset`) or a new value clears a block.
+`admin account-unpause` clears the account pause everywhere. At start `migrate_legacy` moves the
+old fixed secrets (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY_FALLBACK`,
+`ANTHROPIC_API_KEY:<dept>`) into the lists, re-encrypted under `claude:<id>` (the vault binds the
+name); with the fallback key the subscription stays first.
 
 ### 6.3 Preparing a task run (`execute`, `src/worker/scheduler.rs:691`)
 
@@ -789,8 +791,8 @@ Soft rules (CLI permission rules from AGENT.md flags, `src/worker/agents.rs:392`
   tells the agent where. The one Claude credential goes into the environment (§6.2). The private dir is removed when the run ends and on worker start.
 - `WORKER_ONLY_SECRETS` (line 142): `MAIL_SMTP_URL`, `MAIL_FROM`, `NEXTCLOUD_MIRROR_PASSWORD`,
   `ANTHROPIC_API_KEY_FALLBACK` (moved at start), plus the Claude credentials
-  (`credentials::is_credential`: the worker hands a run exactly one, never by listing) and every
-  gate's token secret.
+  (`credentials::is_credential`: `claude:*` and the old fixed names; the worker hands a run exactly
+  one, never by listing) and every gate's token secret.
 - Instance-level channel secrets (Telegram bot token, SMTP password, LDAP bind password) are files
   named in the config, readable by `hyperhq` only; the config itself is group-readable by workers.
 

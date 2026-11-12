@@ -180,7 +180,7 @@ Notices show a kind, a message, a count if it happened several times, **Open tas
 | **run failing** | An agent's run failed several times in a row. Retries continue. | Look at the run protocol. Fix the cause or stop the work. |
 | **run failed** | The runs failed as often as the agent's retry rule allows. The task is `blocked`. | Fix the cause, then set the task to `open` or comment to wake the agent. |
 | **auth failure** | The `claude` CLI is not logged in, or its token expired. The task is `blocked`. | An admin renews the credential (see [Claude access](#claude-access)), then reopens the task. |
-| **credential exhausted** | A run found the credit of an API key used up. The notice says which credential runs use now, or that none is left and runs wait. | Add credit and click **Use again** under [Claude access](#claude-access), or store another credential there. |
+| **credential exhausted** | A run found the credit of an API key used up. The notice says which credential runs use now, or that none is left and runs wait. | Add credit and click **Use again** under [Claude access](#claude-access) (or on the department's page), or add another credential. |
 | **connector missing** | A connector an agent should get is not available. | An admin fixes the connector or the agent. |
 | **secret not granted** | An agent lists a secret that the task's department or project was not granted. The run started without it. | An admin grants it on the department's page under **secrets and connectors** (see [Grants](#grants)), or removes it from the agent. |
 | **dependency cancelled** | A task this one waits for was cancelled. This task is `blocked`. | Remove the dependency or cancel this task. |
@@ -715,7 +715,7 @@ What admins do:
 - **New department**, **Edit** (name, description, lead, runs at once), add and remove people.
 - Move an agent: pick the department on the agent's page. Its `reports_to` must name someone in the new department or that department's lead; a department's lead agent may report to anyone, which links the departments in the org chart. The owner of a personal agent can move it between their own departments.
 - Move a project: **edit** it on **Projects** and pick the department. Its open tasks move along; finished tasks keep their department.
-- **Merge into…**: agents, projects, routines, tasks, people and grants move to the other department, then this one is deleted, with its budget and its Claude API key.
+- **Merge into…**: agents, projects, routines, tasks, people and grants move to the other department, then this one is deleted, with its budget and its Claude credentials.
 - **Delete**: only for an empty department, and never the last one.
 
 ### Grants
@@ -834,8 +834,7 @@ These names have a fixed meaning:
 
 | Name | Use |
 |---|---|
-| `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_API_KEY:<department id>` | Claude credentials, set under [Claude access](#claude-access). A run gets exactly one, as an environment variable. |
-| `ANTHROPIC_API_KEY_FALLBACK` | Older installs: moved to `ANTHROPIC_API_KEY` at the worker's start, with the subscription first in the order. |
+| `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_API_KEY_FALLBACK` | Not secrets any more: Claude credentials live under [Claude access](#claude-access). Older installs' values move there when the worker starts. |
 | `GITHUB_TOKEN` | A token that may merge. Only agents with `may_merge` get it. |
 | `GITHUB_TOKEN_NO_MERGE` | The merge-less twin. Agents without `may_merge` that list `GITHUB_TOKEN` get this one under the name `GITHUB_TOKEN`. If it is missing, they get none. |
 | `MAIL_SMTP_URL`, `MAIL_FROM` | Used to send mail drafts people approved, e.g. `smtps://user:password@mail.example.org:465`. Runs never get them. |
@@ -845,25 +844,27 @@ How to get a subscription token is in [ops/README.md](../ops/README.md#subscript
 
 ### Claude access
 
-Agents run the `claude` CLI with exactly one Claude credential per run. Admins set them under **Admin → Claude access**; values go in and never come out.
+Agents run the `claude` CLI with exactly one Claude credential per run. Admins keep them as an ordered list under **Admin → Claude access**; values go in and never come out.
 
-| Credential | What it is |
+| Kind | What it is |
 |---|---|
-| **API key** | An Anthropic API key, billed per use. |
-| **Subscription** | A token from `claude setup-token` (see [ops/README.md](../ops/README.md#subscription-login-for-agent-runs)). Anthropic's terms expect a subscription to be used by one person as usual, and products that run agents to use API keys (https://code.claude.com/docs/en/legal-and-compliance). |
-| **Department API key** | On a department's page under **claude access**. Its runs use it before the company's credentials. |
+| **API key** | An Anthropic API key, billed per use. Add as many as you like. |
+| **Subscription token** | A token from `claude setup-token` (see [ops/README.md](../ops/README.md#subscription-login-for-agent-runs)). Anthropic's terms expect a subscription to be used by one person as usual, and products that run agents to use API keys (https://code.claude.com/docs/en/legal-and-compliance). |
 
-1. Click **Set** next to a credential and paste the value. **Replace** puts in a new value, **Remove** deletes it.
-2. Pick the **Order**: API key first, then subscription (the default), or the other way round. A credential that is not set is skipped.
+1. **Add credential** (`a`): pick the kind, optionally a label (default "API key 2", "Subscription"), paste the value. It goes to the end of the list.
+2. Set the order: drag a row by its handle ⠿ (mouse or finger), or select it with `j`/`k` and move it with `J`/`K` (the toast offers **Undo**), or use the ↑ ↓ buttons.
+3. **Replace** puts in a new value, **Rename** changes the label, **Remove** deletes it.
 
-Which one a run uses: the department's key, then the company's in the chosen order, skipping any that is
+A department's page has the same list under **claude access**. Its runs try the department's list first, then the company's.
 
-- **used up**: a run got `Credit balance is too low`. It stays skipped until you add credit and click **Use again**, or set a new value. A **credential exhausted** notice says which one runs use now.
-- **rate-limited**: until its reset. A rate-limited subscription pauses every company on the same account, as before.
+A run takes the first credential from the top that is not
 
-The page says which one runs use now and why, e.g. "Runs use the subscription since 14:02: the API key: credit used up since 14:02." When none is free, runs and new chats wait. Without any credential, runs use the CLI's own login.
+- **used up**: a run got `Credit balance is too low`. It stays skipped until you add credit and click **Use again**, or replace the value. A **credential exhausted** notice says which one runs use now.
+- **rate-limited**: until its reset. A subscription's rate limit also pauses every company on the same account, as before; all subscription tokens wait for that pause together.
 
-`hyperhq setup` asks for one credential; add the other here later.
+The page says which one runs use now and why, e.g. "Runs use API key 2 since 14:02: API key 1: credit used up since 14:02." When none is free, runs and new chats wait. With no credential at all, runs use the CLI's own login.
+
+`hyperhq setup` asks for one credential; the worker puts it at the top of the list when it starts. Older installs: the secrets `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY_FALLBACK` and `ANTHROPIC_API_KEY:<department id>` move into the lists the same way (with the fallback key, the subscription stays first).
 
 ### Service keys
 
