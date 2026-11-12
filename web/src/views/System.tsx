@@ -2,6 +2,7 @@ import { useState } from "react";
 import { api } from "../api";
 import { usePoll } from "../poll";
 import { Button, Empty, ErrorLine, Field, Pane, Row, Rows, Spinner, useAction, useToast, when } from "./common";
+import { NotifyTransports } from "./SystemNotify";
 
 export interface Notice { id: number; key: string; kind: string; title: string; body: string; created_ms: number; resolved_ms: number | null; resolved_by: string | null }
 export interface Version { version: string; status: "active" | "previous" | "failed"; installed_ms: number; checked_ms: number | null; detail: string | null }
@@ -105,6 +106,7 @@ export function System() {
         {!cli.versions.length && <p className="muted">No managed version yet: runs use the configured <code>claude_bin</code>. Install one to manage it here.</p>}
       </Pane>
       <ProbeToken setMs={cli.token_set_ms} done={reload} />
+      <NotifyTransports />
     </>
   );
 }

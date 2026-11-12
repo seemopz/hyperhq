@@ -8,6 +8,7 @@ pub mod front;
 pub mod ldap;
 pub mod mcp_stdio;
 pub mod notify;
+pub mod notify_settings;
 pub mod ops;
 pub mod run;
 pub mod sdnotify;

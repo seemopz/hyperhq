@@ -29,8 +29,9 @@ per_agent = 1
 global_tasks = 2
 chat_pool = 2
 
-# Notifications (spec §12). Secrets live in files only the hyperhq user can read, never here:
-# this file is readable by the workers' group.
+# Notifications (spec §12). Simpler: leave this out and set them on the System page in the UI.
+# Each part set here takes precedence and is read-only there. Secrets live in files only the
+# hyperhq user can read, never here: this file is readable by the workers' group.
 # [notify]
 # public_url = "https://hyperhq.example.ts.net"
 # telegram_bot_token_file = "/var/lib/hyperhq/telegram.token"

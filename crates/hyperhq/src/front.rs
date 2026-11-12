@@ -34,7 +34,8 @@ pub struct FrontState {
 impl FrontState {
     pub fn new(cfg: Config, db: Db) -> anyhow::Result<Self> {
         let secret = load_or_create_secret(&cfg.data_dir.join("front.secret"))?;
-        let notifier = crate::notify::Notifier::new(&cfg.notify, &cfg.data_dir)?;
+        let stored = crate::notify_settings::load_at_start(&cfg);
+        let notifier = crate::notify::Notifier::new(&cfg.notify, &cfg.data_dir, &stored)?;
         Ok(FrontState {
             cfg,
             db,
