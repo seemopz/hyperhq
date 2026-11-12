@@ -1360,11 +1360,11 @@ pub(super) fn credit_exhausted(
     let used = label(credential);
     let msg = match choose(c, dept.as_deref(), paused_until, now)? {
         Some(next) => format!(
-            "The credit of {used} is used up. Runs now use {}. Add credit and click \"use again\" under Company → claude access to switch back.",
+            "The credit of {used} is used up. Runs now use {}. Add credit and click \"use again\" under Admin → Claude access (or the department's page for its key) to switch back.",
             label(&next)
         ),
         None => format!(
-            "The credit of {used} is used up and no other Claude credential is free: runs wait. Add credit and click \"use again\" under Company → claude access, or store another credential there."
+            "The credit of {used} is used up and no other Claude credential is free: runs wait. Add credit and click \"use again\" under Admin → Claude access (or the department's page for its key), or store another credential there."
         ),
     };
     store::upsert_inbox(c, "credential_exhausted", None, Some(run), &msg)

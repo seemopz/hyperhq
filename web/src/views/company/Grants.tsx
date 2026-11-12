@@ -1,7 +1,7 @@
 import { co } from "../../api";
 import { usePoll } from "../../poll";
 import { Button, ErrorLine, useAction, useShell } from "../common";
-import { connectorSecrets, grantsOf, type Connector, type Grant, type Secret } from "./model";
+import { connectorSecrets, grantsOf, isCredential, type Connector, type Grant, type Secret } from "./model";
 
 /// What a department or project may use: a run gets a secret or connector of its agent only if its task's
 /// department or project was granted it. Admins grant and remove; a change saves at once.
@@ -37,7 +37,7 @@ export function Grants({ scope, id }: { scope: "department" | "project"; id: str
       <ErrorLine error={error ?? act.error} />
       {data && (["secret", "connector"] as const).map((kind) => {
         const has = grantsOf(data.grants, scope, id, kind);
-        const free = (kind === "secret" ? data.secrets : data.connectors).map((x) => x.name).filter((n) => !has.includes(n));
+        const free = (kind === "secret" ? data.secrets : data.connectors).map((x) => x.name).filter((n) => !has.includes(n) && !isCredential(n));
         return (
           <div key={kind} className="stack gap2" role="group" aria-label={`Granted ${kind}s`}>
             {has.length === 0 && <span className="co-line muted">No {kind}s granted.</span>}

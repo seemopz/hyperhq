@@ -225,7 +225,7 @@ impl Scheduler {
                         paused / 60_000 + 1
                     )
                 } else {
-                    "no Claude credential is free (API credit used up or rate-limited); an admin checks Company → claude access".into()
+                    "no Claude credential is free (API credit used up or rate-limited); an admin checks Admin → Claude access (or the department's page for its key)".into()
                 }));
             }
         }

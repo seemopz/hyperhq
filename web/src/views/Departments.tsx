@@ -225,7 +225,7 @@ export function DepartmentView({ id }: { id: string }) {
       {popup === "merge" && (
         <Confirm title={`merge ${d.name}`} yes="Merge" onClose={() => setPopup(null)}
           onYes={async () => { await co("POST", `/departments/${id}/merge`, { into }); toast(`${d.name} merged.`); gone(); }}>
-          <p>Its agents, projects, routines, tasks, people and grants move to the department you pick; then {d.name} is deleted, with its budget.</p>
+          <p>Its agents, projects, routines, tasks, people and grants move to the department you pick; then {d.name} is deleted, with its budget and its Claude API key.</p>
           <Field label="Into">
             <select value={into} onChange={(e) => setInto(e.target.value)}>
               {others.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}

@@ -83,7 +83,7 @@ Candidates for a run, in order: the department's key (if stored), then the compa
   (shared with the front and other companies on the account, `ratelimit.rs`); for an API key it is
   a row of its own.
 
-State lives in a new table `credential_state(name PK, state, since_ms, until_ms, detail)` so a
+State lives in a new table `credential_state(name PK, state, since_ms, until_ms)` so a
 restart keeps it and the UI can say "since 14:02". The subscription's rate limit is also written
 there for display; the account pause stays the authority.
 
@@ -127,7 +127,7 @@ warning is logged (the old behaviour used `ANTHROPIC_API_KEY` anyway).
   for each department with the reason earlier ones were skipped.
 - `PUT|DELETE /credentials/{api_key|subscription}` with `{value}`; `PUT|DELETE
   /departments/{id}/credential`. Stored through the vault (audited as `secret.write`).
-- `POST /credentials/{name}/reset`: "use again" (clears an exhausted or rate-limited state of an
+- `POST /credentials/reset` with `{name}`: "use again" (clears an exhausted or rate-limited state of an
   API key).
 - Replacing a value clears that credential's state.
 
@@ -147,7 +147,7 @@ Merging a department drops the merged one's key (like its budget); deleting a de
 ### Setup wizard
 
 Still asks for one credential. Its hint says the other one can be added later under
-Company → claude access. Nothing else changes.
+Admin → Claude access. Nothing else changes.
 
 ## Left to the builder
 

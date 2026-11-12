@@ -14,7 +14,7 @@ function useCredentials() {
   return usePoll(async () => settle(co("GET", "/credentials") as Promise<Credentials>), 15_000, []);
 }
 
-/// Company → claude access: the two company credentials, their order, and which one runs use now.
+/// Admin → Claude access: the two company credentials, their order, and which one runs use now.
 export function ClaudeAccess() {
   const { data, reload } = useCredentials();
   const [form, setForm] = useState<{ path: string; title: string; replace: boolean } | null>(null);

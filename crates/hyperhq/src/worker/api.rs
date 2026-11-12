@@ -4809,6 +4809,7 @@ struct ResetBody {
 }
 
 /// "Use again": an admin added credit, so the credential is tried again.
+/// shortcut: `login` (no credential stored) cannot be reset here; storing a credential gets past it.
 async fn reset_credential(State(st): S, actor: Actor, Json(b): Json<ResetBody>) -> ApiResult<StatusCode> {
     if !super::credentials::is_credential(&b.name) {
         return Err(bad("not a Claude credential"));

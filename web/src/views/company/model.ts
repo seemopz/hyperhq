@@ -138,6 +138,9 @@ export interface Credentials {
   departments: { id: string; name: string; key: CredStatus; active: CredActive }[];
 }
 
+/// Claude credentials are the worker's to hand out (one per run), never granted.
+export const isCredential = (name: string) => name === "ANTHROPIC_API_KEY" || name === "CLAUDE_CODE_OAUTH_TOKEN" || name.startsWith("ANTHROPIC_API_KEY:");
+
 export function credLabel(name: string): string {
   if (name === "ANTHROPIC_API_KEY") return "the API key";
   if (name === "CLAUDE_CODE_OAUTH_TOKEN") return "the subscription";

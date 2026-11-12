@@ -715,7 +715,7 @@ What admins do:
 - **New department**, **Edit** (name, description, lead, runs at once), add and remove people.
 - Move an agent: pick the department on the agent's page. Its `reports_to` must name someone in the new department or that department's lead; a department's lead agent may report to anyone, which links the departments in the org chart. The owner of a personal agent can move it between their own departments.
 - Move a project: **edit** it on **Projects** and pick the department. Its open tasks move along; finished tasks keep their department.
-- **Merge into…**: agents, projects, routines, tasks, people and grants move to the other department, then this one is deleted, with its budget.
+- **Merge into…**: agents, projects, routines, tasks, people and grants move to the other department, then this one is deleted, with its budget and its Claude API key.
 - **Delete**: only for an empty department, and never the last one.
 
 ### Grants
