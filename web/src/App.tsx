@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, ApiError, co, SESSION_ENDED, type Agent, type User } from "./api";
+import { api, ApiError, co, getLive, SESSION_ENDED, type Agent, type User } from "./api";
 import { ADMIN_SECTIONS, href, useRoute, type Route } from "./router";
 import { keyText, movePane, useHotkeyHandler, useHotkeyList, useHotkeys, type Hotkey } from "./hotkeys";
 import { Inbox } from "./views/Inbox";
@@ -16,7 +16,7 @@ import { Notifications, PasswordForm } from "./views/Notifications";
 import { openNotices, System } from "./views/System";
 import { NewTask } from "./views/NewTask";
 import { Login } from "./views/Login";
-import { Avatar, Button, Modal, Pane, ShellContext, ToastHost, useToast } from "./views/common";
+import { Avatar, Button, Modal, Pane, ShellContext, Spinner, ToastHost, useToast } from "./views/common";
 import { NotAllowed, SectionPane } from "./views/company/parts";
 import { usePoll } from "./poll";
 
@@ -138,6 +138,8 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
   // Open notices of the instance (System inbox), for the Owner only.
   const notices = usePoll(async () => (user.instance_admin ? openNotices() : 0), 60_000, [user.instance_admin]).data ?? 0;
   const usage = usePoll(async () => (ready ? ((await co("GET", `/usage?month=${thisMonth()}`)) as Report) : null), 60_000, [ready]).data;
+  const live = usePoll(async () => (ready ? getLive() : []), 5_000, [ready]).data ?? [];
+  const working = new Set(live.map((r) => r.agent_id));
 
   const [popup, setPopup] = useState<null | "help" | "settings" | "logout" | { newTask: string }>(null);
   const close = () => setPopup(null);
@@ -188,7 +190,7 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
           <span className="prompt">
             <span className="user">{user.username}@hyperhq</span>:<span className="path">{shellPath(route)}</span>$ <span className="cursor" aria-hidden="true">_</span>
           </span>
-          {ready && <TeamBar agents={agents} runs={runs} />}
+          {ready && <TeamBar agents={agents} runs={runs} working={working} />}
         </header>
         <div className="body">
           <div className="navcol">
@@ -267,7 +269,7 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
               )}
           </main>
         </div>
-        <StatusLine ref={statusRef} live={ready ? liveText(agents.length, usage) : ""} onHelp={() => setPopup("help")} />
+        <StatusLine ref={statusRef} live={ready ? liveText(agents.length, live.length, usage) : ""} onHelp={() => setPopup("help")} />
       </div>
       {popup === "help" && <Help close={close} />}
       {popup === "settings" && (
@@ -297,24 +299,24 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
   );
 }
 
-/// Month values as /usage and the budgets know them; there is no daily or dollar budget.
-// shortcut: no live status source yet (running runs, working agents), so the segment shows no spinner and no running count.
-function liveText(agents: number, usage: Report | null | undefined): string {
+/// Running runs now, then month values as /usage and the budgets know them; there is no daily or dollar budget.
+export function liveText(agents: number, running: number, usage: Report | null | undefined): string {
   const co = usage?.budgets.find((b) => b.scope === "company");
   const total = usage?.total[0];
   const month = co && co.monthly_tokens > 0
     ? `${Math.round((co.used / co.monthly_tokens) * 100)} % of the token budget`
     : `${((total?.tokens ?? 0) / 1e6).toFixed(1)}M tokens`;
-  return `○ ${agents} agents · ${month} this month`;
+  return `${running ? `● ${running} running` : "○ idle"} · ${agents} agents · ${month} this month`;
 }
 
-/// One row: the agents by activity (runs this month, paused ones last); those that do not fit go under +N.
-function TeamBar({ agents, runs }: { agents: Agent[]; runs: Map<string | null, number> }) {
-  const list = agents.slice().sort((a, b) => Number(a.paused) - Number(b.paused) || (runs.get(b.id) ?? 0) - (runs.get(a.id) ?? 0));
+/// One row: working agents first, then by runs this month, paused ones last; those that do not fit go under +N.
+function TeamBar({ agents, runs, working }: { agents: Agent[]; runs: Map<string | null, number>; working: Set<string> }) {
+  const busy = (a: Agent) => Number(working.has(a.id));
+  const list = agents.slice().sort((a, b) => busy(b) - busy(a) || Number(a.paused) - Number(b.paused) || (runs.get(b.id) ?? 0) - (runs.get(a.id) ?? 0));
   const ref = useRef<HTMLElement>(null);
   // null: measure with everyone shown, then keep as many as fit next to the +N button.
   const [fit, setFit] = useState<number | null>(null);
-  const ids = list.map((a) => a.id).join();
+  const ids = list.map((a) => a.id + busy(a)).join();
   useLayoutEffect(() => setFit(null), [ids]);
   useEffect(() => {
     const ro = new ResizeObserver(() => setFit(null));
@@ -334,10 +336,10 @@ function TeamBar({ agents, runs }: { agents: Agent[]; runs: Map<string | null, n
     setFit(n);
   }, [fit, ids]);
   const shown = fit ?? list.length;
-  const glyph = (a: Agent) => <span className="muted" aria-hidden="true">{a.paused ? "‖" : "○"}</span>;
+  const glyph = (a: Agent) => (working.has(a.id) ? <Spinner className="sky" /> : <span className="muted" aria-hidden="true">{a.paused ? "‖" : "○"}</span>);
   const link = (a: Agent) => (
-    <a key={a.id} href={href({ view: "agent", id: a.id })} aria-label={a.paused ? `${a.name}, paused` : a.name}>
-      <Avatar name={a.name} agent bot={a} size={16} /><span className="name" aria-hidden="true">{a.name}</span>{glyph(a)}
+    <a key={a.id} href={href({ view: "agent", id: a.id })} aria-label={working.has(a.id) ? `${a.name}, working` : a.paused ? `${a.name}, paused` : a.name}>
+      <Avatar name={a.name} agent bot={a} status={working.has(a.id) ? "running" : undefined} size={16} /><span className="name" aria-hidden="true">{a.name}</span>{glyph(a)}
     </a>
   );
   return (
@@ -370,11 +372,7 @@ function StatusLine({ ref, live, onHelp }: { ref: React.Ref<HTMLElement>; live: 
 
 // Backend gaps the design waits for; listed in the help so nobody looks for them in vain.
 const NOT_YET = [
-  "Live status of agents and running runs: no data source yet, so the team bar shows only paused agents.",
   "Run logs stream: they are polled once a second.",
-  "Tokens and cost per run: the run API has them only in the monthly usage.",
-  "Sender of inbox items: inbox entries carry no agent id.",
-  "Task titles by the agent: a new task takes the first words of its description.",
   "Avatars for people: only agents have a pixel avatar.",
 ];
 

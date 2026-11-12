@@ -129,7 +129,22 @@ export interface Run {
   attempt: number;
   /// Earliest start of a queued run: a retry waits here for its backoff.
   not_before_ms: number;
+  /// Set when the run ends.
+  tokens: number | null;
+  cost_usd: number | null;
 }
+
+/// A running run (`/live`). Run and task are null when the reader may not see them (someone else's chat).
+export interface LiveRun {
+  agent_id: string;
+  kind: "task" | "chat";
+  started_ms: number | null;
+  run_id: string | null;
+  task_id: string | null;
+}
+
+/// The running runs, every 5 s.
+export const getLive = () => co("GET", "/live") as Promise<LiveRun[]>;
 
 export interface Agent {
   id: string;
@@ -154,6 +169,8 @@ export interface InboxItem {
   /// Null: shared with everyone who may act on it.
   user_id: string | null;
   task_id: string | null;
+  /// The agent whose run raised it; null for items from people or the system.
+  agent_id: string | null;
   message: string;
   count: number;
   updated_ms: number;

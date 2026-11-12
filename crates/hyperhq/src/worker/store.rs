@@ -149,6 +149,9 @@ pub struct Run {
     pub usage: Option<serde_json::Value>,
     pub report: Option<String>,
     pub created_ms: i64,
+    /// Set when the run ends; the usage report sums them per month.
+    pub tokens: Option<i64>,
+    pub cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +166,8 @@ pub struct InboxItem {
     pub updated_ms: i64,
     pub resolved_ms: Option<i64>,
     pub user_id: Option<String>,
+    /// The agent whose run raised it; none for items from people or the system.
+    pub agent_id: Option<String>,
 }
 
 /// Creates an agent from plain fields (it is stored as an AGENT.md document with revision 1).
@@ -423,7 +428,7 @@ pub fn recent_comments(c: &Connection, task_id: &str, limit: usize) -> anyhow::R
 }
 
 const RUN_COLS: &str = "id,agent_id,task_id,kind,trigger,status,attempt,not_before_ms,started_ms,ended_ms,pid,exit_code,\
-signal,outcome,outcome_detail,briefing_bytes,usage,report,created_ms";
+signal,outcome,outcome_detail,briefing_bytes,usage,report,created_ms,tokens,cost_usd";
 
 fn run_row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
     Ok(Run {
@@ -448,6 +453,8 @@ fn run_row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
             .and_then(|s| serde_json::from_str(&s).ok()),
         report: r.get(17)?,
         created_ms: r.get(18)?,
+        tokens: r.get(19)?,
+        cost_usd: r.get(20)?,
     })
 }
 
@@ -691,16 +698,28 @@ pub fn upsert_inbox(
 
 /// An inbox item for one person. One open item per (person, kind, task).
 pub fn notify_user(c: &Connection, user: &str, kind: &str, task_id: Option<&str>, message: &str) -> anyhow::Result<()> {
+    notify_user_from(c, user, kind, task_id, None, message)
+}
+
+/// `notify_user` for an item a run raised: the run names its sender.
+fn notify_user_from(
+    c: &Connection,
+    user: &str,
+    kind: &str,
+    task_id: Option<&str>,
+    run_id: Option<&str>,
+    message: &str,
+) -> anyhow::Result<()> {
     let now = now_ms();
     let updated = c.execute(
-        "UPDATE inbox SET count=count+1, message=?4, updated_ms=?5
+        "UPDATE inbox SET count=count+1, message=?4, run_id=?6, updated_ms=?5
          WHERE user_id=?1 AND kind=?2 AND task_id IS ?3 AND resolved_ms IS NULL",
-        params![user, kind, task_id, message, now],
+        params![user, kind, task_id, message, now, run_id],
     )?;
     if updated == 0 {
         c.execute(
-            "INSERT INTO inbox(id,kind,task_id,message,created_ms,updated_ms,user_id) VALUES(?1,?2,?3,?4,?5,?5,?6)",
-            params![new_id(), kind, task_id, message, now, user],
+            "INSERT INTO inbox(id,kind,task_id,run_id,message,created_ms,updated_ms,user_id) VALUES(?1,?2,?3,?4,?5,?6,?6,?7)",
+            params![new_id(), kind, task_id, run_id, message, now, user],
         )?;
     }
     super::notify::queue(c, Some(user), kind, task_id, message)?;
@@ -718,7 +737,7 @@ pub fn notify_review(c: &Connection, task_id: &str, run_id: Option<&str>, messag
         .optional()?
         .flatten();
     match creator {
-        Some(u) => notify_user(c, &u, "review", Some(task_id), message),
+        Some(u) => notify_user_from(c, &u, "review", Some(task_id), run_id, message),
         None => upsert_inbox(c, "review", Some(task_id), run_id, message),
     }
 }
@@ -726,8 +745,9 @@ pub fn notify_review(c: &Connection, task_id: &str, run_id: Option<&str>, messag
 /// Every open item; who sees which is `authz::visible`'s call.
 pub fn open_inbox(c: &Connection) -> anyhow::Result<Vec<InboxItem>> {
     let mut st = c.prepare(
-        "SELECT id,kind,task_id,run_id,message,count,created_ms,updated_ms,resolved_ms,user_id FROM inbox
-         WHERE resolved_ms IS NULL ORDER BY updated_ms DESC",
+        "SELECT i.id,i.kind,i.task_id,i.run_id,i.message,i.count,i.created_ms,i.updated_ms,i.resolved_ms,i.user_id,r.agent_id
+         FROM inbox i LEFT JOIN runs r ON r.id=i.run_id
+         WHERE i.resolved_ms IS NULL ORDER BY i.updated_ms DESC",
     )?;
     Ok(st
         .query_map([], |r| {
@@ -742,6 +762,7 @@ pub fn open_inbox(c: &Connection) -> anyhow::Result<Vec<InboxItem>> {
                 updated_ms: r.get(7)?,
                 resolved_ms: r.get(8)?,
                 user_id: r.get(9)?,
+                agent_id: r.get(10)?,
             })
         })?
         .collect::<Result<_, _>>()?)
@@ -878,6 +899,32 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].count, 2);
         assert_eq!(items[0].message, "m2");
+    }
+
+    #[test]
+    fn inbox_items_name_the_agent_whose_run_raised_them() {
+        let (c, a, t) = setup();
+        let run = enqueue_run(&c, &a.id, &t.id, "assigned", 1, 0).unwrap().unwrap();
+        upsert_inbox(&c, "question", Some(&t.id), Some(&run), "why?").unwrap();
+        notify_user(&c, "u1", "reminder", Some(&t.id), "due").unwrap();
+        // The review notice goes to the person who created the task and still names the agent.
+        c.execute(
+            "UPDATE tasks SET created_by_kind='human', created_by_id='u2' WHERE id=?1",
+            [&t.id],
+        )
+        .unwrap();
+        notify_review(&c, &t.id, Some(&run), "done, please look").unwrap();
+        let sender = |kind: &str| {
+            open_inbox(&c)
+                .unwrap()
+                .into_iter()
+                .find(|i| i.kind == kind)
+                .unwrap()
+                .agent_id
+        };
+        assert_eq!(sender("question").as_deref(), Some(a.id.as_str()));
+        assert_eq!(sender("review").as_deref(), Some(a.id.as_str()));
+        assert_eq!(sender("reminder"), None);
     }
 
     #[test]

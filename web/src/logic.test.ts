@@ -11,7 +11,7 @@ import { findKey, keyList } from "./hotkeys";
 import { draftTitle, landsIn } from "./views/NewTask";
 import { Pane } from "./views/common";
 import { fyi, toEntries } from "./views/Inbox";
-import { navBlocks, shellState } from "./App";
+import { liveText, navBlocks, shellState } from "./App";
 
 suite("router", () => {
   it("round-trips every route", () => {
@@ -197,7 +197,7 @@ suite("pane", () => {
 suite("inbox entries", () => {
   const calls: unknown[][] = [];
   const call = (async (...a: unknown[]) => { calls.push(a); }) as never;
-  const none = { items: [], approvals: [], plans: [], mails: [], gates: [], proposals: [] };
+  const none = { items: [], approvals: [], plans: [], mails: [], gates: [], proposals: [], names: new Map([["a1", "nova"]]) };
   it("turns each source into an entry with its verbs", async () => {
     const [a] = toEntries({ ...none, approvals: [{ id: "a1", task_id: "t", agent: "coder", tool_name: "Bash", input: { command: "ls" }, status: "pending", created_ms: 1 }] }, call);
     expect(a).toMatchObject({ id: "approval:a1", from: "coder", code: "ls", yes: "Allow", no: "Deny", reason: true });
@@ -206,12 +206,13 @@ suite("inbox entries", () => {
   });
   it("sorts gates, questions and notices by what they let you do", () => {
     const gate = (decidable: boolean) => ({ id: "g", gate: "deploy", task_id: "t", action: "x", detail: "", state: "pending", decidable, created_ms: 1 });
-    const item = (kind: string) => ({ id: kind, kind, user_id: null, task_id: "t", message: "m", count: 1, updated_ms: 1 });
+    const item = (kind: string) => ({ id: kind, kind, user_id: null, agent_id: kind === "question" ? "a1" : null, task_id: "t", message: "m", count: 1, updated_ms: 1 });
     const [open, closed] = toEntries({ ...none, gates: [gate(true), gate(false)] }, call);
     expect([open.yes, closed.yes, closed.note]).toEqual(["Approve", undefined, "Decided at the gate itself."]);
     const [q, review, notice] = toEntries({ ...none, items: [item("question"), item("delivery_review"), item("run_failed")] }, call);
     expect([fyi(q), fyi(review), fyi(notice)]).toEqual([false, false, true]);
     expect([q.decide, review.yes, notice.no]).toEqual([undefined, "Let through", "Dismiss"]);
+    expect([q.from, notice.from]).toEqual(["nova", null]);
   });
 });
 
@@ -246,5 +247,13 @@ suite("shellState", () => {
     expect(shellState(403)).toBe("not-member");
     expect(shellState(503)).toBe("no-company");
     expect(shellState(502)).toBe("unreachable");
+  });
+});
+
+suite("status line", () => {
+  it("counts running runs before the month", () => {
+    const usage = { agents: [], total: [{ key: null, tokens: 2_500_000, runs: 9 }], budgets: [] };
+    expect(liveText(5, 2, usage)).toBe("● 2 running · 5 agents · 2.5M tokens this month");
+    expect(liveText(5, 0, null)).toBe("○ idle · 5 agents · 0.0M tokens this month");
   });
 });

@@ -57,6 +57,23 @@ pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
     }
 }
 
+/// Asks the assignee for a real title when the task's title is only the start of its description
+/// (the web form drafts it that way). Reviewers, leads and mentioned agents leave it alone.
+pub fn title_note(trigger: &str, title: &str, description: &str) -> &'static str {
+    let start = title.strip_suffix('…').unwrap_or(title).trim();
+    let others = matches!(
+        trigger,
+        "review" | "triage" | "mention" | "agent_mention" | "mention_retry"
+    );
+    let drafted =
+        !start.is_empty() && description.trim().len() > start.len() && description.trim_start().starts_with(start);
+    if others || !drafted {
+        return "";
+    }
+    "# Title\n\nThe title is only the start of the description. If it does not say what the task is about, \
+     give the task a short title (a few words) with the set_title tool.\n"
+}
+
 /// `comments` must be in chronological order; only the last `LAST_COMMENTS` are used.
 pub fn build(task: &TaskView, comments: &[CommentView], cap: usize) -> String {
     let mut out = String::new();
@@ -124,6 +141,23 @@ mod tests {
             body: body.into(),
             created_ms: i,
         }
+    }
+
+    #[test]
+    fn asks_for_a_title_only_when_it_is_drafted_from_the_description() {
+        let desc = "Please look at the login page, it breaks on phones since the last release";
+        assert!(
+            title_note(
+                "assigned",
+                "Please look at the login page, it breaks on phones since…",
+                desc
+            )
+            .contains("set_title")
+        );
+        assert!(title_note("assigned", "Please look at the login", desc).contains("set_title"));
+        assert_eq!(title_note("assigned", "Login breaks on phones", desc), "");
+        assert_eq!(title_note("assigned", "Fix login", "Fix login"), "");
+        assert_eq!(title_note("mention", "Please look at the login", desc), "");
     }
 
     #[test]
