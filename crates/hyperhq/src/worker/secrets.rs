@@ -81,8 +81,6 @@ impl Vault {
              ON CONFLICT(name) DO UPDATE SET nonce=?2, ciphertext=?3, updated_ms=?4, updated_by=?5",
             params![name, &nonce[..], ct, now_ms(), format!("{}:{}", who.kind, who.id)],
         )?;
-        // A new value (topped-up or another key) starts without the old one's exhaustion.
-        super::credentials::clear(c, name)?;
         audit::record(c, who, "secret.write", name, &serde_json::json!({}))?;
         Ok(())
     }
@@ -118,7 +116,9 @@ impl Vault {
 }
 
 pub fn list(c: &Connection) -> anyhow::Result<Vec<SecretInfo>> {
-    let mut st = c.prepare("SELECT name, updated_ms, updated_by FROM secrets ORDER BY name")?;
+    // Claude credentials have a page of their own (`credentials`).
+    let mut st =
+        c.prepare("SELECT name, updated_ms, updated_by FROM secrets WHERE name NOT LIKE 'claude:%' ORDER BY name")?;
     Ok(st
         .query_map([], |r| {
             Ok(SecretInfo {
@@ -134,7 +134,6 @@ pub fn delete(c: &Connection, name: &str, who: Who) -> anyhow::Result<bool> {
     let n = c.execute("DELETE FROM secrets WHERE name=?1", [name])?;
     // A later secret of the same name starts without grants.
     c.execute("DELETE FROM grants WHERE kind='secret' AND name=?1", [name])?;
-    super::credentials::clear(c, name)?;
     if n > 0 {
         audit::record(c, who, "secret.delete", name, &serde_json::json!({}))?;
     }

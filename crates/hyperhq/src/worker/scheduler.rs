@@ -276,23 +276,25 @@ impl Scheduler {
                 let now = now_ms();
                 // The tick checked; should a parallel run have used it up since, this run fails
                 // the same way and is queued again.
-                let name = match super::credentials::choose(c, dept.as_deref(), paused, now)? {
-                    Some(n) => n,
+                let cred = match super::credentials::choose(c, dept.as_deref(), paused, now)? {
+                    Some(x) => x,
                     None => super::credentials::candidates(c, dept.as_deref())?.remove(0),
                 };
                 c.execute(
                     "UPDATE runs SET credential=?2 WHERE id=?1",
-                    rusqlite::params![rid, name],
+                    rusqlite::params![rid, cred.id],
                 )?;
                 let who = Who {
                     kind: "agent",
                     id: &aid,
                 };
-                let value = match (&vault, super::credentials::env_var(&name)) {
-                    (Some(v), Some(_)) => v.read(c, &name, who)?,
+                let value = match (&vault, cred.env_var()) {
+                    (Some(v), Some(var)) => v
+                        .read(c, &super::credentials::secret_name(&cred.id), who)?
+                        .map(|v| (var, v)),
                     _ => None,
                 };
-                Ok((name, value))
+                Ok((cred.id, value))
             })
             .await?;
         env.retain(|(k, _)| {
@@ -301,7 +303,7 @@ impl Scheduler {
                 "ANTHROPIC_API_KEY" | "CLAUDE_CODE_OAUTH_TOKEN" | "ANTHROPIC_AUTH_TOKEN"
             )
         });
-        if let (Some(var), Some(v)) = (super::credentials::env_var(&credential), value) {
+        if let Some((var, v)) = value {
             env.push((var.to_owned(), v));
         }
         if let Some(setup) = &self.cfg.secrets {
@@ -542,16 +544,21 @@ impl Scheduler {
             .flatten()
             .unwrap_or(now + DEFAULT_PAUSE_MS)
             .clamp(now + MIN_PAUSE_MS, now + MAX_PAUSE_MS);
-        if super::credentials::is_subscription(credential)
+        let id = credential.to_owned();
+        let subscription = self
+            .db
+            .call(move |c| {
+                super::credentials::mark_limited(c, &id, until, now)?;
+                Ok(super::credentials::get(c, &id)?.is_some_and(|x| x.is_subscription()))
+            })
+            .await?;
+        if subscription
             && self.account.pause_until(until)
             && let Some(acc) = self.account.account_id()
         {
             (self.pause_sink)(acc, until);
         }
-        let name = credential.to_owned();
-        self.db
-            .call(move |c| super::credentials::mark_limited(c, &name, until, now))
-            .await
+        Ok(())
     }
 
     /// Whether some Claude credential is available for runs of `dept` now.
@@ -1351,20 +1358,20 @@ pub(super) fn credit_exhausted(
     credential: &str,
     paused_until: i64,
 ) -> anyhow::Result<()> {
-    use super::credentials::{choose, label, mark_exhausted};
+    use super::credentials::{choose, get, mark_exhausted};
     let now = now_ms();
     if !mark_exhausted(c, credential, now)? {
         return Ok(());
     }
     let dept = run_department(c, run)?;
-    let used = label(credential);
+    let used = get(c, credential)?.map_or_else(|| "a removed credential".to_owned(), |x| x.label);
     let msg = match choose(c, dept.as_deref(), paused_until, now)? {
         Some(next) => format!(
-            "The credit of {used} is used up. Runs now use {}. Add credit and click \"use again\" under Admin → Claude access (or the department's page for its key) to switch back.",
-            label(&next)
+            "The credit of {used} is used up. Runs now use {}. Add credit and click \"use again\" under Admin → Claude access (or on the department's page) to switch back.",
+            next.label
         ),
         None => format!(
-            "The credit of {used} is used up and no other Claude credential is free: runs wait. Add credit and click \"use again\" under Admin → Claude access (or the department's page for its key), or store another credential there."
+            "The credit of {used} is used up and no other Claude credential is free: runs wait. Add credit and click \"use again\" under Admin → Claude access (or on the department's page), or store another credential there."
         ),
     };
     store::upsert_inbox(c, "credential_exhausted", None, Some(run), &msg)
@@ -1784,25 +1791,22 @@ mod tests {
         assert_eq!(f.s.tick().await.unwrap(), 0, "still paused: pauses never shorten");
     }
 
-    /// Stores credentials and, when given, the company's order.
-    async fn credentials(s: &Scheduler, pairs: &[(&str, &str)], order: Option<&str>) {
+    /// Appends credentials (department or company, kind, value) to their lists; returns their ids.
+    async fn credentials(s: &Scheduler, list: &[(Option<&str>, &str, &str)]) -> Vec<String> {
         let vault = s.vault().unwrap().clone();
-        let pairs: Vec<(String, String)> = pairs.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect();
-        let order = order.map(str::to_owned);
+        let list: Vec<(Option<String>, String, String)> = list
+            .iter()
+            .map(|(d, k, v)| (d.map(str::to_owned), (*k).to_owned(), (*v).to_owned()))
+            .collect();
         s.db.call(move |c| {
-            for (n, v) in &pairs {
-                vault.put(c, n, v, Who::SYSTEM)?;
-            }
-            if let Some(o) = order {
-                c.execute(
-                    "INSERT INTO settings(key, project_id, value) VALUES('credential_order', '', ?1)",
-                    [o],
-                )?;
-            }
-            Ok(())
+            list.iter()
+                .map(|(d, k, v)| {
+                    Ok(crate::worker::credentials::add(&vault, c, d.as_deref(), k, None, v, Who::SYSTEM)?.id)
+                })
+                .collect()
         })
         .await
-        .unwrap();
+        .unwrap()
     }
 
     /// The environments the fake CLI saw for a task's runs, oldest first.
@@ -1826,12 +1830,7 @@ mod tests {
         let f = fixture(Limits::default());
         let a = agent(&f.s, "a", "fake:rate_limit_no_reset", RetryPolicy::default()).await;
         let t = task(&f.s, &a).await;
-        credentials(
-            &f.s,
-            &[("CLAUDE_CODE_OAUTH_TOKEN", "sk-oauth"), ("ANTHROPIC_API_KEY", "sk-api")],
-            Some("subscription,api_key"),
-        )
-        .await;
+        credentials(&f.s, &[(None, "subscription", "sk-oauth"), (None, "api_key", "sk-api")]).await;
         let paused = now_ms() + 600_000;
         f.s.account.pause_until(paused);
         f.s.enqueue(&a, &t, "assignment").await.unwrap();
@@ -1863,12 +1862,7 @@ mod tests {
         let f = fixture(Limits::default());
         let a = agent(&f.s, "a", "fake:billing_error", RetryPolicy::Fixed { attempts: 1 }).await;
         let t = task(&f.s, &a).await;
-        credentials(
-            &f.s,
-            &[("CLAUDE_CODE_OAUTH_TOKEN", "sk-oauth"), ("ANTHROPIC_API_KEY", "sk-api")],
-            None,
-        )
-        .await;
+        let ids = credentials(&f.s, &[(None, "api_key", "sk-api"), (None, "subscription", "sk-oauth")]).await;
         f.s.enqueue(&a, &t, "assignment").await.unwrap();
         assert_eq!(f.s.tick().await.unwrap(), 1);
         wait_idle(&f.s).await;
@@ -1884,7 +1878,7 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, "credential_exhausted");
         assert!(
-            items[0].message.contains("now use the subscription"),
+            items[0].message.contains("now use Subscription"),
             "{}",
             items[0].message
         );
@@ -1912,13 +1906,10 @@ mod tests {
                 })
                 .await
                 .unwrap();
-        assert_eq!(
-            used,
-            [Some("ANTHROPIC_API_KEY".into()), Some("CLAUDE_CODE_OAUTH_TOKEN".into())]
-        );
+        assert_eq!(used, [Some(ids[0].clone()), Some(ids[1].clone())]);
         // With every credential used up, work waits in the queue.
         f.s.db
-            .call(|c| crate::worker::credentials::mark_exhausted(c, "CLAUDE_CODE_OAUTH_TOKEN", now_ms()))
+            .call(move |c| crate::worker::credentials::mark_exhausted(c, &ids[1], now_ms()))
             .await
             .unwrap();
         let t2 = task(&f.s, &a).await;
@@ -1933,11 +1924,7 @@ mod tests {
         let t = task(&f.s, &a).await;
         credentials(
             &f.s,
-            &[
-                ("ANTHROPIC_API_KEY", "sk-company"),
-                ("ANTHROPIC_API_KEY:general", "sk-dept"),
-            ],
-            None,
+            &[(None, "api_key", "sk-company"), (Some("general"), "api_key", "sk-dept")],
         )
         .await;
         f.s.enqueue(&a, &t, "assignment").await.unwrap();
@@ -1946,7 +1933,7 @@ mod tests {
         assert_eq!(runs(&f.s, &t).await[0].outcome.as_deref(), Some("success"));
         let envs = recorded_envs(&f.s, &t);
         assert_eq!(envs[0]["ANTHROPIC_API_KEY"], "sk-dept");
-        assert!(envs[0].get("ANTHROPIC_API_KEY:general").is_none());
+        assert!(envs[0].get("CLAUDE_CODE_OAUTH_TOKEN").is_none());
     }
 
     #[tokio::test]
@@ -2114,12 +2101,7 @@ mod tests {
         f.s.enqueue(&a, &t, "assignment").await.unwrap();
         f.s.account.pause_until(now_ms() + 600_000);
         assert_eq!(f.s.tick().await.unwrap(), 0, "paused without a key to switch to");
-        credentials(
-            &f.s,
-            &[("CLAUDE_CODE_OAUTH_TOKEN", "sk-oauth"), ("ANTHROPIC_API_KEY", "sk-api")],
-            Some("subscription,api_key"),
-        )
-        .await;
+        credentials(&f.s, &[(None, "subscription", "sk-oauth"), (None, "api_key", "sk-api")]).await;
         assert_eq!(f.s.tick().await.unwrap(), 1);
         wait_idle(&f.s).await;
         let env = &recorded_envs(&f.s, &t)[0];
@@ -2141,7 +2123,8 @@ mod tests {
                     vault.put(c, "github:token", "ghp", Who::SYSTEM)?;
                     vault.put(c, "mail:password", "pw", Who::SYSTEM)?;
                     vault.put(c, "other:token", "x", Who::SYSTEM)?;
-                    vault.put(c, "CLAUDE_CODE_OAUTH_TOKEN", "sk-oauth", Who::SYSTEM)?;
+                    vault.put(c, "CLAUDE_CODE_OAUTH_TOKEN", "old-fixed-secret", Who::SYSTEM)?;
+                    crate::worker::credentials::add(&vault, c, None, "subscription", None, "sk-oauth", Who::SYSTEM)?;
                     // The task's department may use one of the agent's two secrets.
                     c.execute(
                         "INSERT INTO grants(scope, scope_id, kind, name) VALUES('department', 'general', 'secret', 'github:token')",

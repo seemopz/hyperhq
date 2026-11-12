@@ -355,12 +355,6 @@ pub const SETTINGS: &[(&str, &str, &[&str])] = &[
     ("personal_agents", "off", &["on", "off"]),
     ("personal_agents_per_person", "2", &[]),
     ("personal_agent_monthly_tokens", "2000000", &[]),
-    // Which company credential runs use first (spec 2026-11-12).
-    (
-        "credential_order",
-        "api_key,subscription",
-        &["api_key,subscription", "subscription,api_key"],
-    ),
 ];
 
 pub fn check_setting(key: &str, value: &str) -> anyhow::Result<()> {

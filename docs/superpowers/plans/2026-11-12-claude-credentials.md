@@ -27,3 +27,12 @@ ends with `cargo test --workspace` green.
    `TODO.md` item 1.
 9. **Verify.** fmt, clippy, `cargo test --workspace`, `pnpm test`, `pnpm typecheck`; commit; ask
    before push/PR.
+
+## Revision (ordered lists, 2026-11-12)
+
+10. `credentials` table in migration 028 (unreleased), rows instead of fixed secret names; vault
+    secret `claude:<id>`; `migrate_legacy` at start; secrets API refuses and hides credential names.
+11. API: `GET/POST /credentials`, `PATCH/DELETE /credentials/{id}`, `PUT /credentials/order`,
+    `POST /credentials/{id}/reset`.
+12. UI: one list component for company and department: j/k cursor, J/K move with undo, pointer
+    drag handle (mouse and touch), Move up/down buttons; `reorder` helper with a test.
