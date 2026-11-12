@@ -105,6 +105,8 @@ pub fn tools() -> Vec<Value> {
                "inputSchema": schema(json!({"body": {"type": "string"}, "task_id": task_id}), &["body"])}),
         json!({"name": "set_status", "description": "Set a task's status: in_progress, in_review, done or blocked.",
                "inputSchema": schema(json!({"status": {"type": "string", "enum": ["in_progress", "in_review", "done", "blocked"]}, "task_id": task_id}), &["status"])}),
+        json!({"name": "set_title", "description": "Give a task a short title that says what it is about (one line, at most 120 characters).",
+               "inputSchema": schema(json!({"title": {"type": "string"}, "task_id": task_id}), &["title"])}),
         json!({"name": "create_subtask", "description": "Delegate: create a sub-task of this run's task, optionally assigned to another agent by name. You are woken when all sub-tasks are finished.",
                "inputSchema": schema(json!({"title": {"type": "string"}, "description": {"type": "string"}, "assignee": {"type": "string", "description": "Agent name"}, "person": {"type": "string", "description": "A person (member name) instead of an agent"}, "department": {"type": "string", "description": "Hand the sub-task to another department (its name): it lands in that department's inbox, so name no assignee"}, "depends_on": {"type": "array", "items": {"type": "string"}}}), &["title"])}),
         json!({"name": "ask_human", "description": "Ask a person a question you cannot answer yourself. Depending on your settings either this run ends and you are woken with the answer, or you record an assumption and continue.",
@@ -423,6 +425,21 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             };
             let t = api::update_task_as(st, caller.actor(), task.id, u).await?;
             Ok(json!({ "status": t.status }))
+        }
+        "set_title" => {
+            let title = required(&args, "title")?.trim().to_owned();
+            if title.contains('\n') || title.chars().count() > 120 {
+                return Err(ApiError::BadRequest(
+                    "a title is one line of at most 120 characters".into(),
+                ));
+            }
+            let task = writable_task(st, caller, task_id).await?;
+            let u = TaskUpdate {
+                title: Some(title),
+                ..Default::default()
+            };
+            let t = api::update_task_as(st, caller.actor(), task.id, u).await?;
+            Ok(json!({ "title": t.title }))
         }
         "create_subtask" => {
             if caller.mentioned {
@@ -1247,6 +1264,31 @@ mod tests {
         assert_eq!(v["isError"], true, "agents cannot cancel");
         let (_, v) = call(&fx, &fx.token, "nope", json!({})).await;
         assert!(text(&v).contains("unknown tool"));
+    }
+
+    #[tokio::test]
+    async fn set_title_renames_the_run_task_only() {
+        let fx = fx().await;
+        let (_, v) = call(&fx, &fx.token, "set_title", json!({"title": "  Fix the login page  "})).await;
+        assert_eq!(v["isError"], false, "{v}");
+        let (_, v) = call(&fx, &fx.token, "get_task", json!({})).await;
+        assert!(text(&v).contains("\"Fix the login page\""), "{v}");
+        for bad in [
+            json!({"title": "two\nlines"}),
+            json!({"title": "x".repeat(121)}),
+            json!({"title": " "}),
+        ] {
+            let (_, v) = call(&fx, &fx.token, "set_title", bad).await;
+            assert_eq!(v["isError"], true, "{v}");
+        }
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "set_title",
+            json!({"title": "x", "task_id": fx.other_task}),
+        )
+        .await;
+        assert_eq!(v["isError"], true, "not its task");
     }
 
     #[tokio::test]

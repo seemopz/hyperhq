@@ -358,6 +358,7 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/tasks/{id}/runs", get(task_runs))
         .route("/tasks/{id}/artifacts", get(list_artifacts))
         .route("/tasks/{id}/artifacts/{*path}", get(get_artifact))
+        .route("/live", get(live_runs))
         .route("/runs/{id}", get(get_run))
         .route("/runs/{id}/events", get(run_events))
         .route("/runs/{id}/stop", post(stop_run))
@@ -2329,6 +2330,34 @@ async fn task_runs(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiRes
 
 async fn get_run(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<store::Run>> {
     db(&st, move |c| Ok(Json(seen_run(c, &actor, &id)?))).await
+}
+
+/// The running runs: which visible agent works right now, with the run and task only for
+/// those who may see them (the status line and the agent list poll it).
+async fn live_runs(State(st): S, actor: Actor) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    db(&st, move |c| {
+        see(&actor, &Object::Company)?;
+        let mut out = Vec::new();
+        for r in store::running_runs(c)? {
+            if !visible(&actor, &Object::Agent(&r.agent_id)) {
+                continue;
+            }
+            let seen = match seen_run(c, &actor, &r.id) {
+                Ok(_) => true,
+                Err(ApiError::Internal(e)) => return Err(ApiError::Internal(e)),
+                Err(_) => false,
+            };
+            out.push(json!({
+                "agent_id": r.agent_id,
+                "kind": r.kind,
+                "started_ms": r.started_ms,
+                "run_id": seen.then_some(&r.id),
+                "task_id": if seen { r.task_id.as_deref() } else { None },
+            }));
+        }
+        Ok(Json(out))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -5187,6 +5216,7 @@ mod tests {
         ("/tasks/{id}/runs", 404),
         ("/tasks/{id}/artifacts", 404),
         ("/tasks/{id}/artifacts/{*path}", 404),
+        ("/live", 404),
         ("/runs/{id}", 404),
         ("/runs/{id}/events", 404),
         ("/inbox", 404),
@@ -5217,6 +5247,42 @@ mod tests {
         "/tasks/{id}/artifacts/{*path}",
         "/skills/{name}",
     ];
+
+    #[tokio::test]
+    async fn live_names_working_agents_and_hides_runs_the_reader_may_not_see() {
+        let (app, st, _d) = app();
+        member(&app, "m", "member").await;
+        let agent = agent_id(&app, "a").await;
+        let chat = call(&app, "POST", "/chats", json!({"agent_id": agent})).await.1["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (a, ch) = (agent.clone(), chat.clone());
+        st.sched
+            .db()
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO runs(id, agent_id, kind, trigger, status, attempt, not_before_ms, started_ms, created_ms, chat_id)
+                     VALUES('r-live', ?1, 'chat', 'chat', 'running', 1, 0, 5, 0, ?2)",
+                    params![a, ch],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (s, v) = call(&app, "GET", "/live", json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            v,
+            json!([{"agent_id": agent, "kind": "chat", "started_ms": 5, "run_id": "r-live", "task_id": null}])
+        );
+        // Another member sees that the agent works, not on what: the chat is the admin's.
+        let (_, v) = call_as(&app, Some(("m", false)), "GET", "/live", json!(null)).await;
+        assert_eq!(
+            v,
+            json!([{"agent_id": agent, "kind": "chat", "started_ms": 5, "run_id": null, "task_id": null}])
+        );
+    }
 
     /// The table the org model spec (§6) asks for. A GET route that is missing here fails it.
     #[tokio::test]

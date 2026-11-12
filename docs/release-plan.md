@@ -66,10 +66,6 @@ No code change. On the dedicated VM, in this order:
 3. `ops/CUTOVER.md` from step 3 on. While Paperclip still runs elsewhere on the same
    subscription, the `global_tasks` limit there still applies.
 
-Follow-up: `ops/CUTOVER.md` assumes HyperHQ is installed next to Paperclip on `vm-agents`; with a
-dedicated VM, steps 1 and 4 (nftables copied from `pc-home`) change their wording, not their
-content.
-
 ## Phase 2: the image
 
 Nothing of this is built yet. What it has to be, and what changes in the code:

@@ -5,8 +5,7 @@ import { usePoll } from "../poll";
 import { splitLabels } from "./Board";
 import { Button, ErrorLine, Modal, useAction, useDraft, useToast } from "./common";
 
-/// A provisional title from the description's first line.
-// shortcut: the agent that takes the task should give it its title (backend gap); until then the first words stand in.
+/// A provisional title from the description's first line; the assignee's briefing asks it to set a real one (`set_title`).
 export function draftTitle(description: string): string {
   const line = description.trim().split("\n")[0].trim();
   if (line.length <= 60) return line;

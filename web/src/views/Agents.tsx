@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { api, apiText, co, type Agent, type Department, type Task, type Template } from "../api";
+import { api, apiText, co, getLive, type Agent, type Department, type LiveRun, type Task, type Template } from "../api";
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { useHotkeys } from "../hotkeys";
-import { Avatar, Button, Empty, ErrorLine, Leader, Modal, Pane, useAction, useDraft, useToast, when, useShell } from "./common";
+import { Avatar, Button, Empty, ErrorLine, Leader, Modal, Pane, Spinner, useAction, useDraft, useToast, when, useShell } from "./common";
 import { AgentEditor, NAME, useJsonDraft, type Doc } from "./AgentEditor";
 import "./Agents.css";
 
@@ -59,7 +59,20 @@ export function spend(id: string, report: Report | null | undefined) {
   return { tokens: b?.used ?? u?.tokens ?? 0, cost: u?.cost_usd ?? 0, runs: u?.runs ?? 0, limit: b?.monthly_tokens ?? null, pct: b ? Math.round((b.used / b.monthly_tokens) * 100) : null };
 }
 
-const NO_STATUS = "Live status is not available yet.";
+/// What the agent does right now: working, paused, or idle. `link`: to the task it works on, if the
+/// reader may see it (not in the org rows, whose whole-row link would cover it).
+function Now({ agent, live, link }: { agent: Agent; live: LiveRun[]; link?: boolean }) {
+  const run = live.find((r) => r.agent_id === agent.id);
+  if (run) {
+    const what = run.kind === "chat" ? " in a chat" : "";
+    return (
+      <span className="sky">
+        <Spinner /> {link && run.task_id ? <a href={href({ view: "task", id: run.task_id })}>working</a> : "working"}{what}
+      </span>
+    );
+  }
+  return agent.paused ? <span className="warn">‖ paused</span> : <span className="muted">○ idle</span>;
+}
 
 async function startChat(agent: string) {
   const c = await co("POST", "/chats", { agent_id: agent });
@@ -68,8 +81,8 @@ async function startChat(agent: string) {
 
 /// The org chart rows: name (whole-row link), status, task in progress (own link), model, tokens against the budget.
 export function OrgRows(
-  { agents, tasks, report, cursor, onPick }:
-  { agents: Agent[]; tasks: Task[]; report: Report | null | undefined; cursor: string | null; onPick?: (id: string) => void },
+  { agents, tasks, report, live, cursor, onPick }:
+  { agents: Agent[]; tasks: Task[]; report: Report | null | undefined; live: LiveRun[]; cursor: string | null; onPick?: (id: string) => void },
 ) {
   const names = new Set(agents.map((a) => a.name));
   const doing = (id: string) => tasks.filter((t) => t.assignee_agent_id === id && t.status === "in_progress").sort((a, b) => b.updated_ms - a.updated_ms)[0];
@@ -91,7 +104,7 @@ export function OrgRows(
               {a.title && <span className="muted">{a.title}</span>}
             </span>
             <span className="ostat">
-              {a.paused ? <span className="warn">‖ paused</span> : <span className="muted" title={NO_STATUS}>n/a<span className="sr">: {NO_STATUS}</span></span>}
+              <Now agent={a} live={live} />
             </span>
             <span className="otask">
               {t ? <a href={href({ view: "task", id: t.id })}><span className="dim">{t.title}</span></a> : <span className="muted">no task</span>}
@@ -126,6 +139,7 @@ export function Agents() {
     30_000,
     [],
   );
+  const live = usePoll(getLive, 5_000, []).data ?? [];
   const [adding, setAdding] = useState(false);
   const order = data ? orgOrder(data.agents).map((o) => o.agent) : [];
   // The cursor follows its agent; when the agent is gone, the one now at its place is selected.
@@ -163,10 +177,10 @@ export function Agents() {
         <ErrorLine error={error ?? act.error} />
         {data && data.agents.length === 0 ? <Empty title="No agents yet." hint="Create one, or start from a template." /> : data && (
           <div className="ag-scroll">
-            <OrgRows agents={data.agents} tasks={data.tasks} report={data.report} cursor={cur?.id ?? null} onPick={(id) => setSel({ id, i: order.findIndex((a) => a.id === id) })} />
+            <OrgRows agents={data.agents} tasks={data.tasks} report={data.report} live={live} cursor={cur?.id ?? null} onPick={(id) => setSel({ id, i: order.findIndex((a) => a.id === id) })} />
           </div>
         )}
-        <p className="muted ag-note">Status: {NO_STATUS} Tokens and budgets are this month's.</p>
+        <p className="muted ag-note">Status is live; tokens and budgets are this month's.</p>
       </Pane>
       <div className="col side">
         <Templates />
@@ -427,6 +441,7 @@ export function AgentView({ id }: { id: string }) {
     0,
     [id],
   );
+  const live = usePoll(getLive, 5_000, []).data ?? [];
   const [tab, setTab] = useDraft(`agent-tab:${id}`, "settings");
   const [, setDocDraft] = useJsonDraft<unknown>(`agent-doc:${id}`);
   const [, setMdDraft] = useJsonDraft<unknown>(`agent-md:${id}`);
@@ -476,9 +491,9 @@ export function AgentView({ id }: { id: string }) {
                 {data.departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
               </select>
             </div>
-            {a.paused
+            {a.paused && !live.some((r) => r.agent_id === a.id)
               ? <p className="warn">‖ paused · takes no runs and no chats until you resume it</p>
-              : <p className="muted">○ {NO_STATUS}</p>}
+              : <p><Now agent={a} live={live} link /></p>}
           </div>
           <div className="row wrap ag-acts">
             <Button variant="primary" disabled={act.busy} onClick={() => act.run(() => startChat(id))}>[c] Chat</Button>
@@ -538,7 +553,7 @@ function Tabs({ value, onChange }: { value: Tab; onChange: (t: Tab) => void }) {
   );
 }
 
-/// What the API knows about this month: runs, tokens against the budget, cost. Live runs are a gap.
+/// What the API knows about this month: runs, tokens against the budget, cost.
 function Activity({ agent, agents, report }: { agent: Agent; agents: Agent[]; report: Report | null }) {
   const s = spend(agent.id, report);
   const boss = agent.reports_to ? agents.find((x) => x.name === agent.reports_to) : undefined;

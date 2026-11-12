@@ -43,18 +43,20 @@ suite("org chart", () => {
     expect(order.find((o) => o.agent.name === "c")?.branch).toBe("");
   });
 
-  it("renders the rows: cursor, paused, task in progress, no fake live status", () => {
+  it("renders the rows: cursor, paused, task in progress, live status", () => {
     const tasks = [{ id: "t1", title: "Fix login", status: "in_progress", assignee_agent_id: "id-ceo", updated_ms: 1 } as Task];
     const report = { agents: [], budgets: [{ scope: "agent", id: "id-ceo", monthly_tokens: 1000, used: 850 }] };
+    const live = [{ agent_id: "id-ceo", kind: "task" as const, started_ms: 1, run_id: "r1", task_id: "t1" }];
     const html = renderToStaticMarkup(createElement(OrgRows, {
-      agents: [agent("ceo"), agent("coder", "ceo", { paused: true })], tasks, report, cursor: "id-coder",
+      agents: [agent("ceo"), agent("coder", "ceo", { paused: true }), agent("qa")], tasks, report, live, cursor: "id-coder",
     }));
     expect(html).toContain('data-row="id-coder" aria-current="true"');
     expect(html).toContain("‖ paused");
     expect(html).toContain("Fix login");
     expect(html).toContain("85%");
-    expect(html).toContain("Live status is not available yet.");
-    expect(html).not.toMatch(/working|thinking|idle/);
+    expect(html).toContain("working");
+    expect(html).not.toContain('<a href="#/tasks/t1">working');
+    expect(html).toContain("○ idle");
   });
 });
 
