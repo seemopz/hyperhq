@@ -59,14 +59,15 @@ export function spend(id: string, report: Report | null | undefined) {
   return { tokens: b?.used ?? u?.tokens ?? 0, cost: u?.cost_usd ?? 0, runs: u?.runs ?? 0, limit: b?.monthly_tokens ?? null, pct: b ? Math.round((b.used / b.monthly_tokens) * 100) : null };
 }
 
-/// What the agent does right now: working (on a task if the reader may see it), paused, or idle.
-function Now({ agent, live }: { agent: Agent; live: LiveRun[] }) {
+/// What the agent does right now: working, paused, or idle. `link`: to the task it works on, if the
+/// reader may see it (not in the org rows, whose whole-row link would cover it).
+function Now({ agent, live, link }: { agent: Agent; live: LiveRun[]; link?: boolean }) {
   const run = live.find((r) => r.agent_id === agent.id);
   if (run) {
     const what = run.kind === "chat" ? " in a chat" : "";
     return (
       <span className="sky">
-        <Spinner /> {run.task_id ? <a href={href({ view: "task", id: run.task_id })}>working</a> : "working"}{what}
+        <Spinner /> {link && run.task_id ? <a href={href({ view: "task", id: run.task_id })}>working</a> : "working"}{what}
       </span>
     );
   }
@@ -492,7 +493,7 @@ export function AgentView({ id }: { id: string }) {
             </div>
             {a.paused && !live.some((r) => r.agent_id === a.id)
               ? <p className="warn">‖ paused · takes no runs and no chats until you resume it</p>
-              : <p><Now agent={a} live={live} /></p>}
+              : <p><Now agent={a} live={live} link /></p>}
           </div>
           <div className="row wrap ag-acts">
             <Button variant="primary" disabled={act.busy} onClick={() => act.run(() => startChat(id))}>[c] Chat</Button>

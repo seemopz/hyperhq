@@ -54,7 +54,8 @@ suite("org chart", () => {
     expect(html).toContain("‖ paused");
     expect(html).toContain("Fix login");
     expect(html).toContain("85%");
-    expect(html).toMatch(/<a href="#\/tasks\/t1">working<\/a>/);
+    expect(html).toContain("working");
+    expect(html).not.toContain('<a href="#/tasks/t1">working');
     expect(html).toContain("○ idle");
   });
 });
