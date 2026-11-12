@@ -9,6 +9,7 @@ import { Markdown } from "../markdown";
 import { splitLabels, STATUSES } from "./Board";
 import { Avatar, Button, Empty, ErrorLine, Leader, Pane, Spinner, useAction, useDraft, usePhone, when } from "./common";
 import { Release } from "./Inbox";
+import { tokens } from "./Agents";
 import "./Task.css";
 
 interface TaskDetail {
@@ -526,7 +527,7 @@ function RunItem({ run, n, agent, done }: { run: Run; n: number; agent?: string;
       </summary>
       {open && (
         <div className="stack gap6 tk-runbody">
-          <p className="muted">@{agent ?? "agent"}{run.attempt > 1 ? ` · attempt ${run.attempt}` : ""} · tokens and cost: not available per run</p>
+          <p className="muted">@{agent ?? "agent"}{run.attempt > 1 ? ` · attempt ${run.attempt}` : ""}{run.tokens !== null ? ` · ${tokens(run.tokens)} tokens` : ""}{run.cost_usd !== null ? ` · $${run.cost_usd.toFixed(2)} API equivalent` : ""}</p>
           {run.outcome_detail && <p className="muted pre">{run.outcome_detail.slice(0, 500)}</p>}
           {running && <div><Button variant="danger" size="sm" disabled={act.busy} onClick={() => act.run(() => co("POST", `/runs/${run.id}/stop`), done)}>Stop</Button></div>}
           <ErrorLine error={act.error} />
