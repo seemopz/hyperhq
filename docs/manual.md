@@ -936,6 +936,7 @@ A `blocked` task only runs again after a person acts (comment, reopen, assignmen
 | `get_comments` | Read a task's comments, newest first, paged by the id of the oldest comment it has (`before`). | Also in chats. Up to 50 per call. |
 | `comment` | Post to a task's thread. | Own task, its sub-tasks or tasks it created. A mentioned agent only in the thread it was mentioned in. |
 | `set_status` | Set `in_progress`, `in_review`, `done` or `blocked`. | Same tasks as `comment`. A reviewer may also set `open`. `done` may become `in_review` by the review gate. Not for mentioned agents. |
+| `set_title` | Give a task a short title: one line, at most 120 characters. The briefing asks for it when the title is only the start of the description (the web form drafts titles that way). | Same tasks as `comment`. Not for mentioned agents. |
 | `create_subtask` | Delegate a sub-task, to an agent, a person or another department, with optional dependencies. The agent is woken when all sub-tasks finish. | Not for mentioned agents. With `department` the sub-task goes to another department's inbox. Managers, and anyone handing work to another department, must use `propose_plan` where plan approval is on. Tasks for people may be held for review. |
 | `propose_plan` | Propose 1 to 30 sub-tasks at once for approval. A step may name a `department` to hand it over. The run ends; the agent is woken with the decision. | Not for mentioned agents. |
 | `list_inbox` | List the tasks waiting in its department's inbox. | Only for the agent that leads a department. |

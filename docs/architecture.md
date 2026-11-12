@@ -458,7 +458,7 @@ claude CLI ──stdin──▶ hyperhq mcp-stdio (src/mcp_stdio.rs:45)
   `--permission-prompt-tool mcp__hyperhq__approve`) always answers a decision JSON, even on
   internal errors (`src/worker/mcp.rs:157`).
 
-Tools (`src/worker/mcp.rs:96`): `get_task`, `get_comments`, `comment`, `set_status`,
+Tools (`src/worker/mcp.rs:96`): `get_task`, `get_comments`, `comment`, `set_status`, `set_title`,
 `create_subtask`, `ask_human`, `propose_agent_change`, `approve`, `report`, `propose_plan`,
 `send_mail`, `request_approval`, `get_approval`, `read_knowledge`, `write_knowledge`. A chat run
 gets only `get_task`, `get_comments`, `read_knowledge`, `approve` (`CHAT_TOOLS`, line 40), and

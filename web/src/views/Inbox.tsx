@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { co, type InboxItem, type Task } from "../api";
+import { co, type Agent, type InboxItem, type Task } from "../api";
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { useHotkeys } from "../hotkeys";
@@ -18,7 +18,7 @@ export interface Entry {
   id: string;
   kind: string;
   label: string;
-  /// The agent it comes from; null where the API does not say (mail drafts, gates, notices).
+  /// The agent it comes from; null where the API does not say (mail drafts, gates) or nobody sent it (notices).
   from: string | null;
   ms: number;
   title: string;
@@ -41,7 +41,8 @@ export interface Entry {
 }
 
 type Call = typeof co;
-interface Sources { items: InboxItem[]; approvals: Approval[]; plans: Plan[]; mails: Mail[]; gates: GateRequest[]; proposals: Proposal[] }
+/// `names`: agent id → name, for the sender of inbox items.
+interface Sources { items: InboxItem[]; approvals: Approval[]; plans: Plan[]; mails: Mail[]; gates: GateRequest[]; proposals: Proposal[]; names: Map<string, string> }
 
 /// The seven sources as one list of entries.
 export function toEntries(s: Sources, call: Call): Entry[] {
@@ -79,7 +80,7 @@ export function toEntries(s: Sources, call: Call): Entry[] {
     })),
     ...s.items.map((i): Entry => {
       const base = {
-        id: `item:${i.id}`, kind: i.kind, personal: !!i.user_id, from: null, ms: i.updated_ms, task: i.task_id, title: i.message,
+        id: `item:${i.id}`, kind: i.kind, personal: !!i.user_id, from: (i.agent_id && s.names.get(i.agent_id)) || null, ms: i.updated_ms, task: i.task_id, title: i.message,
         label: i.kind.split(":")[0].replace(/_/g, " ") + (i.count > 1 ? ` ×${i.count}` : ""),
       };
       if (i.kind === "question") return { ...base, label: "Question", note: "Answer in the task thread." };
@@ -115,7 +116,7 @@ export function Inbox() {
   const phone = usePhone();
   const { data, error, reload } = usePoll(
     async () => {
-      const [items, approvals, proposals, plans, mails, gateRequests, me, tasks] = await Promise.all([
+      const [items, approvals, proposals, plans, mails, gateRequests, me, tasks, agents] = await Promise.all([
         call("GET", "/inbox") as Promise<InboxItem[]>,
         call("GET", "/approvals") as Promise<Approval[]>,
         call("GET", "/proposals") as Promise<Proposal[]>,
@@ -124,6 +125,7 @@ export function Inbox() {
         call("GET", "/gate-requests") as Promise<GateRequest[]>,
         call("GET", "/me") as Promise<{ user_id: string }>,
         call("GET", "/tasks") as Promise<Task[]>,
+        (call("GET", "/agents") as Promise<Agent[]>).catch(() => [] as Agent[]),
       ]);
       const entries = toEntries({
         // A handover notice is the same card as the task in its department's inbox (`triageEntries`).
@@ -133,6 +135,7 @@ export function Inbox() {
         approvals: approvals.filter((a) => a.status === "pending"),
         plans: plans.filter((p) => p.status === "pending"),
         proposals: proposals.filter((p) => p.status === "pending"),
+        names: new Map(agents.map((a) => [a.id, a.name])),
       }, call).concat(triageEntries(tasks));
       const mine = tasks.filter((t) => t.assignee_user_id === me.user_id && !t.held && !["done", "cancelled"].includes(t.status));
       return { entries, mine, tasks: new Map(tasks.map((t) => [t.id, t])) };
