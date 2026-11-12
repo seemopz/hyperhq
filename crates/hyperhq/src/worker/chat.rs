@@ -204,12 +204,30 @@ impl Scheduler {
                 "HyperHQ is restarting; try again in a minute".into(),
             ));
         }
-        // A rate-limited subscription takes no new chats either, unless the fallback key covers it.
-        if !self.chat_is_live(chat_id).await && self.account_blocked().await? {
-            let minutes = (self.account.paused_until() - now_ms()) / 60_000 + 1;
-            return Err(ChatError::Refused(format!(
-                "the subscription is rate-limited for about {minutes} more minutes; try again then"
-            )));
+        // No new chat without a free Claude credential for the agent's department.
+        if !self.chat_is_live(chat_id).await {
+            let cid = chat_id.to_owned();
+            let dept: Option<String> = self
+                .db()
+                .call(move |c| {
+                    Ok(rusqlite::OptionalExtension::optional(c.query_row(
+                        "SELECT a.department_id FROM chats ch JOIN agents a ON a.id=ch.agent_id WHERE ch.id=?1",
+                        [&cid],
+                        |r| r.get(0),
+                    ))?)
+                })
+                .await?;
+            if !self.credential_free(dept).await? {
+                let paused = self.account.paused_until() - now_ms();
+                return Err(ChatError::Refused(if paused > 0 {
+                    format!(
+                        "no Claude credential is free: the subscription is rate-limited for about {} more minutes; try again then",
+                        paused / 60_000 + 1
+                    )
+                } else {
+                    "no Claude credential is free (API credit used up or rate-limited); an admin checks Admin → Claude access (or on the department's page)".into()
+                }));
+            }
         }
         // Held from the count to the start: two chats starting at once must not both see a free slot.
         let mut sessions = self.chats.lock().await;
@@ -356,7 +374,7 @@ impl Scheduler {
         let agent_id = agent.id.clone();
         let this = self.clone();
         let (cid, rid, last2) = (chat.id.clone(), run_id.clone(), last.clone());
-        let on_fallback = setup.on_fallback;
+        let credential = setup.credential.clone();
         tokio::spawn(async move {
             let db = this.db().clone();
             let (cid2, rid2) = (cid.clone(), rid.clone());
@@ -411,15 +429,21 @@ impl Scheduler {
             });
             // A chat that answered before hitting the limit still hit it: that is how it ended.
             let outcome = if report.rate_limit.is_some() {
-                this.note_rate_limit(&report, on_fallback);
+                if let Err(e) = this.note_rate_limit(&report, &credential).await {
+                    tracing::error!("recording the chat's rate limit failed: {e:#}");
+                }
                 Outcome::RateLimited
             } else {
                 decide(&report)
             };
             let aid = agent_id.clone();
+            let paused = this.account.paused_until();
             let _ = this
                 .db()
                 .call(move |c| {
+                    if outcome == Outcome::CreditExhausted {
+                        super::scheduler::credit_exhausted(c, &rid, &credential, paused)?;
+                    }
                     let f = Finish {
                         outcome: outcome.as_str(),
                         detail: None,

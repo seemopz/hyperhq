@@ -505,8 +505,8 @@ gets only `get_task`, `get_comments`, `read_knowledge`, `approve` (`CHAT_TOOLS`,
 `tick` (line 563), under `tick_lock`:
 
 1. Stops if shutting down.
-2. **Account pause**: if the billing account is paused and the company has no
-   `ANTHROPIC_API_KEY_FALLBACK` secret, nothing starts (the tick time still advances).
+2. (No company-wide stop any more: whether a Claude credential is free is checked per run in
+   step 6, so a department with its own key keeps working while the subscription is paused.)
 3. Loads queued runs with `not_before_ms ≤ now` and all running runs.
 4. **Limits** (`[limits]`, `src/config.rs:86`; counted per company worker):
    `per_agent` (default 1) counts only task runs, so an open chat never blocks task work;
@@ -517,22 +517,39 @@ gets only `get_task`, `get_comments`, `read_knowledge`, `approve` (`CHAT_TOOLS`,
    company budget for the current month; a used-up budget leaves the run queued and files one
    inbox item per scope and month. A department's spending is the tokens of the runs with its
    `runs.department_id`.
-6. **Department limit**: `store::department_full` leaves a task run queued while the task's
+6. **Credential**: `credentials::choose` for the run's department (the task's, until the run
+   starts) leaves the run queued while no Claude credential is free (see below).
+   **Department limit**: `store::department_full` leaves a task run queued while the task's
    department already has `departments.run_limit` task runs running (NULL: no limit of its own).
 7. Claims with `store::mark_running` (`UPDATE … WHERE status='queued'`), which also stores the
    task's department in `runs.department_id`, and `start()`s it. Chats store their agent's
    department when their run row is written.
 8. Records `last_tick_ms` (shown by `/health`).
 
-**Rate limits and the fallback key.** The worker learns its account and pause from the front every
-minute. When a run ends `rate_limited`, `finish` clamps the reset time to 1 min – 8 days
-(`src/worker/ratelimit.rs:7-11`), extends the local pause and calls the `PauseSink`, which posts
-`/internal/accounts/{id}/pause` to the front; the front stores it (extend-only) and forwards
-`/internal/account-pause` to every worker of a company on that account (`src/front.rs:960`).
-During a pause, `process_setup` (`src/worker/scheduler.rs:233`) gives a run the company secret
-`ANTHROPIC_API_KEY_FALLBACK` as `ANTHROPIC_API_KEY` (removing the subscription credentials) and
-marks it `on_fallback`; if that run hits its own limit, only that run waits for its reset and the
-subscription pause is not extended. `admin account-unpause` clears the pause everywhere.
+**Credentials, rate limits and used-up credit.** Claude credentials are rows of `credentials`
+(`department_id` NULL for the company's list, `kind` api_key/subscription, `label`, `position`);
+the value is the vault secret `claude:<id>`, reachable only through `credentials` and the
+`/credentials` API (the secrets API refuses and hides those names). A run gets exactly one, chosen
+by `credentials::choose` (`src/worker/credentials.rs`): its department's list top to bottom, then
+the company's, skipping blocked ones; with none stored, the CLI's own login (`login`, treated as a
+subscription). The CLI itself would take a set `ANTHROPIC_API_KEY` over anything else in `-p`
+mode and has no fallback, so `process_setup` removes all credential variables from the run's
+environment and sets only `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` for the chosen one;
+`runs.credential` records its id. Blocks live in `credential_state` by id (`exhausted`, no end;
+`rate_limited` until a time). Subscriptions (and `login`) also wait for the account pause: the
+worker learns its account and pause from the front every minute; a `rate_limited` subscription run
+clamps the reset to 1 min – 8 days (`src/worker/ratelimit.rs`), extends the local pause and calls
+the `PauseSink`, which posts `/internal/accounts/{id}/pause` to the front; the front stores it
+(extend-only) and forwards `/internal/account-pause` to every worker of a company on that account
+(`src/front.rs`). All subscription tokens share that pause (a `shortcut:` in `blocked`). A run
+whose `assistant` event carries `error: "billing_error"` (the CLI's synthetic "Credit balance is
+too low", read from CLI 2.1.312) ends `credit_exhausted`: the credential is marked exhausted, the
+first run to notice files one `credential_exhausted` notice, and the run is queued again with the
+same attempt. "Use again" (`POST /credentials/{id}/reset`) or a new value clears a block.
+`admin account-unpause` clears the account pause everywhere. At start `migrate_legacy` moves the
+old fixed secrets (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY_FALLBACK`,
+`ANTHROPIC_API_KEY:<dept>`) into the lists, re-encrypted under `claude:<id>` (the vault binds the
+name); with the fallback key the subscription stays first.
 
 ### 6.3 Preparing a task run (`execute`, `src/worker/scheduler.rs:691`)
 
@@ -566,9 +583,10 @@ subscription pause is not extended. `admin account-unpause` clears the pause eve
 4. **Process setup** (`process_setup`, line 233) in `run-secrets/<run>/` (0700):
    - environment = the worker's allow-listed variables (`PASS_ENV`, `src/worker/mod.rs:38`) plus
      secrets: the agent's `secrets:` list, limited to what the run's department or the task's
-     project was granted (`grants::for_run`), plus the CLI credential (`ENV_SECRETS`), materialised
-     by `secrets::materialize` (§7.4); an existing secret withheld for lack of a grant files a
-     `secret_not_granted` inbox item;
+     project was granted (`grants::for_run`), materialised by `secrets::materialize` (§7.4); an
+     existing secret withheld for lack of a grant files a `secret_not_granted` inbox item; plus
+     exactly one Claude credential chosen by `credentials::choose` (§6.2), stored in
+     `runs.credential`;
    - in the sandbox a fresh `CLAUDE_CONFIG_DIR` and `HOME` inside the private dir;
    - the agent's `skills:` copied to `skills/.claude/skills/<name>/` (passed with `--add-dir`);
    - `settings.json`: permission rules from AGENT.md flags (`agents::permission_rules`,
@@ -657,7 +675,8 @@ and ignored.
 | `crashed` | no `result` | retry policy (or resume fallback) |
 | `timeout_silence`, `timeout_max_runtime` | watchdog stop without success | retry policy |
 | `auth_failure` | `authentication_failed` in the stream | blocks the task, `auth_failure` inbox item, no retry |
-| `rate_limited` | rate-limit event or error without success | pause (§6.2), requeue at reset (`rate_limit_resume`) |
+| `rate_limited` | rate-limit event or error without success | blocks the credential (subscription: account pause, §6.2); requeue now if another is free, else at the reset (`rate_limit_resume`) |
+| `credit_exhausted` | `billing_error` in the stream without success | marks the credential exhausted, one `credential_exhausted` inbox item, requeue now with the same attempt (`credential_switch`) |
 | `interrupted` | shutdown stop | requeue now (`resume_after_shutdown`) |
 | `stopped` | stop by a person / reassignment | nothing |
 | `waiting_human` | `ask_human`, `approve`, `request_approval`, `propose_plan` ended the run, or a failure after the run asked a person | nothing (the tool already blocked the task and filed the inbox item) |
@@ -731,7 +750,7 @@ refuses while stopping, for a paused agent or an exhausted agent/company budget,
 | Its task folder, its clone, the project's bare repo (read), a folder project's folder | Other tasks' folders, `company.db`, `secret.key`, snapshots, other runs' private dirs |
 | Its agent's memory dir | Other agents' memory |
 | Its run's private dir (token, its own secret files) | `<slug>.sock` (people API), `front.sock`, `instance.db`, `front.secret` |
-| `<slug>.mcp.sock` with its run token | Worker-only secrets (`MAIL_SMTP_URL`, `MAIL_FROM`, `NEXTCLOUD_MIRROR_PASSWORD`, `ANTHROPIC_API_KEY_FALLBACK` by name, gate tokens) |
+| `<slug>.mcp.sock` with its run token | Worker-only secrets (`MAIL_SMTP_URL`, `MAIL_FROM`, `NEXTCLOUD_MIRROR_PASSWORD`, Claude credentials by name, gate tokens) |
 | The network (filtered by nftables outside HyperHQ) | The merge-capable `GITHUB_TOKEN` without `may_merge` |
 
 Without the sandbox (`sandbox = "off"`, allowed only with `dev = true`) an agent runs as `hq-<slug>` with full access to that
@@ -766,14 +785,14 @@ Soft rules (CLI permission rules from AGENT.md flags, `src/worker/agents.rs:392`
   `PUT/DELETE /grants/{scope}/{scope_id}/{kind}/{name}` (`ManageCompany`, audit `grant.add` /
   `grant.remove`). Only existing, not worker-only secrets and existing connectors can be granted;
   deleting a secret, connector or department deletes its grants, merging a department moves them.
-- Per run (`materialize`): names from the agent's `secrets:` plus `CLAUDE_CODE_OAUTH_TOKEN`
-  and `ANTHROPIC_API_KEY`; names without a grant for the run's department or the task's project
-  (the two CLI credentials need none), worker-only and invalid names are skipped; the two CLI credentials go
-  into the environment, everything else into `<private>/secrets/<NAME>` (0600, dir 0700) and the
-  prompt tells the agent where. The private dir is removed when the run ends and on worker start.
+- Per run (`materialize`): names from the agent's `secrets:`; names without a grant for the
+  run's department or the task's project, worker-only (including Claude credentials) and invalid
+  names are skipped; the rest go into `<private>/secrets/<NAME>` (0600, dir 0700) and the prompt
+  tells the agent where. The one Claude credential goes into the environment (§6.2). The private dir is removed when the run ends and on worker start.
 - `WORKER_ONLY_SECRETS` (line 142): `MAIL_SMTP_URL`, `MAIL_FROM`, `NEXTCLOUD_MIRROR_PASSWORD`,
-  `ANTHROPIC_API_KEY_FALLBACK` (handed to runs only during a pause, as `ANTHROPIC_API_KEY`), plus
-  every gate's token secret.
+  `ANTHROPIC_API_KEY_FALLBACK` (moved at start), plus the Claude credentials
+  (`credentials::is_credential`: `claude:*` and the old fixed names; the worker hands a run exactly
+  one, never by listing) and every gate's token secret.
 - Instance-level channel secrets (Telegram bot token, SMTP password, LDAP bind password) are files
   named in the config, readable by `hyperhq` only; the config itself is group-readable by workers.
 

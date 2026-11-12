@@ -6,7 +6,7 @@ import { Inbox } from "./views/Inbox";
 import { Board } from "./views/Board";
 import { TaskView } from "./views/Task";
 import { Agents, AgentView } from "./views/Agents";
-import { CompanyView, ConnectorsView, SecretsView, type CompanySection } from "./views/Company";
+import { ClaudeAccess, CompanyView, ConnectorsView, SecretsView, type CompanySection } from "./views/Company";
 import { Costs } from "./views/Costs";
 import { Departments, DepartmentView } from "./views/Departments";
 import { ChatView } from "./views/Chat";
@@ -264,6 +264,7 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
                     ? <SectionPane title="admin"><NotAllowed what={route.section === "system" ? "System" : "Admin"} owner={route.section === "system"} /></SectionPane>
                     : route.section === "connectors" ? <ConnectorsView />
                     : route.section === "secrets" ? <SecretsView />
+                    : route.section === "claude" ? <ClaudeAccess />
                     : <CompanyView section={route.section as CompanySection} />)}
                 </>
               )}

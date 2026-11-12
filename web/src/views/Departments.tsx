@@ -6,6 +6,7 @@ import { usePoll } from "../poll";
 import { NewAgent, orgOrder } from "./Agents";
 import { percent, tok, type Report } from "./Costs";
 import { Button, Empty, ErrorLine, Field, Leader, Modal, Pane, useAction, useShell, useToast } from "./common";
+import { DepartmentCredential } from "./company/Credentials";
 import { Grants } from "./company/Grants";
 import { Routines } from "./company/Routines";
 import { Confirm, FormActions, SectionPane } from "./company/parts";
@@ -217,13 +218,14 @@ export function DepartmentView({ id }: { id: string }) {
         {projects.map((p) => <div key={p.id} className="co-line">{p.name} <span className="muted">{p.description}</span></div>)}
       </Pane>
       <Pane name="grants" title="secrets and connectors" className="full co"><Grants scope="department" id={id} /></Pane>
+      {admin && <DepartmentCredential id={id} />}
       <Routines projects={projects} department={id} edit={runs} />
       {popup === "edit" && <DepartmentForm department={d} lead={admin} members={data.members} agents={data.agents} close={() => setPopup(null)} done={reload} />}
       {popup === "agent" && <NewAgent department={id} close={() => setPopup(null)} done={reload} />}
       {popup === "merge" && (
         <Confirm title={`merge ${d.name}`} yes="Merge" onClose={() => setPopup(null)}
           onYes={async () => { await co("POST", `/departments/${id}/merge`, { into }); toast(`${d.name} merged.`); gone(); }}>
-          <p>Its agents, projects, routines, tasks, people and grants move to the department you pick; then {d.name} is deleted, with its budget.</p>
+          <p>Its agents, projects, routines, tasks, people and grants move to the department you pick; then {d.name} is deleted, with its budget and its Claude API key.</p>
           <Field label="Into">
             <select value={into} onChange={(e) => setInto(e.target.value)}>
               {others.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}

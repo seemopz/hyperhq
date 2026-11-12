@@ -125,3 +125,50 @@ export function filterAudit(list: AuditEntry[], who: string, kind: string, q: st
 
 /// The next index for j/k in a list of `n` rows, clamped at the ends.
 export const step = (n: number, at: number, dir: number) => (n ? Math.max(0, Math.min(n - 1, at + dir)) : 0);
+
+// ---- Claude credentials for runs ----------------------------------------------------------------
+
+export interface Cred { id: string; department_id: string | null; kind: "api_key" | "subscription"; label: string; position: number }
+export interface CredBlock { state: "exhausted" | "rate_limited"; since_ms: number; until_ms: number | null }
+export interface CredStatus extends Cred { updated_ms: number | null; block: CredBlock | null }
+export interface CredActive { credential: Cred | null; skipped: CredStatus[] }
+export interface Credentials {
+  company: CredStatus[];
+  active: CredActive;
+  departments: { id: string; name: string; list: CredStatus[]; active: CredActive }[];
+}
+
+/// Claude credentials are the worker's to hand out (one per run), never granted.
+export const isCredential = (name: string) =>
+  name.startsWith("claude:") || ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY_FALLBACK"].includes(name) || name.startsWith("ANTHROPIC_API_KEY:");
+
+/// Why a credential is skipped, in words: "credit used up since 14:02".
+export function blockText(b: CredBlock | null, at: (ms: number) => string): string {
+  if (!b) return "";
+  return b.state === "exhausted" ? `credit used up since ${at(b.since_ms)}` : `rate-limited until ${at(b.until_ms ?? 0)}`;
+}
+
+/// The active line: which credential runs use, since when, and why the ones before it are skipped.
+export function activeText(a: CredActive, at: (ms: number) => string): string {
+  const why = a.skipped.map((s) => `${s.label}: ${blockText(s.block, at)}`).join("; ");
+  if (!a.credential) return `No credential is free: runs wait (${why}).`;
+  if (!why) return `Runs use ${a.credential.label}.`;
+  const since = Math.max(...a.skipped.map((s) => s.block?.since_ms ?? 0));
+  return `Runs use ${a.credential.label} since ${at(since)}: ${why}.`;
+}
+
+/// `xs` with the item at `from` moved to `to` (both clamped).
+export function reorder<T>(xs: T[], from: number, to: number): T[] {
+  const out = xs.slice();
+  const t = Math.max(0, Math.min(out.length - 1, to));
+  const [x] = out.splice(from, 1);
+  if (x === undefined) return xs;
+  out.splice(t, 0, x);
+  return out;
+}
+
+/// The row under a pointer at `y`, from the rows' top/bottom edges; the last row below them all.
+export function rowAt(edges: { top: number; bottom: number }[], y: number): number {
+  const i = edges.findIndex((e) => y < (e.top + e.bottom) / 2);
+  return i < 0 ? edges.length - 1 : i;
+}

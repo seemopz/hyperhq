@@ -179,7 +179,8 @@ Notices show a kind, a message, a count if it happened several times, **Open tas
 | **review** | A task waits for your review: the review gate asks for it, or the agent's run ended without setting a status. | Set it to `done`, or back to `open` with a comment. |
 | **run failing** | An agent's run failed several times in a row. Retries continue. | Look at the run protocol. Fix the cause or stop the work. |
 | **run failed** | The runs failed as often as the agent's retry rule allows. The task is `blocked`. | Fix the cause, then set the task to `open` or comment to wake the agent. |
-| **auth failure** | The `claude` CLI is not logged in, or its token expired. The task is `blocked`. | An admin renews the token (see [Secrets](#secrets)), then reopens the task. |
+| **auth failure** | The `claude` CLI is not logged in, or its token expired. The task is `blocked`. | An admin renews the credential (see [Claude access](#claude-access)), then reopens the task. |
+| **credential exhausted** | A run found the credit of an API key used up. The notice says which credential runs use now, or that none is left and runs wait. | Add credit and click **Use again** under [Claude access](#claude-access) (or on the department's page), or add another credential. |
 | **connector missing** | A connector an agent should get is not available. | An admin fixes the connector or the agent. |
 | **secret not granted** | An agent lists a secret that the task's department or project was not granted. The run started without it. | An admin grants it on the department's page under **secrets and connectors** (see [Grants](#grants)), or removes it from the agent. |
 | **dependency cancelled** | A task this one waits for was cancelled. This task is `blocked`. | Remove the dependency or cancel this task. |
@@ -307,7 +308,8 @@ Task folders are removed 14 days after `done` or `cancelled` (instance setting).
 | `waiting_human` | The agent asked a person. | It is woken by the answer. |
 | `stopped` | Someone stopped it. | Nothing. |
 | `interrupted` | The worker restarted. | Queued again; does not count as a failure. |
-| `rate_limited` | The subscription hit its limit. | Queued again after the reset, or sooner with a fallback key. |
+| `rate_limited` | The credential the run used hit its rate limit. | Queued again at once on the next free credential, else after the reset (see [Claude access](#claude-access)). |
+| `credit_exhausted` | The API key's credit is used up (`Credit balance is too low`). | Queued again at once on the next credential, with a **credential exhausted** notice. Does not count as a failure. |
 | `auth_failure` | The CLI could not log in. | Task `blocked`, **auth failure** notice. |
 | `error`, `crashed`, `timeout_silence`, `timeout_max_runtime` | The run failed. | Retried by the agent's retry rule. |
 
@@ -714,7 +716,7 @@ What admins do:
 - **New department**, **Edit** (name, description, lead, runs at once), add and remove people.
 - Move an agent: pick the department on the agent's page. Its `reports_to` must name someone in the new department or that department's lead; a department's lead agent may report to anyone, which links the departments in the org chart. The owner of a personal agent can move it between their own departments.
 - Move a project: **edit** it on **Projects** and pick the department. Its open tasks move along; finished tasks keep their department.
-- **Merge into…**: agents, projects, routines, tasks, people and grants move to the other department, then this one is deleted, with its budget.
+- **Merge into…**: agents, projects, routines, tasks, people and grants move to the other department, then this one is deleted, with its budget and its Claude credentials.
 - **Delete**: only for an empty department, and never the last one.
 
 ### Grants
@@ -728,7 +730,7 @@ A secret or connector reaches a run only if an admin **granted** it to the task'
 - A connector listed on a project for every run counts as granted to that project.
 - A chat has no task: the grants of the agent's department apply.
 - Something an agent lists without a grant is skipped. A **connector missing** or **secret not granted** notice appears in the inbox.
-- The CLI's own credential (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`) needs no grant.
+- Claude credentials are not granted: the worker picks one per run (see [Claude access](#claude-access)). An agent that lists one under `secrets:` does not get it.
 - Deleting a secret or connector removes its grants.
 - Grants decide what a run receives, not where a run may send it.
 
@@ -833,15 +835,37 @@ These names have a fixed meaning:
 
 | Name | Use |
 |---|---|
-| `CLAUDE_CODE_OAUTH_TOKEN` | The subscription token. Every run gets it as an environment variable. |
-| `ANTHROPIC_API_KEY` | For an API-key company. Every run gets it as an environment variable. |
-| `ANTHROPIC_API_KEY_FALLBACK` | Used while the subscription is rate-limited: runs then get it as `ANTHROPIC_API_KEY`, billed per token. Without it, runs wait. Never handed out otherwise. |
+| `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_API_KEY_FALLBACK` | Not secrets any more: Claude credentials live under [Claude access](#claude-access). Older installs' values move there when the worker starts. |
 | `GITHUB_TOKEN` | A token that may merge. Only agents with `may_merge` get it. |
 | `GITHUB_TOKEN_NO_MERGE` | The merge-less twin. Agents without `may_merge` that list `GITHUB_TOKEN` get this one under the name `GITHUB_TOKEN`. If it is missing, they get none. |
 | `MAIL_SMTP_URL`, `MAIL_FROM` | Used to send mail drafts people approved, e.g. `smtps://user:password@mail.example.org:465`. Runs never get them. |
 | `NEXTCLOUD_MIRROR_PASSWORD` | The Nextcloud mirror's app password. Runs never get it. |
 
 How to get a subscription token is in [ops/README.md](../ops/README.md#subscription-login-for-agent-runs).
+
+### Claude access
+
+Agents run the `claude` CLI with exactly one Claude credential per run. Admins keep them as an ordered list under **Admin → Claude access**; values go in and never come out.
+
+| Kind | What it is |
+|---|---|
+| **API key** | An Anthropic API key, billed per use. Add as many as you like. |
+| **Subscription token** | A token from `claude setup-token` (see [ops/README.md](../ops/README.md#subscription-login-for-agent-runs)). Anthropic's terms expect a subscription to be used by one person as usual, and products that run agents to use API keys (https://code.claude.com/docs/en/legal-and-compliance). |
+
+1. **Add credential** (`a`): pick the kind, optionally a label (default "API key 2", "Subscription"), paste the value. It goes to the end of the list.
+2. Set the order: drag a row by its handle ⠿ (mouse or finger), or select it with `j`/`k` and move it with `J`/`K` (the toast offers **Undo**), or use the ↑ ↓ buttons.
+3. **Replace** puts in a new value, **Rename** changes the label, **Remove** deletes it.
+
+A department's page has the same list under **claude access**. Its runs try the department's list first, then the company's.
+
+A run takes the first credential from the top that is not
+
+- **used up**: a run got `Credit balance is too low`. It stays skipped until you add credit and click **Use again**, or replace the value. A **credential exhausted** notice says which one runs use now.
+- **rate-limited**: until its reset. A subscription's rate limit also pauses every company on the same account, as before; all subscription tokens wait for that pause together.
+
+The page says which one runs use now and why, e.g. "Runs use API key 2 since 14:02: API key 1: credit used up since 14:02." When none is free, runs and new chats wait. With no credential at all, runs use the CLI's own login.
+
+`hyperhq setup` asks for one credential; the worker puts it at the top of the list when it starts. Older installs: the secrets `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY_FALLBACK` and `ANTHROPIC_API_KEY:<department id>` move into the lists the same way (with the fallback key, the subscription stays first).
 
 ### Service keys
 

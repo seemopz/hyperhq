@@ -18,7 +18,7 @@
 
 ## New
 
-1. [ ] **Decide: subscription or API key for agent runs.** Own subscription login in the unmodified CLI is allowed; one login shared by several people is not; automated runs under a subscription are a grey area. Compliant route: API key from the Console for agent runs, Team seats with `forceLoginOrgUUID` for people. Source: https://code.claude.com/docs/en/legal-and-compliance
+1. [x] **Decide: subscription or API key for agent runs.** Decided 2026-11-12: company and department level only, no per-person credentials. A company keeps an ordered list of API keys and subscription tokens (drag to reorder); runs move to the next one when a credential's credit is used up or it is rate-limited; a department may have its own list (Admin → Claude access, `worker/credentials.rs`). Source: https://code.claude.com/docs/en/legal-and-compliance
 2. [ ] **Terminal look for the web UI** (branch `feat/tty-design`). Shared parts and app frame done (panes, hotkey registry, status line, ? help, popups, New task, one route per company section). Inbox ported (list + detail, `toEntries` model, a/x with undo). Board ported (card cursor h/j/k/l, H/L or drag to move with undo, filter on /, phone column strip). Task, Chat, Agents, Docs, Costs, Notifications, Company (split into `web/src/views/company/`) and the terminal login ported too; each view keeps its styles in `web/src/views/<View>.css`. Walked on 2026-11-12 (every route and popup at 1280 and 375px: scripted overflow check plus screenshots); live status, tokens and cost per run, inbox sender and `set_title` are in.
    Still open (also listed in the ? help under "Not yet available"):
    - Run logs only by 1 s polling, no streaming.

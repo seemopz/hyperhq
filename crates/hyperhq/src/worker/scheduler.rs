@@ -81,8 +81,8 @@ pub(super) struct ProcessSetup {
     pub may_merge: bool,
     /// The agent's skills, for `--add-dir` (spec §9).
     pub skills_dir: Option<PathBuf>,
-    /// The run uses the company's fallback API key because the subscription is rate-limited.
-    pub on_fallback: bool,
+    /// The Claude credential the run uses (a secret name, or `login`): see `credentials`.
+    pub credential: String,
 }
 
 /// The `hyperhq` binary and the worker socket the `mcp-stdio` bridge connects to.
@@ -111,8 +111,6 @@ pub struct Scheduler {
     tick_lock: Mutex<()>,
     shutting_down: AtomicBool,
     last_tick_ms: AtomicI64,
-    /// Until when the fallback API key itself is rate-limited (0: not).
-    fallback_paused_until: AtomicI64,
 }
 
 impl Scheduler {
@@ -129,7 +127,6 @@ impl Scheduler {
             tick_lock: Mutex::new(()),
             shutting_down: AtomicBool::new(false),
             last_tick_ms: AtomicI64::new(0),
-            fallback_paused_until: AtomicI64::new(0),
         })
     }
 
@@ -264,18 +261,56 @@ impl Scheduler {
         let may_merge = perms.get("may_merge").copied().unwrap_or(false);
         let mut env = self.cfg.env.clone();
         let mut prompt_note = String::new();
-        let mut on_fallback = false;
+        // Exactly one Claude credential per run: the CLI would take a set ANTHROPIC_API_KEY over
+        // anything else, and has no fallback of its own (spec 2026-11-12).
+        let (vault, aid, rid, paused) = (
+            self.vault().cloned(),
+            agent_id.to_owned(),
+            run_id.to_owned(),
+            self.account.paused_until(),
+        );
+        let (credential, value) = self
+            .db
+            .call(move |c| {
+                let dept = run_department(c, &rid)?;
+                let now = now_ms();
+                // The tick checked; should a parallel run have used it up since, this run fails
+                // the same way and is queued again.
+                let cred = match super::credentials::choose(c, dept.as_deref(), paused, now)? {
+                    Some(x) => x,
+                    None => super::credentials::candidates(c, dept.as_deref())?.remove(0),
+                };
+                c.execute(
+                    "UPDATE runs SET credential=?2 WHERE id=?1",
+                    rusqlite::params![rid, cred.id],
+                )?;
+                let who = Who {
+                    kind: "agent",
+                    id: &aid,
+                };
+                let value = match (&vault, cred.env_var()) {
+                    (Some(v), Some(var)) => v
+                        .read(c, &super::credentials::secret_name(&cred.id), who)?
+                        .map(|v| (var, v)),
+                    _ => None,
+                };
+                Ok((cred.id, value))
+            })
+            .await?;
+        env.retain(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "ANTHROPIC_API_KEY" | "CLAUDE_CODE_OAUTH_TOKEN" | "ANTHROPIC_AUTH_TOKEN"
+            )
+        });
+        if let Some((var, v)) = value {
+            env.push((var.to_owned(), v));
+        }
         if let Some(setup) = &self.cfg.secrets {
             let dir = private.join("secrets");
-            // The company's CLI credential (subscription token or API key) goes to every run.
-            let mut names = secret_names.clone();
-            for n in super::secrets::ENV_SECRETS {
-                if !names.iter().any(|x| x == n) {
-                    names.push((*n).to_owned());
-                }
-            }
+            let names = secret_names.clone();
             let (vault, d, aid, rid) = (setup.vault.clone(), dir.clone(), agent_id.to_owned(), run_id.to_owned());
-            let (secret_env, missing) = self
+            let missing = self
                 .db
                 .call(move |c| {
                     let granted = super::grants::for_run(c, &rid)?.secrets;
@@ -286,7 +321,7 @@ impl Scheduler {
                     let out = super::secrets::materialize(&vault, c, &names, &granted, &d, who, may_merge)?;
                     // Secrets that exist and only lack a grant: tell people, like a missing connector.
                     let mut ungranted = Vec::new();
-                    for n in out.1.iter().filter(|n| !granted.contains(*n)) {
+                    for n in out.iter().filter(|n| !granted.contains(*n)) {
                         let exists: bool =
                             c.query_row("SELECT EXISTS(SELECT 1 FROM secrets WHERE name=?1)", [n], |r| r.get(0))?;
                         if exists && !super::secrets::worker_only(c, n)? {
@@ -310,29 +345,7 @@ impl Scheduler {
                     Ok(out)
                 })
                 .await?;
-            env.extend(secret_env);
-            if self.account.is_paused(now_ms()) {
-                let (vault, aid) = (setup.vault.clone(), agent_id.to_owned());
-                let key = self
-                    .db
-                    .call(move |c| {
-                        let who = Who {
-                            kind: "agent",
-                            id: &aid,
-                        };
-                        vault.read(c, super::secrets::FALLBACK_API_KEY, who)
-                    })
-                    .await?;
-                if let Some(key) = key {
-                    env.retain(|(k, _)| !super::secrets::ENV_SECRETS.contains(&k.as_str()));
-                    env.push(("ANTHROPIC_API_KEY".into(), key));
-                    on_fallback = true;
-                }
-            }
-            let files: Vec<&String> = secret_names
-                .iter()
-                .filter(|n| !super::secrets::ENV_SECRETS.contains(&n.as_str()) && !missing.contains(n))
-                .collect();
+            let files: Vec<&String> = secret_names.iter().filter(|n| !missing.contains(n)).collect();
             if !files.is_empty() {
                 prompt_note.push_str(&format!(
                     "\n\nYour secrets are files in {} ({}). Read them only when a task needs them and never print them.",
@@ -340,7 +353,10 @@ impl Scheduler {
                     files.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
                 ));
             }
-            let missing: Vec<&String> = missing.iter().filter(|m| secret_names.contains(m)).collect();
+            let missing: Vec<&String> = missing
+                .iter()
+                .filter(|m| !super::credentials::is_credential(m))
+                .collect();
             if !missing.is_empty() {
                 tracing::warn!(run = %run_id, ?missing, "agent lists secrets that do not exist or are not granted");
             }
@@ -388,7 +404,7 @@ impl Scheduler {
             connectors,
             may_merge,
             skills_dir,
-            on_fallback,
+            credential,
         })
     }
 
@@ -518,10 +534,9 @@ impl Scheduler {
         })
     }
 
-    /// A run hit the rate limit: pauses the subscription (here and, through the front, in every
-    /// company on it) until the reset. When the fallback API key hit its own limit, only that run
-    /// waits for its reset, returned here; the shared subscription is not paused for it.
-    pub(super) fn note_rate_limit(&self, report: &RunReport, on_fallback: bool) -> Option<i64> {
+    /// A run hit the rate limit. The subscription pauses its account (here and, through the front,
+    /// in every company on it) until the reset; an API key waits for its own reset only.
+    pub(super) async fn note_rate_limit(&self, report: &RunReport, credential: &str) -> anyhow::Result<()> {
         let now = now_ms();
         // A reset time in the past (clock skew, stale event) must not cause an instant requeue loop.
         let until = report
@@ -529,25 +544,31 @@ impl Scheduler {
             .flatten()
             .unwrap_or(now + DEFAULT_PAUSE_MS)
             .clamp(now + MIN_PAUSE_MS, now + MAX_PAUSE_MS);
-        if on_fallback {
-            self.fallback_paused_until.fetch_max(until, Ordering::SeqCst);
-            return Some(until);
-        }
-        if self.account.pause_until(until)
+        let id = credential.to_owned();
+        let subscription = self
+            .db
+            .call(move |c| {
+                super::credentials::mark_limited(c, &id, until, now)?;
+                Ok(super::credentials::get(c, &id)?.is_some_and(|x| x.is_subscription()))
+            })
+            .await?;
+        if subscription
+            && self.account.pause_until(until)
             && let Some(acc) = self.account.account_id()
         {
             (self.pause_sink)(acc, until);
         }
-        None
+        Ok(())
     }
 
-    /// Whether the subscription is paused and no fallback key lets work go on (there is none, or
-    /// it hit its own limit too).
-    pub(super) async fn account_blocked(&self) -> anyhow::Result<bool> {
-        let now = now_ms();
-        Ok(self.account.is_paused(now)
-            && (self.fallback_paused_until.load(Ordering::SeqCst) > now
-                || !self.db.call(|c| super::secrets::has_fallback(c)).await?))
+    /// Whether some Claude credential is available for runs of `dept` now.
+    pub(super) async fn credential_free(&self, dept: Option<String>) -> anyhow::Result<bool> {
+        let paused = self.account.paused_until();
+        Ok(self
+            .db
+            .call(move |c| super::credentials::choose(c, dept.as_deref(), paused, now_ms()))
+            .await?
+            .is_some())
     }
 
     pub fn last_tick_ms(&self) -> i64 {
@@ -624,11 +645,6 @@ impl Scheduler {
             return Ok(0);
         }
         let now = now_ms();
-        // A rate-limited subscription stops the company, unless it switches to its API key.
-        if self.account_blocked().await? {
-            self.last_tick_ms.store(now, Ordering::SeqCst);
-            return Ok(0);
-        }
         let (queued, running) = self
             .db
             .call(move |c| Ok((store::queued_runs(c, now)?, store::running_runs(c)?)))
@@ -657,9 +673,16 @@ impl Scheduler {
             let id = run.id.clone();
             // A used-up budget keeps the run queued (not failed) until the month or the budget changes.
             let (agent, task) = (run.agent_id.clone(), run.task_id.clone());
+            let paused = self.account.paused_until();
             let claimed = self
                 .db
                 .call(move |c| {
+                    // No Claude credential free for its department (rate-limited, credit used up):
+                    // the run waits in the queue.
+                    let dept = run_department(c, &id)?;
+                    if super::credentials::choose(c, dept.as_deref(), paused, now_ms())?.is_none() {
+                        return Ok(false);
+                    }
                     if let Some(t) = &task
                         && super::usage::exhausted(c, &agent, Some(t), now_ms())?.is_some()
                     {
@@ -746,7 +769,7 @@ impl Scheduler {
             stderr_tail: msg,
             ..Default::default()
         };
-        self.finish(run, &policy, &task_id, Outcome::Crashed, report, false)
+        self.finish(run, &policy, &task_id, Outcome::Crashed, report, String::new())
             .await
     }
 
@@ -840,7 +863,7 @@ impl Scheduler {
         .concat();
         let brief = briefing::build(&tv, &views, BRIEFING_CAP - note.len()) + &note;
         let setup = self.process_setup(&run.id, &agent.id).await?;
-        let on_fallback = setup.on_fallback;
+        let credential = setup.credential.clone();
         let private = setup.private.clone();
         // A copy for whoever debugs the run; never in the task folder, where agents plant links.
         write_private(&private.join("briefing.md"), brief.as_bytes()).await?;
@@ -970,7 +993,7 @@ impl Scheduler {
         let report = report?;
 
         let outcome = decide(&report);
-        self.finish(&run, &agent.config.retry, &task_id, outcome, report, on_fallback)
+        self.finish(&run, &agent.config.retry, &task_id, outcome, report, credential)
             .await
     }
 
@@ -983,13 +1006,11 @@ impl Scheduler {
         task_id: &str,
         outcome: Outcome,
         report: RunReport,
-        on_fallback: bool,
+        credential: String,
     ) -> anyhow::Result<()> {
-        let fallback_retry = if outcome == Outcome::RateLimited {
-            self.note_rate_limit(&report, on_fallback)
-        } else {
-            None
-        };
+        if outcome == Outcome::RateLimited {
+            self.note_rate_limit(&report, &credential).await?;
+        }
         let paused_until = self.account.paused_until();
         let (run, policy, task_id) = (run.clone(), *policy, task_id.to_owned());
         self.db
@@ -1075,14 +1096,19 @@ impl Scheduler {
                         )?;
                     }
                     Outcome::RateLimited => {
-                        // A rate-limited fallback key: wait for its reset. A newly limited
-                        // subscription with a key to switch to: go on after a minute, on the key.
-                        let at = match fallback_retry {
-                            Some(t) => t,
-                            None if super::secrets::has_fallback(&tx)? => now_ms() + MIN_PAUSE_MS,
-                            None => paused_until,
+                        // Go on at once on the next free credential, else when the first one frees up.
+                        let dept = run_department(&tx, &run.id)?;
+                        let now = now_ms();
+                        let at = if super::credentials::choose(&tx, dept.as_deref(), paused_until, now)?.is_some() {
+                            now
+                        } else {
+                            super::credentials::next_free_ms(&tx, dept.as_deref(), paused_until, now)?.unwrap_or(paused_until)
                         };
                         store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(&run.trigger, "rate_limit_resume"), run.attempt, at)?;
+                    }
+                    Outcome::CreditExhausted => {
+                        credit_exhausted(&tx, &run.id, &credential, paused_until)?;
+                        store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(&run.trigger, "credential_switch"), run.attempt, now_ms())?;
                     }
                     Outcome::Interrupted => {
                         store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(&run.trigger, "resume_after_shutdown"), run.attempt, now_ms())?;
@@ -1316,6 +1342,43 @@ fn block_unless_finished(c: &rusqlite::Connection, task: &str) -> anyhow::Result
         store::set_task_status(c, Who::SYSTEM, task, "blocked")?;
     }
     Ok(())
+}
+
+/// The run's department; a queued task run takes its task's (set on the run when it starts).
+fn run_department(c: &rusqlite::Connection, run: &str) -> anyhow::Result<Option<String>> {
+    Ok(rusqlite::OptionalExtension::optional(c.query_row(
+        "SELECT COALESCE(r.department_id, t.department_id) FROM runs r LEFT JOIN tasks t ON t.id=r.task_id WHERE r.id=?1",
+        [run],
+        |r| r.get(0),
+    ))?
+    .flatten())
+}
+
+/// A run found its credential's credit used up: marks it so, and the first run to notice tells
+/// the admins which credential runs use now (one notice, however many runs failed at once).
+pub(super) fn credit_exhausted(
+    c: &rusqlite::Connection,
+    run: &str,
+    credential: &str,
+    paused_until: i64,
+) -> anyhow::Result<()> {
+    use super::credentials::{choose, get, mark_exhausted};
+    let now = now_ms();
+    if !mark_exhausted(c, credential, now)? {
+        return Ok(());
+    }
+    let dept = run_department(c, run)?;
+    let used = get(c, credential)?.map_or_else(|| "a removed credential".to_owned(), |x| x.label);
+    let msg = match choose(c, dept.as_deref(), paused_until, now)? {
+        Some(next) => format!(
+            "The credit of {used} is used up. Runs now use {}. Add credit and click \"use again\" under Admin → Claude access (or on the department's page) to switch back.",
+            next.label
+        ),
+        None => format!(
+            "The credit of {used} is used up and no other Claude credential is free: runs wait. Add credit and click \"use again\" under Admin → Claude access (or on the department's page), or store another credential there."
+        ),
+    };
+    store::upsert_inbox(c, "credential_exhausted", None, Some(run), &msg)
 }
 
 /// Writes a file only the owner can read (run tokens).
@@ -1732,20 +1795,50 @@ mod tests {
         assert_eq!(f.s.tick().await.unwrap(), 0, "still paused: pauses never shorten");
     }
 
+    /// Appends credentials (department or company, kind, value) to their lists; returns their ids.
+    async fn credentials(s: &Scheduler, list: &[(Option<&str>, &str, &str)]) -> Vec<String> {
+        let vault = s.vault().unwrap().clone();
+        let list: Vec<(Option<String>, String, String)> = list
+            .iter()
+            .map(|(d, k, v)| (d.map(str::to_owned), (*k).to_owned(), (*v).to_owned()))
+            .collect();
+        s.db.call(move |c| {
+            list.iter()
+                .map(|(d, k, v)| {
+                    Ok(crate::worker::credentials::add(&vault, c, d.as_deref(), k, None, v, Who::SYSTEM)?.id)
+                })
+                .collect()
+        })
+        .await
+        .unwrap()
+    }
+
+    /// The environments the fake CLI saw for a task's runs, oldest first.
+    fn recorded_envs(s: &Scheduler, task: &str) -> Vec<serde_json::Value> {
+        let dir = s.cfg.tasks_dir.join(task).join(".fake-claude");
+        let mut recs: Vec<(std::time::SystemTime, serde_json::Value)> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .map(|e| {
+                let v: serde_json::Value = serde_json::from_slice(&std::fs::read(e.path()).unwrap()).unwrap();
+                (e.metadata().unwrap().modified().unwrap(), v["env"].clone())
+            })
+            .collect();
+        recs.sort_by_key(|(t, _)| *t);
+        recs.into_iter().map(|(_, v)| v).collect()
+    }
+
     #[tokio::test]
-    async fn a_rate_limited_fallback_key_waits_without_pausing_the_subscription() {
+    async fn a_rate_limited_api_key_waits_without_pausing_the_subscription() {
         let f = fixture(Limits::default());
         let a = agent(&f.s, "a", "fake:rate_limit_no_reset", RetryPolicy::default()).await;
         let t = task(&f.s, &a).await;
-        let vault = f.s.vault().unwrap().clone();
-        f.s.db
-            .call(move |c| vault.put(c, super::super::secrets::FALLBACK_API_KEY, "sk-api", Who::SYSTEM))
-            .await
-            .unwrap();
+        credentials(&f.s, &[(None, "subscription", "sk-oauth"), (None, "api_key", "sk-api")]).await;
         let paused = now_ms() + 600_000;
         f.s.account.pause_until(paused);
         f.s.enqueue(&a, &t, "assignment").await.unwrap();
-        assert_eq!(f.s.tick().await.unwrap(), 1, "runs on the fallback key");
+        assert_eq!(f.s.tick().await.unwrap(), 1, "runs on the API key");
         wait_idle(&f.s).await;
         assert_eq!(
             f.s.account.paused_until(),
@@ -1759,13 +1852,92 @@ mod tests {
         let rs = runs(&f.s, &t).await;
         assert_eq!(rs[0].outcome.as_deref(), Some("rate_limited"));
         assert!(
-            rs[1].not_before_ms > now_ms() + 14 * 60_000,
-            "waits for the key's reset, no loop"
+            rs[1].not_before_ms >= paused,
+            "waits until a credential frees up, no loop"
         );
         assert!(
-            f.s.account_blocked().await.unwrap(),
+            !f.s.credential_free(Some("general".into())).await.unwrap(),
             "with the key limited too, nothing else starts (and no chat)"
         );
+    }
+
+    #[tokio::test]
+    async fn used_up_credit_switches_to_the_subscription_and_retries() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:billing_error", RetryPolicy::Fixed { attempts: 1 }).await;
+        let t = task(&f.s, &a).await;
+        let ids = credentials(&f.s, &[(None, "api_key", "sk-api"), (None, "subscription", "sk-oauth")]).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        wait_idle(&f.s).await;
+        let rs = runs(&f.s, &t).await;
+        assert_eq!(rs[0].outcome.as_deref(), Some("credit_exhausted"));
+        assert_eq!(
+            (rs[1].status.as_str(), rs[1].attempt),
+            ("queued", 1),
+            "queued again, not counted as a failure"
+        );
+        assert!(rs[1].not_before_ms <= now_ms());
+        let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, "credential_exhausted");
+        assert!(
+            items[0].message.contains("now use Subscription"),
+            "{}",
+            items[0].message
+        );
+        // The retry runs on the subscription, and only on it.
+        let aid = a.clone();
+        f.s.db
+            .call(move |c| Ok(c.execute("UPDATE agents SET model='fake:success' WHERE id=?1", [aid])?))
+            .await
+            .unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        wait_idle(&f.s).await;
+        let envs = recorded_envs(&f.s, &t);
+        assert_eq!(envs[0]["ANTHROPIC_API_KEY"], "sk-api");
+        assert!(
+            envs[0].get("CLAUDE_CODE_OAUTH_TOKEN").is_none(),
+            "one credential per run"
+        );
+        assert_eq!(envs[1]["CLAUDE_CODE_OAUTH_TOKEN"], "sk-oauth");
+        assert!(envs[1].get("ANTHROPIC_API_KEY").is_none());
+        let used: Vec<Option<String>> =
+            f.s.db
+                .call(|c| {
+                    let mut st = c.prepare("SELECT credential FROM runs ORDER BY created_ms, rowid")?;
+                    Ok(st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+                })
+                .await
+                .unwrap();
+        assert_eq!(used, [Some(ids[0].clone()), Some(ids[1].clone())]);
+        // With every credential used up, work waits in the queue.
+        f.s.db
+            .call(move |c| crate::worker::credentials::mark_exhausted(c, &ids[1], now_ms()))
+            .await
+            .unwrap();
+        let t2 = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t2, "assignment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_department_key_goes_to_that_department_s_runs() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        credentials(
+            &f.s,
+            &[(None, "api_key", "sk-company"), (Some("general"), "api_key", "sk-dept")],
+        )
+        .await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        assert_eq!(runs(&f.s, &t).await[0].outcome.as_deref(), Some("success"));
+        let envs = recorded_envs(&f.s, &t);
+        assert_eq!(envs[0]["ANTHROPIC_API_KEY"], "sk-dept");
+        assert!(envs[0].get("CLAUDE_CODE_OAUTH_TOKEN").is_none());
     }
 
     #[tokio::test]
@@ -1926,37 +2098,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_paused_subscription_switches_to_the_fallback_api_key() {
+    async fn a_paused_subscription_switches_to_the_api_key() {
         let f = fixture(Limits::default());
         let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
         let t = task(&f.s, &a).await;
         f.s.enqueue(&a, &t, "assignment").await.unwrap();
         f.s.account.pause_until(now_ms() + 600_000);
         assert_eq!(f.s.tick().await.unwrap(), 0, "paused without a key to switch to");
-        let vault = f.s.vault().unwrap().clone();
-        f.s.db
-            .call(move |c| {
-                vault.put(c, "CLAUDE_CODE_OAUTH_TOKEN", "sk-oauth", Who::SYSTEM)?;
-                vault.put(c, super::super::secrets::FALLBACK_API_KEY, "sk-api", Who::SYSTEM)?;
-                Ok(())
-            })
-            .await
-            .unwrap();
+        credentials(&f.s, &[(None, "subscription", "sk-oauth"), (None, "api_key", "sk-api")]).await;
         assert_eq!(f.s.tick().await.unwrap(), 1);
         wait_idle(&f.s).await;
-        let dir = f.s.cfg.tasks_dir.join(&t).join(".fake-claude");
-        let rec: serde_json::Value = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .find(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .map(|e| serde_json::from_slice(&std::fs::read(e.path()).unwrap()).unwrap())
-            .unwrap();
-        assert_eq!(rec["env"]["ANTHROPIC_API_KEY"], "sk-api");
+        let env = &recorded_envs(&f.s, &t)[0];
+        assert_eq!(env["ANTHROPIC_API_KEY"], "sk-api");
         assert!(
-            rec["env"].get("CLAUDE_CODE_OAUTH_TOKEN").is_none(),
+            env.get("CLAUDE_CODE_OAUTH_TOKEN").is_none(),
             "the paused subscription is not used"
         );
-        assert!(rec["env"].get("ANTHROPIC_API_KEY_FALLBACK").is_none());
     }
 
     #[tokio::test]
@@ -1970,7 +2127,8 @@ mod tests {
                     vault.put(c, "github:token", "ghp", Who::SYSTEM)?;
                     vault.put(c, "mail:password", "pw", Who::SYSTEM)?;
                     vault.put(c, "other:token", "x", Who::SYSTEM)?;
-                    vault.put(c, "CLAUDE_CODE_OAUTH_TOKEN", "sk-oauth", Who::SYSTEM)?;
+                    vault.put(c, "CLAUDE_CODE_OAUTH_TOKEN", "old-fixed-secret", Who::SYSTEM)?;
+                    crate::worker::credentials::add(&vault, c, None, "subscription", None, "sk-oauth", Who::SYSTEM)?;
                     // The task's department may use one of the agent's two secrets.
                     c.execute(
                         "INSERT INTO grants(scope, scope_id, kind, name) VALUES('department', 'general', 'secret', 'github:token')",

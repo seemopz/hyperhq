@@ -367,6 +367,7 @@ fn ask_all(t: &Term, latest_cli: Option<Option<String>>) -> anyhow::Result<Answe
         t.hint("Stored encrypted as company secret CLAUDE_CODE_OAUTH_TOKEN.");
         ask_hidden("Token (hidden)", not_empty)?
     };
+    t.hint("You can add more credentials (API keys, subscription tokens) and set their order later under Admin → Claude access.");
     let cli_version = match latest_cli {
         None => None,
         Some(latest) => {
