@@ -11,6 +11,14 @@
   --warn: #ffb454; --warn-bg: #3a2a10; --danger: #ff7d7d; --danger-bg: #3d1717; --ok: #7ee0a8;
   --glow-a: rgba(162, 116, 255, 0.16); --glow-b: rgba(92, 200, 255, 0.13);
   --backdrop: rgba(6, 6, 10, 0.6);
+  /* Pixel avatars (web/src/bot.ts): eight ramps of main, light, dark, darkest; grey for paused agents. */
+  --bot-0: #a274ff #c9adff #6b4bb0 #3d2a6b; --bot-1: #5cc8ff #a8e3ff #3a86ad #1e4a63;
+  --bot-2: #7ee0a8 #bdf2d4 #4f9a70 #2a5a40; --bot-3: #ff8f6b #ffc1ad #b35a40 #663223;
+  --bot-4: #ff9ed8 #ffcdec #b06a95 #633a54; --bot-5: #c9c9d6 #f0f0f6 #7d7d90 #45454f;
+  --bot-6: #c8e66a #e6f5b3 #7f9a3a #46561f; --bot-7: #8fa2ff #c4ceff #5563b0 #2e3766;
+  --bot-grey: #8a8a9c #a9a9ba #5a5a6a #34343e;
+  --bot-screen: #0b0b10; --bot-screen-2: #17171f; --bot-glint: #ffffff; --bot-sky-l: #c4ecff; --bot-off: #3a3a46;
+  --bot-hat-l: #ffd9a3; --bot-hat-d: #b07a33; --bot-tie-d: #a84343; --bot-glass: #d6d6e2; --bot-blush: #ff8fb8;
   --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
   --sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --gutter: max(16px, env(safe-area-inset-left, 0px));
@@ -295,6 +303,7 @@ blockquote { margin: 0; padding: 2px 12px; border-left: 2px solid var(--line2); 
 .preview { max-width: 100%; max-height: 480px; border: 1px solid var(--line); }
 .avatar { display: inline-grid; place-items: center; flex: none; border-radius: 50%; background: var(--panel); border: 1px solid var(--line2); color: var(--fg); line-height: 1; }
 .avatar.agent { border-radius: 0; border-color: var(--vio); color: var(--vio); }
+.avatar.bot { border: 0; border-radius: 0; background: none; image-rendering: pixelated; }
 .steps { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 4px; }
 .detail { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 12px; align-items: start; }
 .thread { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 14px; }

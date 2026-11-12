@@ -65,6 +65,8 @@ pub struct Agent {
     /// The template it was made from, `<source>@<commit>:<path>`.
     pub template: Option<String>,
     pub department_id: String,
+    /// Seed of the pixel avatar from the AGENT.md frontmatter; the UI falls back to the name.
+    pub avatar: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,7 +188,7 @@ pub fn get_agent(c: &Connection, id: &str) -> anyhow::Result<Option<Agent>> {
     let row = c
         .query_row(
             "SELECT id,name,model,effort,prompt,config,created_ms,description,title,role,reports_to,paused,
-                    owner_user_id,template,department_id
+                    owner_user_id,template,department_id,json_extract(front, '$.avatar')
              FROM agents WHERE id=?1",
             [id],
             |r| {
@@ -213,6 +215,7 @@ pub fn get_agent(c: &Connection, id: &str) -> anyhow::Result<Option<Agent>> {
                         r.get::<_, Option<String>>(12)?,
                         r.get::<_, Option<String>>(13)?,
                         r.get::<_, String>(14)?,
+                        r.get::<_, Option<String>>(15)?,
                     ),
                 ))
             },
@@ -223,7 +226,7 @@ pub fn get_agent(c: &Connection, id: &str) -> anyhow::Result<Option<Agent>> {
             (id, name, model, effort),
             (prompt, config, created_ms, description),
             (title, role, reports_to, paused),
-            (owner_user_id, template, department_id),
+            (owner_user_id, template, department_id, avatar),
         )| {
             Ok(Agent {
                 id,
@@ -241,6 +244,7 @@ pub fn get_agent(c: &Connection, id: &str) -> anyhow::Result<Option<Agent>> {
                 owner_user_id,
                 template,
                 department_id,
+                avatar,
             })
         },
     )

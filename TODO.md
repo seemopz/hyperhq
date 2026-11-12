@@ -26,10 +26,9 @@
    - Run API without `tokens` / `cost_usd`.
    - Inbox items without `agent_id` (sender avatar).
    - Task title by the agent: the UI sends the description's first words as title (`views/NewTask.tsx` `draftTitle`).
-   - Avatar field for agents and people (`worker/store.rs`, `deny_unknown_fields` in `worker/agents.rs`).
-3. [ ] **Agent avatars.** Today only the first letter (`views/common.tsx:166`). Needs an avatar field in `worker/store.rs` and the AGENT.md frontmatter (`worker/agents.rs`, `deny_unknown_fields`). Ideas: pixel sprite from hash, ASCII face showing status, block monogram, role figure, poses like Paperclip, fill-level frame, own image dithered, agent designs its own. ~1 day.
-4. [ ] **Claude login via web terminal.** xterm.js in the browser, PTY on the server, one `CLAUDE_CONFIG_DIR` per person. Depends on 1. ~2–3 days.
-5. [ ] **Remote worker** (variant A): whole worker on another host, sockets forwarded over SSH, one forward user per company. First check whether Tailscale SSH forwards Unix sockets. ~1 day without code, 2–3 days native (TCP + per-company token).
+   - Avatars for people (agents have pixel bots, `web/src/bot.ts`); agent avatars show running/blocked once live status exists (`status` prop of `Avatar`).
+3. [ ] **Claude login via web terminal.** xterm.js in the browser, PTY on the server, one `CLAUDE_CONFIG_DIR` per person. Depends on 1. ~2–3 days.
+4. [ ] **Remote worker** (variant A): whole worker on another host, sockets forwarded over SSH, one forward user per company. First check whether Tailscale SSH forwards Unix sockets. ~1 day without code, 2–3 days native (TCP + per-company token).
 
 ## Ideas (not decided)
 
