@@ -77,9 +77,9 @@ There is no claim URL: the first admin exists before the first start.
 Runs authenticate with a long-lived token, not with a shared login file (see `docs/spikes/claude-cli.md`):
 
 1. On any machine with a browser: `claude setup-token` (one year, model requests only).
-2. Store it as the company secret `CLAUDE_CODE_OAUTH_TOKEN`: in the UI under Admin → Secrets (or `PUT /api/company/secrets/CLAUDE_CODE_OAUTH_TOKEN` with `{"value": "…"}` in a logged-in session). Every run of the company receives it in its environment; nothing else does.
-3. For an API-key company, store `ANTHROPIC_API_KEY` instead.
-4. Optional: with the secret `ANTHROPIC_API_KEY_FALLBACK`, the company keeps working while its subscription is rate-limited — its runs use that key (billed per token) until the limit resets; without it they wait. Runs receive it only during such a pause, as `ANTHROPIC_API_KEY`.
+2. Store it in the UI under Admin → Claude access → Subscription (or `PUT /api/company/credentials/subscription` with `{"value": "…"}` in a logged-in session).
+3. An API key goes in the same place (Admin → Claude access → API key). With both, the order there decides which one runs use first; a run moves to the next one when the API credit is used up or the first is rate-limited. A department can have its own API key on its page. Each run gets exactly one credential in its environment (see the manual, "Claude access").
+4. Older installs with `ANTHROPIC_API_KEY_FALLBACK`: the worker moves it to the API key at start and keeps the subscription first.
 
 ### Skills
 

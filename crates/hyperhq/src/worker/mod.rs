@@ -130,10 +130,7 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
         pause_sink,
     );
     if let Some(v) = sched.vault().cloned() {
-        sched
-            .db()
-            .call(move |c| credentials::migrate_fallback(&v, c))
-            .await?;
+        sched.db().call(move |c| credentials::migrate_fallback(&v, c)).await?;
     }
     let recovered = sched.recover_on_start().await?;
     if recovered > 0 {

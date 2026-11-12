@@ -73,7 +73,7 @@ function Secrets(
       <div className="tools">
         <Button variant="primary" onClick={() => open("", false)}>[n] New secret</Button>
       </div>
-      <p className="muted co-line">Values go in and never come out. CLAUDE_CODE_OAUTH_TOKEN goes to every run; other secrets only reach agents and connectors that list them. Which agents list a secret is not available yet.</p>
+      <p className="muted co-line">Values go in and never come out. Claude credentials are set under Claude access; other secrets only reach agents and connectors that list them. Which agents list a secret is not available yet.</p>
       <ErrorLine error={error} />
       {missing.map((n) => (
         <div key={`missing:${n}`} className="co-line row wrap">
@@ -100,7 +100,7 @@ function Secrets(
       {deleting && (
         <Confirm title={`delete ${deleting.name}`} yes={`Delete ${deleting.name}`} onClose={() => setDeleting(null)}
           onYes={async () => { await co("DELETE", `/secrets/${encodeURIComponent(deleting.name)}`); await done(); toast(`Secret ${deleting.name} deleted.`); }}>
-          <p><code className="vio">{deleting.name}</code> is {used(deleting.name)}. {deleting.name === "CLAUDE_CODE_OAUTH_TOKEN" ? "No run can start without it." : "They lose it with their next run."} The value cannot be brought back.</p>
+          <p><code className="vio">{deleting.name}</code> is {used(deleting.name)}. They lose it with their next run. The value cannot be brought back.</p>
         </Confirm>
       )}
     </>

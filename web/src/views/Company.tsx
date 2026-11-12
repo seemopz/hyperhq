@@ -14,6 +14,7 @@ import "./Company.css";
 
 export { ConnectorsView } from "./company/Connectors";
 export { SecretsView } from "./company/Secrets";
+export { ClaudeAccess } from "./company/Credentials";
 
 export type CompanySection = "mission" | "projects" | "members" | "settings" | "templates" | "gates" | "deck" | "audit";
 const OPEN_SECTIONS: CompanySection[] = ["mission", "projects", "members"];

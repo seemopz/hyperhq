@@ -290,7 +290,10 @@ pub fn router(state: Arc<WorkerState>) -> Router {
             put(add_department_member).delete(remove_department_member),
         )
         .route("/departments/{id}/merge", post(merge_department))
-        .route("/departments/{id}/credential", put(put_department_credential).delete(delete_department_credential))
+        .route(
+            "/departments/{id}/credential",
+            put(put_department_credential).delete(delete_department_credential),
+        )
         .route("/credentials", get(get_credentials))
         .route("/credentials/reset", post(reset_credential))
         .route("/credentials/{kind}", put(put_credential).delete(delete_credential))
@@ -4730,7 +4733,13 @@ fn credential_name(kind: &str) -> ApiResult<&'static str> {
 }
 
 /// Stores a credential through the vault (audited); a new value starts without the old state.
-async fn store_credential(st: &WorkerState, actor: Actor, name: String, dept: Option<String>, value: Option<String>) -> ApiResult<StatusCode> {
+async fn store_credential(
+    st: &WorkerState,
+    actor: Actor,
+    name: String,
+    dept: Option<String>,
+    value: Option<String>,
+) -> ApiResult<StatusCode> {
     let v = vault(st)?;
     db(st, move |c| {
         check(c, &actor, Permission::ManageCompany, None)?;
@@ -4760,7 +4769,12 @@ async fn store_credential(st: &WorkerState, actor: Actor, name: String, dept: Op
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn put_credential(State(st): S, actor: Actor, Path(kind): Path<String>, Json(b): Json<SecretBody>) -> ApiResult<StatusCode> {
+async fn put_credential(
+    State(st): S,
+    actor: Actor,
+    Path(kind): Path<String>,
+    Json(b): Json<SecretBody>,
+) -> ApiResult<StatusCode> {
     store_credential(&st, actor, credential_name(&kind)?.to_owned(), None, Some(b.value)).await
 }
 
@@ -4768,8 +4782,20 @@ async fn delete_credential(State(st): S, actor: Actor, Path(kind): Path<String>)
     store_credential(&st, actor, credential_name(&kind)?.to_owned(), None, None).await
 }
 
-async fn put_department_credential(State(st): S, actor: Actor, Path(id): Path<String>, Json(b): Json<SecretBody>) -> ApiResult<StatusCode> {
-    store_credential(&st, actor, super::credentials::department_key(&id), Some(id), Some(b.value)).await
+async fn put_department_credential(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(b): Json<SecretBody>,
+) -> ApiResult<StatusCode> {
+    store_credential(
+        &st,
+        actor,
+        super::credentials::department_key(&id),
+        Some(id),
+        Some(b.value),
+    )
+    .await
 }
 
 async fn delete_department_credential(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
@@ -7171,18 +7197,35 @@ mod tests {
         let (app, st, _d) = app();
         member(&app, "m", "member").await;
         let key = json!({"value": "sk-ant-secret"});
-        assert_eq!(call(&app, "PUT", "/credentials/api_key", key.clone()).await.0, StatusCode::NO_CONTENT);
         assert_eq!(
-            call(&app, "PUT", "/credentials/subscription", json!({"value": "sk-oat"})).await.0,
+            call(&app, "PUT", "/credentials/api_key", key.clone()).await.0,
             StatusCode::NO_CONTENT
         );
-        assert_eq!(call(&app, "PUT", "/credentials/other", key.clone()).await.0, StatusCode::BAD_REQUEST);
         assert_eq!(
-            call_as(&app, Some(("m", false)), "PUT", "/credentials/api_key", key.clone()).await.0,
+            call(&app, "PUT", "/credentials/subscription", json!({"value": "sk-oat"}))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(&app, "PUT", "/credentials/other", key.clone()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call_as(&app, Some(("m", false)), "PUT", "/credentials/api_key", key.clone())
+                .await
+                .0,
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            call(&app, "PUT", "/departments/general/credential", json!({"value": "sk-dept"})).await.0,
+            call(
+                &app,
+                "PUT",
+                "/departments/general/credential",
+                json!({"value": "sk-dept"})
+            )
+            .await
+            .0,
             StatusCode::NO_CONTENT
         );
         assert_eq!(
@@ -7206,19 +7249,31 @@ mod tests {
         assert_eq!(v["active"]["skipped"][0]["block"]["state"], "exhausted");
         assert_eq!(v["active"]["skipped"][0]["block"]["since_ms"], 1_000);
         assert_eq!(
-            call(&app, "POST", "/credentials/reset", json!({"name": "ANTHROPIC_API_KEY"})).await.0,
+            call(&app, "POST", "/credentials/reset", json!({"name": "ANTHROPIC_API_KEY"}))
+                .await
+                .0,
             StatusCode::NO_CONTENT
         );
         assert_eq!(
-            call(&app, "POST", "/credentials/reset", json!({"name": "github:token"})).await.0,
+            call(&app, "POST", "/credentials/reset", json!({"name": "github:token"}))
+                .await
+                .0,
             StatusCode::BAD_REQUEST
         );
         let (_, v) = call(&app, "GET", "/credentials", json!(null)).await;
         assert_eq!(v["active"]["name"], "ANTHROPIC_API_KEY");
-        assert_eq!(call(&app, "DELETE", "/credentials/api_key", json!(null)).await.0, StatusCode::NO_CONTENT);
-        assert_eq!(call(&app, "DELETE", "/credentials/api_key", json!(null)).await.0, StatusCode::NOT_FOUND);
         assert_eq!(
-            call(&app, "DELETE", "/departments/general/credential", json!(null)).await.0,
+            call(&app, "DELETE", "/credentials/api_key", json!(null)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(&app, "DELETE", "/credentials/api_key", json!(null)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(&app, "DELETE", "/departments/general/credential", json!(null))
+                .await
+                .0,
             StatusCode::NO_CONTENT
         );
         let (_, v) = call(&app, "GET", "/credentials", json!(null)).await;

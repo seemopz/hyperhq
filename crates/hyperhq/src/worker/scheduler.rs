@@ -1789,18 +1789,20 @@ mod tests {
         let vault = s.vault().unwrap().clone();
         let pairs: Vec<(String, String)> = pairs.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect();
         let order = order.map(str::to_owned);
-        s.db
-            .call(move |c| {
-                for (n, v) in &pairs {
-                    vault.put(c, n, v, Who::SYSTEM)?;
-                }
-                if let Some(o) = order {
-                    c.execute("INSERT INTO settings(key, project_id, value) VALUES('credential_order', '', ?1)", [o])?;
-                }
-                Ok(())
-            })
-            .await
-            .unwrap();
+        s.db.call(move |c| {
+            for (n, v) in &pairs {
+                vault.put(c, n, v, Who::SYSTEM)?;
+            }
+            if let Some(o) = order {
+                c.execute(
+                    "INSERT INTO settings(key, project_id, value) VALUES('credential_order', '', ?1)",
+                    [o],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     /// The environments the fake CLI saw for a task's runs, oldest first.
@@ -1881,7 +1883,11 @@ mod tests {
         let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, "credential_exhausted");
-        assert!(items[0].message.contains("now use the subscription"), "{}", items[0].message);
+        assert!(
+            items[0].message.contains("now use the subscription"),
+            "{}",
+            items[0].message
+        );
         // The retry runs on the subscription, and only on it.
         let aid = a.clone();
         f.s.db
@@ -1892,19 +1898,24 @@ mod tests {
         wait_idle(&f.s).await;
         let envs = recorded_envs(&f.s, &t);
         assert_eq!(envs[0]["ANTHROPIC_API_KEY"], "sk-api");
-        assert!(envs[0].get("CLAUDE_CODE_OAUTH_TOKEN").is_none(), "one credential per run");
+        assert!(
+            envs[0].get("CLAUDE_CODE_OAUTH_TOKEN").is_none(),
+            "one credential per run"
+        );
         assert_eq!(envs[1]["CLAUDE_CODE_OAUTH_TOKEN"], "sk-oauth");
         assert!(envs[1].get("ANTHROPIC_API_KEY").is_none());
-        let used: Vec<Option<String>> = f
-            .s
-            .db
-            .call(|c| {
-                let mut st = c.prepare("SELECT credential FROM runs ORDER BY created_ms, rowid")?;
-                Ok(st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
-            })
-            .await
-            .unwrap();
-        assert_eq!(used, [Some("ANTHROPIC_API_KEY".into()), Some("CLAUDE_CODE_OAUTH_TOKEN".into())]);
+        let used: Vec<Option<String>> =
+            f.s.db
+                .call(|c| {
+                    let mut st = c.prepare("SELECT credential FROM runs ORDER BY created_ms, rowid")?;
+                    Ok(st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+                })
+                .await
+                .unwrap();
+        assert_eq!(
+            used,
+            [Some("ANTHROPIC_API_KEY".into()), Some("CLAUDE_CODE_OAUTH_TOKEN".into())]
+        );
         // With every credential used up, work waits in the queue.
         f.s.db
             .call(|c| crate::worker::credentials::mark_exhausted(c, "CLAUDE_CODE_OAUTH_TOKEN", now_ms()))
@@ -1922,7 +1933,10 @@ mod tests {
         let t = task(&f.s, &a).await;
         credentials(
             &f.s,
-            &[("ANTHROPIC_API_KEY", "sk-company"), ("ANTHROPIC_API_KEY:general", "sk-dept")],
+            &[
+                ("ANTHROPIC_API_KEY", "sk-company"),
+                ("ANTHROPIC_API_KEY:general", "sk-dept"),
+            ],
             None,
         )
         .await;

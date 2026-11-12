@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createElement } from "react";
 import { ShellContext } from "./common";
 import type { Goal } from "../api";
-import { auditKind, connectorSecrets, cronText, descendants, filterAudit, goalTree, grantsOf, missingSecrets, secretUsers, step, type AuditEntry } from "./company/model";
+import { activeText, auditKind, connectorSecrets, cronText, descendants, filterAudit, goalTree, grantsOf, missingSecrets, secretUsers, step, type AuditEntry } from "./company/model";
 import { Goals } from "./company/Basics";
 import { NewLogin, Rename, Members } from "./company/Members";
 import { connectorTarget } from "./company/Connectors";
@@ -135,5 +135,17 @@ suite("rename", () => {
     const html = render(createElement(Rename, { member: member("loc") as never, self: false, refreshUser: () => undefined, username: "alice", close: () => undefined, done: () => undefined }));
     expect(html).toContain('value="alice"');
     expect(html).toContain('maxLength="32"');
+  });
+});
+
+suite("claude access", () => {
+  const at = (ms: number) => `t${ms}`;
+  const st = (name: string, block: { state: "exhausted" | "rate_limited"; since_ms: number; until_ms: number | null } | null) => ({ name, stored: true, updated_ms: 1, block });
+  it("says which credential runs use, since when and why", () => {
+    expect(activeText({ name: "ANTHROPIC_API_KEY", skipped: [] }, at)).toBe("Runs use the API key.");
+    expect(activeText({ name: "CLAUDE_CODE_OAUTH_TOKEN", skipped: [st("ANTHROPIC_API_KEY", { state: "exhausted", since_ms: 5, until_ms: null })] }, at))
+      .toBe("Runs use the subscription since t5: the API key: credit used up since t5.");
+    expect(activeText({ name: null, skipped: [st("CLAUDE_CODE_OAUTH_TOKEN", { state: "rate_limited", since_ms: 3, until_ms: 9 })] }, at))
+      .toBe("No credential is free: runs wait (the subscription: rate-limited until t9).");
   });
 });

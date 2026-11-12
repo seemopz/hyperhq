@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 // Hash routes for the one company of this instance: #/<view>[/<id>]. Admin pages live under #/admin/<section>.
 export const ADMIN_SECTIONS = [
   ["settings", "Settings"],
+  ["claude", "Claude access"],
   ["secrets", "Secrets"],
   ["connectors", "Connectors"],
   ["templates", "Agent templates"],

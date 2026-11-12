@@ -317,8 +317,7 @@ mod tests {
         let names = vec!["GITHUB_TOKEN".to_owned()];
         let granted = &HashSet::from(["GITHUB_TOKEN".to_owned(), "MAIL_SMTP_URL".to_owned()]);
         // No twin yet: the merging token is not handed out instead.
-        let missing =
-            materialize(&vault, &c, &names, granted, &dir.path().join("r1"), Who::SYSTEM, false).unwrap();
+        let missing = materialize(&vault, &c, &names, granted, &dir.path().join("r1"), Who::SYSTEM, false).unwrap();
         assert_eq!(missing, names);
         vault.put(&c, "MAIL_SMTP_URL", "smtps://u:p@mail", Who::SYSTEM).unwrap();
         let smtp = vec!["MAIL_SMTP_URL".to_owned()];

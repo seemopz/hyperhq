@@ -125,3 +125,40 @@ export function filterAudit(list: AuditEntry[], who: string, kind: string, q: st
 
 /// The next index for j/k in a list of `n` rows, clamped at the ends.
 export const step = (n: number, at: number, dir: number) => (n ? Math.max(0, Math.min(n - 1, at + dir)) : 0);
+
+// ---- Claude credentials for runs ----------------------------------------------------------------
+
+export interface CredBlock { state: "exhausted" | "rate_limited"; since_ms: number; until_ms: number | null }
+export interface CredStatus { name: string; stored: boolean; updated_ms: number | null; block: CredBlock | null }
+export interface CredActive { name: string | null; skipped: CredStatus[] }
+export interface Credentials {
+  order: string;
+  company: CredStatus[];
+  active: CredActive;
+  departments: { id: string; name: string; key: CredStatus; active: CredActive }[];
+}
+
+export function credLabel(name: string): string {
+  if (name === "ANTHROPIC_API_KEY") return "the API key";
+  if (name === "CLAUDE_CODE_OAUTH_TOKEN") return "the subscription";
+  if (name === "login") return "the CLI's own login";
+  return "the department's API key";
+}
+
+/// Why a credential is skipped, in words: "the API key: credit used up since 14:02".
+export function blockText(s: CredStatus, at: (ms: number) => string): string {
+  const b = s.block;
+  if (!b) return "";
+  return b.state === "exhausted"
+    ? `${credLabel(s.name)}: credit used up since ${at(b.since_ms)}`
+    : `${credLabel(s.name)}: rate-limited until ${at(b.until_ms ?? 0)}`;
+}
+
+/// The active line: which credential runs use, since when, and why the ones before it are skipped.
+export function activeText(a: CredActive, at: (ms: number) => string): string {
+  const why = a.skipped.map((s) => blockText(s, at)).join("; ");
+  if (!a.name) return `No credential is free: runs wait (${why}).`;
+  if (!why) return `Runs use ${credLabel(a.name)}.`;
+  const since = Math.max(...a.skipped.map((s) => s.block?.since_ms ?? 0));
+  return `Runs use ${credLabel(a.name)} since ${at(since)}: ${why}.`;
+}

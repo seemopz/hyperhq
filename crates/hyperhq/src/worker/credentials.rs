@@ -253,10 +253,7 @@ pub fn active(c: &Connection, dept: Option<&str>, account_paused_until: i64, now
     for n in candidates(c, dept)? {
         let s = status(c, &n, account_paused_until, now)?;
         if s.block.is_none() {
-            return Ok(Active {
-                name: Some(n),
-                skipped,
-            });
+            return Ok(Active { name: Some(n), skipped });
         }
         skipped.push(s);
     }
