@@ -21,11 +21,7 @@
 1. [ ] **Decide: subscription or API key for agent runs.** Own subscription login in the unmodified CLI is allowed; one login shared by several people is not; automated runs under a subscription are a grey area. Compliant route: API key from the Console for agent runs, Team seats with `forceLoginOrgUUID` for people. Source: https://code.claude.com/docs/en/legal-and-compliance
 2. [ ] **Terminal look for the web UI** (branch `feat/tty-design`). Shared parts and app frame done (panes, hotkey registry, status line, ? help, popups, New task, one route per company section). Inbox ported (list + detail, `toEntries` model, a/x with undo). Board ported (card cursor h/j/k/l, H/L or drag to move with undo, filter on /, phone column strip). Task, Chat, Agents, Docs, Costs, Notifications, Company (split into `web/src/views/company/`) and the terminal login ported too; each view keeps its styles in `web/src/views/<View>.css`. Next: a full walk through every view at desktop and 375px on the merged branch, then a PR.
    Backend gaps the design waits for (also listed in the ? help under "Not yet available"):
-   - Live status: no route for running runs or agent status (`store::running_runs` is not routed).
    - Run logs only by 1 s polling, no streaming.
-   - Run API without `tokens` / `cost_usd`.
-   - Inbox items without `agent_id` (sender avatar).
-   - Task title by the agent: the UI sends the description's first words as title (`views/NewTask.tsx` `draftTitle`).
    - Avatar field for agents and people (`worker/store.rs`, `deny_unknown_fields` in `worker/agents.rs`).
 3. [ ] **Agent avatars.** Today only the first letter (`views/common.tsx:166`). Needs an avatar field in `worker/store.rs` and the AGENT.md frontmatter (`worker/agents.rs`, `deny_unknown_fields`). Ideas: pixel sprite from hash, ASCII face showing status, block monogram, role figure, poses like Paperclip, fill-level frame, own image dithered, agent designs its own. ~1 day.
 4. [ ] **Claude login via web terminal.** xterm.js in the browser, PTY on the server, one `CLAUDE_CONFIG_DIR` per person. Depends on 1. ~2–3 days.

@@ -371,11 +371,7 @@ function StatusLine({ ref, live, onHelp }: { ref: React.Ref<HTMLElement>; live: 
 
 // Backend gaps the design waits for; listed in the help so nobody looks for them in vain.
 const NOT_YET = [
-  "Live status of agents and running runs: no data source yet, so the team bar shows only paused agents.",
   "Run logs stream: they are polled once a second.",
-  "Tokens and cost per run: the run API has them only in the monthly usage.",
-  "Sender of inbox items: inbox entries carry no agent id.",
-  "Task titles by the agent: a new task takes the first words of its description.",
   "Avatars: agents and people have no avatar field.",
 ];
 

@@ -833,8 +833,12 @@ impl Scheduler {
             description: task.description.clone(),
             why,
         };
-        let note = briefing::trigger_note(&run.trigger, &task.status).unwrap_or_default();
-        let brief = briefing::build(&tv, &views, BRIEFING_CAP - note.len()) + note;
+        let note = [
+            briefing::trigger_note(&run.trigger, &task.status).unwrap_or_default(),
+            briefing::title_note(&run.trigger, &task.title, &task.description),
+        ]
+        .concat();
+        let brief = briefing::build(&tv, &views, BRIEFING_CAP - note.len()) + &note;
         let setup = self.process_setup(&run.id, &agent.id).await?;
         let on_fallback = setup.on_fallback;
         let private = setup.private.clone();
