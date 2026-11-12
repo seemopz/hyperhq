@@ -240,6 +240,29 @@ pub fn status(c: &Connection, name: &str, account_paused_until: i64, now: i64) -
     })
 }
 
+/// Which credential runs of `dept` use now, and why the ones before it are skipped.
+#[derive(Debug, Serialize)]
+pub struct Active {
+    /// `None`: none is free, runs wait.
+    pub name: Option<String>,
+    pub skipped: Vec<Status>,
+}
+
+pub fn active(c: &Connection, dept: Option<&str>, account_paused_until: i64, now: i64) -> anyhow::Result<Active> {
+    let mut skipped = Vec::new();
+    for n in candidates(c, dept)? {
+        let s = status(c, &n, account_paused_until, now)?;
+        if s.block.is_none() {
+            return Ok(Active {
+                name: Some(n),
+                skipped,
+            });
+        }
+        skipped.push(s);
+    }
+    Ok(Active { name: None, skipped })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,6 +330,10 @@ mod tests {
         mark_limited(&c, API_KEY, 900, 200).unwrap();
         let b = blocked(&c, API_KEY, 0, 10_000).unwrap().unwrap();
         assert_eq!((b.state.as_str(), b.since_ms, b.until_ms), (EXHAUSTED, 200, None));
+        let a = active(&c, Some("ops"), 0, 10_000).unwrap();
+        assert_eq!(a.name.as_deref(), Some(SUBSCRIPTION));
+        let why: Vec<&str> = a.skipped.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(why, ["ANTHROPIC_API_KEY:ops", API_KEY]);
         assert!(clear(&c, API_KEY).unwrap());
         assert_eq!(choose(&c, None, 0, 10_000).unwrap().as_deref(), Some(API_KEY));
     }

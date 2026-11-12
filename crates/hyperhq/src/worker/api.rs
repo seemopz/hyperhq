@@ -290,6 +290,10 @@ pub fn router(state: Arc<WorkerState>) -> Router {
             put(add_department_member).delete(remove_department_member),
         )
         .route("/departments/{id}/merge", post(merge_department))
+        .route("/departments/{id}/credential", put(put_department_credential).delete(delete_department_credential))
+        .route("/credentials", get(get_credentials))
+        .route("/credentials/reset", post(reset_credential))
+        .route("/credentials/{kind}", put(put_credential).delete(delete_credential))
         .route("/grants", get(list_grants))
         .route(
             "/grants/{scope}/{scope_id}/{kind}/{name}",
@@ -4685,6 +4689,116 @@ async fn delete_secret(State(st): S, actor: Actor, Path(name): Path<String>) -> 
     .await
 }
 
+// ---- Claude credentials for runs (spec 2026-11-12): write-only, like every secret ----------------
+
+/// The company credentials, their order, the department keys, and which one runs use now and why.
+async fn get_credentials(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::Value>> {
+    use super::credentials as cr;
+    let paused = st.sched.account.paused_until();
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let now = now_ms();
+        let company = cr::company_order(c)?
+            .iter()
+            .map(|n| cr::status(c, n, paused, now))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut depts = Vec::new();
+        for d in departments::list(c)? {
+            depts.push(json!({
+                "id": d.id,
+                "name": d.name,
+                "key": cr::status(c, &cr::department_key(&d.id), paused, now)?,
+                "active": cr::active(c, Some(&d.id), paused, now)?,
+            }));
+        }
+        Ok(Json(json!({
+            "order": domain::setting(c, cr::ORDER_SETTING, None)?,
+            "company": company,
+            "active": cr::active(c, None, paused, now)?,
+            "departments": depts,
+        })))
+    })
+    .await
+}
+
+fn credential_name(kind: &str) -> ApiResult<&'static str> {
+    match kind {
+        "api_key" => Ok(super::credentials::API_KEY),
+        "subscription" => Ok(super::credentials::SUBSCRIPTION),
+        _ => Err(bad("a company credential is api_key or subscription")),
+    }
+}
+
+/// Stores a credential through the vault (audited); a new value starts without the old state.
+async fn store_credential(st: &WorkerState, actor: Actor, name: String, dept: Option<String>, value: Option<String>) -> ApiResult<StatusCode> {
+    let v = vault(st)?;
+    db(st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        if let Some(d) = &dept {
+            department_or_404(c, d)?;
+        }
+        let tx = c.transaction()?;
+        match value {
+            Some(value) => {
+                let value = value.trim();
+                if value.is_empty() {
+                    return Err(bad("the value is empty"));
+                }
+                v.put(&tx, &name, value, actor.who())?;
+            }
+            None => {
+                if !super::secrets::delete(&tx, &name, actor.who())? {
+                    return Err(ApiError::NotFound(format!("credential {name}")));
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await?;
+    st.sched.poke();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn put_credential(State(st): S, actor: Actor, Path(kind): Path<String>, Json(b): Json<SecretBody>) -> ApiResult<StatusCode> {
+    store_credential(&st, actor, credential_name(&kind)?.to_owned(), None, Some(b.value)).await
+}
+
+async fn delete_credential(State(st): S, actor: Actor, Path(kind): Path<String>) -> ApiResult<StatusCode> {
+    store_credential(&st, actor, credential_name(&kind)?.to_owned(), None, None).await
+}
+
+async fn put_department_credential(State(st): S, actor: Actor, Path(id): Path<String>, Json(b): Json<SecretBody>) -> ApiResult<StatusCode> {
+    store_credential(&st, actor, super::credentials::department_key(&id), Some(id), Some(b.value)).await
+}
+
+async fn delete_department_credential(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    store_credential(&st, actor, super::credentials::department_key(&id), Some(id), None).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResetBody {
+    name: String,
+}
+
+/// "Use again": an admin added credit, so the credential is tried again.
+async fn reset_credential(State(st): S, actor: Actor, Json(b): Json<ResetBody>) -> ApiResult<StatusCode> {
+    if !super::credentials::is_credential(&b.name) {
+        return Err(bad("not a Claude credential"));
+    }
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        if super::credentials::clear(c, &b.name)? {
+            audit::record(c, actor.who(), "credential.reset", &b.name, &json!({}))?;
+        }
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await?;
+    st.sched.poke();
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // ---- service keys (spec §8) ---------------------------------------------------------------------
 
 pub const KEY_SCOPES: &[&str] = &[
@@ -4984,6 +5098,7 @@ mod tests {
         ("/me", 403),
         ("/members", 404),
         ("/departments", 404),
+        ("/credentials", 403),
         ("/grants", 404),
         ("/projects", 404),
         ("/projects/{id}", 404),
@@ -7049,6 +7164,66 @@ mod tests {
             call(&app, "DELETE", "/secrets/github:token", json!(null)).await.0,
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[tokio::test]
+    async fn claude_credentials_are_set_shown_and_switched_back() {
+        let (app, st, _d) = app();
+        member(&app, "m", "member").await;
+        let key = json!({"value": "sk-ant-secret"});
+        assert_eq!(call(&app, "PUT", "/credentials/api_key", key.clone()).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(
+            call(&app, "PUT", "/credentials/subscription", json!({"value": "sk-oat"})).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(call(&app, "PUT", "/credentials/other", key.clone()).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            call_as(&app, Some(("m", false)), "PUT", "/credentials/api_key", key.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "PUT", "/departments/general/credential", json!({"value": "sk-dept"})).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(&app, "PUT", "/departments/nope/credential", key.clone()).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let (s, v) = call(&app, "GET", "/credentials", json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(!v.to_string().contains("sk-"), "values never come out: {v}");
+        assert_eq!(v["order"], "api_key,subscription");
+        assert_eq!(v["active"]["name"], "ANTHROPIC_API_KEY");
+        assert_eq!(v["departments"][0]["active"]["name"], "ANTHROPIC_API_KEY:general");
+        // The key's credit runs out: runs use the subscription, and the page says why.
+        st.sched
+            .db()
+            .call(|c| crate::worker::credentials::mark_exhausted(c, "ANTHROPIC_API_KEY", 1_000))
+            .await
+            .unwrap();
+        let (_, v) = call(&app, "GET", "/credentials", json!(null)).await;
+        assert_eq!(v["active"]["name"], "CLAUDE_CODE_OAUTH_TOKEN");
+        assert_eq!(v["active"]["skipped"][0]["block"]["state"], "exhausted");
+        assert_eq!(v["active"]["skipped"][0]["block"]["since_ms"], 1_000);
+        assert_eq!(
+            call(&app, "POST", "/credentials/reset", json!({"name": "ANTHROPIC_API_KEY"})).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(&app, "POST", "/credentials/reset", json!({"name": "github:token"})).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let (_, v) = call(&app, "GET", "/credentials", json!(null)).await;
+        assert_eq!(v["active"]["name"], "ANTHROPIC_API_KEY");
+        assert_eq!(call(&app, "DELETE", "/credentials/api_key", json!(null)).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(call(&app, "DELETE", "/credentials/api_key", json!(null)).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            call(&app, "DELETE", "/departments/general/credential", json!(null)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let (_, v) = call(&app, "GET", "/credentials", json!(null)).await;
+        assert_eq!(v["company"][0]["stored"], false);
+        assert_eq!(v["departments"][0]["active"]["name"], "CLAUDE_CODE_OAUTH_TOKEN");
     }
 
     #[tokio::test]

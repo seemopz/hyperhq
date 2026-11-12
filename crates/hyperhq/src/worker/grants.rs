@@ -211,7 +211,12 @@ mod tests {
 
     #[test]
     fn merge_moves_grants_and_delete_drops_them() {
-        let (c, _dir, ops) = setup();
+        let (c, dir, ops) = setup();
+        let vault = crate::worker::secrets::Vault::open(&dir.path().join("k")).unwrap();
+        let key = crate::worker::credentials::department_key(&ops);
+        vault.put(&c, &key, "sk-ops", Who::SYSTEM).unwrap();
+        // A credential is the worker's to hand out: it is never granted.
+        assert!(add(&c, &grant("department", &ops, "secret", &key)).is_err());
         add(&c, &grant("department", &ops, "secret", "A")).unwrap();
         add(&c, &grant("department", "general", "secret", "A")).unwrap();
         add(&c, &grant("department", &ops, "connector", "gh")).unwrap();
@@ -230,6 +235,7 @@ mod tests {
         );
         let budgets: i64 = c.query_row("SELECT COUNT(*) FROM budgets", [], |r| r.get(0)).unwrap();
         assert_eq!(budgets, 0, "the merged department's budget is gone");
+        assert_eq!(vault.read(&c, &key, Who::SYSTEM).unwrap(), None, "and its API key");
         // A deleted secret or connector takes its grants along.
         crate::worker::secrets::delete(&c, "A", Who::SYSTEM).unwrap();
         crate::worker::connectors::delete(&c, "gh").unwrap();

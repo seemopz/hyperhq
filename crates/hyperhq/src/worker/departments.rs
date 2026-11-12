@@ -162,6 +162,8 @@ pub fn delete(c: &Connection, id: &str) -> anyhow::Result<()> {
     c.execute("DELETE FROM department_members WHERE department_id=?1", [id])?;
     c.execute("DELETE FROM grants WHERE scope='department' AND scope_id=?1", [id])?;
     c.execute("DELETE FROM budgets WHERE scope='department' AND scope_id=?1", [id])?;
+    // Its Claude API key goes with it, also when merged (like its budget).
+    super::secrets::delete(c, &super::credentials::department_key(id), super::audit::Who::SYSTEM)?;
     c.execute("DELETE FROM departments WHERE id=?1", [id])?;
     Ok(())
 }
