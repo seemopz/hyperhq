@@ -7,6 +7,7 @@ pub mod audit;
 pub mod authz;
 pub mod chat;
 pub mod connectors;
+pub mod credentials;
 pub mod departments;
 pub mod documents;
 pub mod domain;
@@ -128,6 +129,12 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
         cli.clone(),
         pause_sink,
     );
+    if let Some(v) = sched.vault().cloned() {
+        sched
+            .db()
+            .call(move |c| credentials::migrate_fallback(&v, c))
+            .await?;
+    }
     let recovered = sched.recover_on_start().await?;
     if recovered > 0 {
         tracing::warn!(recovered, "requeued runs interrupted by the last stop");

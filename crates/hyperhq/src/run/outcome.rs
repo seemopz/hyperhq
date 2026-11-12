@@ -42,6 +42,8 @@ pub enum Outcome {
     Interrupted,
     RateLimited,
     WaitingHuman,
+    /// The credential's API credit is used up (`billing_error`): the run moves to the next one.
+    CreditExhausted,
 }
 
 pub fn decide(r: &RunReport) -> Outcome {
@@ -52,6 +54,10 @@ pub fn decide(r: &RunReport) -> Outcome {
         return Outcome::WaitingHuman;
     }
     let success = r.result.as_ref().is_some_and(ResultEvent::is_success);
+    // The CLI's synthetic message for "Credit balance is too low" (CLI 2.1.312 source).
+    if r.api_error.as_deref() == Some("billing_error") && !success {
+        return Outcome::CreditExhausted;
+    }
     if let Some(stop) = r.stop
         && !success
     {
@@ -108,6 +114,7 @@ impl Outcome {
             Outcome::Interrupted => "interrupted",
             Outcome::RateLimited => "rate_limited",
             Outcome::WaitingHuman => "waiting_human",
+            Outcome::CreditExhausted => "credit_exhausted",
         }
     }
 }
@@ -184,6 +191,17 @@ mod tests {
             ..report(None, 0, None)
         };
         assert_eq!(decide(&rl), Outcome::RateLimited);
+        let credit = RunReport {
+            api_error: Some("billing_error".into()),
+            ..report(res("success", true), 1, None)
+        };
+        assert_eq!(decide(&credit), Outcome::CreditExhausted);
+        // A run that succeeded after a billing hiccup is a success.
+        let fine = RunReport {
+            api_error: Some("billing_error".into()),
+            ..report(res("success", false), 0, None)
+        };
+        assert_eq!(decide(&fine), Outcome::Success);
     }
 
     #[test]
@@ -196,6 +214,7 @@ mod tests {
             Outcome::Interrupted,
             Outcome::RateLimited,
             Outcome::AuthFailure,
+            Outcome::CreditExhausted,
         ] {
             assert!(!o.counts_as_failure(), "{o:?}");
         }

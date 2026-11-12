@@ -36,6 +36,7 @@ scenarios!(
     "rate_limit_no_reset",
     "rate_limit_past_reset",
     "auth_error",
+    "billing_error",
     "login_text_in_tool_output",
     "crash",
     "garbage_lines",

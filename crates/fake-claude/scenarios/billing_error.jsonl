@@ -1,0 +1,5 @@
+{"comment":"shape from the CLI 2.1.312 source (credit balance too low -> billing_error), not captured"}
+{"emit":{"type":"system","subtype":"init","session_id":"fake-session","model":"fake","permissionMode":"auto","apiKeySource":"ANTHROPIC_API_KEY"}}
+{"emit":{"type":"assistant","error":"billing_error","is_api_error_message":true,"message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"Credit balance is too low"}]},"session_id":"fake-session"}}
+{"emit":{"type":"result","subtype":"success","is_error":true,"result":"Credit balance is too low","num_turns":1,"session_id":"fake-session","terminal_reason":"api_error"}}
+{"exit":1}
