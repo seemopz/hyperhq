@@ -1052,8 +1052,8 @@ mod tests {
         assert!(format!("{err:#}").contains("busy"), "{err:#}");
     }
 
-    /// A stand-in worker that records what it receives; healthy ones run sandboxed, like a server.
-    fn fake_worker(path: std::path::PathBuf, healthy: bool) -> Arc<Mutex<Vec<String>>> {
+    /// A stand-in worker; healthy ones run sandboxed, like a server.
+    fn fake_worker(path: std::path::PathBuf, healthy: bool) {
         fake_worker_health(
             path,
             json!({"company":"x","last_tick_ms": if healthy { now_ms() } else { 1 },"queued":0,"running":0,"front_linked":true,"sandbox":"bwrap"}),
@@ -1061,21 +1061,14 @@ mod tests {
     }
 
     /// A stand-in worker whose `/health` answers `health`.
-    fn fake_worker_health(path: std::path::PathBuf, health: serde_json::Value) -> Arc<Mutex<Vec<String>>> {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let s = seen.clone();
+    fn fake_worker_health(path: std::path::PathBuf, health: serde_json::Value) {
         let listener = uds::bind_exclusive(&path).unwrap();
         let app = Router::new()
             .route("/health", get(move || async move { Json(health) }))
+            // Must never be reached through the proxy.
             .route(
                 "/internal/routines/{id}/webhook",
-                post(move |body: String| {
-                    let s = s.clone();
-                    async move {
-                        s.lock().unwrap().push(body);
-                        StatusCode::NO_CONTENT
-                    }
-                }),
+                post(|| async { StatusCode::NO_CONTENT }),
             )
             .route(
                 "/tasks/{id}",
@@ -1094,7 +1087,6 @@ mod tests {
                 }),
             );
         tokio::spawn(async move { axum::serve(listener, app).await });
-        seen
     }
 
     const PW: &str = "correct horse battery";

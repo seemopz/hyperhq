@@ -861,7 +861,7 @@ A department's page has the same list under **claude access**. Its runs try the 
 A run takes the first credential from the top that is not
 
 - **used up**: a run got `Credit balance is too low`. It stays skipped until you add credit and click **Use again**, or replace the value. A **credential exhausted** notice says which one runs use now.
-- **rate-limited**: until its reset. Each credential has its own limit: a rate-limited subscription token does not hold back another one.
+- **rate-limited**: until its reset, or until you click **Use again**. Each credential has its own limit: a rate-limited subscription token does not hold back another one.
 
 The page says which one runs use now and why, e.g. "Runs use API key 2 since 14:02: API key 1: credit used up since 14:02." When none is free, runs and new chats wait. With no credential at all, runs use the CLI's own login.
 
