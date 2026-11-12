@@ -50,11 +50,14 @@ export function newSeed(): string {
   return Math.random().toString(36).slice(2, 10);
 }
 
-/// The sprite at time `t` (ms) as N×N colour keys, row by row; null is transparent.
-export function botPixels(seed: string, role: string | null | undefined, state: BotState, n: 16 | 32, t: number): (Key | null)[] {
+/// A moment with open eyes, no bob and no shake: the frame of bots that stand still.
+const STILL = 1000;
+
+/// The sprite at time `t` (ms) as N×N colour keys, row by row; null is transparent. `t = null` is the still frame.
+export function botPixels(seed: string, role: string | null | undefined, state: BotState, n: 16 | 32, t: number | null): (Key | null)[] {
   const k = n / 16;
   const p = parts(seed);
-  const tt = t + p.phase;
+  const tt = t === null ? STILL : t + p.phase;
   const g: (Key | null)[] = new Array(n * n).fill(null);
   const R = (x: number, y: number, w: number, h: number, key: Key | null) => {
     for (let j = Math.round(y * k); j < Math.round((y + h) * k); j++)
@@ -212,7 +215,7 @@ function colours() {
 }
 
 /// Draws the sprite into a canvas of N×N pixels; a paused agent turns grey.
-export function paint(canvas: HTMLCanvasElement, seed: string, role: string | null | undefined, state: BotState, t: number) {
+export function paint(canvas: HTMLCanvasElement, seed: string, role: string | null | undefined, state: BotState, t: number | null) {
   const n = canvas.width as 16 | 32;
   const ctx = canvas.getContext("2d");
   if (!ctx) return;

@@ -3,7 +3,7 @@ import { api, apiText, co, type Agent, type Department, type Task, type Template
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { useHotkeys } from "../hotkeys";
-import { Avatar, Button, Empty, ErrorLine, Leader, Modal, Pane, useAction, useDraft, useToast, when, useShell } from "./common";
+import { Avatar, Button, Empty, ErrorLine, hasDraft, Leader, Modal, Pane, useAction, useDraft, useToast, when, useShell } from "./common";
 import { AgentEditor, NAME, useJsonDraft, type Doc } from "./AgentEditor";
 import { newSeed } from "../bot";
 import "./Agents.css";
@@ -429,8 +429,8 @@ export function AgentView({ id }: { id: string }) {
     [id],
   );
   const [tab, setTab] = useDraft(`agent-tab:${id}`, "settings");
-  const [docDraft, setDocDraft] = useJsonDraft<unknown>(`agent-doc:${id}`);
-  const [mdDraft, setMdDraft] = useJsonDraft<unknown>(`agent-md:${id}`);
+  const [, setDocDraft] = useJsonDraft<unknown>(`agent-doc:${id}`);
+  const [, setMdDraft] = useJsonDraft<unknown>(`agent-md:${id}`);
   const act = useAction();
   const pause = () => {
     if (!data) return;
@@ -461,6 +461,8 @@ export function AgentView({ id }: { id: string }) {
   });
   // A new avatar seed is an AGENT.md change like any other: a revision, and undo is one more.
   const reroll = () => {
+    // Read at click time: the drafts are typed in the editor below, not in this component's state.
+    if (hasDraft(`agent-doc:${id}`) || hasDraft(`agent-md:${id}`)) return toast("Save or discard your AGENT.md edits first.");
     const was = data.doc.front.avatar ?? null;
     const put = (avatar: string | null, base: number | undefined) =>
       act.run(() => call("PUT", `/agents/${id}/doc`, { front: { ...data.doc.front, avatar }, prompt: data.doc.prompt, base_revision: base }), async () => {
@@ -469,7 +471,6 @@ export function AgentView({ id }: { id: string }) {
       });
     put(newSeed(), current).then((ok) => ok && toast(`New avatar for ${a.name}.`, () => put(was, current === undefined ? undefined : current + 1)));
   };
-  const editing = docDraft !== null || mdDraft !== null;
   const shown: Tab = TABS.some(([k]) => k === tab) ? (tab as Tab) : "settings";
   return (
     <>
@@ -477,8 +478,7 @@ export function AgentView({ id }: { id: string }) {
         <div className="row wrap ag-top">
           <div className="stack ag-face">
             <Avatar name={a.name} agent bot={a} size={64} />
-            <Button size="sm" variant="ghost" disabled={act.busy || editing} onClick={reroll}
-              title={editing ? "Save or discard your AGENT.md edits first" : "Roll a new avatar"}>↻ reroll</Button>
+            <Button size="sm" variant="ghost" disabled={act.busy} onClick={reroll} title="Roll a new avatar">↻ reroll</Button>
           </div>
           <div className="stack ag-who">
             <h1>{a.name}</h1>

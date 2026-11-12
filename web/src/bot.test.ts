@@ -8,6 +8,16 @@ describe("bot avatars", () => {
     expect(differ.length).toBe(4);
   });
 
+  it("never blinks in the still frame", () => {
+    // Eye types 0, 1 and 3 on a lit face draw in row 7; a blink moves them to row 8.
+    for (let i = 0; i < 300; i++) {
+      const p = parts(`seed-${i}`);
+      if (p.face === 1 || ![0, 1, 3].includes(p.eyes)) continue;
+      const row7 = botPixels(`seed-${i}`, null, "idle", 16, null).slice(7 * 16, 8 * 16);
+      expect(row7, `seed-${i}`).toContain("l");
+    }
+  });
+
   it("fills N×N pixels at both sizes", () => {
     expect(botPixels("nova", null, "running", 16, 500)).toHaveLength(256);
     expect(botPixels("nova", null, "running", 32, 500)).toHaveLength(1024);

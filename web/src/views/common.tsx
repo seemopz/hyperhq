@@ -176,6 +176,8 @@ export function usePhone() {
 
 // Drafts live outside React, so a remount (poll, route change, a popup closed and opened) keeps what was typed. Until reload.
 const drafts = new Map<string, string>();
+/// Whether text is typed under `key` right now, wherever it was typed.
+export const hasDraft = (key: string) => drafts.has(key);
 /// useState for typed text under a stable key; setting "" forgets the draft.
 export function useDraft(key: string, initial = "") {
   const [state, setState] = useState(() => ({ key, v: drafts.get(key) ?? initial }));
@@ -347,7 +349,7 @@ function BotAvatar({ seed, role, state, size }: { seed: string; role: string | n
   useEffect(() => {
     const canvas = ref.current;
     if (!canvas) return;
-    paint(canvas, seed, role, state, 0);
+    paint(canvas, seed, role, state, null);
     if (px < 32 || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     return animate((t) => paint(canvas, seed, role, state, t));
   }, [seed, role, state, px]);
