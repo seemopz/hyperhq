@@ -3,8 +3,9 @@ import { api, apiText, co, getLive, type Agent, type Department, type LiveRun, t
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { useHotkeys } from "../hotkeys";
-import { Avatar, Button, Empty, ErrorLine, Leader, Modal, Pane, Spinner, useAction, useDraft, useToast, when, useShell } from "./common";
+import { Avatar, Button, Empty, ErrorLine, hasDraft, Leader, Modal, Pane, Spinner, useAction, useDraft, useToast, when, useShell } from "./common";
 import { AgentEditor, NAME, useJsonDraft, type Doc } from "./AgentEditor";
+import { newSeed } from "../bot";
 import "./Agents.css";
 
 interface Usage { key: string | null; name: string | null; tokens: number; cost_usd: number; runs: number }
@@ -419,7 +420,7 @@ type Tab = (typeof TABS)[number][0];
 
 /// One agent: head with chat and pause, the activity of this month, and the tabs (settings, AGENT.md, revisions, memory).
 export function AgentView({ id }: { id: string }) {
-  const { role } = useShell();
+  const { role, refreshAgents } = useShell();
   const call = co;
   const toast = useToast();
   const { data, error, reload } = usePoll(
@@ -473,12 +474,27 @@ export function AgentView({ id }: { id: string }) {
     await reload();
     toast(`Restored revision #${rev} as a new revision.`);
   });
+  // A new avatar seed is an AGENT.md change like any other: a revision, and undo is one more.
+  const reroll = () => {
+    // Read at click time: the drafts are typed in the editor below, not in this component's state.
+    if (hasDraft(`agent-doc:${id}`) || hasDraft(`agent-md:${id}`)) return toast("Save or discard your AGENT.md edits first.");
+    const was = data.doc.front.avatar ?? null;
+    const put = (avatar: string | null, base: number | undefined) =>
+      act.run(() => call("PUT", `/agents/${id}/doc`, { front: { ...data.doc.front, avatar }, prompt: data.doc.prompt, base_revision: base }), async () => {
+        await reload();
+        refreshAgents();
+      });
+    put(newSeed(), current).then((ok) => ok && toast(`New avatar for ${a.name}.`, () => put(was, current === undefined ? undefined : current + 1)));
+  };
   const shown: Tab = TABS.some(([k]) => k === tab) ? (tab as Tab) : "settings";
   return (
     <>
       <Pane name="main" title="agent" className="grow">
         <div className="row wrap ag-top">
-          <Avatar name={a.name} agent size={56} />
+          <div className="stack ag-face">
+            <Avatar name={a.name} agent bot={a} status={live.some((r) => r.agent_id === a.id) ? "running" : undefined} size={64} />
+            <Button size="sm" variant="ghost" disabled={act.busy} onClick={reroll} title="Roll a new avatar">↻ reroll</Button>
+          </div>
           <div className="stack ag-who">
             <h1>{a.name}</h1>
             <div className="row wrap">

@@ -28,7 +28,7 @@ suite("new agent department", () => {
 
 const agent = (name: string, reports_to: string | null = null, extra: Partial<Agent> = {}): Agent => ({
   id: `id-${name}`, name, model: "claude-sonnet-5-5", effort: "medium", title: null, role: null, reports_to,
-  description: "", paused: false, owner_user_id: null, template: null, department_id: "general", ...extra,
+  description: "", paused: false, owner_user_id: null, template: null, department_id: "general", avatar: null, ...extra,
 });
 
 suite("org chart", () => {

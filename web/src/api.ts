@@ -159,6 +159,8 @@ export interface Agent {
   owner_user_id: string | null;
   template: string | null;
   department_id: string;
+  /// Seed of the pixel avatar (AGENT.md `avatar`); null: the name is the seed.
+  avatar: string | null;
 }
 
 export interface InboxItem {

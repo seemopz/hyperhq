@@ -28,6 +28,7 @@ textarea.ag-code { font-family: var(--mono); }
 
 /* Agent page: avatar, name and chips, actions on the right; tabs on the head pane's bottom edge. */
 .row.ag-top { gap: 16px; align-items: flex-start; }
+.stack.ag-face { flex: none; align-items: center; gap: 4px; }
 .stack.ag-who { flex: 1 1 200px; min-width: 0; gap: 4px; }
 .ag-who .row { gap: 6px; }
 .ag-who .chip { white-space: normal; overflow-wrap: anywhere; }

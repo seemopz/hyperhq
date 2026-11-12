@@ -22,6 +22,7 @@ export interface Front {
   ask_human: "block" | "assume";
   budget?: { monthly_tokens?: number } | null;
   session?: string | null;
+  avatar?: string | null;
 }
 
 export interface Doc {

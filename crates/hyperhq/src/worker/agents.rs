@@ -68,6 +68,9 @@ pub struct Front {
     /// `fresh` (default) or `resume` (spec §6.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// Seed of the generated pixel avatar; without one the name is the seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -109,6 +112,7 @@ pub fn front_from(name: &str, model: &str, effort: Option<&str>, config: &AgentC
         ask_human: config.ask_human.clone(),
         budget: None,
         session: None,
+        avatar: None,
     }
 }
 
@@ -163,6 +167,11 @@ pub fn validate(doc: &AgentDoc) -> Result<(), String> {
         && !matches!(s.as_str(), "fresh" | "resume")
     {
         return Err("session must be fresh or resume".into());
+    }
+    if let Some(a) = &f.avatar
+        && (a.is_empty() || a.len() > 64 || a.chars().any(char::is_control))
+    {
+        return Err("avatar: use 1 to 64 characters".into());
     }
     if let Some(k) = f.permissions.keys().find(|k| !PERMISSIONS.contains(&k.as_str())) {
         return Err(format!("unknown permission {k:?}; known: {}", PERMISSIONS.join(", ")));
@@ -698,6 +707,20 @@ You are Heimdall, the server operator… (job description = prompt)
                 .effort(),
             "low"
         );
+    }
+
+    #[test]
+    fn avatar_seed_reaches_the_agent() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let mut doc = parse("---\nname: nova\nmodel: m\navatar: nova#3\n---\n").unwrap();
+        let a = save(&c, None, &doc, Who::SYSTEM).unwrap();
+        assert_eq!(a.avatar.as_deref(), Some("nova#3"));
+        assert!(render(&doc).contains("avatar: nova#3"));
+        doc.front.avatar = None;
+        let a = save(&c, Some(&a.id), &doc, Who::SYSTEM).unwrap();
+        assert_eq!(a.avatar, None);
+        assert!(!render(&doc).contains("avatar"), "no field when unset");
+        assert!(parse("---\nname: a\nmodel: m\navatar: ''\n---\n").is_err());
     }
 
     #[test]

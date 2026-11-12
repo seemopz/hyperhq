@@ -133,7 +133,8 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
   const isOff = (view: string) => (view === "board" && off.has("board")) || (view === "docs" && off.has("documents"));
   // Count for the nav: what waits for a person in this company.
   const waiting = usePoll(async () => (ready ? ((await co("GET", "/inbox")) as unknown[]).length : 0), 15_000, [ready]).data ?? 0;
-  const agents = usePoll(async () => (ready ? ((await co("GET", "/agents")) as Agent[]) : []), 30_000, [ready]).data ?? [];
+  const agentsPoll = usePoll(async () => (ready ? ((await co("GET", "/agents")) as Agent[]) : []), 30_000, [ready]);
+  const agents = agentsPoll.data ?? [];
   // Open notices of the instance (System inbox), for the Owner only.
   const notices = usePoll(async () => (user.instance_admin ? openNotices() : 0), 60_000, [user.instance_admin]).data ?? 0;
   const usage = usePoll(async () => (ready ? ((await co("GET", `/usage?month=${thisMonth()}`)) as Report) : null), 60_000, [ready]).data;
@@ -182,7 +183,7 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
   const itemId = (r: Route) => (r.view === "admin" ? `admin/${r.section}` : r.view);
   const runs = new Map(usage?.agents.map((u) => [u.key, u.runs]));
   return (
-    <ShellContext.Provider value={{ newTask, role: role ?? "member", ...depts, refreshUser: () => { api<{ user: User }>("GET", "/auth/me").then((r) => onUser(r.user), () => undefined); } }}>
+    <ShellContext.Provider value={{ newTask, role: role ?? "member", ...depts, refreshUser: () => { api<{ user: User }>("GET", "/auth/me").then((r) => onUser(r.user), () => undefined); }, agents, refreshAgents: agentsPoll.reload }}>
       <div className="app" id="app">
         <a className="skip" href="#main" onClick={(e) => { e.preventDefault(); mainRef.current?.focus(); }}>Skip to content</a>
         <header className="shell" ref={shellRef}>
@@ -338,7 +339,7 @@ function TeamBar({ agents, runs, working }: { agents: Agent[]; runs: Map<string 
   const glyph = (a: Agent) => (working.has(a.id) ? <Spinner className="sky" /> : <span className="muted" aria-hidden="true">{a.paused ? "‖" : "○"}</span>);
   const link = (a: Agent) => (
     <a key={a.id} href={href({ view: "agent", id: a.id })} aria-label={working.has(a.id) ? `${a.name}, working` : a.paused ? `${a.name}, paused` : a.name}>
-      <Avatar name={a.name} agent size={14} /><span className="name" aria-hidden="true">{a.name}</span>{glyph(a)}
+      <Avatar name={a.name} agent bot={a} status={working.has(a.id) ? "running" : undefined} size={16} /><span className="name" aria-hidden="true">{a.name}</span>{glyph(a)}
     </a>
   );
   return (
@@ -372,7 +373,7 @@ function StatusLine({ ref, live, onHelp }: { ref: React.Ref<HTMLElement>; live: 
 // Backend gaps the design waits for; listed in the help so nobody looks for them in vain.
 const NOT_YET = [
   "Run logs stream: they are polled once a second.",
-  "Avatars: agents and people have no avatar field.",
+  "Avatars for people: only agents have a pixel avatar.",
 ];
 
 function Help({ close }: { close: () => void }) {

@@ -22,10 +22,9 @@
 2. [ ] **Terminal look for the web UI** (branch `feat/tty-design`). Shared parts and app frame done (panes, hotkey registry, status line, ? help, popups, New task, one route per company section). Inbox ported (list + detail, `toEntries` model, a/x with undo). Board ported (card cursor h/j/k/l, H/L or drag to move with undo, filter on /, phone column strip). Task, Chat, Agents, Docs, Costs, Notifications, Company (split into `web/src/views/company/`) and the terminal login ported too; each view keeps its styles in `web/src/views/<View>.css`. Walked on 2026-11-12 (every route and popup at 1280 and 375px: scripted overflow check plus screenshots); live status, tokens and cost per run, inbox sender and `set_title` are in.
    Still open (also listed in the ? help under "Not yet available"):
    - Run logs only by 1 s polling, no streaming.
-   - Avatar field for agents and people (`worker/store.rs`, `deny_unknown_fields` in `worker/agents.rs`).
-3. [ ] **Agent avatars.** Today only the first letter (`views/common.tsx:166`). Needs an avatar field in `worker/store.rs` and the AGENT.md frontmatter (`worker/agents.rs`, `deny_unknown_fields`). Ideas: pixel sprite from hash, ASCII face showing status, block monogram, role figure, poses like Paperclip, fill-level frame, own image dithered, agent designs its own. ~1 day.
-4. [ ] **Claude login via web terminal.** xterm.js in the browser, PTY on the server, one `CLAUDE_CONFIG_DIR` per person. Depends on 1. ~2–3 days.
-5. [ ] **Remote worker** (variant A): whole worker on another host, sockets forwarded over SSH, one forward user per company. First check whether Tailscale SSH forwards Unix sockets. ~1 day without code, 2–3 days native (TCP + per-company token).
+   - Avatars for people (agents have pixel bots, `web/src/bot.ts`); agent avatars show blocked once a live source has it (`status` prop of `Avatar`).
+3. [ ] **Claude login via web terminal.** xterm.js in the browser, PTY on the server, one `CLAUDE_CONFIG_DIR` per person. Depends on 1. ~2–3 days.
+4. [ ] **Remote worker** (variant A): whole worker on another host, sockets forwarded over SSH, one forward user per company. First check whether Tailscale SSH forwards Unix sockets. ~1 day without code, 2–3 days native (TCP + per-company token).
 
 ## Ideas (not decided)
 

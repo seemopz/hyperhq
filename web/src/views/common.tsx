@@ -1,6 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, useSyncExternalStore, type ButtonHTMLAttributes, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useHotkeys } from "../hotkeys";
+import type { Agent } from "../api";
+import { paint, type BotState } from "../bot";
 
 /// Links go somewhere, buttons do something: every action is one of these four.
 export function Button(
@@ -129,7 +131,7 @@ export function Modal({ title, onClose, narrow, children }: { title: ReactNode; 
 
 /// What the app frame offers every page: the New task popup (optionally with a project chosen), the company role, the person's departments
 /// (`own`: member or lead; `leads`: lead) and a refresh of the signed-in user (after a self-rename).
-export const ShellContext = createContext<{ newTask: (project?: string) => void; role: string; own: string[]; leads: string[]; refreshUser: () => void }>({ newTask: () => undefined, role: "member", own: [], leads: [], refreshUser: () => undefined });
+export const ShellContext = createContext<{ newTask: (project?: string) => void; role: string; own: string[]; leads: string[]; refreshUser: () => void; agents: Agent[]; refreshAgents: () => void }>({ newTask: () => undefined, role: "member", own: [], leads: [], refreshUser: () => undefined, agents: [], refreshAgents: () => undefined });
 export const useShell = () => useContext(ShellContext);
 
 type Toast = (text: string, undo?: () => void) => void;
@@ -174,6 +176,8 @@ export function usePhone() {
 
 // Drafts live outside React, so a remount (poll, route change, a popup closed and opened) keeps what was typed. Until reload.
 const drafts = new Map<string, string>();
+/// Whether text is typed under `key` right now, wherever it was typed.
+export const hasDraft = (key: string) => drafts.has(key);
 /// useState for typed text under a stable key; setting "" forgets the draft.
 export function useDraft(key: string, initial = "") {
   const [state, setState] = useState(() => ({ key, v: drafts.get(key) ?? initial }));
@@ -297,12 +301,57 @@ export function Badge({ value }: { value: string | null | undefined }) {
   return <span className={`badge b-${value}`}>{value === "running" && <Spinner />}{value.replace(/_/g, " ")}</span>;
 }
 
-/// Initial in a tile: agents a square, people a circle (until the pixel avatars).
-export function Avatar({ name, agent, size = 24 }: { name: string; agent?: boolean; size?: number }) {
+/// Agents get their pixel bot (web/src/bot.ts), people their initial in a circle. `bot` is the agent when
+/// the caller has it fresh, else it is looked up by name in the shell's list; `status` is the hook for
+/// live status (running, blocked), which no route delivers yet, so agents show idle or paused.
+export function Avatar(
+  { name, agent, size = 24, bot, status }:
+  { name: string; agent?: boolean; size?: number; bot?: Pick<Agent, "avatar" | "role" | "paused">; status?: BotState },
+) {
+  const { agents } = useShell();
+  if (agent) {
+    const plain = name.replace(/^@/, "");
+    const a = bot ?? agents.find((x) => x.name === plain);
+    return <BotAvatar seed={a?.avatar ?? plain} role={a?.role ?? null} state={status ?? (a?.paused ? "paused" : "idle")} size={size} />;
+  }
   const initial = name.replace(/^@/, "").charAt(0).toUpperCase() || "?";
   return (
     <span className={agent ? "avatar agent" : "avatar"} style={{ width: size, height: size, fontSize: size * 0.45 }} aria-hidden="true">
       {initial}
     </span>
   );
+}
+
+// One timer animates every bot on screen; the board and inbox show dozens.
+const animated = new Set<(t: number) => void>();
+let botTimer: ReturnType<typeof setInterval> | undefined;
+function animate(frame: (t: number) => void) {
+  animated.add(frame);
+  botTimer ??= setInterval(() => {
+    const t = performance.now();
+    animated.forEach((f) => f(t));
+  }, 80);
+  return () => {
+    animated.delete(frame);
+    if (animated.size === 0) {
+      clearInterval(botTimer);
+      botTimer = undefined;
+    }
+  };
+}
+
+/// Sizes snap to 16, 32 and 64 px so pixels scale by whole numbers; from 32 px it moves (unless the
+/// system asks for reduced motion), smaller it stays still.
+function BotAvatar({ seed, role, state, size }: { seed: string; role: string | null; state: BotState; size: number }) {
+  const px = size <= 24 ? 16 : size < 44 ? 32 : 64;
+  const n = px === 64 ? 32 : 16;
+  const ref = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const canvas = ref.current;
+    if (!canvas) return;
+    paint(canvas, seed, role, state, null);
+    if (px < 32 || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    return animate((t) => paint(canvas, seed, role, state, t));
+  }, [seed, role, state, px]);
+  return <canvas key={n} ref={ref} className="avatar agent bot" width={n} height={n} style={{ width: px, height: px }} aria-hidden="true" />;
 }
