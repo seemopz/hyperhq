@@ -85,7 +85,7 @@ export function Notifications() {
         <p className="muted">Questions, approvals and tasks for you also reach you here. The same item is sent at most once an hour.</p>
         <ErrorLine error={error} />
         {summary.length > 0 && <p>{summary.map((s, i) => <span key={i}>{i > 0 && " · "}{s}</span>)}</p>}
-        {data && !data.available.length && <p className="muted">No channel is set up on this instance yet: an admin configures them in the server config.</p>}
+        {data && !data.available.length && <p className="muted">No channel is set up on this instance yet: the Owner sets them up on the System page.</p>}
       </Pane>
       {data?.available.includes("push") && <PushPane devices={devices} done={reload} />}
       {chans.map((k) => <ChannelPane key={k} kind={k} current={find(k)} edit={() => setEditing(k)} done={reload} />)}

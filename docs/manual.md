@@ -907,8 +907,8 @@ Which channels you see depends on the instance:
 |---|---|---|
 | **Push to browsers and phones** | Click **Enable on this device** and allow notifications. Repeat on each device. | yes |
 | **Webhook** | Enter an https **URL** with a public host name and a **Signing secret (at least 16 characters)**. Click **Save**. | yes |
-| **Telegram** | Enter your **Chat id** (ask the bot). Click **Save**. | Only if the owner set up a bot |
-| **E-mail** | Enter your **Address**. Click **Save**. | Only if the owner set up SMTP |
+| **Telegram** | Enter your **Chat id** (ask the bot). Click **Save**. | Only if the Owner set up a bot |
+| **E-mail** | Enter your **Address**. Click **Save**. | Only if the Owner set up SMTP |
 
 - **Send a test** sends a test message.
 - **Remove** deletes a channel or a push device.
@@ -921,6 +921,22 @@ What you receive:
 - The same item is sent at most once an hour. The inbox count still rises.
 
 Webhook messages are JSON with `company`, `kind`, `text`, `task_id` and `link`. The header `x-hyperhq-signature: sha256=<hex>` is an HMAC-SHA256 of the body with your secret.
+
+### Set up Telegram and e-mail (the Owner)
+
+Open **System** in the admin block of the navigation (`#/admin/system`). Each part works as soon as you click **Save**:
+
+| Pane | What to enter |
+|---|---|
+| **Public URL** | The address of this UI, e.g. `https://hyperhq.example.ts.net`. Messages link to tasks with it. |
+| **Telegram bot** | The **Bot token** from @BotFather (`123456789:AAE…`). |
+| **E-mail (SMTP)** | **Host**, **Port** (usually 587, STARTTLS), **Username** and **Password** if the server needs a login, **From** (e.g. `HyperHQ <hq@example.org>`). |
+
+- The bot token and the password are stored encrypted and never shown again; the pane only says when they were set. To change one, enter a new one. An empty SMTP **Password** keeps the stored one.
+- **Send test to me** sends a test to your own Telegram chat id or e-mail address. Add yours under Notifications first.
+- **Remove** turns the channel off for everyone until it is set again; people's chat ids and addresses stay.
+- A part that says *Set in hyperhq.toml* comes from the server's config file, which takes precedence. Change it there (see `ops/README.md`).
+- Every change is recorded with your name in the instance audit (in `instance.db`; it has no page yet).
 
 ---
 

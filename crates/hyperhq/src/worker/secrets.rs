@@ -62,8 +62,8 @@ impl Vault {
         Ok(Vault { cipher })
     }
 
-    pub fn put(&self, c: &Connection, name: &str, value: &str, who: Who) -> anyhow::Result<()> {
-        anyhow::ensure!(valid_name(name), "secret names use letters, digits and _ - . :");
+    /// Encrypts `msg` with a fresh nonce; `aad` (the secret's name) is bound to the ciphertext.
+    pub fn seal(&self, aad: &str, msg: &str) -> anyhow::Result<([u8; 24], Vec<u8>)> {
         let mut nonce = [0u8; 24];
         rand::fill(&mut nonce);
         let ct = self
@@ -71,11 +71,34 @@ impl Vault {
             .encrypt(
                 &XNonce::from(nonce),
                 Payload {
-                    msg: value.as_bytes(),
-                    aad: name.as_bytes(),
+                    msg: msg.as_bytes(),
+                    aad: aad.as_bytes(),
                 },
             )
             .map_err(|_| anyhow::anyhow!("encryption failed"))?;
+        Ok((nonce, ct))
+    }
+
+    pub fn unseal(&self, aad: &str, nonce: &[u8], ct: &[u8]) -> anyhow::Result<String> {
+        let nonce: [u8; 24] = nonce
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("secret {aad}: damaged nonce"))?;
+        let plain = self
+            .cipher
+            .decrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: ct,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("secret {aad} cannot be decrypted (wrong key or tampered)"))?;
+        String::from_utf8(plain).context("secret is not UTF-8")
+    }
+
+    pub fn put(&self, c: &Connection, name: &str, value: &str, who: Who) -> anyhow::Result<()> {
+        anyhow::ensure!(valid_name(name), "secret names use letters, digits and _ - . :");
+        let (nonce, ct) = self.seal(name, value)?;
         c.execute(
             "INSERT INTO secrets(name, nonce, ciphertext, updated_ms, updated_by) VALUES(?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(name) DO UPDATE SET nonce=?2, ciphertext=?3, updated_ms=?4, updated_by=?5",
@@ -93,25 +116,13 @@ impl Vault {
             })
             .optional()?;
         let Some((nonce, ct)) = row else { return Ok(None) };
-        let nonce: [u8; 24] = nonce
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("secret {name}: damaged nonce"))?;
-        let plain = self
-            .cipher
-            .decrypt(
-                &XNonce::from(nonce),
-                Payload {
-                    msg: &ct,
-                    aad: name.as_bytes(),
-                },
-            )
-            .map_err(|_| anyhow::anyhow!("secret {name} cannot be decrypted (wrong key or tampered)"))?;
+        let plain = self.unseal(name, &nonce, &ct)?;
         // HyperHQ's own reads (the mirror every minute, gate polls every 10 s) would flood the log;
         // every read for a run or a person is recorded.
         if who != Who::SYSTEM {
             audit::record(c, who, "secret.read", name, &serde_json::json!({}))?;
         }
-        Ok(Some(String::from_utf8(plain).context("secret is not UTF-8")?))
+        Ok(Some(plain))
     }
 }
 

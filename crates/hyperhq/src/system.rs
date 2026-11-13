@@ -145,10 +145,11 @@ pub fn routes() -> Router<Arc<FrontState>> {
         .route("/api/system/cli/rollback", post(rollback))
         .route("/api/system/cli/token", put(set_token))
         .route("/api/system/notices/{id}/dismiss", post(dismiss))
+        .merge(crate::notify_settings::routes())
 }
 
 /// The instance admin behind a request, as an audit actor; writes also need a same-origin JSON call.
-async fn admin(st: &FrontState, method: &Method, headers: &HeaderMap) -> Result<String, Box<Response>> {
+pub(crate) async fn admin(st: &FrontState, method: &Method, headers: &HeaderMap) -> Result<String, Box<Response>> {
     if !csrf_ok(method, headers) {
         return Err(Box::new(error(
             StatusCode::FORBIDDEN,
@@ -352,7 +353,7 @@ async fn dismiss(State(st): S, headers: HeaderMap, Path(id): Path<i64>) -> Respo
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::Config;
     use crate::db::{INSTANCE_MIGRATIONS, open};
@@ -360,9 +361,9 @@ mod tests {
     use axum::http::Request;
     use tower::ServiceExt;
 
-    const PW: &str = "correct horse battery";
+    pub(crate) const PW: &str = "correct horse battery";
 
-    fn cfg(dir: &std::path::Path, latest: &str) -> Config {
+    pub(crate) fn cfg(dir: &std::path::Path, latest: &str) -> Config {
         let fake = std::env::current_exe()
             .unwrap()
             .parent()
@@ -380,14 +381,14 @@ mod tests {
         .unwrap()
     }
 
-    async fn front(c: Config) -> Arc<FrontState> {
+    pub(crate) async fn front(c: Config) -> Arc<FrontState> {
         crate::front::add_user(&c, "ada", "ada@example.org", "Ada", PW, true).unwrap();
         crate::front::add_user(&c, "bob", "bob@example.org", "Bob", PW, false).unwrap();
         let db = crate::front::open_instance(&c).unwrap();
         Arc::new(FrontState::new(c, db).unwrap())
     }
 
-    async fn call(
+    pub(crate) async fn call(
         st: &Arc<FrontState>,
         cookie: &str,
         method: &str,
@@ -407,7 +408,7 @@ mod tests {
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
     }
 
-    async fn login(st: &Arc<FrontState>, username: &str) -> String {
+    pub(crate) async fn login(st: &Arc<FrontState>, username: &str) -> String {
         let req = Request::builder()
             .method("POST")
             .uri("/auth/login")

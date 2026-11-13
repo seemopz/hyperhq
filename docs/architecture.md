@@ -266,6 +266,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/auth.rs` | Argon2 passwords, session tokens (only hashes stored), login throttle, directory users. |
 | `src/ldap.rs` | LDAP (LLDAP) sign-in: service bind, search, user bind; group → role mapping. |
 | `src/notify.rs` | Notification channels (webhook, Telegram, e-mail, Web Push), per-person channel API, SSRF-safe resolver, delivery endpoint for workers. |
+| `src/notify_settings.rs` | The instance's transports (public URL, bot token, SMTP) set on the System page, sealed in `instance.db`. |
 | `src/cli.rs` | Pinned CLI versions: install into `data_dir/cli/<v>`, probe, activate, roll back, per-company pin; latest-version check; probe token. |
 | `src/setup.rs` | `hyperhq setup`, the first-run wizard (root): asks everything, prepares and checks (OS user, sandbox, CLI probe), then writes through `admin …` children run as each file's owner (`runuser`); the company-side admin commands. |
 | `src/system.rs` | System inbox of the Owner (`/api/system*`): notices, daily CLI version check, one-click install job, rollback, probe token. Never installs on its own. |
@@ -790,6 +791,9 @@ Soft rules (CLI permission rules from AGENT.md flags, `src/worker/agents.rs:392`
   one, never by listing) and every gate's token secret.
 - Instance-level channel secrets (Telegram bot token, SMTP password, LDAP bind password) are files
   named in the config, readable by `hyperhq` only; the config itself is group-readable by workers.
+  The bot token and SMTP password can instead be set on the System page (`src/notify_settings.rs`):
+  sealed in `instance.db` (`notify_settings`) with `data_dir/instance.key` (`Vault::seal`, the
+  part's name as associated data). The config file wins for every part it sets.
 
 ### 7.5 CSRF rule (`src/front.rs:169`)
 
@@ -894,6 +898,10 @@ worker: mark sent / back off 10 s·2^n up to 1 h; give up after 20 attempts (inb
   (`src/notify.rs:165`), which refuses private, loopback, link-local and Tailscale CGNAT addresses.
 - People manage channels at `/api/me/channels…` and test them with `…/test`; `public_url` builds
   links to tasks.
+- The transports (`public_url`, bot token, SMTP) come from `[notify]` or, part by part where the
+  file is silent, from `/api/system/notify/{part}` (Owner only; `notify_settings.rs`). The
+  notifier keeps them behind a swappable `Arc`, so a change applies without a restart; a stored
+  row that no longer decrypts or builds is logged and left out, never stops the front.
 
 ### 8.2 LDAP (`src/ldap.rs`)
 

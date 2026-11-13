@@ -1,8 +1,9 @@
 //! Notification channels (spec §12): each person picks outgoing webhook, Telegram, e-mail and/or
 //! Web Push on their devices.
 //! Workers hand over inbox messages through the front's internal socket; the front knows each
-//! person's channels and sends. Channel secrets of the instance (bot token, SMTP password) live in
-//! files readable by the front's user only, never in the shared config.
+//! person's channels and sends. The instance's transports (bot token, SMTP, public URL) come from
+//! `hyperhq.toml`, whose secrets live in files readable by the front's user only, or else from the
+//! System page (`notify_settings`, sealed in `instance.db`), which takes effect without a restart.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -208,17 +209,27 @@ fn is_public(ip: std::net::IpAddr) -> bool {
     }
 }
 
+pub type Smtp = (
+    lettre::AsyncSmtpTransport<lettre::Tokio1Executor>,
+    lettre::message::Mailbox,
+);
+
+/// What the instance sends with. Swapped as a whole when an admin changes a setting.
+#[derive(Default)]
+struct Transports {
+    telegram_token: Option<String>,
+    smtp: Option<Smtp>,
+    public_url: Option<String>,
+}
+
 pub struct Notifier {
     http: reqwest::Client,
-    telegram_token: Option<String>,
     telegram_api: String,
-    smtp: Option<(
-        lettre::AsyncSmtpTransport<lettre::Tokio1Executor>,
-        lettre::message::Mailbox,
-    )>,
-    public_url: Option<String>,
+    /// The parts set in `hyperhq.toml`: they win over the System page.
+    file: Transports,
+    live: std::sync::RwLock<Arc<Transports>>,
     vapid: web_push_native::jwt_simple::algorithms::ES256KeyPair,
-    vapid_contact: String,
+    vapid_contact: Option<String>,
 }
 
 pub(crate) fn read_secret(path: &std::path::Path) -> anyhow::Result<String> {
@@ -228,40 +239,104 @@ pub(crate) fn read_secret(path: &std::path::Path) -> anyhow::Result<String> {
         .to_owned())
 }
 
+/// A STARTTLS relay; `login` is (username, password).
+pub(crate) fn smtp_transport(
+    host: &str,
+    port: u16,
+    login: Option<(String, String)>,
+    from: &str,
+) -> anyhow::Result<Smtp> {
+    let mut b = lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::starttls_relay(host)?
+        .port(port)
+        .timeout(Some(Duration::from_secs(20)));
+    if let Some((user, pw)) = login {
+        b = b.credentials(lettre::transport::smtp::authentication::Credentials::new(user, pw));
+    }
+    Ok((
+        b.build(),
+        from.parse()
+            .context("from is not a mailbox, e.g. HyperHQ <hq@example.org>")?,
+    ))
+}
+
+fn trim_url(u: &str) -> String {
+    u.trim_end_matches('/').to_owned()
+}
+
 impl Notifier {
-    pub fn new(cfg: &NotifyConfig, data_dir: &std::path::Path) -> anyhow::Result<Self> {
+    /// Unreadable secret files are errors (the front exits 78); a stored setting that no longer
+    /// builds is logged and left out, so an admin can still fix it in the UI.
+    pub fn new(
+        cfg: &NotifyConfig,
+        data_dir: &std::path::Path,
+        stored: &crate::notify_settings::Stored,
+    ) -> anyhow::Result<Self> {
         let smtp = match &cfg.smtp {
             Some(s) => {
-                let mut b = lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::starttls_relay(&s.host)?
-                    .port(s.port)
-                    .timeout(Some(Duration::from_secs(20)));
-                if let (Some(user), Some(pw)) = (&s.username, &s.password_file) {
-                    b = b.credentials(lettre::transport::smtp::authentication::Credentials::new(
-                        user.clone(),
-                        read_secret(pw)?,
-                    ));
-                }
-                Some((b.build(), s.from.parse().context("smtp.from is not a mailbox")?))
+                let login = match (&s.username, &s.password_file) {
+                    (Some(user), Some(pw)) => Some((user.clone(), read_secret(pw)?)),
+                    _ => None,
+                };
+                Some(smtp_transport(&s.host, s.port, login, &s.from).context("notify.smtp")?)
             }
             None => None,
         };
-        Ok(Notifier {
+        let n = Notifier {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
                 .redirect(reqwest::redirect::Policy::none())
                 .dns_resolver(std::sync::Arc::new(PublicOnly))
                 .build()?,
-            telegram_token: cfg.telegram_bot_token_file.as_deref().map(read_secret).transpose()?,
             telegram_api: "https://api.telegram.org".into(),
-            smtp,
-            public_url: cfg.public_url.clone().map(|u| u.trim_end_matches('/').to_owned()),
+            file: Transports {
+                telegram_token: cfg.telegram_bot_token_file.as_deref().map(read_secret).transpose()?,
+                smtp,
+                public_url: cfg.public_url.as_deref().map(trim_url),
+            },
+            live: Default::default(),
             vapid: vapid_key(data_dir)?,
-            vapid_contact: cfg
-                .vapid_contact
+            vapid_contact: cfg.vapid_contact.clone(),
+        };
+        n.reload(stored);
+        Ok(n)
+    }
+
+    /// Takes the System page's settings for every part `hyperhq.toml` leaves open.
+    pub fn reload(&self, stored: &crate::notify_settings::Stored) {
+        let smtp = self.file.smtp.clone().or_else(|| {
+            let s = stored.smtp.as_ref()?;
+            s.transport()
+                .inspect_err(|e| tracing::warn!("stored SMTP settings left out: {e:#}"))
+                .ok()
+        });
+        let t = Transports {
+            telegram_token: self
+                .file
+                .telegram_token
                 .clone()
-                .or_else(|| cfg.public_url.clone())
-                .unwrap_or_else(|| "mailto:admin@localhost".into()),
-        })
+                .or_else(|| stored.telegram_token.clone()),
+            smtp,
+            public_url: self
+                .file
+                .public_url
+                .clone()
+                .or_else(|| stored.public_url.as_deref().map(trim_url)),
+        };
+        *self.live.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(t);
+    }
+
+    fn now(&self) -> Arc<Transports> {
+        self.live.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Which parts `hyperhq.toml` sets: (public_url, telegram, smtp).
+    pub fn from_file(&self) -> (bool, bool, bool) {
+        let f = &self.file;
+        (f.public_url.is_some(), f.telegram_token.is_some(), f.smtp.is_some())
+    }
+
+    pub fn public_url(&self) -> Option<String> {
+        self.now().public_url.clone()
     }
 
     /// The public VAPID key a browser subscribes with (`applicationServerKey`, base64url).
@@ -273,11 +348,12 @@ impl Notifier {
 
     /// Channels this instance can serve.
     pub fn available(&self) -> Vec<&'static str> {
+        let t = self.now();
         let mut v = vec!["push", "webhook"];
-        if self.telegram_token.is_some() {
+        if t.telegram_token.is_some() {
             v.push("telegram");
         }
-        if self.smtp.is_some() {
+        if t.smtp.is_some() {
             v.push("email");
         }
         v
@@ -285,11 +361,11 @@ impl Notifier {
 
     /// The System inbox of instance admins.
     pub fn system_link(&self) -> Option<String> {
-        Some(format!("{}/#/system", self.public_url.as_deref()?))
+        Some(format!("{}/#/system", self.public_url()?))
     }
 
     pub fn link(&self, task: Option<&str>) -> Option<String> {
-        let base = self.public_url.as_deref()?;
+        let base = self.public_url()?;
         Some(match task {
             Some(t) => format!("{base}/#/tasks/{t}"),
             None => format!("{base}/#/inbox"),
@@ -297,6 +373,7 @@ impl Notifier {
     }
 
     pub async fn send(&self, ch: &Channel, m: &Message) -> anyhow::Result<()> {
+        let t = self.now();
         // Telegram takes at most 4096 characters; the link always fits after the text.
         let short = cut(&m.text, 3000);
         let text = match &m.link {
@@ -323,7 +400,7 @@ impl Notifier {
                 anyhow::ensure!(r.status().is_success(), "webhook answered {}", r.status());
             }
             Channel::Telegram { chat_id } => {
-                let token = self
+                let token = t
                     .telegram_token
                     .as_deref()
                     .context("Telegram is not set up on this instance")?;
@@ -344,7 +421,7 @@ impl Notifier {
                 let payload =
                     json!({"title": format!("HyperHQ · {}", m.company), "body": cut(&m.text, 1500), "url": m.link});
                 let req = WebPushBuilder::new(endpoint.parse()?, ua, Auth::clone_from_slice(&b64(auth)?))
-                    .with_vapid(&self.vapid, &self.vapid_contact)
+                    .with_vapid(&self.vapid, &self.vapid_contact(&t))
                     .build(serde_json::to_vec(&payload)?)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 let (parts, body) = req.into_parts();
@@ -361,7 +438,7 @@ impl Notifier {
             }
             Channel::Email { address } => {
                 use lettre::AsyncTransport;
-                let (smtp, from) = self.smtp.as_ref().context("e-mail is not set up on this instance")?;
+                let (smtp, from) = t.smtp.as_ref().context("e-mail is not set up on this instance")?;
                 let subject: String = format!("[{}] {}", m.company, m.text).chars().take(120).collect();
                 let mail = lettre::Message::builder()
                     .from(from.clone())
@@ -372,6 +449,15 @@ impl Notifier {
             }
         }
         Ok(())
+    }
+}
+
+impl Notifier {
+    fn vapid_contact(&self, t: &Transports) -> String {
+        self.vapid_contact
+            .clone()
+            .or_else(|| t.public_url.clone())
+            .unwrap_or_else(|| "mailto:admin@localhost".into())
     }
 }
 
@@ -553,7 +639,7 @@ async fn test_channel(State(st): S, headers: HeaderMap, Path(kind): Path<String>
         kind: "test".into(),
         text: "Test message: this channel works.".into(),
         task_id: None,
-        link: st.notifier.public_url.clone(),
+        link: st.notifier.public_url(),
     };
     match st.notifier.send(&ch, &m).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -636,7 +722,12 @@ pub(crate) async fn deliver(st: &FrontState, user_id: &str, m: &Message) -> (boo
     let uid = user_id.to_owned();
     let channels = st.db.call(move |c| channels_of(c, &uid)).await.unwrap_or_default();
     let (mut tried, mut delivered) = (false, false);
-    for (slot, ch, _) in channels.iter().filter(|(_, _, on)| *on) {
+    // A transport an admin removed is not a failure to retry on.
+    let available = st.notifier.available();
+    for (slot, ch, _) in channels
+        .iter()
+        .filter(|(_, ch, on)| *on && available.contains(&ch.kind()))
+    {
         tried = true;
         match st.notifier.send(ch, m).await {
             Ok(()) => delivered = true,
@@ -675,14 +766,18 @@ impl std::error::Error for Gone {}
 
 #[cfg(test)]
 pub(crate) fn notifier_for_tests(telegram_api: String) -> Notifier {
-    Notifier {
-        http: reqwest::Client::new(),
+    let t = Transports {
         telegram_token: Some("TOKEN".into()),
-        telegram_api,
         smtp: None,
         public_url: Some("https://hq.example.org".into()),
+    };
+    Notifier {
+        http: reqwest::Client::new(),
+        telegram_api,
+        file: Transports::default(),
+        live: std::sync::RwLock::new(Arc::new(t)),
         vapid: web_push_native::jwt_simple::algorithms::ES256KeyPair::generate(),
-        vapid_contact: "mailto:test@example.org".into(),
+        vapid_contact: Some("mailto:test@example.org".into()),
     }
 }
 
@@ -792,14 +887,17 @@ mod tests {
     async fn the_email_channel_sends_one_short_subject_and_the_text() {
         let (url, server) = crate::worker::mail::tests::fake_smtp().await;
         let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
-        let mut n = notifier_for_tests("http://127.0.0.1:1".into());
-        // The fake server speaks plain SMTP; real instances use STARTTLS (`Notifier::new`).
-        n.smtp = Some((
-            lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::builder_dangerous("127.0.0.1")
-                .port(port)
-                .build(),
-            "HyperHQ <hq@example.org>".parse().unwrap(),
-        ));
+        let n = notifier_for_tests("http://127.0.0.1:1".into());
+        // The fake server speaks plain SMTP; real instances use STARTTLS (`smtp_transport`).
+        *n.live.write().unwrap() = Arc::new(Transports {
+            smtp: Some((
+                lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::builder_dangerous("127.0.0.1")
+                    .port(port)
+                    .build(),
+                "HyperHQ <hq@example.org>".parse().unwrap(),
+            )),
+            ..Default::default()
+        });
         let m = Message {
             company: "home".into(),
             kind: "question".into(),
