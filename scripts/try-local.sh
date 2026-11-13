@@ -43,8 +43,7 @@ hyperhq() { "$bin" --config "$dir/hyperhq.toml" "$@"; }
 # password too short, say) is simply done again on the next start.
 command -v sqlite3 >/dev/null || { echo "sqlite3 is needed (macOS has it; on Debian: apt install sqlite3)" >&2; exit 1; }
 has() { [ -e "$dir/data/instance.db" ] && [ -n "$(sqlite3 "$dir/data/instance.db" "$1")" ]; }
-has "SELECT 1 FROM accounts WHERE id='main'" || hyperhq admin account-add main --kind subscription
-has "SELECT 1 FROM companies WHERE slug='home'" || hyperhq admin company-add home --account main
+has "SELECT 1 FROM companies WHERE slug='home'" || hyperhq admin company-add home
 if ! has "SELECT 1 FROM users LIMIT 1"; then
     printf 'Your username for the login [admin]: '
     read -r username

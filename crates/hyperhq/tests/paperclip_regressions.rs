@@ -180,7 +180,7 @@ fn templates_are_pinned_to_a_commit() {
 #[tokio::test]
 async fn a_failing_periodic_job_does_not_flood_the_log() {
     let s = Stack::start("").await;
-    // A worker for a company the front does not know: its account lookup fails every second.
+    // A worker for a company the front does not know: its lookup at the front fails every second.
     let mut w = s.spawn(&["worker", "--company", "ghost"]);
     tokio::time::sleep(Duration::from_secs(5)).await;
     terminate(&mut w);

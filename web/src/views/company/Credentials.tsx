@@ -107,7 +107,7 @@ export function CredentialList({ list, dept, reload, pane }: { list: CredStatus[
             <span className="row co-acts">
               <Button size="sm" disabled={i === 0 || act.busy} onClick={() => move(i, i - 1)} aria-label={`Move ${x.label} up`}>↑</Button>
               <Button size="sm" disabled={i === rows.length - 1 || act.busy} onClick={() => move(i, i + 1)} aria-label={`Move ${x.label} down`}>↓</Button>
-              {x.block?.state === "exhausted" && (
+              {x.block && (
                 <Button size="sm" disabled={act.busy} aria-label={`Use ${x.label} again`}
                   onClick={() => act.run(() => co("POST", `/credentials/${x.id}/reset`), async () => { await reload(); toast(`${x.label} is tried again.`); })}>Use again</Button>
               )}

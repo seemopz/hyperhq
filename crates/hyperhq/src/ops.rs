@@ -388,8 +388,7 @@ mod tests {
             dir.path().display()
         ))
         .unwrap();
-        crate::front::add_account(&cfg, "a", "subscription").unwrap();
-        crate::front::add_company(&cfg, "home", "a").unwrap();
+        crate::front::add_company(&cfg, "home").unwrap();
         drop(db::open(&cfg.company_db("home"), COMPANY_MIGRATIONS).unwrap());
         for t in ["20260101T000000Z", "20260102T000000Z", "20260103T000000Z"] {
             std::fs::create_dir_all(admin_snapshot_dir(&cfg).join(format!("before-update-{t}"))).unwrap();
@@ -427,8 +426,7 @@ mod tests {
             dir.display()
         ))
         .unwrap();
-        crate::front::add_account(&cfg, "a", "subscription").unwrap();
-        crate::front::add_company(&cfg, "home", "a").unwrap();
+        crate::front::add_company(&cfg, "home").unwrap();
         let script = |name: &str, body: &str| {
             let p = dir.join(name);
             std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -509,8 +507,7 @@ mod tests {
             dir.path().display()
         ))
         .unwrap();
-        crate::front::add_account(&cfg, "a", "subscription").unwrap();
-        crate::front::add_company(&cfg, "home", "a").unwrap();
+        crate::front::add_company(&cfg, "home").unwrap();
         let c = db::open(&cfg.company_db("home"), COMPANY_MIGRATIONS).unwrap();
         c.execute("INSERT INTO mission(id, text, updated_ms) VALUES(1, 'before', 0)", [])
             .unwrap();
@@ -586,8 +583,7 @@ mod tests {
             dir.path().display()
         ))
         .unwrap();
-        crate::front::add_account(&cfg, "a", "subscription").unwrap();
-        crate::front::add_company(&cfg, "instance", "a").unwrap();
+        crate::front::add_company(&cfg, "instance").unwrap();
         // As if a newer binary had migrated it.
         rusqlite::Connection::open(cfg.instance_db())
             .unwrap()

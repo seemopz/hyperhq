@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 
 use super::audit::Who;
 use super::domain;
-use super::ratelimit::{AccountState, DEFAULT_PAUSE_MS, MAX_PAUSE_MS, MIN_PAUSE_MS};
+use super::ratelimit::{DEFAULT_PAUSE_MS, MAX_PAUSE_MS, MIN_PAUSE_MS};
 use super::store::{self, Finish, Run};
 use crate::adapter::{RunSpec, RuntimeAdapter};
 use crate::config::Limits;
@@ -29,9 +29,6 @@ fn comment_author(kind: &str, id: Option<&str>, me: &str, names: &HashMap<String
         None => kind.to_owned(),
     }
 }
-
-/// Called when this worker pauses its billing account, so other companies on it pause too.
-pub type PauseSink = Arc<dyn Fn(String, i64) + Send + Sync>;
 
 pub struct SchedulerConfig {
     pub limits: Limits,
@@ -103,8 +100,6 @@ pub struct Scheduler {
     db: Db,
     pub(super) cfg: SchedulerConfig,
     pub(super) adapter: Arc<dyn RuntimeAdapter>,
-    pub account: Arc<AccountState>,
-    pause_sink: PauseSink,
     notify: Arc<Notify>,
     running: Mutex<HashMap<String, Running>>,
     pub(super) chats: Mutex<HashMap<String, super::chat::ChatSession>>,
@@ -114,13 +109,11 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    pub fn new(db: Db, cfg: SchedulerConfig, adapter: Arc<dyn RuntimeAdapter>, pause_sink: PauseSink) -> Arc<Self> {
+    pub fn new(db: Db, cfg: SchedulerConfig, adapter: Arc<dyn RuntimeAdapter>) -> Arc<Self> {
         Arc::new(Scheduler {
             db,
             cfg,
             adapter,
-            account: Arc::new(AccountState::default()),
-            pause_sink,
             notify: Arc::new(Notify::new()),
             running: Mutex::new(HashMap::new()),
             chats: Mutex::new(HashMap::new()),
@@ -263,12 +256,7 @@ impl Scheduler {
         let mut prompt_note = String::new();
         // Exactly one Claude credential per run: the CLI would take a set ANTHROPIC_API_KEY over
         // anything else, and has no fallback of its own (spec 2026-11-12).
-        let (vault, aid, rid, paused) = (
-            self.vault().cloned(),
-            agent_id.to_owned(),
-            run_id.to_owned(),
-            self.account.paused_until(),
-        );
+        let (vault, aid, rid) = (self.vault().cloned(), agent_id.to_owned(), run_id.to_owned());
         let (credential, value) = self
             .db
             .call(move |c| {
@@ -276,7 +264,7 @@ impl Scheduler {
                 let now = now_ms();
                 // The tick checked; should a parallel run have used it up since, this run fails
                 // the same way and is queued again.
-                let cred = match super::credentials::choose(c, dept.as_deref(), paused, now)? {
+                let cred = match super::credentials::choose(c, dept.as_deref(), now)? {
                     Some(x) => x,
                     None => super::credentials::candidates(c, dept.as_deref())?.remove(0),
                 };
@@ -534,8 +522,7 @@ impl Scheduler {
         })
     }
 
-    /// A run hit the rate limit. The subscription pauses its account (here and, through the front,
-    /// in every company on it) until the reset; an API key waits for its own reset only.
+    /// A run hit the rate limit: its credential is skipped until the reset.
     pub(super) async fn note_rate_limit(&self, report: &RunReport, credential: &str) -> anyhow::Result<()> {
         let now = now_ms();
         // A reset time in the past (clock skew, stale event) must not cause an instant requeue loop.
@@ -545,28 +532,16 @@ impl Scheduler {
             .unwrap_or(now + DEFAULT_PAUSE_MS)
             .clamp(now + MIN_PAUSE_MS, now + MAX_PAUSE_MS);
         let id = credential.to_owned();
-        let subscription = self
-            .db
-            .call(move |c| {
-                super::credentials::mark_limited(c, &id, until, now)?;
-                Ok(super::credentials::get(c, &id)?.is_some_and(|x| x.is_subscription()))
-            })
-            .await?;
-        if subscription
-            && self.account.pause_until(until)
-            && let Some(acc) = self.account.account_id()
-        {
-            (self.pause_sink)(acc, until);
-        }
-        Ok(())
+        self.db
+            .call(move |c| super::credentials::mark_limited(c, &id, until, now))
+            .await
     }
 
     /// Whether some Claude credential is available for runs of `dept` now.
     pub(super) async fn credential_free(&self, dept: Option<String>) -> anyhow::Result<bool> {
-        let paused = self.account.paused_until();
         Ok(self
             .db
-            .call(move |c| super::credentials::choose(c, dept.as_deref(), paused, now_ms()))
+            .call(move |c| super::credentials::choose(c, dept.as_deref(), now_ms()))
             .await?
             .is_some())
     }
@@ -673,14 +648,13 @@ impl Scheduler {
             let id = run.id.clone();
             // A used-up budget keeps the run queued (not failed) until the month or the budget changes.
             let (agent, task) = (run.agent_id.clone(), run.task_id.clone());
-            let paused = self.account.paused_until();
             let claimed = self
                 .db
                 .call(move |c| {
                     // No Claude credential free for its department (rate-limited, credit used up):
                     // the run waits in the queue.
                     let dept = run_department(c, &id)?;
-                    if super::credentials::choose(c, dept.as_deref(), paused, now_ms())?.is_none() {
+                    if super::credentials::choose(c, dept.as_deref(), now_ms())?.is_none() {
                         return Ok(false);
                     }
                     if let Some(t) = &task
@@ -1011,7 +985,6 @@ impl Scheduler {
         if outcome == Outcome::RateLimited {
             self.note_rate_limit(&report, &credential).await?;
         }
-        let paused_until = self.account.paused_until();
         let (run, policy, task_id) = (run.clone(), *policy, task_id.to_owned());
         self.db
             .call(move |c| {
@@ -1099,15 +1072,16 @@ impl Scheduler {
                         // Go on at once on the next free credential, else when the first one frees up.
                         let dept = run_department(&tx, &run.id)?;
                         let now = now_ms();
-                        let at = if super::credentials::choose(&tx, dept.as_deref(), paused_until, now)?.is_some() {
+                        let at = if super::credentials::choose(&tx, dept.as_deref(), now)?.is_some() {
                             now
                         } else {
-                            super::credentials::next_free_ms(&tx, dept.as_deref(), paused_until, now)?.unwrap_or(paused_until)
+                            // `None` only when the credential vanished meanwhile: the tick checks again.
+                            super::credentials::next_free_ms(&tx, dept.as_deref(), now)?.unwrap_or(now + MIN_PAUSE_MS)
                         };
                         store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(&run.trigger, "rate_limit_resume"), run.attempt, at)?;
                     }
                     Outcome::CreditExhausted => {
-                        credit_exhausted(&tx, &run.id, &credential, paused_until)?;
+                        credit_exhausted(&tx, &run.id, &credential)?;
                         store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(&run.trigger, "credential_switch"), run.attempt, now_ms())?;
                     }
                     Outcome::Interrupted => {
@@ -1356,12 +1330,7 @@ fn run_department(c: &rusqlite::Connection, run: &str) -> anyhow::Result<Option<
 
 /// A run found its credential's credit used up: marks it so, and the first run to notice tells
 /// the admins which credential runs use now (one notice, however many runs failed at once).
-pub(super) fn credit_exhausted(
-    c: &rusqlite::Connection,
-    run: &str,
-    credential: &str,
-    paused_until: i64,
-) -> anyhow::Result<()> {
+pub(super) fn credit_exhausted(c: &rusqlite::Connection, run: &str, credential: &str) -> anyhow::Result<()> {
     use super::credentials::{choose, get, mark_exhausted};
     let now = now_ms();
     if !mark_exhausted(c, credential, now)? {
@@ -1369,7 +1338,7 @@ pub(super) fn credit_exhausted(
     }
     let dept = run_department(c, run)?;
     let used = get(c, credential)?.map_or_else(|| "a removed credential".to_owned(), |x| x.label);
-    let msg = match choose(c, dept.as_deref(), paused_until, now)? {
+    let msg = match choose(c, dept.as_deref(), now)? {
         Some(next) => format!(
             "The credit of {used} is used up. Runs now use {}. Add credit and click \"use again\" under Admin → Claude access (or on the department's page) to switch back.",
             next.label
@@ -1440,12 +1409,33 @@ mod tests {
     use crate::db::{COMPANY_MIGRATIONS, open_memory};
     use crate::run::retry::RetryPolicy;
     use crate::worker::store::{AgentConfig, AgentLimits};
-    use std::sync::Mutex as StdMutex;
 
     struct Fixture {
         s: Arc<Scheduler>,
         _dir: tempfile::TempDir,
-        pauses: Arc<StdMutex<Vec<(String, i64)>>>,
+    }
+
+    /// Rate-limits a credential (`login`: the CLI's own) until `until`.
+    async fn limit(s: &Scheduler, id: &str, until: i64) {
+        let id = id.to_owned();
+        s.db.call(move |c| crate::worker::credentials::mark_limited(c, &id, until, now_ms()))
+            .await
+            .unwrap();
+    }
+
+    /// Until when a credential is rate-limited; 0 when it is not.
+    async fn limited_until(s: &Scheduler, id: &str) -> i64 {
+        let id = id.to_owned();
+        s.db.call(move |c| {
+            Ok(rusqlite::OptionalExtension::optional(c.query_row(
+                "SELECT until_ms FROM credential_state WHERE name=?1 AND state='rate_limited'",
+                [&id],
+                |r| r.get(0),
+            ))?
+            .unwrap_or(0))
+        })
+        .await
+        .unwrap()
     }
 
     fn fixture(limits: Limits) -> Fixture {
@@ -1455,8 +1445,6 @@ mod tests {
     fn fixture_with_bin(limits: Limits, bin: std::path::PathBuf) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::new(open_memory(COMPANY_MIGRATIONS).unwrap());
-        let pauses = Arc::new(StdMutex::new(Vec::new()));
-        let p = pauses.clone();
         let cfg = SchedulerConfig {
             limits,
             tasks_dir: dir.path().join("tasks"),
@@ -1472,14 +1460,8 @@ mod tests {
                 root: dir.path().join("run-secrets"),
             }),
         };
-        let s = Scheduler::new(
-            db,
-            cfg,
-            Arc::new(ClaudeCli { bin }),
-            Arc::new(move |a, u| p.lock().unwrap().push((a, u))),
-        );
-        s.account.set_account(Some("acc".into()));
-        Fixture { s, _dir: dir, pauses }
+        let s = Scheduler::new(db, cfg, Arc::new(ClaudeCli { bin }));
+        Fixture { s, _dir: dir }
     }
 
     async fn agent(s: &Scheduler, name: &str, model: &str, retry: RetryPolicy) -> String {
@@ -1655,12 +1637,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn paused_account_starts_nothing() {
+    async fn a_limited_login_starts_nothing() {
         let f = fixture(Limits::default());
         let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
         let t = task(&f.s, &a).await;
         f.s.enqueue(&a, &t, "assignment").await.unwrap();
-        f.s.account.pause_until(now_ms() + 60_000);
+        limit(&f.s, "login", now_ms() + 60_000).await;
         assert_eq!(f.s.tick().await.unwrap(), 0);
     }
 
@@ -1769,24 +1751,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rate_limit_pauses_account_and_requeues() {
+    async fn rate_limit_blocks_the_credential_and_requeues() {
         let f = fixture(Limits::default());
         let a = agent(&f.s, "a", "fake:rate_limit_no_reset", RetryPolicy::default()).await;
         let t = task(&f.s, &a).await;
         f.s.enqueue(&a, &t, "assignment").await.unwrap();
         f.s.tick().await.unwrap();
         wait_idle(&f.s).await;
-        let until = f.s.account.paused_until();
+        let until = limited_until(&f.s, "login").await;
         assert!(until > now_ms() + 14 * 60_000);
-        assert_eq!(f.pauses.lock().unwrap().as_slice(), &[("acc".to_owned(), until)]);
         let rs = runs(&f.s, &t).await;
         assert_eq!(rs[0].outcome.as_deref(), Some("rate_limited"));
         assert_eq!(
             (rs[1].status.as_str(), rs[1].attempt, rs[1].not_before_ms),
             ("queued", 1, until)
         );
-        // Resumes once the pause is over.
-        f.s.account.pause_until(0);
+        // A later limit never shortens it.
+        limit(&f.s, "login", 0).await;
         let st = f.s.clone();
         st.db
             .call(|c| Ok(c.execute("UPDATE runs SET not_before_ms=0 WHERE status='queued'", [])?))
@@ -1834,20 +1815,16 @@ mod tests {
         let f = fixture(Limits::default());
         let a = agent(&f.s, "a", "fake:rate_limit_no_reset", RetryPolicy::default()).await;
         let t = task(&f.s, &a).await;
-        credentials(&f.s, &[(None, "subscription", "sk-oauth"), (None, "api_key", "sk-api")]).await;
+        let ids = credentials(&f.s, &[(None, "subscription", "sk-oauth"), (None, "api_key", "sk-api")]).await;
         let paused = now_ms() + 600_000;
-        f.s.account.pause_until(paused);
+        limit(&f.s, &ids[0], paused).await;
         f.s.enqueue(&a, &t, "assignment").await.unwrap();
         assert_eq!(f.s.tick().await.unwrap(), 1, "runs on the API key");
         wait_idle(&f.s).await;
         assert_eq!(
-            f.s.account.paused_until(),
+            limited_until(&f.s, &ids[0]).await,
             paused,
-            "the subscription's pause is untouched"
-        );
-        assert!(
-            f.pauses.lock().unwrap().is_empty(),
-            "no other company is paused for the key"
+            "the subscription's limit is untouched"
         );
         let rs = runs(&f.s, &t).await;
         assert_eq!(rs[0].outcome.as_deref(), Some("rate_limited"));
@@ -2079,7 +2056,7 @@ mod tests {
         f.s.enqueue(&a, &t, "assignment").await.unwrap();
         f.s.tick().await.unwrap();
         wait_idle(&f.s).await;
-        let until = f.s.account.paused_until();
+        let until = limited_until(&f.s, "login").await;
         assert!(until >= now_ms() + 50_000, "no instant requeue loop");
         assert_eq!(f.s.tick().await.unwrap(), 0);
     }
@@ -2103,9 +2080,10 @@ mod tests {
         let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
         let t = task(&f.s, &a).await;
         f.s.enqueue(&a, &t, "assignment").await.unwrap();
-        f.s.account.pause_until(now_ms() + 600_000);
+        let ids = credentials(&f.s, &[(None, "subscription", "sk-oauth")]).await;
+        limit(&f.s, &ids[0], now_ms() + 600_000).await;
         assert_eq!(f.s.tick().await.unwrap(), 0, "paused without a key to switch to");
-        credentials(&f.s, &[(None, "subscription", "sk-oauth"), (None, "api_key", "sk-api")]).await;
+        credentials(&f.s, &[(None, "api_key", "sk-api")]).await;
         assert_eq!(f.s.tick().await.unwrap(), 1);
         wait_idle(&f.s).await;
         let env = &recorded_envs(&f.s, &t)[0];
@@ -2388,27 +2366,30 @@ mod tests {
                 .call(move |c| crate::worker::chat::create(c, &a, "u1"))
                 .await
                 .unwrap();
-        f.s.account.pause_until(now_ms() + 600_000);
+        limit(&f.s, "login", now_ms() + 600_000).await;
         let refused = f.s.chat_send(&chat.id, "u1", "hello").await;
         assert!(
             matches!(&refused, Err(crate::worker::chat::ChatError::Refused(m)) if m.contains("rate-limited")),
             "{refused:?}"
         );
         assert!(!f.s.chat_is_live(&chat.id).await);
-        f.s.account.clear();
+        f.s.db
+            .call(|c| crate::worker::credentials::clear(c, "login"))
+            .await
+            .unwrap();
         f.s.chat_send(&chat.id, "u1", "hello").await.unwrap();
         wait_for_reply(&f.s, &chat.id, 1).await;
-        // A chat that hits the limit itself pauses the subscription, like a task run.
+        // A chat that hits the limit itself blocks its credential, like a task run.
         f.s.chat_send(&chat.id, "u1", "/rate-limit").await.unwrap();
         for _ in 0..100 {
-            if f.s.account.is_paused(now_ms()) {
+            if limited_until(&f.s, "login").await > now_ms() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(
-            f.s.account.is_paused(now_ms()),
-            "the chat's rate limit paused the account"
+            limited_until(&f.s, "login").await > now_ms(),
+            "the chat's rate limit blocked the login"
         );
         let cid = chat.id.clone();
         let mut outcome = None;

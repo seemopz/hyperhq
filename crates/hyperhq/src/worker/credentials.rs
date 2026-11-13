@@ -136,42 +136,15 @@ fn row(c: &Connection, id: &str) -> anyhow::Result<Option<Block>> {
     .optional()?)
 }
 
-/// Why `cred` cannot be used now, if it cannot. Subscriptions also wait for the account pause
-/// (shared through the front with the other companies on the account).
-/// shortcut: all subscription tokens share that pause, as if on one account; give each its own
-/// account when someone stores tokens of several accounts.
-pub fn blocked(
-    c: &Connection,
-    cred: &Credential,
-    account_paused_until: i64,
-    now: i64,
-) -> anyhow::Result<Option<Block>> {
-    let r = row(c, &cred.id)?;
-    if let Some(b) = &r
-        && (b.state == EXHAUSTED || b.until_ms.is_some_and(|u| u > now))
-    {
-        return Ok(r);
-    }
-    if cred.is_subscription() && account_paused_until > now {
-        let since_ms = r.filter(|b| b.state == RATE_LIMITED).map_or(now, |b| b.since_ms);
-        return Ok(Some(Block {
-            state: RATE_LIMITED.into(),
-            since_ms,
-            until_ms: Some(account_paused_until),
-        }));
-    }
-    Ok(None)
+/// Why `cred` cannot be used now, if it cannot: its credit is used up, or it is rate-limited.
+pub fn blocked(c: &Connection, cred: &Credential, now: i64) -> anyhow::Result<Option<Block>> {
+    Ok(row(c, &cred.id)?.filter(|b| b.state == EXHAUSTED || b.until_ms.is_some_and(|u| u > now)))
 }
 
 /// The credential a run of `dept` uses now, if any is free.
-pub fn choose(
-    c: &Connection,
-    dept: Option<&str>,
-    account_paused_until: i64,
-    now: i64,
-) -> anyhow::Result<Option<Credential>> {
+pub fn choose(c: &Connection, dept: Option<&str>, now: i64) -> anyhow::Result<Option<Credential>> {
     for cred in candidates(c, dept)? {
-        if blocked(c, &cred, account_paused_until, now)?.is_none() {
+        if blocked(c, &cred, now)?.is_none() {
             return Ok(Some(cred));
         }
     }
@@ -179,15 +152,10 @@ pub fn choose(
 }
 
 /// When the first rate-limited candidate frees up; `None` when only used-up credit blocks.
-pub fn next_free_ms(
-    c: &Connection,
-    dept: Option<&str>,
-    account_paused_until: i64,
-    now: i64,
-) -> anyhow::Result<Option<i64>> {
+pub fn next_free_ms(c: &Connection, dept: Option<&str>, now: i64) -> anyhow::Result<Option<i64>> {
     let mut first: Option<i64> = None;
     for cred in candidates(c, dept)? {
-        if let Some(u) = blocked(c, &cred, account_paused_until, now)?.and_then(|b| b.until_ms) {
+        if let Some(u) = blocked(c, &cred, now)?.and_then(|b| b.until_ms) {
             first = Some(first.map_or(u, |f| f.min(u)));
         }
     }
@@ -392,7 +360,7 @@ pub struct Status {
     pub block: Option<Block>,
 }
 
-pub fn status(c: &Connection, cred: &Credential, account_paused_until: i64, now: i64) -> anyhow::Result<Status> {
+pub fn status(c: &Connection, cred: &Credential, now: i64) -> anyhow::Result<Status> {
     let updated_ms: Option<i64> = c
         .query_row(
             "SELECT updated_ms FROM secrets WHERE name=?1",
@@ -403,7 +371,7 @@ pub fn status(c: &Connection, cred: &Credential, account_paused_until: i64, now:
     Ok(Status {
         credential: cred.clone(),
         updated_ms,
-        block: blocked(c, cred, account_paused_until, now)?,
+        block: blocked(c, cred, now)?,
     })
 }
 
@@ -415,10 +383,10 @@ pub struct Active {
     pub skipped: Vec<Status>,
 }
 
-pub fn active(c: &Connection, dept: Option<&str>, account_paused_until: i64, now: i64) -> anyhow::Result<Active> {
+pub fn active(c: &Connection, dept: Option<&str>, now: i64) -> anyhow::Result<Active> {
     let mut skipped = Vec::new();
     for cred in candidates(c, dept)? {
-        let s = status(c, &cred, account_paused_until, now)?;
+        let s = status(c, &cred, now)?;
         if s.block.is_none() {
             return Ok(Active {
                 credential: Some(cred),
@@ -454,14 +422,14 @@ mod tests {
         v.iter().map(|x| x.label.as_str()).collect()
     }
 
-    fn chosen(c: &Connection, dept: Option<&str>, paused: i64, now: i64) -> Option<String> {
-        choose(c, dept, paused, now).unwrap().map(|x| x.label)
+    fn chosen(c: &Connection, dept: Option<&str>, now: i64) -> Option<String> {
+        choose(c, dept, now).unwrap().map(|x| x.label)
     }
 
     #[test]
     fn lists_in_order_department_first() {
         let (c, _d, v) = setup();
-        assert_eq!(chosen(&c, Some("ops"), 0, 0).as_deref(), Some("the CLI's own login"));
+        assert_eq!(chosen(&c, Some("ops"), 0).as_deref(), Some("the CLI's own login"));
         let k1 = add(&v, &c, None, API_KEY, None, "k1", Who::SYSTEM).unwrap();
         let sub = add(&v, &c, None, SUBSCRIPTION, None, "tok", Who::SYSTEM).unwrap();
         let k2 = add(&v, &c, None, API_KEY, None, "k2", Who::SYSTEM).unwrap();
@@ -469,10 +437,10 @@ mod tests {
             ids(&list(&c, None).unwrap()),
             ["API key 1", "Subscription", "API key 2"]
         );
-        assert_eq!(chosen(&c, None, 0, 0).as_deref(), Some("API key 1"));
+        assert_eq!(chosen(&c, None, 0).as_deref(), Some("API key 1"));
         // "API key 2 first, then the subscription, then API key 1".
         reorder(&c, None, &[k2.id.clone(), sub.id.clone(), k1.id.clone()], Who::SYSTEM).unwrap();
-        assert_eq!(chosen(&c, Some("ops"), 0, 0).as_deref(), Some("API key 2"));
+        assert_eq!(chosen(&c, Some("ops"), 0).as_deref(), Some("API key 2"));
         assert!(
             reorder(&c, None, std::slice::from_ref(&k2.id), Who::SYSTEM).is_err(),
             "every credential, once"
@@ -483,7 +451,7 @@ mod tests {
             ["Ops key", "API key 2", "Subscription", "API key 1"]
         );
         assert_eq!(
-            chosen(&c, None, 0, 0).as_deref(),
+            chosen(&c, None, 0).as_deref(),
             Some("API key 2"),
             "other departments: the company's"
         );
@@ -500,30 +468,41 @@ mod tests {
         // The department's key is used up: its runs fall through to the company list.
         assert!(mark_exhausted(&c, &ops.id, 5).unwrap());
         assert!(!mark_exhausted(&c, &ops.id, 6).unwrap(), "only the first notices");
-        assert_eq!(chosen(&c, Some("ops"), 0, 10).as_deref(), Some("API key 1"));
+        assert_eq!(chosen(&c, Some("ops"), 10).as_deref(), Some("API key 1"));
         mark_limited(&c, &k.id, 100, 10).unwrap();
-        assert_eq!(chosen(&c, Some("ops"), 0, 10).as_deref(), Some("Subscription"));
-        // A subscription also waits for the account pause.
-        assert_eq!(chosen(&c, Some("ops"), 50, 10), None);
-        assert_eq!(next_free_ms(&c, Some("ops"), 50, 10).unwrap(), Some(50));
-        assert_eq!(chosen(&c, Some("ops"), 50, 60).as_deref(), Some("Subscription"));
+        assert_eq!(chosen(&c, Some("ops"), 10).as_deref(), Some("Subscription"));
+        assert_eq!(next_free_ms(&c, Some("ops"), 10).unwrap(), Some(100));
         assert_eq!(
-            chosen(&c, Some("ops"), 0, 100).as_deref(),
+            chosen(&c, Some("ops"), 100).as_deref(),
             Some("API key 1"),
             "the key's limit ended"
         );
         // Exhaustion has no end until someone clears it; a rate limit never overrides it.
         mark_exhausted(&c, &k.id, 200).unwrap();
         mark_limited(&c, &k.id, 900, 200).unwrap();
-        let b = blocked(&c, &k, 0, 10_000).unwrap().unwrap();
+        let b = blocked(&c, &k, 10_000).unwrap().unwrap();
         assert_eq!((b.state.as_str(), b.since_ms, b.until_ms), (EXHAUSTED, 200, None));
-        let a = active(&c, Some("ops"), 0, 10_000).unwrap();
+        let a = active(&c, Some("ops"), 10_000).unwrap();
         assert_eq!(a.credential.map(|x| x.label).as_deref(), Some("Subscription"));
         let why: Vec<&str> = a.skipped.iter().map(|s| s.credential.id.as_str()).collect();
         assert_eq!(why, [ops.id.as_str(), k.id.as_str()]);
         // A new value starts fresh.
         set_value(&v, &c, &k.id, "topped-up", Who::SYSTEM).unwrap();
-        assert_eq!(chosen(&c, None, 0, 10_000).as_deref(), Some("API key 1"));
+        assert_eq!(chosen(&c, None, 10_000).as_deref(), Some("API key 1"));
+    }
+
+    /// Tokens of different Claude accounts have their own limits: one limited token does not
+    /// hold back the next.
+    #[test]
+    fn a_limited_subscription_does_not_block_another() {
+        let (c, _d, v) = setup();
+        let a = add(&v, &c, None, SUBSCRIPTION, Some("Ada's"), "tok-a", Who::SYSTEM).unwrap();
+        add(&v, &c, None, SUBSCRIPTION, Some("Bob's"), "tok-b", Who::SYSTEM).unwrap();
+        mark_limited(&c, &a.id, 100, 10).unwrap();
+        assert_eq!(chosen(&c, None, 10).as_deref(), Some("Bob's"));
+        // A later limit without a reset time never shortens the first.
+        mark_limited(&c, &a.id, 50, 20).unwrap();
+        assert_eq!(blocked(&c, &a, 60).unwrap().and_then(|b| b.until_ms), Some(100));
     }
 
     #[test]

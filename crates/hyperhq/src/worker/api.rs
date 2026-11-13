@@ -20,7 +20,6 @@ use super::audit;
 use super::authz::{self, Actor, ActorKind, Object, Permission, ProjectRight, Role, visible};
 use super::departments::{self, DepartmentFields};
 use super::domain::{self, GoalFields, ProjectFields};
-use super::ratelimit::MAX_PAUSE_MS;
 use super::scheduler::Scheduler;
 use super::store::{self, AgentConfig, NewTask, PRIORITIES};
 use crate::db::now_ms;
@@ -410,8 +409,6 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/secrets/{name}", put(put_secret).delete(delete_secret))
         .route("/service-keys", get(list_keys).post(create_key))
         .route("/service-keys/{id}/revoke", post(revoke_key))
-        .route("/internal/account-pause", post(account_pause))
-        .route("/internal/account-unpause", post(account_unpause))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), key_scopes))
         .with_state(state)
 }
@@ -429,7 +426,6 @@ async fn health(State(st): S) -> ApiResult<Json<serde_json::Value>> {
         "last_tick_ms": st.sched.last_tick_ms(),
         "queued": queued,
         "running": running,
-        "paused_until_ms": st.sched.account.paused_until(),
         "front_linked": st.front_hash.read().map(|h| h.is_some()).unwrap_or(false),
         "sandbox": if st.sched.sandboxed() { "bwrap" } else { "off" },
         "last_snapshot_ms": crate::db::newest_snapshot_ms(&st.sched.layout().company_dir.join("snapshots"), "company"),
@@ -4732,15 +4728,11 @@ async fn delete_secret(State(st): S, actor: Actor, Path(name): Path<String>) -> 
 /// The company's list and each department's, and which credential runs use now and why.
 async fn get_credentials(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::Value>> {
     use super::credentials as cr;
-    let paused = st.sched.account.paused_until();
     db(&st, move |c| {
         check(c, &actor, Permission::ManageCompany, None)?;
         let now = now_ms();
         let statuses = |dept: Option<&str>| -> anyhow::Result<Vec<cr::Status>> {
-            cr::list(c, dept)?
-                .iter()
-                .map(|x| cr::status(c, x, paused, now))
-                .collect()
+            cr::list(c, dept)?.iter().map(|x| cr::status(c, x, now)).collect()
         };
         let mut depts = Vec::new();
         for d in departments::list(c)? {
@@ -4748,12 +4740,12 @@ async fn get_credentials(State(st): S, actor: Actor) -> ApiResult<Json<serde_jso
                 "id": d.id,
                 "name": d.name,
                 "list": statuses(Some(&d.id))?,
-                "active": cr::active(c, Some(&d.id), paused, now)?,
+                "active": cr::active(c, Some(&d.id), now)?,
             }));
         }
         Ok(Json(json!({
             "company": statuses(None)?,
-            "active": cr::active(c, None, paused, now)?,
+            "active": cr::active(c, None, now)?,
             "departments": depts,
         })))
     })
@@ -4981,32 +4973,6 @@ async fn revoke_key(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiRe
     .await
 }
 
-// ---- internal (front only) ---------------------------------------------------------------------
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Pause {
-    until_ms: i64,
-}
-
-/// Only the front (with its secret) pauses or resumes a worker; a process that merely reaches
-/// the socket cannot stop a company's runs.
-async fn account_pause(State(st): S, actor: Actor, Json(p): Json<Pause>) -> ApiResult<StatusCode> {
-    db(&st, move |c| check(c, &actor, Permission::ManageCompany, None)).await?;
-    let now = now_ms();
-    if p.until_ms > now {
-        st.sched.account.pause_until(p.until_ms.min(now + MAX_PAUSE_MS));
-    }
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn account_unpause(State(st): S, actor: Actor) -> ApiResult<StatusCode> {
-    db(&st, move |c| check(c, &actor, Permission::ManageCompany, None)).await?;
-    st.sched.account.clear();
-    st.sched.poke();
-    Ok(StatusCode::NO_CONTENT)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5048,7 +5014,6 @@ mod tests {
             Arc::new(ClaudeCli {
                 bin: "/nonexistent".into(),
             }),
-            Arc::new(|_, _| {}),
         );
         let st = Arc::new(WorkerState::new("lab", sched));
         st.set_front_hash(Some(crate::auth::sha256_hex(FRONT)));
@@ -6635,35 +6600,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_reports_queue_and_pause() {
-        let (app, st, _d) = app();
-        let until = now_ms() + 60_000;
-        assert_eq!(
-            call_as(
-                &app,
-                None,
-                "POST",
-                "/internal/account-pause",
-                json!({"until_ms": until})
-            )
-            .await
-            .0,
-            StatusCode::UNAUTHORIZED,
-            "only the front may pause a worker"
-        );
-        assert_eq!(
-            call(&app, "POST", "/internal/account-pause", json!({"until_ms": until}))
-                .await
-                .0,
-            StatusCode::NO_CONTENT
-        );
+    async fn health_reports_the_queue() {
+        let (app, _st, _d) = app();
         let (s, h) = call_as(&app, None, "GET", "/health", json!(null)).await;
         assert_eq!(s, StatusCode::OK);
-        assert_eq!(h["company"], "lab");
-        assert_eq!(h["paused_until_ms"], until);
-        assert!(st.sched.account.is_paused(now_ms()));
-        call(&app, "POST", "/internal/account-unpause", json!({})).await;
-        assert!(!st.sched.account.is_paused(now_ms()));
+        assert_eq!((h["company"].clone(), h["queued"].clone()), (json!("lab"), json!(0)));
     }
 
     async fn queued_for(st: &WorkerState, task: &str) -> Vec<String> {
@@ -7466,7 +7407,13 @@ mod tests {
     async fn mcp_socket_serves_only_mcp() {
         let (_app, st, _d) = app();
         let mcp = mcp_router(st);
-        for uri in ["/tasks", "/members", "/secrets", "/health", "/internal/account-unpause"] {
+        for uri in [
+            "/tasks",
+            "/members",
+            "/secrets",
+            "/health",
+            "/internal/routines/r/webhook",
+        ] {
             let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
             assert_eq!(
                 mcp.clone().oneshot(req).await.unwrap().status(),

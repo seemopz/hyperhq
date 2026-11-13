@@ -49,7 +49,7 @@ fn free_port() -> u16 {
 }
 
 impl Stack {
-    /// One company `lab` on account `acc`. `extra` is appended to the config file.
+    /// One company `lab`. `extra` is appended to the config file.
     pub async fn start(extra: &str) -> Stack {
         // Unix socket paths are limited to ~104 bytes on macOS, so keep the directory short.
         let dir = tempfile::Builder::new().prefix("ghq").tempdir_in("/tmp").unwrap();
@@ -65,8 +65,7 @@ impl Stack {
             ),
         )
         .unwrap();
-        admin(&config, &["account-add", "acc", "--kind", "subscription"]);
-        admin(&config, &["company-add", COMPANY, "--account", "acc"]);
+        admin(&config, &["company-add", COMPANY]);
         let mut add = Command::new(hyperhq_bin())
             .arg("--config")
             .arg(&config)

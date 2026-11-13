@@ -67,16 +67,6 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
     let mcp_listener = uds::bind_exclusive(&cfg.worker_mcp_socket(&slug))?;
     let exe = std::env::current_exe()?;
     let front = Client::new(cfg.front_socket());
-    let sink_front = front.clone();
-    let pause_sink: scheduler::PauseSink = Arc::new(move |account, until| {
-        let c = sink_front.clone();
-        tokio::spawn(async move {
-            let uri = format!("/internal/accounts/{account}/pause");
-            if let Err(e) = c.post_json(&uri, &serde_json::json!({ "until_ms": until })).await {
-                tracing::warn!("could not report account pause to the front: {e:#}");
-            }
-        });
-    });
     let cli = Arc::new(PinnedCli::new(cfg.claude_bin.clone()));
     let sched = Scheduler::new(
         db,
@@ -127,7 +117,6 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
             },
         },
         cli.clone(),
-        pause_sink,
     );
     if let Some(v) = sched.vault().cloned() {
         sched.db().call(move |c| credentials::migrate_legacy(&v, c)).await?;
@@ -150,7 +139,7 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
         front.clone(),
         slug.clone(),
     ));
-    tokio::spawn(learn_account(front, slug.clone(), state.clone(), cli));
+    tokio::spawn(learn_from_front(front, slug.clone(), state.clone(), cli));
     tokio::spawn(sched.clone().run_loop(Duration::from_millis(cfg.tick_ms)));
     let (cleaner, days, keep) = (sched.clone(), cfg.task_cleanup_days, cfg.protocol_keep_days);
     tokio::spawn(async move {
@@ -227,18 +216,15 @@ fn cli_install_dir(bin: &std::path::Path) -> Option<std::path::PathBuf> {
     path.parent()?.parent().map(|p| p.to_owned())
 }
 
-/// Learns from the front which billing account this company uses, whether it is paused, the
-/// front's key hash and the active CLI; refreshes every minute. Logs at most every 10 minutes
-/// while the front does not answer.
-async fn learn_account(front: Client, slug: String, state: Arc<api::WorkerState>, cli: Arc<PinnedCli>) {
+/// Learns the front's key hash and the CLI this company uses from the front; refreshes every
+/// minute. Logs at most every 10 minutes while the front does not answer.
+async fn learn_from_front(front: Client, slug: String, state: Arc<api::WorkerState>, cli: Arc<PinnedCli>) {
     let sched = state.sched.clone();
     let mut last_log: Option<tokio::time::Instant> = None;
     loop {
-        match front.get(&format!("/internal/companies/{slug}/account")).await {
+        match front.get(&format!("/internal/companies/{slug}/link")).await {
             Ok(r) if r.status.is_success() => {
                 if let Ok(v) = r.json::<serde_json::Value>() {
-                    sched.account.set_account(v["account_id"].as_str().map(str::to_owned));
-                    sched.account.pause_until(v["paused_until_ms"].as_i64().unwrap_or(0));
                     state.set_front_hash(v["front_auth_hash"].as_str().map(str::to_owned));
                     cli.set_active(v["cli_path"].as_str().map(std::path::PathBuf::from));
                     sched.poke();
@@ -253,7 +239,7 @@ async fn learn_account(front: Client, slug: String, state: Arc<api::WorkerState>
                         Ok(r) => format!("status {}", r.status),
                         Err(e) => format!("{e:#}"),
                     };
-                    tracing::warn!(company = %slug, "front not answering account lookup ({why}); retrying");
+                    tracing::warn!(company = %slug, "front not answering the company lookup ({why}); retrying");
                     last_log = Some(tokio::time::Instant::now());
                 }
             }
