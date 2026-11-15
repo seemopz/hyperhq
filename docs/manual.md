@@ -119,7 +119,7 @@ What Hypi offers depends on your role:
 
 The buttons in Hypi's bubble:
 
-- **Show me** opens the right page and makes the button or field to use glow.
+- **Show me** opens the right page and makes the button or field to use glow. Hypi shrinks out of the way meanwhile and comes back once the step is done.
 - **Skip step** moves on.
 - **Later** (or **–**) shrinks Hypi to the robot. Click the robot to open the guide again.
 - **Close guide** hides Hypi.

@@ -116,8 +116,7 @@ Existing members see the tour once after the deploy too (the user's decision): o
   - New lines are announced through `aria-live="polite"`.
   - All buttons are reachable by keyboard.
   - It takes no global hotkey of its own.
-- **Polling:** the admin checks run on open and on route change, at most every 15 s while the guide is
-  expanded (`usePoll`), and not at all when it is collapsed, closed or done.
+- **Polling:** the admin checks run on open, on route change and when the guide is expanded; every 15 s while it is open or collapsed, every 5 s right after "Show me" (decided in the dev stack: "Show me" now shrinks Hypi, which covered the next target, and Hypi comes back once the step ticks). Not at all once closed.
 
 ## Storage
 
