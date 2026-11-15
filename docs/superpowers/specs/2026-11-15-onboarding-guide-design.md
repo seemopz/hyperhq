@@ -77,13 +77,15 @@ It is not a HyperHQ agent and does not appear in the agent list or the team bar.
 
 ### Member tour (in this order)
 
+"Show me" in the member tour does not navigate: it makes the nav link (or "+ New task") glow, so people learn the menu (decided while planning).
+
 | # | Step | Done when (route visited) | Glow target |
 |---|------|---------------------------|-------------|
-| 1 | Inbox: what waits for you | `#/inbox` | the inbox list |
-| 2 | Board: all tasks | `#/board` | the first column |
-| 3 | Chat with an agent | a `#/team/chats/<id>` page | the agent list on Agents |
+| 1 | Inbox: what waits for you | `#/inbox` | the Inbox nav link |
+| 2 | Board: all tasks | `#/board` | the Board nav link |
+| 3 | Chat with an agent | a `#/team/chats/<id>` page | the Agents nav link |
 | 4 | Your own task | the "+ New task" dialog was opened | the "+ New task" button |
-| 5 | Notifications | `#/me` | the notification settings |
+| 5 | Notifications | `#/me` | the Notifications nav link |
 
 Admins get only the admin track, which covers chat and tasks too.
 

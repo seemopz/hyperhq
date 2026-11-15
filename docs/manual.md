@@ -101,6 +101,36 @@ There is no self sign-up. The Owner creates your login (see [Members](#members))
 
 Five wrong passwords within 15 minutes block further tries for that account for a while. Different spellings of your name count as one.
 
+### Getting started with Hypi
+
+**Hypi** is a small pixel robot in the bottom-right corner that shows you around. It is a scripted guide, not an agent. It costs no tokens and works before Claude access is set up.
+
+What Hypi offers depends on your role:
+
+- **Company admins** get the setup steps. Each step ticks itself off once the thing exists in the company:
+  1. **Claude access**: a credential for the company or for a department.
+  2. **Mission**: a mission text.
+  3. **Goals**: a first goal.
+  4. **Chat with an agent**: a chat you started.
+  5. **A first connector** (optional).
+  6. **Invite a person** (optional). Only the Owner adds people, so other admins skip this step.
+  7. **A first task**.
+- **Everyone else** gets a short tour: **Inbox**, **Board**, a chat with an agent, **+ New task** and **Notifications**. A step ticks off when you have opened that page.
+
+The buttons in Hypi's bubble:
+
+- **Show me** opens the right page and makes the button or field to use glow.
+- **Skip step** moves on.
+- **Later** (or **–**) shrinks Hypi to the robot. Click the robot to open the guide again.
+- **Close guide** hides Hypi.
+- Each line in the checklist is a button too: it shows you that step again.
+
+Once every required step is done or skipped, Hypi says so; **Close** ends the guide. An admin whose company is already set up never sees it.
+
+To bring Hypi back, press **?** and click **Show the guide again**.
+
+Your progress is kept in this browser only. On another device or browser, the tour starts again.
+
 ### Sign in with LDAP
 
 If the owner configured LDAP, enter your LDAP uid as the username and your LDAP password.
