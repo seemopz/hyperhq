@@ -118,8 +118,15 @@ export function Modal({ title, onClose, narrow, children }: { title: ReactNode; 
       opener?.focus?.();
     };
   }, []);
+  // A click on the backdrop closes, like Esc; only when it also started there, so selecting text out of a field never closes.
+  const downOutside = useRef(false);
+  const outside = (e: { target: EventTarget; clientX: number; clientY: number }) => {
+    const r = ref.current!.getBoundingClientRect();
+    return e.target === ref.current && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom);
+  };
   return createPortal(
-    <dialog ref={ref} className={narrow ? "modal narrow" : "modal"} aria-labelledby={id} onCancel={(e) => { e.preventDefault(); onClose(); }}>
+    <dialog ref={ref} className={narrow ? "modal narrow" : "modal"} aria-labelledby={id} onCancel={(e) => { e.preventDefault(); onClose(); }}
+      onMouseDown={(e) => { downOutside.current = outside(e); }} onClick={(e) => { if (downOutside.current && outside(e)) onClose(); }}>
       <fieldset className="pane">
         <legend><h2 id={id}>{title}</h2></legend>
         {children}
