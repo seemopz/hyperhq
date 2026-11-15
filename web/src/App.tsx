@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, ApiError, co, getLive, SESSION_ENDED, type Agent, type User } from "./api";
-import { ADMIN_SECTIONS, href, useRoute, type Route } from "./router";
+import { ADMIN_GROUPS, ADMIN_SECTIONS, adminGroup, groupSections, href, useRoute, type AdminSection, type Route } from "./router";
 import { keyText, movePane, useHotkeyHandler, useHotkeyList, useHotkeys, type Hotkey } from "./hotkeys";
 import { Inbox } from "./views/Inbox";
 import { Board } from "./views/Board";
@@ -61,7 +61,7 @@ export function shellState(status: number): ShellState {
 
 type Block = { title: "work" | "team" | "company" | "admin"; items: { key: string; route: Route; text: string }[] };
 
-/// The nav blocks for a role. Keys 1-9 number the items in order (0 is the notifications); admins get the Admin block, System only for the Owner.
+/// The nav blocks for a role. Keys 1-9 number the items in order (0 is the notifications); admins get the Admin block, whose System opens the audit log for admins who are not the Owner.
 export function navBlocks(role: string, owner: boolean): Block[] {
   const blocks: { title: Block["title"]; items: [Route, string][] }[] = [
     { title: "work", items: [[{ view: "inbox" }, "Inbox"], [{ view: "board" }, "Board"], [{ view: "projects" }, "Projects"], [{ view: "docs" }, "Docs"], [{ view: "notes" }, "Notes"]] },
@@ -71,7 +71,7 @@ export function navBlocks(role: string, owner: boolean): Block[] {
   if (role === "admin") {
     blocks.push({
       title: "admin",
-      items: ADMIN_SECTIONS.filter(([id]) => id !== "system" || owner).map(([section, text]): [Route, string] => [{ view: "admin", section }, text]),
+      items: ADMIN_GROUPS.map(([text, sections]): [Route, string] => [{ view: "admin", section: groupSections(sections, owner)[0] }, text]),
     });
   }
   let n = 0;
@@ -179,8 +179,8 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
 
   // The nav item a page belongs to.
   const current: string =
-    route.view === "task" ? "board" : route.view === "department" ? "departments" : route.view === "agent" || route.view === "chat" ? "agents" : route.view === "doc" ? "docs" : route.view === "note" ? "notes" : route.view === "admin" ? `admin/${route.section}` : route.view;
-  const itemId = (r: Route) => (r.view === "admin" ? `admin/${r.section}` : r.view);
+    route.view === "task" ? "board" : route.view === "department" ? "departments" : route.view === "agent" || route.view === "chat" ? "agents" : route.view === "doc" ? "docs" : route.view === "note" ? "notes" : route.view === "admin" ? `admin/${adminGroup(route.section)[0]}` : route.view;
+  const itemId = (r: Route) => (r.view === "admin" ? `admin/${adminGroup(r.section)[0]}` : r.view);
   const runs = new Map(usage?.agents.map((u) => [u.key, u.runs]));
   return (
     <ShellContext.Provider value={{ newTask, role: role ?? "member", ...depts, refreshUser: () => { api<{ user: User }>("GET", "/auth/me").then((r) => onUser(r.user), () => undefined); }, agents, refreshAgents: agentsPoll.reload }}>
@@ -225,6 +225,7 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
           </div>
           {/* Keyed by item: switching never carries a draft over to the next one. */}
           <main className="main" id="main" tabIndex={-1} ref={mainRef}>
+            {route.view === "admin" && (role === "admin" || route.section === "system") && <AdminTabs section={route.section} owner={user.instance_admin} company={ready && role === "admin"} />}
             {route.view === "me" ? <Notifications /> : route.view === "admin" && route.section === "system" && user.instance_admin ? <System />
               : status === "no-company" ? (
                 <Pane title="no company" h1 className="full">
@@ -297,6 +298,19 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
       )}
       {popup && typeof popup === "object" && <NewTask project={popup.newTask} close={close} />}
     </ShellContext.Provider>
+  );
+}
+
+/// The sections of the current admin group as tabs; nothing for a group of one. An Owner who is not a company admin sees only Instance.
+function AdminTabs({ section, owner, company }: { section: AdminSection; owner: boolean; company: boolean }) {
+  const list = groupSections(adminGroup(section)[1], owner).filter((s) => company || s === "system");
+  if (list.length < 2) return null;
+  return (
+    <nav className="tabs full" aria-label={adminGroup(section)[0]}>
+      {list.map((s) => (
+        <a key={s} href={href({ view: "admin", section: s })} aria-current={s === section ? "page" : undefined}>{ADMIN_SECTIONS.find(([id]) => id === s)![1]}</a>
+      ))}
+    </nav>
   );
 }
 

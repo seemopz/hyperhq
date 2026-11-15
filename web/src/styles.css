@@ -179,8 +179,8 @@ dialog.modal > .pane { padding: 6px 16px 14px; }
 .empty .btn { margin-top: 6px; }
 .savebar { position: sticky; bottom: calc(var(--status-h, 32px) + 8px); z-index: 6; display: flex; gap: 10px; align-items: center; padding: 6px 12px; background: var(--panel); border: 1px solid var(--frame); }
 .tabs { display: flex; flex-wrap: wrap; border-bottom: 1px solid var(--line); align-self: stretch; }
-.tabs button { padding: 6px 14px; color: var(--fg2); border-bottom: 2px solid transparent; }
-.tabs button[aria-selected="true"] { color: var(--vio); border-bottom-color: var(--vio); }
+.tabs button, .tabs a { padding: 6px 14px; color: var(--fg2); border-bottom: 2px solid transparent; text-decoration: none; }
+.tabs button[aria-selected="true"], .tabs a[aria-current="page"] { color: var(--vio); border-bottom-color: var(--vio); }
 .segmented { display: inline-flex; flex-wrap: wrap; align-self: flex-start; border: 1px solid var(--line2); }
 .segmented button { padding: 3px 10px; color: var(--fg2); }
 .segmented button[aria-checked="true"] { background: var(--vio); color: var(--on-vio); }
@@ -336,7 +336,7 @@ textarea.prompt { min-height: 16rem; font-family: var(--sans); font-size: 15px; 
   .nav .links { flex-direction: row; flex-wrap: nowrap; gap: 4px; overflow-x: auto; }
   .nav.navfoot { margin-top: 0; flex-direction: row; flex-wrap: wrap; gap: 4px; }
   .nav a, .nav .navbtn { min-height: 44px; align-items: center; white-space: nowrap; }
-  .btn, .tabs button, .segmented button, .more > summary, .tmore > summary { min-height: 44px; }
+  .btn, .tabs button, .tabs a, .segmented button, .more > summary, .tmore > summary { min-height: 44px; }
   .btn, .segmented button { min-width: 44px; }
   .more > summary { display: flex; align-items: center; }
   input, textarea, select { font-size: 16px; min-height: 44px; }

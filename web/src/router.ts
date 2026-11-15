@@ -4,16 +4,29 @@ import { useEffect, useState } from "react";
 export const ADMIN_SECTIONS = [
   ["settings", "Settings"],
   ["claude", "Claude access"],
-  ["secrets", "Secrets"],
   ["connectors", "Connectors"],
-  ["templates", "Agent templates"],
+  ["secrets", "Secrets & keys"],
   ["gates", "Approval gates"],
   ["deck", "Nextcloud mirror"],
+  ["system", "Instance"],
   ["audit", "Audit log"],
-  ["system", "System"],
 ] as const;
 export type AdminSection = (typeof ADMIN_SECTIONS)[number][0];
 const isSection = (s: string | undefined): s is AdminSection => ADMIN_SECTIONS.some(([id]) => id === s);
+
+/// The admin nav: one item per group, the group's sections as tabs on its page. "system" (Instance) is for the Owner only.
+export const ADMIN_GROUPS: [string, AdminSection[]][] = [
+  ["Settings", ["settings"]],
+  ["Claude access", ["claude"]],
+  ["Integrations", ["connectors", "secrets", "gates", "deck"]],
+  ["System", ["system", "audit"]],
+];
+
+/// The sections of a group one may open: Instance only for the Owner.
+export const groupSections = (sections: AdminSection[], owner: boolean) => sections.filter((s) => s !== "system" || owner);
+
+/// The group a section belongs to.
+export const adminGroup = (section: AdminSection) => ADMIN_GROUPS.find(([, list]) => list.includes(section))!;
 
 export type Route =
   | { view: "me" | "inbox" | "board" | "docs" | "notes" | "projects" | "departments" | "agents" | "people" | "mission" | "costs" }
@@ -42,6 +55,8 @@ export function parse(hash: string): Route {
     case "company":
       return { view: b === "costs" ? "costs" : "mission" };
     case "admin":
+      // Agent templates moved to the Agents page.
+      if (b === "templates") return { view: "agents" };
       return { view: "admin", section: isSection(b) ? b : "settings" };
     default:
       return { view: "inbox" };

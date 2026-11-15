@@ -4,8 +4,8 @@ import { useHotkeys } from "../../hotkeys";
 import { usePoll } from "../../poll";
 import { href } from "../../router";
 import { Button, Empty, ErrorLine, Field, Modal, Pane, useAction, useShell, useToast } from "../common";
-import { connectorSecrets, settle, type Connector, type Secret } from "./model";
-import { useCursor } from "./parts";
+import { connectorSecrets, PRESETS, settle, type Connector, type Preset, type Secret } from "./model";
+import { FormActions, useCursor } from "./parts";
 
 export const CONNECTOR_TEMPLATE = `{
   "name": "github",
@@ -58,7 +58,7 @@ export function ConnectorsView() {
   return (
     <Pane name="list" h1 className="full flush co" title={<>connectors <span className="co-sub">· {list.length}{missing > 0 && <span className="warn"> · {missing} missing a secret</span>}</span></>}>
       <div className="tools">
-        <span className="muted fill">Agents list the ones they use under <code>connectors:</code> in their AGENT.md. Projects add theirs to every run.</span>
+        <span className="muted fill">Connectors give agents tools like GitHub or Nextcloud. Agents list the ones they use under <code>connectors:</code> in their AGENT.md; projects add theirs to every run.</span>
         {admin ? <Button variant="primary" onClick={() => setEditing("")}>[n] New connector</Button> : <span className="muted">Only company admins change connectors.</span>}
         <span className="fhint">{admin ? "j/k select · e edit · x remove" : "j/k select"}</span>
       </div>
@@ -90,13 +90,70 @@ export function ConnectorsView() {
         );
       })}
       {data && list.length > 0 && <p className="hint co-line">Which agents use a connector is not available yet: their AGENT.md lists are not in the API.</p>}
-      {editing !== null && <ConnectorForm from={editing || null} close={() => setEditing(null)} done={reload} />}
+      {editing === "" && <NewConnector close={() => setEditing(null)} done={reload} />}
+      {editing && <ConnectorForm from={editing} close={() => setEditing(null)} done={reload} />}
     </Pane>
   );
 }
 
+/// Pick a kind (GitHub, Nextcloud, any URL, a program), fill in a few fields, tokens included; JSON for everything else.
+function NewConnector({ close, done }: { close: () => void; done: () => unknown }) {
+  const [preset, setPreset] = useState<Preset | "json">(PRESETS[0]);
+  if (preset === "json") return <ConnectorForm from={null} close={close} done={done} back={() => setPreset(PRESETS[0])} />;
+  return (
+    <Modal title="new connector" onClose={close}>
+      <div className="stack">
+        <div className="stack gap2" role="radiogroup" aria-label="Kind of connector">
+          {PRESETS.map((p) => (
+            <label key={p.id} className="inline">
+              <input type="radio" name="co-preset" checked={p === preset} onChange={() => setPreset(p)} />
+              <span>{p.label} <span className="muted">{p.hint}</span></span>
+            </label>
+          ))}
+          <label className="inline">
+            <input type="radio" name="co-preset" checked={false} onChange={() => setPreset("json")} />
+            <span>JSON <span className="muted">Write the connector by hand, for experts.</span></span>
+          </label>
+        </div>
+        <PresetForm key={preset.id} preset={preset} close={close} done={done} />
+      </div>
+    </Modal>
+  );
+}
+
+/// The preset's fields; saving creates the connector, then stores its secrets.
+function PresetForm({ preset, close, done }: { preset: Preset; close: () => void; done: () => unknown }) {
+  const [name, setName] = useState(preset.name);
+  const [v, setV] = useState<Record<string, string>>(() => Object.fromEntries(preset.fields.map((f) => [f.key, f.value ?? ""])));
+  const act = useAction();
+  const toast = useToast();
+  const save = () =>
+    act.run(async () => {
+      const { connector, secrets } = preset.build(name.trim(), v);
+      // The connector first: a name in use is refused before any secret is written.
+      await co("PUT", `/connectors/${encodeURIComponent(connector.name)}?create=true`, connector);
+      for (const [k, value] of Object.entries(secrets)) await co("PUT", `/secrets/${encodeURIComponent(k)}`, { value });
+    }, async () => { await done(); toast(`Connector ${name.trim()} added.`); close(); });
+  return (
+    <form className="stack" onSubmit={(e) => { e.preventDefault(); save(); }}>
+      <Field label="Name" hint="Agents list it by this name under connectors: in their AGENT.md. a–z, 0–9 and -.">
+        <input value={name} onChange={(e) => setName(e.target.value)} required pattern="[a-z0-9\-]{1,40}" autoComplete="off" spellCheck={false} autoFocus={!preset.name} />
+      </Field>
+      {preset.fields.map((f, i) => (
+        <Field key={f.key} label={f.optional ? <>{f.label} <span className="muted">optional</span></> : f.label}
+          hint={f.secret ? <>{f.hint ? `${f.hint} ` : ""}Stored encrypted as a secret; never shown again.</> : f.hint}>
+          <input type={f.secret ? "password" : "text"} value={v[f.key]} onChange={(e) => setV({ ...v, [f.key]: e.target.value })} placeholder={f.placeholder}
+            required={!f.optional} autoComplete={f.secret ? "new-password" : "off"} spellCheck={false} autoFocus={!!preset.name && i === 0} />
+        </Field>
+      ))}
+      <ErrorLine error={act.error} />
+      <FormActions busy={act.busy} save="Add connector" close={close} />
+    </form>
+  );
+}
+
 /// The connector as JSON; a new name must be free (the server refuses to replace a connector the page did not open).
-function ConnectorForm({ from, close, done }: { from: Connector | null; close: () => void; done: () => unknown }) {
+function ConnectorForm({ from, close, done, back }: { from: Connector | null; close: () => void; done: () => unknown; back?: () => void }) {
   const [text, setText] = useState(() => (from ? JSON.stringify(from, null, 2) : CONNECTOR_TEMPLATE));
   const act = useAction();
   const save = () =>
@@ -118,6 +175,7 @@ function ConnectorForm({ from, close, done }: { from: Connector | null; close: (
         <ErrorLine error={act.error} />
         <div className="row wrap">
           <Button variant="primary" type="submit" disabled={act.busy}>Save</Button>
+          {back && <Button onClick={back}>Back to the form</Button>}
           <Button onClick={close}>Cancel</Button>
         </div>
       </form>

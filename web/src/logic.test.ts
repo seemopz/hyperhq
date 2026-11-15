@@ -31,6 +31,8 @@ suite("router", () => {
     expect(href({ view: "department", id: "d1" })).toBe("#/team/departments/d1");
     // Routines live on the department page now.
     expect(parse("#/admin/routines")).toEqual({ view: "admin", section: "settings" });
+    // Agent templates live on the Agents page now.
+    expect(parse("#/admin/templates")).toEqual({ view: "agents" });
     expect(href({ view: "chat", id: "c1" })).toBe("#/team/chats/c1");
   });
 });
@@ -218,7 +220,6 @@ suite("inbox entries", () => {
 
 suite("nav", () => {
   const texts = (role: string, owner: boolean) => navBlocks(role, owner).map((b) => [b.title, b.items.map((i) => i.text)]);
-  const adminTexts = ADMIN_SECTIONS.map(([, t]) => t);
   it("gives members work, team and company", () => {
     expect(texts("member", false)).toEqual([
       ["work", ["Inbox", "Board", "Projects", "Docs", "Notes"]],
@@ -226,9 +227,11 @@ suite("nav", () => {
       ["company", ["Mission & goals", "Costs"]],
     ]);
   });
-  it("adds the admin block, with System for the Owner only", () => {
-    expect(texts("admin", false).at(-1)).toEqual(["admin", adminTexts.filter((t) => t !== "System")]);
-    expect(texts("admin", true).at(-1)).toEqual(["admin", adminTexts]);
+  it("adds the admin block; System opens Instance for the Owner, the audit log for other admins", () => {
+    expect(texts("admin", false).at(-1)).toEqual(["admin", ["Settings", "Claude access", "Integrations", "System"]]);
+    const system = (owner: boolean) => navBlocks("admin", owner).at(-1)!.items.at(-1)!.route;
+    expect(system(true)).toEqual({ view: "admin", section: "system" });
+    expect(system(false)).toEqual({ view: "admin", section: "audit" });
     expect(texts("member", true)).toHaveLength(3);
   });
   it("numbers the items 1-9 in order", () => {

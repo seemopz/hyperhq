@@ -79,7 +79,7 @@ The left column has up to four blocks. Admins see all four, members the first th
 | **work** | **Inbox** (`1`), **Board** (`2`), **Projects** (`3`), **Docs** (`4`), **Notes** (`5`) | `#/inbox`, `#/board`, `#/projects`, `#/docs`, `#/notes` |
 | **team** | **Departments** (`6`), **Agents** (`7`), **People** (`8`) | `#/team/departments`, `#/team/agents`, `#/team/people` |
 | **company** | **Mission & goals** (`9`), **Costs** | `#/company/mission`, `#/company/costs` |
-| **admin** | **Settings**, **Secrets**, **Connectors**, **Agent templates**, **Approval gates**, **Nextcloud mirror**, **Audit log**, and **System** (Owner only) | `#/admin/<section>`, e.g. `#/admin/secrets` |
+| **admin** | **Settings**, **Claude access**, **Integrations** (tabs: Connectors, Secrets & keys, Approval gates, Nextcloud mirror) and **System** (tabs: Instance for the Owner only, Audit log) | `#/admin/<section>`, e.g. `#/admin/secrets` |
 
 Single pages: `#/tasks/<id>`, `#/docs/<id>`, `#/notes/<id>`, `#/team/departments/<id>`, `#/team/agents/<id>`, `#/team/chats/<id>`. Routines are on each department's page. Your notifications are under `0` (`#/me`). `q` logs out, `[` and `]` move between panes, `?` lists the keys of the page.
 
@@ -757,9 +757,9 @@ Other actions:
 
 ### Agent templates
 
-Admins add git repositories that hold `AGENT.md` files. Every `AGENT.md` at any depth is a template.
+Admins add git repositories that hold `AGENT.md` files, in the **template sources** pane on the **Agents** page. Every `AGENT.md` at any depth is a template.
 
-1. Under **Add a source**, enter **Name**, **Git URL** and **Commit** (the full 40-character hash).
+1. Click **Add source** (`S`), enter **Name**, **Git URL** and **Commit** (the full 40-character hash).
 2. Click **Add**.
 
 To move a source to a new commit:
@@ -773,10 +773,13 @@ Tick **people may use it for personal agents** on a template to approve it for p
 
 ### Connectors
 
-Connectors are MCP servers agents may use. Admins manage them.
+Connectors are MCP servers agents may use. Admins manage them under **Integrations → Connectors**.
 
 1. Click **New connector**.
-2. Edit the JSON. Click **Save**.
+2. Pick a kind: **GitHub** (GitHub's hosted server; enter a personal access token), **Nextcloud** (`nextcloud-mcp-server` through `uvx`; enter URL, user and an app password), **Other server (URL)** (an optional token is sent as `Authorization: Bearer`), **Program on the server**, or **JSON**.
+3. Fill in the fields. Click **Add connector**.
+
+Tokens and passwords become company secrets named `<connector>:token` or `<connector>:password`; the connector refers to them. **Edit** shows a connector as JSON, for example:
 
 ```json
 {
