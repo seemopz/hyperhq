@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { Component, useEffect, useRef, useState, type ReactNode } from "react";
 import { co, type User } from "../api";
-import { adminDone, finished, FRESH, greets, GUIDE_EVENT, GUIDE_SEED, loadGuide, markSeen, nextStep, saveGuide, STEPS, trackFor, visitedStep, type AdminData, type Step } from "../guide";
+import { adminDone, adminLoaded, finished, FRESH, greets, GUIDE_EVENT, GUIDE_SEED, loadGuide, markSeen, nextStep, pollEvery, saveGuide, STEPS, trackFor, visitedStep, type AdminData, type Step } from "../guide";
 import { usePoll } from "../poll";
 import { href, type Route } from "../router";
 import { Avatar, Button, useShell } from "./common";
@@ -47,7 +47,22 @@ async function fetchAdmin(): Promise<AdminData> {
 
 /// Hypi, the onboarding guide: a scripted pixel mascot in the bottom-right corner. Admins get the setup
 /// steps (ticked from the company's data), everyone else a short tour (ticked by visiting).
-export function Guide({ user, role, route }: { user: User; role: string; route: Route }) {
+export function Guide(props: { user: User; role: string; route: Route }) {
+  return <Quiet><Hypi {...props} /></Quiet>;
+}
+
+/// A broken guide must never blank the whole page: it disappears instead.
+class Quiet extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    return this.state.failed ? null : this.props.children;
+  }
+}
+
+function Hypi({ user, role, route }: { user: User; role: string; route: Route }) {
   const { agents } = useShell();
   const track = trackFor(role);
   const steps = STEPS[track];
@@ -59,7 +74,8 @@ export function Guide({ user, role, route }: { user: User; role: string; route: 
     return () => window.removeEventListener(GUIDE_EVENT, again);
   }, [user.id]);
   const st = stored ?? FRESH;
-  const save = (patch: Partial<typeof st>) => saveGuide(user.id, { ...st, ...patch });
+  // Read before write: another tab may have closed or skipped meanwhile.
+  const save = (patch: Partial<typeof st>) => saveGuide(user.id, { ...(loadGuide(user.id) ?? st), ...patch });
 
   // The tour counts visits even while the guide is collapsed or closed.
   useEffect(() => {
@@ -67,13 +83,23 @@ export function Guide({ user, role, route }: { user: User; role: string; route: 
     if (step) markSeen(user.id, step);
   }, [track, route, user.id]);
 
-  // After "Show me" Hypi shrinks out of the way and comes back once the step is done.
+  // After "Show me" Hypi shrinks out of the way and comes back once the step is done (or after a minute).
   const [pointing, setPointing] = useState(false);
-  const polling = track === "admin" && !st.closed;
-  const poll = usePoll(async () => (polling ? fetchAdmin() : null), pointing ? 5_000 : 15_000, [polling]);
+  useEffect(() => {
+    if (!pointing) return;
+    const t = setTimeout(() => setPointing(false), 60_000);
+    return () => clearTimeout(t);
+  }, [pointing]);
+  const [settled, setSettled] = useState(false);
+  const active = track === "admin" && !st.closed;
+  const poll = usePoll(async () => (active ? fetchAdmin() : null), pollEvery({ active, pointing, collapsed: st.collapsed, all: settled }), [active]);
   const at = href(route);
   // Not a usePoll dependency: that would blank the data, and Hypi with it, on every page change.
-  useEffect(() => { if (polling) poll.reload(); }, [at, st.collapsed]); // eslint-disable-line react-hooks/exhaustive-deps
+  const mounted = useRef(false);
+  useEffect(() => {
+    if (!mounted.current) return void (mounted.current = true);
+    if (active && !settled && (!st.collapsed || pointing)) poll.reload();
+  }, [at, st.collapsed]); // eslint-disable-line react-hooks/exhaustive-deps
   const admin = poll.data;
   const done = track === "admin" ? (admin ? adminDone(admin, user.id) : null) : new Set(st.seen);
   const count = done?.size ?? -1;
@@ -86,11 +112,15 @@ export function Guide({ user, role, route }: { user: User; role: string; route: 
     before.current = count;
   }, [count]); // eslint-disable-line react-hooks/exhaustive-deps
   const all = done !== null && finished(steps, done, st.skipped);
+  useEffect(() => setSettled(all), [all]);
   // First look: an admin whose setup is complete never sees the guide; anyone else has now started it.
+  // An admin's first look waits for every check to answer, so one failed request cannot open it.
+  const decided = stored !== null || (track === "admin" ? admin !== null && adminLoaded(admin) : true);
   useEffect(() => {
-    if (done === null || loadGuide(user.id) !== null) return;
+    // Read fresh: a visit stored in this same commit must not be overwritten.
+    if (!decided || done === null || loadGuide(user.id) !== null) return;
     saveGuide(user.id, all && track === "admin" ? { ...FRESH, closed: true } : FRESH);
-  }, [done === null, all, track, user.id]);
+  }, [decided, all, track, user.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const next = done ? nextStep(steps, done, st.skipped) : null;
   const fresh = done !== null && greets(firstVisit, done, st.skipped);
@@ -105,7 +135,7 @@ export function Guide({ user, role, route }: { user: User; role: string; route: 
     return () => clearTimeout(t);
   }, [line]);
 
-  if (st.closed || done === null) return null;
+  if (st.closed || done === null || stored === null) return null;
   const bot = <Avatar name="Hypi" agent bot={{ avatar: GUIDE_SEED, role: null, paused: false }} size={st.collapsed ? 32 : 64} status={talking ? "running" : "idle"} />;
   if (st.collapsed) {
     return (

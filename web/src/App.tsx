@@ -147,7 +147,7 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
   const close = () => setPopup(null);
   const newTask = (project?: string) => {
     if (!ready) return toast("No company yet.");
-    markSeen(user.id, "task");
+    if (role !== "admin") markSeen(user.id, "task"); // admins: /tasks says whether a task exists
     setPopup({ newTask: project ?? "" });
   };
   const go = (r: Route) => (location.hash = href(r));

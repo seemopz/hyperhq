@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { adminDone, finished, greets, loadGuide, markSeen, nextStep, resetGuide, saveGuide, STEPS, trackFor, visitedStep, type AdminData } from "./guide";
+import { adminDone, adminLoaded, finished, greets, pollEvery, loadGuide, markSeen, nextStep, resetGuide, saveGuide, STEPS, trackFor, visitedStep, type AdminData } from "./guide";
 
 const full: AdminData = {
   credentials: { company: [{}], departments: [] },
@@ -59,6 +59,20 @@ describe("tracks and steps", () => {
   });
 });
 
+describe("polling", () => {
+  it("polls only while it can change what Hypi shows", () => {
+    expect(pollEvery({ active: false, pointing: false, collapsed: false, all: false })).toBe(0);
+    expect(pollEvery({ active: true, pointing: false, collapsed: false, all: true })).toBe(0);
+    expect(pollEvery({ active: true, pointing: false, collapsed: true, all: false })).toBe(0);
+    expect(pollEvery({ active: true, pointing: true, collapsed: true, all: false })).toBe(5_000);
+    expect(pollEvery({ active: true, pointing: false, collapsed: false, all: false })).toBe(15_000);
+  });
+  it("decides the first look only on complete data", () => {
+    expect(adminLoaded(full)).toBe(true);
+    expect(adminLoaded({ ...full, tasks: null })).toBe(false);
+  });
+});
+
 describe("greets", () => {
   it("says hello on the first visit, also when landing on the Inbox already ticked the first step", () => {
     expect(greets(true, new Set(["inbox"]), [])).toBe(true);
@@ -101,9 +115,14 @@ describe("storage", () => {
     markSeen("u", "board");
     expect(heard).toHaveBeenCalledOnce();
   });
+  it("keeps progress for the page when storage is blocked", () => {
+    vi.stubGlobal("localStorage", { getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("blocked"); }, removeItem: () => { throw new Error("blocked"); } });
+    saveGuide("blocked", { closed: true, skipped: [], seen: [], collapsed: false });
+    expect(loadGuide("blocked")?.closed).toBe(true);
+  });
   it("load falls back without storage", () => {
     vi.stubGlobal("localStorage", { getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("blocked"); }, removeItem: () => { throw new Error("blocked"); } });
-    expect(loadGuide("u")).toBeNull();
+    expect(loadGuide("nobody")).toBeNull();
     expect(() => saveGuide("u", { closed: true, skipped: [], seen: [], collapsed: false })).not.toThrow();
     expect(() => resetGuide("u")).not.toThrow();
   });

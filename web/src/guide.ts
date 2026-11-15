@@ -81,6 +81,19 @@ export function greets(firstVisit: boolean, done: Set<string>, skipped: string[]
   return firstVisit && skipped.length === 0 && done.size <= 1;
 }
 
+/// Every admin check answered: only then may the first look close the guide for good.
+export function adminLoaded(d: AdminData): boolean {
+  return Object.values(d).every((v) => v !== null);
+}
+
+/// How often the admin checks run (0: not at all): fast right after "Show me", never while Hypi is
+/// closed, shrunk by "Later" or done.
+export function pollEvery(p: { active: boolean; pointing: boolean; collapsed: boolean; all: boolean }): number {
+  if (!p.active || p.all) return 0;
+  if (p.pointing) return 5_000;
+  return p.collapsed ? 0 : 15_000;
+}
+
 export interface GuideState { closed: boolean; skipped: string[]; seen: string[]; collapsed: boolean }
 export const FRESH: GuideState = { closed: false, skipped: [], seen: [], collapsed: false };
 
@@ -88,17 +101,24 @@ export const FRESH: GuideState = { closed: false, skipped: [], seen: [], collaps
 const key = (user: string) => `hyperhq.guide.${user}`;
 const changed = () => { if (typeof window !== "undefined") window.dispatchEvent(new Event(GUIDE_EVENT)); };
 
-/// The stored progress, or null when nothing is stored (or storage is blocked).
+// The progress of this page: what counts when storage is blocked or empty.
+const page = new Map<string, GuideState>();
+
+/// The stored progress, or null when nothing is stored yet.
 export function loadGuide(user: string): GuideState | null {
   try {
     const raw = localStorage.getItem(key(user));
-    return raw ? { ...FRESH, ...JSON.parse(raw) } : null;
-  } catch {
-    return null;
-  }
+    if (raw) {
+      const v = JSON.parse(raw);
+      const list = (x: unknown) => (Array.isArray(x) ? x.filter((i): i is string => typeof i === "string") : []);
+      return { closed: v?.closed === true, collapsed: v?.collapsed === true, skipped: list(v?.skipped), seen: list(v?.seen) };
+    }
+  } catch { /* blocked or broken: fall back to this page's progress */ }
+  return page.get(user) ?? null;
 }
 
 export function saveGuide(user: string, s: GuideState) {
+  page.set(user, s);
   try { localStorage.setItem(key(user), JSON.stringify(s)); } catch { /* no storage: progress lasts for this page */ }
   changed();
 }
