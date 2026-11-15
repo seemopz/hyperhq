@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { co, type User } from "../api";
-import { adminDone, finished, FRESH, GUIDE_EVENT, GUIDE_SEED, loadGuide, markSeen, nextStep, saveGuide, STEPS, trackFor, visitedStep, type AdminData, type Step } from "../guide";
+import { adminDone, finished, FRESH, greets, GUIDE_EVENT, GUIDE_SEED, loadGuide, markSeen, nextStep, saveGuide, STEPS, trackFor, visitedStep, type AdminData, type Step } from "../guide";
 import { usePoll } from "../poll";
 import { href, type Route } from "../router";
 import { Avatar, Button, useShell } from "./common";
@@ -52,6 +52,7 @@ export function Guide({ user, role, route }: { user: User; role: string; route: 
   const track = trackFor(role);
   const steps = STEPS[track];
   const [stored, setStored] = useState(() => loadGuide(user.id));
+  const [firstVisit] = useState(() => stored === null);
   useEffect(() => {
     const again = () => setStored(loadGuide(user.id));
     window.addEventListener(GUIDE_EVENT, again);
@@ -66,9 +67,24 @@ export function Guide({ user, role, route }: { user: User; role: string; route: 
     if (step) markSeen(user.id, step);
   }, [track, route, user.id]);
 
-  const polling = track === "admin" && !st.closed && !st.collapsed;
-  const admin = usePoll(async () => (polling ? fetchAdmin() : null), 15_000, [polling, href(route)]).data;
+  // After "Show me" Hypi shrinks out of the way and comes back once the step is done.
+  const [pointing, setPointing] = useState(false);
+  const polling = track === "admin" && !st.closed;
+  const poll = usePoll(async () => (polling ? fetchAdmin() : null), pointing ? 5_000 : 15_000, [polling]);
+  const at = href(route);
+  // Not a usePoll dependency: that would blank the data, and Hypi with it, on every page change.
+  useEffect(() => { if (polling) poll.reload(); }, [at, st.collapsed]); // eslint-disable-line react-hooks/exhaustive-deps
+  const admin = poll.data;
   const done = track === "admin" ? (admin ? adminDone(admin, user.id) : null) : new Set(st.seen);
+  const count = done?.size ?? -1;
+  const before = useRef(count);
+  useEffect(() => {
+    if (pointing && before.current >= 0 && count > before.current) {
+      setPointing(false);
+      save({ collapsed: false });
+    }
+    before.current = count;
+  }, [count]); // eslint-disable-line react-hooks/exhaustive-deps
   const all = done !== null && finished(steps, done, st.skipped);
   // First look: an admin whose setup is complete never sees the guide; anyone else has now started it.
   useEffect(() => {
@@ -77,7 +93,7 @@ export function Guide({ user, role, route }: { user: User; role: string; route: 
   }, [done === null, all, track, user.id]);
 
   const next = done ? nextStep(steps, done, st.skipped) : null;
-  const fresh = done !== null && done.size === 0 && st.skipped.length === 0;
+  const fresh = done !== null && greets(firstVisit, done, st.skipped);
   const ownerOnly = (s: Step) => s.id === "invite" && !user.instance_admin;
   const line = all || !next ? DONE[track] : `${fresh ? HELLO : ""}${next.say}${ownerOnly(next) ? " Only the Owner adds people – ask them." : ""}`;
 
@@ -94,13 +110,15 @@ export function Guide({ user, role, route }: { user: User; role: string; route: 
   if (st.collapsed) {
     return (
       <aside className="guide mini" aria-label="Getting started">
-        <button type="button" className="guide-bot" aria-label="Open the guide" onClick={() => save({ collapsed: false })}>{bot}</button>
+        <button type="button" className="guide-bot" aria-label="Open the guide" onClick={() => { setPointing(false); save({ collapsed: false }); }}>{bot}</button>
       </aside>
     );
   }
   const show = (s: Step) => {
     const to: Route | undefined = s.go === "agent" ? (agents[0] ? { view: "agent", id: agents[0].id } : { view: "agents" }) : s.go;
     if (to) location.hash = href(to);
+    setPointing(true);
+    save({ collapsed: true });
     glow(s.glow);
   };
   const mark = (s: Step) => (done.has(s.id) ? ["✓", "done"] : st.skipped.includes(s.id) ? ["–", "skipped"] : ["○", "open"]);

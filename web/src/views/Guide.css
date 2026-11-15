@@ -15,5 +15,5 @@
 .guide-steps .skipped button { color: var(--fg3); }
 
 /* The thing "Show me" points at. */
-.guide-glow { outline: 2px solid var(--vio); outline-offset: 3px; animation: guide-pulse 1.2s ease-in-out infinite; }
-@keyframes guide-pulse { 50% { box-shadow: 0 0 0 8px var(--glow-a); outline-color: var(--sky); } }
+.guide-glow { outline: 2px solid var(--vio); outline-offset: 3px; box-shadow: 0 0 14px 3px var(--vio); animation: guide-pulse 1.2s ease-in-out infinite; }
+@keyframes guide-pulse { 50% { box-shadow: 0 0 2px 0 var(--vio); outline-color: var(--sky); } }

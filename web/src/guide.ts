@@ -9,7 +9,7 @@ export type Track = "admin" | "member";
 export interface Step { id: string; title: string; say: string; optional?: boolean; go?: Route | "agent"; glow: string }
 
 /// The mascot's bot seed (web/src/bot.ts).
-export const GUIDE_SEED = "hypi";
+export const GUIDE_SEED = "hypi-48";
 /// Fired on `window` after every stored change, so the guide re-reads.
 export const GUIDE_EVENT = "hyperhq:guide";
 
@@ -73,6 +73,12 @@ export function nextStep(steps: Step[], done: Set<string>, skipped: string[]): S
 /// Every required step done or skipped; open optional ones do not keep the guide open.
 export function finished(steps: Step[], done: Set<string>, skipped: string[]): boolean {
   return steps.every((s) => s.optional || done.has(s.id) || skipped.includes(s.id));
+}
+
+/// Hypi says hello on the person's first visit until they skip or finish a second step (landing on the
+/// Inbox already ticks the tour's first one; after `hyperhq setup` Claude access is usually done).
+export function greets(firstVisit: boolean, done: Set<string>, skipped: string[]): boolean {
+  return firstVisit && skipped.length === 0 && done.size <= 1;
 }
 
 export interface GuideState { closed: boolean; skipped: string[]; seen: string[]; collapsed: boolean }

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { adminDone, finished, loadGuide, markSeen, nextStep, resetGuide, saveGuide, STEPS, trackFor, visitedStep, type AdminData } from "./guide";
+import { adminDone, finished, greets, loadGuide, markSeen, nextStep, resetGuide, saveGuide, STEPS, trackFor, visitedStep, type AdminData } from "./guide";
 
 const full: AdminData = {
   credentials: { company: [{}], departments: [] },
@@ -56,6 +56,18 @@ describe("tracks and steps", () => {
     const required = STEPS.admin.filter((s) => !s.optional).map((s) => s.id);
     expect(finished(STEPS.admin, new Set(required.slice(1)), [required[0]])).toBe(true);
     expect(finished(STEPS.admin, new Set(required.slice(1)), [])).toBe(false);
+  });
+});
+
+describe("greets", () => {
+  it("says hello on the first visit, also when landing on the Inbox already ticked the first step", () => {
+    expect(greets(true, new Set(["inbox"]), [])).toBe(true);
+    expect(greets(true, new Set(), [])).toBe(true);
+  });
+  it("stays quiet on later visits, after a skip or once more than one step is done", () => {
+    expect(greets(false, new Set(), [])).toBe(false);
+    expect(greets(true, new Set(), ["claude"])).toBe(false);
+    expect(greets(true, new Set(["claude", "mission"]), [])).toBe(false);
   });
 });
 
