@@ -39,7 +39,7 @@ export function trackFor(role: string): Track {
 /// What the admin checks fetch; null where a request failed.
 export interface AdminData {
   credentials: { company: unknown[]; departments: { list: unknown[] }[] } | null;
-  mission: { text: string } | null;
+  mission: { text: string | null } | null;
   goals: unknown[] | null;
   chats: { created_by: string }[] | null;
   connectors: unknown[] | null;
@@ -52,7 +52,7 @@ export function adminDone(d: AdminData, me: string): Set<string> {
   const done = new Set<string>();
   const c = d.credentials;
   if (c && (c.company.length > 0 || c.departments.some((x) => x.list.length > 0))) done.add("claude");
-  if (d.mission?.text.trim()) done.add("mission");
+  if (d.mission?.text?.trim()) done.add("mission");
   if (d.goals?.length) done.add("goals");
   if (d.chats?.some((x) => x.created_by === me)) done.add("chat");
   if (d.connectors?.length) done.add("connector");

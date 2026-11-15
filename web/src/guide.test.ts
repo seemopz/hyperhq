@@ -31,6 +31,8 @@ describe("adminDone", () => {
   });
   it("needs a non-blank mission", () => {
     expect(adminDone({ ...none, mission: { text: "  " } }, "me").has("mission")).toBe(false);
+    // The API answers {text: null} while no mission is set.
+    expect(adminDone({ ...none, mission: { text: null } }, "me").has("mission")).toBe(false);
   });
 });
 
