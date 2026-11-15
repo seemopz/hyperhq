@@ -116,7 +116,14 @@ Existing members see the tour once after the deploy too (the user's decision): o
   - New lines are announced through `aria-live="polite"`.
   - All buttons are reachable by keyboard.
   - It takes no global hotkey of its own.
-- **Polling:** the admin checks run on open, on route change and when the guide is expanded; every 15 s while it is open or collapsed, every 5 s right after "Show me" (decided in the dev stack: "Show me" now shrinks Hypi, which covered the next target, and Hypi comes back once the step ticks). Not at all once closed.
+- **Show me shrinks Hypi** (decided in the dev stack: the open bubble covered the next target). Hypi comes back
+  by itself once a step ticks; a click on the robot always opens it.
+- **Polling** (`pollEvery` in `web/src/guide.ts`):
+  - The admin checks run on open, on route change and when Hypi is opened, then every 15 s.
+  - After "Show me" they run every 5 s for a minute, then every 15 s, and stop after 15 minutes.
+  - They do not run while Hypi is shrunk by "Later", closed, or once every required step is done.
+- **First look:** an admin with nothing stored is closed for good only when all seven checks answered and
+  every required step is done. A failed check never hides Hypi; it only counts that step as not done.
 
 ## Storage
 

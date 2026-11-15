@@ -61,11 +61,14 @@ describe("tracks and steps", () => {
 
 describe("polling", () => {
   it("polls only while it can change what Hypi shows", () => {
-    expect(pollEvery({ active: false, pointing: false, collapsed: false, all: false })).toBe(0);
-    expect(pollEvery({ active: true, pointing: false, collapsed: false, all: true })).toBe(0);
-    expect(pollEvery({ active: true, pointing: false, collapsed: true, all: false })).toBe(0);
-    expect(pollEvery({ active: true, pointing: true, collapsed: true, all: false })).toBe(5_000);
-    expect(pollEvery({ active: true, pointing: false, collapsed: false, all: false })).toBe(15_000);
+    const on = { active: true, pointing: false, fast: false, collapsed: false, all: false };
+    expect(pollEvery({ ...on, active: false })).toBe(0);
+    expect(pollEvery({ ...on, all: true })).toBe(0);
+    expect(pollEvery({ ...on, collapsed: true })).toBe(0);
+    expect(pollEvery({ ...on, collapsed: true, pointing: true, fast: true })).toBe(5_000);
+    // Real steps (a token, a mission) take longer than the fast minute: keep watching, slower.
+    expect(pollEvery({ ...on, collapsed: true, pointing: true })).toBe(15_000);
+    expect(pollEvery(on)).toBe(15_000);
   });
   it("decides the first look only on complete data", () => {
     expect(adminLoaded(full)).toBe(true);

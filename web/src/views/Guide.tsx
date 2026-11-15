@@ -83,16 +83,20 @@ function Hypi({ user, role, route }: { user: User; role: string; route: Route })
     if (step) markSeen(user.id, step);
   }, [track, route, user.id]);
 
-  // After "Show me" Hypi shrinks out of the way and comes back once the step is done (or after a minute).
+  // After "Show me" Hypi shrinks out of the way and comes back once the step is done: watched closely
+  // for a minute, then at the normal pace, given up after 15 minutes (a click on the robot always works).
   const [pointing, setPointing] = useState(false);
+  const [fast, setFast] = useState(false);
   useEffect(() => {
     if (!pointing) return;
-    const t = setTimeout(() => setPointing(false), 60_000);
-    return () => clearTimeout(t);
+    setFast(true);
+    const slow = setTimeout(() => setFast(false), 60_000);
+    const stop = setTimeout(() => setPointing(false), 15 * 60_000);
+    return () => { clearTimeout(slow); clearTimeout(stop); };
   }, [pointing]);
   const [settled, setSettled] = useState(false);
   const active = track === "admin" && !st.closed;
-  const poll = usePoll(async () => (active ? fetchAdmin() : null), pollEvery({ active, pointing, collapsed: st.collapsed, all: settled }), [active]);
+  const poll = usePoll(async () => (active ? fetchAdmin() : null), pollEvery({ active, pointing, fast, collapsed: st.collapsed, all: settled }), [active]);
   const at = href(route);
   // Not a usePoll dependency: that would blank the data, and Hypi with it, on every page change.
   const mounted = useRef(false);
@@ -128,6 +132,16 @@ function Hypi({ user, role, route }: { user: User; role: string; route: Route })
   const line = all || !next ? DONE[track] : `${fresh ? HELLO : ""}${next.say}${ownerOnly(next) ? " Only the Owner adds people – ask them." : ""}`;
 
   // Hypi looks lively for a moment whenever it says something new.
+  // Shrinking or opening Hypi removes the focused button: hand the focus to its counterpart.
+  const box = useRef<HTMLElement>(null);
+  const focusNext = useRef(false);
+  useEffect(() => {
+    if (!focusNext.current) return;
+    focusNext.current = false;
+    box.current?.querySelector("button")?.focus();
+  });
+  const shrink = () => { focusNext.current = true; save({ collapsed: true }); };
+
   const [talking, setTalking] = useState(true);
   useEffect(() => {
     setTalking(true);
@@ -135,12 +149,14 @@ function Hypi({ user, role, route }: { user: User; role: string; route: Route })
     return () => clearTimeout(t);
   }, [line]);
 
-  if (st.closed || done === null || stored === null) return null;
+  // Hidden only while a complete admin setup may still close it for good on the first look; a failed
+  // check alone never hides Hypi.
+  if (st.closed || done === null || (stored === null && all && track === "admin")) return null;
   const bot = <Avatar name="Hypi" agent bot={{ avatar: GUIDE_SEED, role: null, paused: false }} size={st.collapsed ? 32 : 64} status={talking ? "running" : "idle"} />;
   if (st.collapsed) {
     return (
-      <aside className="guide mini" aria-label="Getting started">
-        <button type="button" className="guide-bot" aria-label="Open the guide" onClick={() => { setPointing(false); save({ collapsed: false }); }}>{bot}</button>
+      <aside className="guide mini" aria-label="Getting started" ref={box}>
+        <button type="button" className="guide-bot" aria-label="Open the guide" onClick={() => { setPointing(false); focusNext.current = true; save({ collapsed: false }); }}>{bot}</button>
       </aside>
     );
   }
@@ -148,16 +164,16 @@ function Hypi({ user, role, route }: { user: User; role: string; route: Route })
     const to: Route | undefined = s.go === "agent" ? (agents[0] ? { view: "agent", id: agents[0].id } : { view: "agents" }) : s.go;
     if (to) location.hash = href(to);
     setPointing(true);
-    save({ collapsed: true });
+    shrink();
     glow(s.glow);
   };
   const mark = (s: Step) => (done.has(s.id) ? ["✓", "done"] : st.skipped.includes(s.id) ? ["–", "skipped"] : ["○", "open"]);
   return (
-    <aside className="guide" aria-label="Getting started">
+    <aside className="guide" aria-label="Getting started" ref={box}>
       <div className="guide-head">
         {bot}
         <p className="guide-who"><b>Hypi</b> <span className="muted">· {all || !next ? "all set" : `step ${steps.indexOf(next) + 1} of ${steps.length}`}</span></p>
-        <Button variant="ghost" size="sm" className="guide-later" onClick={() => save({ collapsed: true })} aria-label="Later: shrink the guide" title="Later">–</Button>
+        <Button variant="ghost" size="sm" className="guide-later" onClick={shrink} aria-label="Later: shrink the guide" title="Later">–</Button>
       </div>
       <p className="guide-say" aria-live="polite">{line}</p>
       <div className="row wrap">
@@ -167,7 +183,7 @@ function Hypi({ user, role, route }: { user: User; role: string; route: Route })
           <>
             {!ownerOnly(next) && <Button variant="primary" size="sm" onClick={() => show(next)}>Show me</Button>}
             <Button size="sm" onClick={() => save({ skipped: [...st.skipped, next.id] })}>Skip step</Button>
-            <Button size="sm" onClick={() => save({ collapsed: true })}>Later</Button>
+            <Button size="sm" onClick={shrink}>Later</Button>
           </>
         )}
       </div>

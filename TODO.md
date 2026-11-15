@@ -26,6 +26,11 @@
 3. [ ] **Claude login via web terminal.** xterm.js in the browser, PTY on the server, one `CLAUDE_CONFIG_DIR` per person. Depends on 1. ~2–3 days.
 4. [ ] **Remote worker** (variant A): whole worker on another host, sockets forwarded over SSH, one forward user per company. First check whether Tailscale SSH forwards Unix sockets. ~1 day without code, 2–3 days native (TCP + per-company token).
 
+5. [ ] **Onboarding guide (Hypi) leftovers** (branch `feat/onboarding-guide`, review minors):
+   - Two tabs: no `storage` listener, so a second tab shows Hypi's old state until it reloads (writes already read before they write).
+   - A toast sits on the same spot as Hypi and covers its buttons for its 6 s.
+   - Progress is per browser (`localStorage`); move it to a per-member column if the tour showing again on a new device annoys people.
+
 ## Ideas (not decided)
 
 - Live output via SSE instead of 1 s polling

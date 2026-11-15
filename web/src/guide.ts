@@ -86,11 +86,11 @@ export function adminLoaded(d: AdminData): boolean {
   return Object.values(d).every((v) => v !== null);
 }
 
-/// How often the admin checks run (0: not at all): fast right after "Show me", never while Hypi is
-/// closed, shrunk by "Later" or done.
-export function pollEvery(p: { active: boolean; pointing: boolean; collapsed: boolean; all: boolean }): number {
+/// How often the admin checks run (0: not at all): fast for the first minute after "Show me", then at
+/// the normal pace until the step is done; never while Hypi is closed, shrunk by "Later" or done.
+export function pollEvery(p: { active: boolean; pointing: boolean; fast: boolean; collapsed: boolean; all: boolean }): number {
   if (!p.active || p.all) return 0;
-  if (p.pointing) return 5_000;
+  if (p.pointing) return p.fast ? 5_000 : 15_000;
   return p.collapsed ? 0 : 15_000;
 }
 
