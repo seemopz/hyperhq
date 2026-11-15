@@ -7,7 +7,7 @@ The instance runs one company, `home`. There is no separate test company: the fi
 ## 0. Before anything
 
 - [ ] `vm-hyperhq` is clean: the try-out instance of 2026-11-11 (company `test`) is gone. Either rebuild the VM from a fresh Debian 13, or remove the try-out: `sudo systemctl disable --now hyperhq-front hyperhq-worker@test`, then `sudo rm -rf /var/lib/hyperhq /etc/hyperhq /usr/local/share/hyperhq /usr/local/bin/hyperhq*` and `sudo userdel -r hq-test` (`install.sh` reuses the users `hyperhq` and `hyperhq-sock` if they exist).
-- [ ] How agent runs authenticate is decided (`TODO.md`, "subscription or API key"), and the matching credential is at hand: a `claude setup-token` token for HyperHQ's own login (not Paperclip's), or a Console API key.
+- [ ] The first Claude credential is at hand: a `claude setup-token` token for HyperHQ's own login (not Paperclip's), or a Console API key. More can be added later under Admin → Claude access (`ops/README.md`, "Subscription login for agent runs").
 - [ ] Proxmox Backup Server backs up `vm-hyperhq` (add it to the backup job), so a restore of the VM is possible.
 - [ ] Release build of the commit to deploy, on Linux (see `ops/README.md` "Install"): `cargo build --release -p hyperhq`, `cd web && pnpm build`.
 
@@ -15,11 +15,12 @@ The instance runs one company, `home`. There is no separate test company: the fi
 
 1. Host packages as in `ops/README.md` "Install" (bubblewrap, git, Node 22, sqlite3), then `sudo sh ops/install.sh --binary target/release/hyperhq --web web/dist` (stops before installing anything unless the sandbox check passes).
 2. In `/etc/hyperhq/hyperhq.toml`: keep `[limits] global_tasks = 2` while Paperclip on `vm-agents` uses the same subscription (step 5 raises it); with an API key for HyperHQ the two do not share a limit. The config is read at start: change it before step 3, or restart the units afterwards.
-3. `sudo hyperhq setup` with the company `home` (it creates `hq-home`, installs and probes the CLI with the token, creates your admin login and a first agent, and starts front and worker). With an API key instead of a subscription token, see `ops/README.md` "Subscription login for agent runs", step 3.
+3. `sudo hyperhq setup` with the company `home` (it creates `hq-home`, installs and probes the CLI with the token, creates your admin login and a first agent, and starts front and worker). It asks whether the token is a subscription token or an API key and stores it as the first entry under Admin → Claude access.
 4. Egress rules: if `vm-hyperhq` filters outgoing traffic per user with nftables, give `hq-home` the rules `pc-home` has on `vm-agents`, then `systemctl reload nftables`.
 5. `sudo tailscale serve --bg --https=443 http://127.0.0.1:8470`.
-6. An external uptime monitor watches `https://<vm-hyperhq>/health`.
-7. Acceptance checklist in `ops/README.md` — every box ticked.
+6. Notifications under **System** in the UI: the public URL `https://<vm-hyperhq>`, the Telegram bot token and the SMTP server (`ops/README.md`, "Notifications"). Leave `[notify]` out of `hyperhq.toml`, or it overrides the page.
+7. An external uptime monitor watches `https://<vm-hyperhq>/health`.
+8. Acceptance checklist in `ops/README.md` — every box ticked.
 
 ## 2. First week (at least a week)
 
