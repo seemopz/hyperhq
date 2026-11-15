@@ -1,0 +1,141 @@
+import { useEffect, useState } from "react";
+import { co, type User } from "../api";
+import { adminDone, finished, FRESH, GUIDE_EVENT, GUIDE_SEED, loadGuide, markSeen, nextStep, saveGuide, STEPS, trackFor, visitedStep, type AdminData, type Step } from "../guide";
+import { usePoll } from "../poll";
+import { href, type Route } from "../router";
+import { Avatar, Button, useShell } from "./common";
+import "./Guide.css";
+
+const HELLO = "Hi, I'm Hypi! I'll show you around – one small step at a time. ";
+const DONE = {
+  admin: "All set – your company is ready to work. You'll find me again under ? (help).",
+  member: "That's the tour. You'll find me again under ? (help).",
+};
+
+/// Make the element with `data-guide="<id>"` glow once it is on the page (pages load their data first):
+/// up to 20 tries 200 ms apart; the glow ends on the first click or focus inside, or after 8 s.
+function glow(id: string) {
+  let tries = 0;
+  const find = () => {
+    const el = document.querySelector<HTMLElement>(`[data-guide="${id}"]`);
+    if (!el) {
+      if (++tries < 20) setTimeout(find, 200);
+      return;
+    }
+    el.classList.add("guide-glow");
+    el.scrollIntoView({ block: "center" });
+    const off = () => {
+      el.classList.remove("guide-glow");
+      el.removeEventListener("pointerdown", off);
+      el.removeEventListener("focusin", off);
+    };
+    el.addEventListener("pointerdown", off);
+    el.addEventListener("focusin", off);
+    setTimeout(off, 8000);
+  };
+  setTimeout(find, 100);
+}
+
+async function fetchAdmin(): Promise<AdminData> {
+  const get = <T,>(path: string) => (co("GET", path) as Promise<T>).catch(() => null);
+  const [credentials, mission, goals, chats, connectors, members, tasks] = await Promise.all([
+    get<AdminData["credentials"]>("/credentials"), get<AdminData["mission"]>("/mission"), get<unknown[]>("/goals"),
+    get<{ created_by: string }[]>("/chats"), get<unknown[]>("/connectors"), get<unknown[]>("/members"), get<unknown[]>("/tasks"),
+  ]);
+  return { credentials, mission, goals, chats, connectors, members, tasks };
+}
+
+/// Hypi, the onboarding guide: a scripted pixel mascot in the bottom-right corner. Admins get the setup
+/// steps (ticked from the company's data), everyone else a short tour (ticked by visiting).
+export function Guide({ user, role, route }: { user: User; role: string; route: Route }) {
+  const { agents } = useShell();
+  const track = trackFor(role);
+  const steps = STEPS[track];
+  const [stored, setStored] = useState(() => loadGuide(user.id));
+  useEffect(() => {
+    const again = () => setStored(loadGuide(user.id));
+    window.addEventListener(GUIDE_EVENT, again);
+    return () => window.removeEventListener(GUIDE_EVENT, again);
+  }, [user.id]);
+  const st = stored ?? FRESH;
+  const save = (patch: Partial<typeof st>) => saveGuide(user.id, { ...st, ...patch });
+
+  // The tour counts visits even while the guide is collapsed or closed.
+  useEffect(() => {
+    const step = track === "member" ? visitedStep(route) : null;
+    if (step) markSeen(user.id, step);
+  }, [track, route, user.id]);
+
+  const polling = track === "admin" && !st.closed && !st.collapsed;
+  const admin = usePoll(async () => (polling ? fetchAdmin() : null), 15_000, [polling, href(route)]).data;
+  const done = track === "admin" ? (admin ? adminDone(admin, user.id) : null) : new Set(st.seen);
+  const all = done !== null && finished(steps, done, st.skipped);
+  // First look: an admin whose setup is complete never sees the guide; anyone else has now started it.
+  useEffect(() => {
+    if (done === null || loadGuide(user.id) !== null) return;
+    saveGuide(user.id, all && track === "admin" ? { ...FRESH, closed: true } : FRESH);
+  }, [done === null, all, track, user.id]);
+
+  const next = done ? nextStep(steps, done, st.skipped) : null;
+  const fresh = done !== null && done.size === 0 && st.skipped.length === 0;
+  const ownerOnly = (s: Step) => s.id === "invite" && !user.instance_admin;
+  const line = all || !next ? DONE[track] : `${fresh ? HELLO : ""}${next.say}${ownerOnly(next) ? " Only the Owner adds people – ask them." : ""}`;
+
+  // Hypi looks lively for a moment whenever it says something new.
+  const [talking, setTalking] = useState(true);
+  useEffect(() => {
+    setTalking(true);
+    const t = setTimeout(() => setTalking(false), 1500);
+    return () => clearTimeout(t);
+  }, [line]);
+
+  if (st.closed || done === null) return null;
+  const bot = <Avatar name="Hypi" agent bot={{ avatar: GUIDE_SEED, role: null, paused: false }} size={st.collapsed ? 32 : 64} status={talking ? "running" : "idle"} />;
+  if (st.collapsed) {
+    return (
+      <aside className="guide mini" aria-label="Getting started">
+        <button type="button" className="guide-bot" aria-label="Open the guide" onClick={() => save({ collapsed: false })}>{bot}</button>
+      </aside>
+    );
+  }
+  const show = (s: Step) => {
+    const to: Route | undefined = s.go === "agent" ? (agents[0] ? { view: "agent", id: agents[0].id } : { view: "agents" }) : s.go;
+    if (to) location.hash = href(to);
+    glow(s.glow);
+  };
+  const mark = (s: Step) => (done.has(s.id) ? ["✓", "done"] : st.skipped.includes(s.id) ? ["–", "skipped"] : ["○", "open"]);
+  return (
+    <aside className="guide" aria-label="Getting started">
+      <div className="guide-head">
+        {bot}
+        <p className="guide-who"><b>Hypi</b> <span className="muted">· {all || !next ? "all set" : `step ${steps.indexOf(next) + 1} of ${steps.length}`}</span></p>
+        <Button variant="ghost" size="sm" className="guide-later" onClick={() => save({ collapsed: true })} aria-label="Later: shrink the guide" title="Later">–</Button>
+      </div>
+      <p className="guide-say" aria-live="polite">{line}</p>
+      <div className="row wrap">
+        {all || !next ? (
+          <Button variant="primary" size="sm" onClick={() => save({ closed: true })}>Close</Button>
+        ) : (
+          <>
+            {!ownerOnly(next) && <Button variant="primary" size="sm" onClick={() => show(next)}>Show me</Button>}
+            <Button size="sm" onClick={() => save({ skipped: [...st.skipped, next.id] })}>Skip step</Button>
+            <Button size="sm" onClick={() => save({ collapsed: true })}>Later</Button>
+          </>
+        )}
+      </div>
+      <ul className="guide-steps">
+        {steps.map((s) => {
+          const [glyph, state] = mark(s);
+          return (
+            <li key={s.id} className={state}>
+              <button type="button" onClick={() => show(s)} disabled={ownerOnly(s)}>
+                <span aria-hidden="true">{glyph}</span> {s.title}{s.optional && <span className="muted"> · optional</span>}<span className="sr">, {state}</span>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      {!all && next && <Button variant="ghost" size="sm" onClick={() => save({ closed: true })}>Close guide</Button>}
+    </aside>
+  );
+}

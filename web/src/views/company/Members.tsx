@@ -40,7 +40,7 @@ export function Members(
     <SectionPane title={`members ${members.length}`} className="flush">
       <div className="tools">
         {canAdd ? <>
-          <Button variant="primary" onClick={() => setPopup("add")}>[n] Add person</Button>
+          <Button variant="primary" onClick={() => setPopup("add")} data-guide="add-person">[n] Add person</Button>
           <Button onClick={() => setPopup("login")}>New login</Button>
         </> : <span className="muted">{admin ? "Only the Owner adds people and creates logins." : "Only company admins change members."}</span>}
       </div>

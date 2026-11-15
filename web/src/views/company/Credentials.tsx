@@ -86,7 +86,7 @@ export function CredentialList({ list, dept, reload, pane }: { list: CredStatus[
   return (
     <>
       <div className="tools">
-        <Button variant="primary" onClick={() => setPopup({ kind: "add" })}>[a] Add credential</Button>
+        <Button variant="primary" onClick={() => setPopup({ kind: "add" })} data-guide="add-credential">[a] Add credential</Button>
         {rows.length > 1 && <span className="fhint">drag ⠿, or J/K</span>}
       </div>
       <ErrorLine error={act.error} />

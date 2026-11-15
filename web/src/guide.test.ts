@@ -78,7 +78,8 @@ describe("storage", () => {
     markSeen("u", "inbox");
     expect(loadGuide("u")?.seen).toEqual(["inbox"]);
     resetGuide("u");
-    expect(loadGuide("u")).toBeNull();
+    // A restart stores a fresh start: a set-up admin then sees the ticked list instead of an auto-close.
+    expect(loadGuide("u")).toEqual({ closed: false, skipped: [], seen: [], collapsed: false });
   });
   it("tells the page about a change", () => {
     const heard = vi.fn();

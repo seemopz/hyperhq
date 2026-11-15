@@ -102,7 +102,8 @@ export function markSeen(user: string, step: string) {
   if (!s.seen.includes(step)) saveGuide(user, { ...s, seen: [...s.seen, step] });
 }
 
+/// Starts the guide again. Stores a fresh start rather than nothing: with nothing stored, an admin whose
+/// setup is complete would be closed automatically.
 export function resetGuide(user: string) {
-  try { localStorage.removeItem(key(user)); } catch { /* nothing stored to remove */ }
-  changed();
+  saveGuide(user, FRESH);
 }

@@ -19,6 +19,8 @@ import { Login } from "./views/Login";
 import { Avatar, Button, Modal, Pane, ShellContext, Spinner, ToastHost, useToast } from "./views/common";
 import { NotAllowed, SectionPane } from "./views/company/parts";
 import { usePoll } from "./poll";
+import { markSeen, resetGuide } from "./guide";
+import { Guide } from "./views/Guide";
 
 export function App() {
   const [user, setUser] = useState<User | null | undefined>(undefined);
@@ -145,6 +147,7 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
   const close = () => setPopup(null);
   const newTask = (project?: string) => {
     if (!ready) return toast("No company yet.");
+    markSeen(user.id, "task");
     setPopup({ newTask: project ?? "" });
   };
   const go = (r: Route) => (location.hash = href(r));
@@ -194,12 +197,12 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
         </header>
         <div className="body">
           <div className="navcol">
-            {ready && <Button variant="primary" onClick={() => newTask()}>+ New task</Button>}
+            {ready && <Button variant="primary" onClick={() => newTask()} data-guide="new-task">+ New task</Button>}
             {ready && blocks.map((b) => (
               <Pane key={b.title} className="nav" title={b.title}>
                 <nav className="links" aria-label={b.title}>
                   {b.items.filter((i) => !isOff(i.route.view)).map((i) => (
-                    <a key={itemId(i.route)} href={href(i.route)} aria-current={current === itemId(i.route) ? "page" : undefined} aria-keyshortcuts={i.key === " " ? undefined : i.key}>
+                    <a key={itemId(i.route)} data-guide={`nav-${itemId(i.route)}`} href={href(i.route)} aria-current={current === itemId(i.route) ? "page" : undefined} aria-keyshortcuts={i.key === " " ? undefined : i.key}>
                       <span className="k" aria-hidden="true">{i.key}</span>{i.text}
                       {i.route.view === "inbox" && waiting > 0 && <span className="n" aria-label={`${waiting} waiting`}>{waiting}</span>}
                       {i.route.view === "admin" && i.route.section === "system" && notices > 0 && <span className="n" aria-label={`${notices} open`}>{notices}</span>}
@@ -216,7 +219,7 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
               </Pane>
             )}
             <Pane className="nav navfoot" title="account">
-              <a href={href({ view: "me" })} aria-current={route.view === "me" ? "page" : undefined} aria-keyshortcuts="0">
+              <a href={href({ view: "me" })} data-guide="nav-me" aria-current={route.view === "me" ? "page" : undefined} aria-keyshortcuts="0">
                 <span className="k" aria-hidden="true">0</span>Notifications
               </a>
               <button type="button" className="navbtn" onClick={() => setPopup("settings")}><span className="k" aria-hidden="true"> </span>Settings</button>
@@ -273,7 +276,8 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
         </div>
         <StatusLine ref={statusRef} live={ready ? liveText(agents.length, live.length, usage) : ""} onHelp={() => setPopup("help")} />
       </div>
-      {popup === "help" && <Help close={close} />}
+      {ready && <Guide user={user} role={role} route={route} />}
+      {popup === "help" && <Help close={close} onGuide={() => { resetGuide(user.id); close(); }} />}
       {popup === "settings" && (
         <Modal title="settings" onClose={close}>
           <h3>Appearance</h3>
@@ -391,7 +395,7 @@ const NOT_YET = [
   "Avatars for people: only agents have a pixel avatar.",
 ];
 
-function Help({ close }: { close: () => void }) {
+function Help({ close, onGuide }: { close: () => void; onGuide: () => void }) {
   const keys = useHotkeyList();
   const rows = (list: Pick<Hotkey, "key" | "text">[]) => list.map((k) => <tr key={k.key}><td>{keyText(k.key)}</td><td>{k.text}</td></tr>);
   return (
@@ -401,7 +405,10 @@ function Help({ close }: { close: () => void }) {
         <h3>Everywhere</h3>
         <table><tbody>{rows([...keys.global, { key: "tab", text: "next control" }, { key: "enter", text: "activate the focused control" }, { key: "esc", text: "leave a field, close this help" }])}</tbody></table>
         <details className="more"><summary>Not yet available</summary><ul className="steps">{NOT_YET.map((t) => <li key={t} className="muted">{t}</li>)}</ul></details>
-        <div><Button variant="primary" onClick={close} autoFocus>Close</Button></div>
+        <div className="row wrap">
+          <Button variant="primary" onClick={close} autoFocus>Close</Button>
+          <Button onClick={onGuide}>Show the guide again</Button>
+        </div>
       </div>
     </Modal>
   );

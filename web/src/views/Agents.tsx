@@ -517,7 +517,7 @@ export function AgentView({ id }: { id: string }) {
               : <p><Now agent={a} live={live} link /></p>}
           </div>
           <div className="row wrap ag-acts">
-            <Button variant="primary" disabled={act.busy} onClick={() => act.run(() => startChat(id))}>[c] Chat</Button>
+            <Button variant="primary" disabled={act.busy} onClick={() => act.run(() => startChat(id))} data-guide="agent-chat">[c] Chat</Button>
             <Button disabled={act.busy} onClick={pause}>{a.paused ? "[p] Resume" : "[p] Pause"}</Button>
             {back}
           </div>

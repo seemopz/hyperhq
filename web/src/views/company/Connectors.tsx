@@ -59,7 +59,7 @@ export function ConnectorsView() {
     <Pane name="list" h1 className="full flush co" title={<>connectors <span className="co-sub">· {list.length}{missing > 0 && <span className="warn"> · {missing} missing a secret</span>}</span></>}>
       <div className="tools">
         <span className="muted fill">Connectors give agents tools like GitHub or Nextcloud. Agents list the ones they use under <code>connectors:</code> in their AGENT.md; projects add theirs to every run.</span>
-        {admin ? <Button variant="primary" onClick={() => setEditing("")}>[n] New connector</Button> : <span className="muted">Only company admins change connectors.</span>}
+        {admin ? <Button variant="primary" onClick={() => setEditing("")} data-guide="new-connector">[n] New connector</Button> : <span className="muted">Only company admins change connectors.</span>}
         <span className="fhint">{admin ? "j/k select · e edit · x remove" : "j/k select"}</span>
       </div>
       <ErrorLine error={error ?? act.error} />
