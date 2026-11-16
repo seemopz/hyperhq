@@ -34,7 +34,8 @@ fn cut(s: &str, max: usize) -> &str {
 /// Why this run was woken, where the task text alone does not say it.
 pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
     match (trigger, status) {
-        ("review", "in_review") => Some(
+        // Blocked: the reviewer asked a person, and the answer woke it to finish the review.
+        ("review", "in_review" | "blocked") => Some(
             "# Your part\n\nYou are this task's reviewer. Check the result (thread, attached documents, results). \
              If it is good, set the status to done. Otherwise comment what is missing and set the status to open, \
              which sends it back to its assignee.\n",

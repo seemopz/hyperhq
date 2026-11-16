@@ -436,6 +436,47 @@ async fn a_lead_asking_a_person_is_woken_by_the_answer() {
     assert_eq!(view["task"]["assignee_agent_id"], helper);
 }
 
+/// A reviewer that asks a person blocks the task; the answer wakes the reviewer (not the
+/// assignee) to finish its review on the blocked task.
+#[tokio::test]
+async fn a_reviewer_asking_a_person_is_woken_by_the_answer() {
+    let s = Stack::start("").await;
+    let reviewer = s.agent("reviewer", "fake:ask_then_finish", Value::Null).await;
+    s.api("PUT", "/settings/review_gate", json!({"value": "agent:reviewer"}))
+        .await;
+    let worker = s.agent("worker", "fake:set_done", Value::Null).await;
+    let t = s.task(Some(&worker)).await;
+    let (me, tr) = (&s, &t);
+    wait_for("the reviewer asks", || async move {
+        me.runs(tr)
+            .await
+            .into_iter()
+            .find(|r| r["trigger"] == "review" && r["outcome"] == "waiting_human")
+    })
+    .await;
+    let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+    assert_eq!(view["task"]["status"], "blocked");
+    s.api(
+        "PUT",
+        &format!("/agents/{reviewer}/agent.md"),
+        json!({"agent_md": "---\nname: reviewer\nmodel: fake:set_done\n---\nx"}),
+    )
+    .await;
+    s.api("POST", &format!("/tasks/{t}/comments"), json!({"body": "Use sdb."}))
+        .await;
+    wait_for("the reviewer finishes its review", || async move {
+        me.runs(tr)
+            .await
+            .into_iter()
+            .find(|r| r["trigger"] == "review" && r["outcome"] == "success")
+    })
+    .await;
+    let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+    assert_eq!(view["task"]["status"], "done");
+    let worker_runs = s.runs(&t).await.into_iter().filter(|r| r["agent_id"] == worker).count();
+    assert_eq!(worker_runs, 1, "the answer was not for the assignee");
+}
+
 /// A person reassigning a task does not cut off an agent answering a mention on it.
 #[tokio::test]
 async fn reassigning_keeps_a_mentioned_agents_answer() {

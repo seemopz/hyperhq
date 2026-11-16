@@ -2195,7 +2195,7 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
         return Err(bad("body is required"));
     }
     let mentioner = actor.clone();
-    let (task, comment, lead, answered) = db(st, move |c| {
+    let (task, comment, asker, answered) = db(st, move |c| {
         let task = task_or_404(c, &id)?;
         check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
         // The author is whoever is calling; clients cannot claim to be someone else.
@@ -2209,15 +2209,17 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
         let comment = store::insert_comment(&tx, &id, kind, Some(&author), &body)?;
         audit::record(&tx, actor.who(), "comment.create", &id, &json!({"comment": comment.id}))?;
         // A person's comment answers the agent's open questions on this task.
-        let (mut lead, mut answered) = (None, false);
+        let (mut asker, mut answered) = (None, false);
         if actor.kind == ActorKind::Human {
-            // A lead that asked while triaging is not the assignee, so the answer must wake it itself.
-            lead = tx
+            // A lead that asked while triaging, or a reviewer while reviewing, is not the assignee,
+            // so the answer must wake it itself, with the trigger it asked under.
+            asker = tx
                 .query_row(
-                    "SELECT r.agent_id FROM inbox i JOIN runs r ON r.id=i.run_id
-                     WHERE i.task_id=?1 AND i.kind='question' AND i.resolved_ms IS NULL AND r.trigger='triage'",
+                    "SELECT r.agent_id, r.trigger FROM inbox i JOIN runs r ON r.id=i.run_id
+                     WHERE i.task_id=?1 AND i.kind='question' AND i.resolved_ms IS NULL
+                       AND r.trigger IN ('triage', 'review')",
                     [&id],
-                    |r| r.get::<_, String>(0),
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                 )
                 .optional()?;
             answered = tx.execute(
@@ -2226,14 +2228,15 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
             )? > 0;
         }
         tx.commit()?;
-        Ok((task, comment, lead, answered))
+        Ok((task, comment, asker, answered))
     })
     .await?;
     if matches!(task.status.as_str(), "done" | "cancelled") {
         return Ok(comment);
     }
-    if let Some(l) = lead.filter(|l| task.assignee_agent_id.as_deref() != Some(l.as_str())) {
-        st.sched.enqueue(&l, &task.id, "triage").await?;
+    let asker = asker.filter(|(a, _)| task.assignee_agent_id.as_deref() != Some(a.as_str()));
+    if let Some((a, trigger)) = &asker {
+        st.sched.enqueue(a, &task.id, trigger).await?;
     }
     let wrote = |agent: &str| comment.author_kind == "agent" && comment.author_id.as_deref() == Some(agent);
     // @mentions name the agents on this task that the comment is meant for.
@@ -2258,9 +2261,13 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
         .await?
     };
     // A person who answered no question and named only other agents is not talking to the
-    // assignee; the mentioned agent's reply wakes it instead.
+    // assignee; the mentioned agent's reply wakes it instead. Nor is one answering the reviewer,
+    // which sends the task back with `open` if it needs more work.
+    let reviewer_asked = asker.as_ref().is_some_and(|(_, t)| t == "review");
     let addressed_others = |a: &str| {
-        comment.author_kind == "human" && !answered && !mentioned.is_empty() && !mentioned.iter().any(|m| m == a)
+        comment.author_kind == "human"
+            && !mentioned.iter().any(|m| m == a)
+            && (reviewer_asked || (!answered && !mentioned.is_empty()))
     };
     // A new comment wakes the assignee, unless the assignee wrote it (spec §6.2).
     if let Some(a) = task
