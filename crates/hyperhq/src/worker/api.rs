@@ -64,6 +64,8 @@ pub enum ApiError {
     BadRequest(String),
     /// The change was based on stale data (409).
     Conflict(String),
+    /// Asked again too soon (429): callers retry later instead of giving up.
+    TooManyRequests(String),
     Internal(anyhow::Error),
 }
 
@@ -87,6 +89,7 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(m) => (StatusCode::NOT_FOUND, m),
             ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
             ApiError::Conflict(m) => (StatusCode::CONFLICT, m),
+            ApiError::TooManyRequests(m) => (StatusCode::TOO_MANY_REQUESTS, m),
             ApiError::Internal(e) => {
                 tracing::error!("request failed: {e:#}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_owned())
@@ -4019,7 +4022,7 @@ async fn fire_and_wake(
         }
         // A leaked token or a sender stuck in a retry loop cannot create a flood of tasks.
         if how == "webhook" && r.last_fired_ms.is_some_and(|t| now_ms() - t < WEBHOOK_MIN_INTERVAL_MS) {
-            return Err(ApiError::BadRequest("fired less than a minute ago".into()));
+            return Err(ApiError::TooManyRequests("fired less than a minute ago".into()));
         }
         let tx = c.transaction()?;
         let f = routines::fire(&tx, &r, how)?;
@@ -7563,7 +7566,7 @@ mod tests {
         let resp = hook(&token).await.unwrap();
         assert_eq!(
             resp.status(),
-            StatusCode::BAD_REQUEST,
+            StatusCode::TOO_MANY_REQUESTS,
             "fired by hand a moment ago: too soon"
         );
         st.sched
