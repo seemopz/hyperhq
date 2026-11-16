@@ -48,6 +48,25 @@ pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
              decide who in your department should, and give it to them with the triage tool (list_inbox shows \
              everything that waits).\n",
         ),
+        ("approval", _) => Some(
+            "# Your part\n\nWhat you asked for was decided (or, for a gate request, may have expired).\n\n\
+             - A plan: the decision is a comment near the end of the thread. If it was approved, its sub-tasks \
+             exist now (get_task lists them): do not propose the plan again, do not do the sub-tasks here and do \
+             not set a status. End this run; you are woken when they are all done. If it was rejected, read the \
+             reason and act on it.\n\
+             - A tool you were waiting to use: call it again with exactly the same input; it now runs or tells \
+             you it was denied and why.\n\
+             - A gate request: get_approval has the outcome (and a credential if approved).\n\n\
+             Unless an approved plan is under way, set the status to done with the set_status tool when the work \
+             is finished.\n",
+        ),
+        ("resume_after_shutdown", _) => Some(
+            "# Your part\n\nYour previous run on this task was cut off by a restart. Before redoing work, check \
+             the thread, your task folder and earlier results for what it already did. Do not repeat steps with \
+             outside effects that already happened (comments, issues, mails, changes elsewhere). Then go on, and \
+             set the status to done with the set_status tool when you are finished; while an approved plan's \
+             sub-tasks are open, end the run without a status instead.\n",
+        ),
         // A mentioned agent only answers; it cannot set the status.
         ("mention" | "agent_mention" | "mention_retry", _) => None,
         _ => Some(
@@ -141,6 +160,25 @@ mod tests {
             body: body.into(),
             created_ms: i,
         }
+    }
+
+    #[test]
+    fn wakes_after_a_decision_or_a_restart_say_what_happened() {
+        let approval = trigger_note("approval", "in_progress").unwrap();
+        assert!(approval.contains("do not propose the plan again"), "{approval}");
+        assert!(
+            approval.contains("get_approval") && approval.contains("call it again"),
+            "{approval}"
+        );
+        let resume = trigger_note("resume_after_shutdown", "in_progress").unwrap();
+        assert!(
+            resume.contains("cut off by a restart") && resume.contains("Do not repeat"),
+            "{resume}"
+        );
+        assert!(
+            resume.contains("set_status"),
+            "a resumed run still finishes the task: {resume}"
+        );
     }
 
     #[test]

@@ -729,6 +729,21 @@ async fn propose_plan(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiR
     let c2 = caller.clone();
     db(st, move |c| {
         let project = api::task_or_404(c, &c2.task_id)?.project_id;
+        // A second proposal would block the task and lose the wake when the sub-tasks finish.
+        // shortcut: plans do not record the tasks they created, so any open sub-task counts.
+        let under_way: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM plans WHERE task_id=?1 AND status='approved')
+                AND EXISTS(SELECT 1 FROM tasks WHERE parent_task_id=?1 AND status NOT IN ('done', 'cancelled'))",
+            [&c2.task_id],
+            |r| r.get(0),
+        )?;
+        if under_way {
+            return Err(ApiError::BadRequest(
+                "This task's approved plan is under way: its sub-tasks exist (get_task lists them). \
+                 Do not propose it again; end this run, you are woken when they are all done."
+                    .into(),
+            ));
+        }
         let mut steps = Vec::new();
         for (i, step) in raw.iter().enumerate() {
             let title = arg_str(step, "title").ok_or_else(|| ApiError::BadRequest(format!("step {i} needs a title")))?;
@@ -2171,6 +2186,31 @@ mod tests {
             .unwrap();
         assert_eq!(subs, [("Export".to_owned(), 0), ("Import".to_owned(), 1)]);
         assert!(queued_triggers(&fx).await.contains(&"approval".to_owned()));
+        let again = json!({"summary": "s", "steps": [{"title": "a"}]});
+        let (_, v) = call(&fx, &fx.token, "propose_plan", again).await;
+        assert_eq!(v["isError"], true, "{v}");
+        assert!(text(&v).contains("under way"), "{v}");
+        let (_, plans) = human(&fx, "GET", "/plans", json!(null)).await;
+        assert_eq!(
+            plans.as_array().unwrap().len(),
+            1,
+            "no second plan while the first runs"
+        );
+        let t = fx.task.clone();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| Ok(c.execute("UPDATE tasks SET status='done' WHERE parent_task_id=?1", [t])?))
+            .await
+            .unwrap();
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "propose_plan",
+            json!({"summary": "s", "steps": [{"title": "a"}]}),
+        )
+        .await;
+        assert_eq!(v["isError"], false, "a finished plan allows the next one: {v}");
     }
 
     #[tokio::test]
