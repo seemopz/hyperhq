@@ -1954,7 +1954,7 @@ pub(crate) async fn update_task_as(
     {
         return Err(bad(format!("status must be one of {}", STATUSES.join(", "))));
     }
-    // An agent that closes a task from its run keeps that run: it still writes its final answer.
+    // An agent that closes or reassigns a task from its run keeps that run: it still writes its final answer.
     let closer = (actor.kind == ActorKind::Agent).then(|| actor.id.clone());
     let (before, after, wakes, waiting) = db(st, move |c| {
         let before = task_or_404(c, &id)?;
@@ -2137,16 +2137,22 @@ pub(crate) async fn update_task_as(
         Ok((before, after, wakes, waiting))
     })
     .await?;
-    // Any change of assignee (to an agent, a person or nobody) stops whoever worked on it before.
+    // Any change of assignee (to an agent, a person or nobody) stops whoever worked on it before,
+    // but not the agent that made the change (a lead triaging), nor an answer or a review.
     let reassigned =
         after.assignee_agent_id != before.assignee_agent_id || after.assignee_user_id != before.assignee_user_id;
     if reassigned {
+        let keep = [after.assignee_agent_id.as_deref(), closer.as_deref()];
         st.sched
-            .stop_task_runs(&after.id, after.assignee_agent_id.as_deref())
+            .stop_task_runs(&after.id, |a, trigger| {
+                keep.contains(&Some(a)) || matches!(trigger, "mention" | "agent_mention" | "mention_retry" | "review")
+            })
             .await;
     }
     if matches!(after.status.as_str(), "done" | "cancelled") && after.status != before.status {
-        st.sched.stop_task_runs(&after.id, closer.as_deref()).await;
+        st.sched
+            .stop_task_runs(&after.id, |a, _| Some(a) == closer.as_deref())
+            .await;
     }
     let reopened = after.status == "open" && before.status != "open";
     if let Some(a) = after

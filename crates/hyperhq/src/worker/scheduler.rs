@@ -94,6 +94,7 @@ pub(super) struct Running {
     handle: JoinHandle<()>,
     agent_id: String,
     task_id: Option<String>,
+    trigger: String,
 }
 
 pub struct Scheduler {
@@ -687,7 +688,12 @@ impl Scheduler {
         let (tx, rx) = watch::channel(None);
         let rx2 = tx.subscribe();
         let this = self.clone();
-        let entry_ids = (run.id.clone(), run.agent_id.clone(), run.task_id.clone());
+        let entry_ids = (
+            run.id.clone(),
+            run.agent_id.clone(),
+            run.task_id.clone(),
+            run.trigger.clone(),
+        );
         // Hold the map lock while spawning so the task cannot remove its entry before it exists.
         let mut map = self.running.lock().await;
         let handle = tokio::spawn(async move {
@@ -714,7 +720,7 @@ impl Scheduler {
             this.running.lock().await.remove(&id);
             this.poke();
         });
-        let (id, agent_id, task_id) = entry_ids;
+        let (id, agent_id, task_id, trigger) = entry_ids;
         map.insert(
             id,
             Running {
@@ -722,6 +728,7 @@ impl Scheduler {
                 handle,
                 agent_id,
                 task_id,
+                trigger,
             },
         );
     }
@@ -779,8 +786,9 @@ impl Scheduler {
                     tx.commit()?;
                     return Ok(None);
                 }
-                // A task waiting for dependencies has not started, even if someone talks to its agent.
-                if matches!(task.status.as_str(), "open" | "blocked") && !waiting {
+                // A task waiting for dependencies has not started, even if someone talks to its agent;
+                // nor has one whose lead is still choosing who does it.
+                if matches!(task.status.as_str(), "open" | "blocked") && !waiting && trigger != "triage" {
                     store::set_task_status(&tx, Who::SYSTEM, &tid, "in_progress")?;
                 }
                 tx.commit()?;
@@ -802,10 +810,15 @@ impl Scheduler {
                         names.insert(id, n);
                     }
                 }
-                Ok(Some((agent, task, comments, why, names)))
+                let team = if trigger == "triage" {
+                    department_note(c, &task.department_id, &agent.id)?
+                } else {
+                    String::new()
+                };
+                Ok(Some((agent, task, comments, why, names, team)))
             })
             .await?;
-        let Some((agent, task, comments, why, names)) = ready else {
+        let Some((agent, task, comments, why, names, team)) = ready else {
             return Ok(());
         };
 
@@ -833,6 +846,7 @@ impl Scheduler {
         let note = [
             briefing::trigger_note(&run.trigger, &task.status).unwrap_or_default(),
             briefing::title_note(&run.trigger, &task.title, &task.description),
+            &team,
         ]
         .concat();
         let brief = briefing::build(&tv, &views, BRIEFING_CAP - note.len()) + &note;
@@ -1057,6 +1071,20 @@ impl Scheduler {
                             let msg = format!("{agent} ended its run on {title:?} without setting a status; check the result and set it to done or back to open.");
                             store::notify_review(&tx, tid, Some(&run.id), &msg)?;
                         }
+                        // A lead that gave the task to nobody: a person decides who does it.
+                        if run.trigger == "triage"
+                            && let Some((dept, title)) = rusqlite::OptionalExtension::optional(tx.query_row(
+                                "SELECT department_id, title FROM tasks WHERE id=?1 AND triage=1 AND status NOT IN ('done', 'cancelled')",
+                                [tid],
+                                |r| Ok::<_, rusqlite::Error>((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                            ))?
+                        {
+                            let msg = format!("The department's lead agent did not assign {title:?}; choose who does it.");
+                            match super::departments::lead_user(&tx, &dept)? {
+                                Some(u) => store::notify_user(&tx, &u, "handover", Some(tid), &msg)?,
+                                None => store::upsert_inbox(&tx, "handover", Some(tid), Some(&run.id), &msg)?,
+                            }
+                        }
                     }
                     Outcome::AuthFailure => {
                         block_unless_finished(&tx, tid)?;
@@ -1130,12 +1158,12 @@ impl Scheduler {
         }
     }
 
-    /// Stops the running runs of a task, except those of `keep_agent` (the current assignee).
-    pub async fn stop_task_runs(&self, task_id: &str, keep_agent: Option<&str>) -> usize {
+    /// Stops the running runs of a task, except those `keep(agent_id, trigger)` keeps.
+    pub async fn stop_task_runs(&self, task_id: &str, keep: impl Fn(&str, &str) -> bool) -> usize {
         let map = self.running.lock().await;
         let mut n = 0;
         for r in map.values() {
-            if r.task_id.as_deref() == Some(task_id) && Some(r.agent_id.as_str()) != keep_agent {
+            if r.task_id.as_deref() == Some(task_id) && !keep(&r.agent_id, &r.trigger) {
                 let _ = r.stop.send(Some(StopReason::User));
                 n += 1;
             }
@@ -1267,6 +1295,38 @@ fn mountable_program(p: &std::path::Path, data_dir: Option<&std::path::Path>) ->
 /// Wakes a person caused; they may start a run on a blocked task. Automatic wakes may not.
 const HUMAN_WAKES: &[&str] = &["assignment", "comment", "mention", "reopened", "approval"];
 
+/// For a lead choosing who does a task: who is in its department, by the names `triage` takes.
+fn department_note(c: &rusqlite::Connection, department: &str, lead: &str) -> anyhow::Result<String> {
+    // Paused agents would not start the task; LIMIT keeps the briefing inside its cap.
+    let mut q = c.prepare(
+        "SELECT '- ' || name || COALESCE(': ' || NULLIF(title, ''), '') || COALESCE(', ' || NULLIF(role, ''), '')
+         FROM agents WHERE department_id=?1 AND id<>?2 AND paused=0 ORDER BY name LIMIT 50",
+    )?;
+    let agents: Vec<String> = q
+        .query_map([department, lead], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut q = c.prepare(
+        "SELECT '- ' || m.name FROM members m JOIN department_members dm ON dm.user_id=m.user_id
+         WHERE dm.department_id=?1 ORDER BY m.name LIMIT 50",
+    )?;
+    let people: Vec<String> = q.query_map([department], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    if agents.is_empty() && people.is_empty() {
+        return Ok(
+            "\n# Your department\n\nNobody else is in it: ask a person with ask_human who should do the task.\n".into(),
+        );
+    }
+    let mut out = String::from("\n# Your department\n\n");
+    for (list, what) in [
+        (agents, "Agents (triage `assignee`)"),
+        (people, "People (triage `person`)"),
+    ] {
+        if !list.is_empty() {
+            out.push_str(&format!("{what}:\n{}\n\n", list.join("\n")));
+        }
+    }
+    Ok(out)
+}
+
 /// Why a queued run must not start any more, if it must not.
 fn not_runnable(task: &store::Task, agent_id: &str, trigger: &str, waiting_on_deps: bool) -> Option<&'static str> {
     // A review of finished work runs on a done task; nothing else does.
@@ -1392,6 +1452,33 @@ mod tests {
         assert_eq!(not_runnable(&t, "lead", "triage", true), None);
         assert!(not_runnable(&t, "lead", "assignment", false).is_some());
         assert_eq!(requeue_trigger("triage", "retry"), "triage");
+    }
+
+    #[test]
+    fn a_triaging_lead_is_told_who_is_in_its_department() {
+        let c = crate::db::open_memory(crate::db::COMPANY_MIGRATIONS).unwrap();
+        let lead = store::insert_agent(&c, "lead", "m", "medium", "p", &Default::default()).unwrap();
+        let note = department_note(&c, "general", &lead.id).unwrap();
+        assert!(note.contains("Nobody else") && note.contains("ask_human"), "{note}");
+        let dev = store::insert_agent(&c, "dev", "m", "medium", "p", &Default::default()).unwrap();
+        c.execute(
+            "UPDATE agents SET title='Engineer', role='backend' WHERE id=?1",
+            [&dev.id],
+        )
+        .unwrap();
+        let idle = store::insert_agent(&c, "idle", "m", "medium", "p", &Default::default()).unwrap();
+        c.execute("UPDATE agents SET paused=1 WHERE id=?1", [&idle.id]).unwrap();
+        c.execute_batch(
+            "INSERT INTO members(user_id, name, role, created_ms) VALUES('u1', 'Ada', 'member', 0);
+             INSERT INTO department_members(department_id, user_id, joined_ms) VALUES('general', 'u1', 0);",
+        )
+        .unwrap();
+        let note = department_note(&c, "general", &lead.id).unwrap();
+        assert!(
+            note.contains("- dev: Engineer, backend\n") && note.contains("- Ada\n"),
+            "{note}"
+        );
+        assert!(!note.contains("lead") && !note.contains("idle"), "{note}");
     }
 
     #[test]
@@ -2098,7 +2185,9 @@ mod tests {
         f.s.enqueue(&a, &t, "assignment").await.unwrap();
         f.s.tick().await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(f.s.stop_task_runs(&t, Some("someone-else")).await, 1);
+        // The caller sees each run's trigger, so it can keep answers and reviews going.
+        assert_eq!(f.s.stop_task_runs(&t, |_, trigger| trigger == "assignment").await, 0);
+        assert_eq!(f.s.stop_task_runs(&t, |a, _| a == "someone-else").await, 1);
         wait_idle(&f.s).await;
         assert_eq!(runs(&f.s, &t).await[0].outcome.as_deref(), Some("stopped"));
     }

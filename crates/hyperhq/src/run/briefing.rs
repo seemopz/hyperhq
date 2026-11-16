@@ -44,9 +44,9 @@ pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
              If something is missing, comment what and set the status to open.\n",
         ),
         ("triage", _) => Some(
-            "# Your part\n\nYou lead the department this task was handed to. Do not do the work yourself: \
-             decide who in your department should, and give it to them with the triage tool (list_inbox shows \
-             everything that waits).\n",
+            "# Your part\n\nYou lead the department this task was handed to. Do not do the work yourself and \
+             do not set a status: decide who in your department should do it, and give it to them with the \
+             triage tool (list_inbox shows everything that waits). If nobody fits, ask a person with ask_human.\n",
         ),
         ("approval", _) => Some(
             "# Your part\n\nWhat you asked for was decided (or, for a gate request, may have expired).\n\n\

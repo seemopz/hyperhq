@@ -44,6 +44,7 @@ scenarios!(
     "result_then_linger",
     "delegate",
     "set_done",
+    "triage",
     "ask_then_finish",
     "approval_then_finish",
 );

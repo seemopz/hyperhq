@@ -1,0 +1,5 @@
+{"emit":{"type":"system","subtype":"init","session_id":"fake-session","model":"fake"}}
+{"mcp_call":{"name":"triage","arguments":{"assignee":"helper"}}}
+{"comment":"The real CLI takes a model turn after the tool call before its final answer."}
+{"sleep_ms":500}
+{"emit":{"type":"result","subtype":"success","is_error":false,"result":"Gave it to helper.","num_turns":1,"session_id":"fake-session"}}
