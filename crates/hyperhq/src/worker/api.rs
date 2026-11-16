@@ -2195,7 +2195,7 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
         return Err(bad("body is required"));
     }
     let mentioner = actor.clone();
-    let (task, comment, lead) = db(st, move |c| {
+    let (task, comment, lead, answered) = db(st, move |c| {
         let task = task_or_404(c, &id)?;
         check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
         // The author is whoever is calling; clients cannot claim to be someone else.
@@ -2209,7 +2209,7 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
         let comment = store::insert_comment(&tx, &id, kind, Some(&author), &body)?;
         audit::record(&tx, actor.who(), "comment.create", &id, &json!({"comment": comment.id}))?;
         // A person's comment answers the agent's open questions on this task.
-        let mut lead = None;
+        let (mut lead, mut answered) = (None, false);
         if actor.kind == ActorKind::Human {
             // A lead that asked while triaging is not the assignee, so the answer must wake it itself.
             lead = tx
@@ -2220,13 +2220,13 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
                     |r| r.get::<_, String>(0),
                 )
                 .optional()?;
-            tx.execute(
+            answered = tx.execute(
                 "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='question' AND resolved_ms IS NULL",
                 params![id, now_ms()],
-            )?;
+            )? > 0;
         }
         tx.commit()?;
-        Ok((task, comment, lead))
+        Ok((task, comment, lead, answered))
     })
     .await?;
     if matches!(task.status.as_str(), "done" | "cancelled") {
@@ -2236,20 +2236,12 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
         st.sched.enqueue(&l, &task.id, "triage").await?;
     }
     let wrote = |agent: &str| comment.author_kind == "agent" && comment.author_id.as_deref() == Some(agent);
-    // A new comment wakes the assignee, unless the assignee wrote it (spec §6.2).
-    if let Some(a) = task.assignee_agent_id.as_deref().filter(|a| !wrote(a)) {
-        // An agent's comment is not a person's answer: it must not wake a task waiting for one.
-        let trigger = if comment.author_kind == "human" {
-            "comment"
-        } else {
-            "agent_comment"
-        };
-        st.sched.enqueue(a, &task.id, trigger).await?;
-    }
-    // @mentions wake the agents they name on this task.
+    // @mentions name the agents on this task that the comment is meant for.
     let names = domain::mentions(&comment.body);
-    if !names.is_empty() {
-        let mentioned = db(st, move |c| {
+    let mentioned = if names.is_empty() {
+        Vec::new()
+    } else {
+        db(st, move |c| {
             let mut ids = Vec::new();
             for n in names {
                 // Someone else's personal agent cannot be pulled in by naming it.
@@ -2263,16 +2255,36 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
             }
             Ok(ids)
         })
-        .await?;
-        for a in mentioned {
-            if !wrote(&a) && task.assignee_agent_id.as_deref() != Some(a.as_str()) {
-                let trigger = if comment.author_kind == "human" {
-                    "mention"
-                } else {
-                    "agent_mention"
-                };
-                st.sched.enqueue(&a, &task.id, trigger).await?;
-            }
+        .await?
+    };
+    // A person who answered no question and named only other agents is not talking to the
+    // assignee; the mentioned agent's reply wakes it instead.
+    let addressed_others = |a: &str| {
+        comment.author_kind == "human" && !answered && !mentioned.is_empty() && !mentioned.iter().any(|m| m == a)
+    };
+    // A new comment wakes the assignee, unless the assignee wrote it (spec §6.2).
+    if let Some(a) = task
+        .assignee_agent_id
+        .as_deref()
+        .filter(|a| !wrote(a) && !addressed_others(a))
+    {
+        // An agent's comment is not a person's answer: it must not wake a task waiting for one.
+        let trigger = if comment.author_kind == "human" {
+            "comment"
+        } else {
+            "agent_comment"
+        };
+        st.sched.enqueue(a, &task.id, trigger).await?;
+    }
+    // @mentions wake the agents they name on this task.
+    for a in mentioned {
+        if !wrote(&a) && task.assignee_agent_id.as_deref() != Some(a.as_str()) {
+            let trigger = if comment.author_kind == "human" {
+                "mention"
+            } else {
+                "agent_mention"
+            };
+            st.sched.enqueue(&a, &task.id, trigger).await?;
         }
     }
     Ok(comment)
@@ -7164,36 +7176,48 @@ mod tests {
         )
         .await;
         let t = task["id"].as_str().unwrap().to_owned();
-        st.sched
-            .db()
-            .call(|c| Ok(c.execute("UPDATE runs SET status='finished'", [])?))
-            .await
-            .unwrap();
-        call(
-            &app,
-            "POST",
-            &format!("/tasks/{t}/comments"),
-            json!({"body": "@helper and @Helper, look; `@owner` is code"}),
-        )
-        .await;
-        let runs = st
-            .sched
-            .db()
-            .call(move |c| {
-                Ok(store::runs_for_task(c, &t)?
-                    .into_iter()
-                    .filter(|r| r.status == "queued")
-                    .map(|r| (r.agent_id, r.trigger))
-                    .collect::<Vec<_>>())
-            })
-            .await
-            .unwrap();
-        assert!(runs.contains(&(helper.clone(), "mention".into())));
-        assert_eq!(runs.iter().filter(|(a, _)| *a == helper).count(), 1);
-        assert!(
-            runs.contains(&(owner, "comment".into())),
-            "the assignee wakes on the comment itself"
-        );
+        let (o, h) = ((owner, "comment".to_owned()), (helper, "mention".to_owned()));
+        // (comment, answers an open question, runs it queues)
+        let cases = [
+            ("@helper and @Helper, look; `@owner` is code", false, vec![h.clone()]),
+            ("@helper and @owner, look", false, vec![o.clone(), h.clone()]),
+            ("plain", false, vec![o.clone()]),
+            ("Use sdb; @helper fyi", true, vec![o.clone(), h.clone()]),
+        ];
+        for (body, question, mut want) in cases {
+            let t2 = t.clone();
+            st.sched
+                .db()
+                .call(move |c| {
+                    c.execute("UPDATE runs SET status='finished'", [])?;
+                    if question {
+                        c.execute(
+                            "INSERT INTO inbox(id,kind,task_id,message,created_ms,updated_ms) VALUES('q','question',?1,'?',0,0)",
+                            [&t2],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            call(&app, "POST", &format!("/tasks/{t}/comments"), json!({"body": body})).await;
+            let t2 = t.clone();
+            let mut runs = st
+                .sched
+                .db()
+                .call(move |c| {
+                    Ok(store::runs_for_task(c, &t2)?
+                        .into_iter()
+                        .filter(|r| r.status == "queued")
+                        .map(|r| (r.agent_id, r.trigger))
+                        .collect::<Vec<_>>())
+                })
+                .await
+                .unwrap();
+            runs.sort();
+            want.sort();
+            assert_eq!(runs, want, "{body}");
+        }
     }
 
     #[tokio::test]
