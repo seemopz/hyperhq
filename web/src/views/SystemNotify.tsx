@@ -133,7 +133,7 @@ function Email({ t, done }: { t: Transports["smtp"]; done: () => unknown }) {
   const ro = t.file;
   return (
     <Pane name="email" title="e-mail (smtp)" className="full" onSubmit={ro ? undefined : save}>
-      <Status t={t} what="The mail server notifications go out through (STARTTLS)." />
+      <Status t={t} what="The mail server notifications go out through (STARTTLS, or implicit TLS on port 465)." />
       <div className="grid2">
         <Field label="Host"><input required readOnly={ro} value={f.host} onChange={set("host")} placeholder="smtp.example.org" /></Field>
         <Field label="Port"><input required readOnly={ro} inputMode="numeric" pattern="[0-9]+" value={f.port} onChange={set("port")} /></Field>

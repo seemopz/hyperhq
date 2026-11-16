@@ -930,7 +930,7 @@ Open **System** in the admin block of the navigation (`#/admin/system`). Each pa
 |---|---|
 | **Public URL** | The address of this UI, e.g. `https://hyperhq.example.ts.net`. Messages link to tasks with it. |
 | **Telegram bot** | The **Bot token** from @BotFather (`123456789:AAE…`). |
-| **E-mail (SMTP)** | **Host**, **Port** (usually 587, STARTTLS), **Username** and **Password** if the server needs a login, **From** (e.g. `HyperHQ <hq@example.org>`). |
+| **E-mail (SMTP)** | **Host**, **Port** (usually 587 with STARTTLS, or 465 with implicit TLS), **Username** and **Password** if the server needs a login, **From** (e.g. `HyperHQ <hq@example.org>`). |
 
 - The bot token and the password are stored encrypted and never shown again; the pane only says when they were set. To change one, enter a new one. An empty SMTP **Password** keeps the stored one.
 - **Send test to me** sends a test to your own Telegram chat id or e-mail address. Add yours under Notifications first.
