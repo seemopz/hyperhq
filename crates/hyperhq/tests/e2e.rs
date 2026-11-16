@@ -321,6 +321,109 @@ async fn a_status_the_agent_set_stays() {
     assert_eq!(s.api("GET", "/inbox", Value::Null).await, json!([]));
 }
 
+/// A task in the inbox of a department an agent leads; that lead is woken to triage it.
+async fn inbox_task(s: &Stack, lead_model: &str) -> String {
+    let lead = s.agent("lead", lead_model, Value::Null).await;
+    s.api("PATCH", "/departments/general", json!({"lead_agent_id": lead}))
+        .await;
+    let t = s
+        .api(
+            "POST",
+            "/tasks",
+            json!({"title": "Inbox task", "department_id": "general"}),
+        )
+        .await;
+    t["id"].as_str().unwrap().to_owned()
+}
+
+/// The lead's `triage` call reassigns the task without stopping the lead's own run.
+#[tokio::test]
+async fn a_lead_triages_without_stopping_its_own_run() {
+    let s = Stack::start("").await;
+    let helper = s.agent("helper", "fake:success", Value::Null).await;
+    let t = inbox_task(&s, "fake:triage").await;
+    let (me, tr) = (&s, &t);
+    let run = wait_for("the lead's run ends", || async move {
+        me.runs(tr)
+            .await
+            .into_iter()
+            .find(|r| r["trigger"] == "triage" && r["status"] == "finished")
+    })
+    .await;
+    assert_eq!(run["outcome"], "success", "{run}");
+    let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+    assert_eq!(
+        (&view["task"]["assignee_agent_id"], &view["task"]["triage"]),
+        (&json!(helper), &json!(false))
+    );
+}
+
+/// A lead that gave the task to nobody leaves it open and in the inbox, and a person hears of it.
+#[tokio::test]
+async fn an_untriaged_task_reaches_a_person() {
+    let s = Stack::start("").await;
+    let t = inbox_task(&s, "fake:success").await;
+    assert_eq!(s.wait_run_outcome(&t).await["outcome"], "success");
+    let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+    assert_eq!(
+        (&view["task"]["status"], &view["task"]["triage"]),
+        (&json!("open"), &json!(true))
+    );
+    let inbox = s.api("GET", "/inbox", Value::Null).await;
+    assert_eq!(
+        (&inbox[0]["kind"], &inbox[0]["task_id"]),
+        (&json!("handover"), &json!(t)),
+        "{inbox}"
+    );
+}
+
+/// A lead that asks a person instead: the answer wakes nobody (no assignee yet), so a person also
+/// gets the hand-over card.
+#[tokio::test]
+async fn a_lead_asking_a_person_leaves_a_handover_card() {
+    let s = Stack::start("").await;
+    let t = inbox_task(&s, "fake:ask_then_finish").await;
+    assert_eq!(s.wait_run_outcome(&t).await["outcome"], "waiting_human");
+    let inbox = s.api("GET", "/inbox", Value::Null).await;
+    let kinds: Vec<&str> = inbox
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["kind"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"question") && kinds.contains(&"handover"), "{inbox}");
+}
+
+/// A person reassigning a task does not cut off an agent answering a mention on it.
+#[tokio::test]
+async fn reassigning_keeps_a_mentioned_agents_answer() {
+    let s = Stack::start("").await;
+    s.agent("expert", "fake:tool_call_long", Value::Null).await;
+    let helper = s.agent("helper", "fake:success", Value::Null).await;
+    let t = s.task(None).await;
+    s.api(
+        "POST",
+        &format!("/tasks/{t}/comments"),
+        json!({"body": "@expert any idea?"}),
+    )
+    .await;
+    let (me, tr) = (&s, &t);
+    wait_for("the mention run starts", || async move {
+        me.runs(tr).await.into_iter().find(|r| r["status"] == "running")
+    })
+    .await;
+    s.api("PATCH", &format!("/tasks/{t}"), json!({"assignee_agent_id": helper}))
+        .await;
+    let run = wait_for("the mention run ends", || async move {
+        me.runs(tr)
+            .await
+            .into_iter()
+            .find(|r| r["trigger"] == "mention" && r["status"] == "finished")
+    })
+    .await;
+    assert_eq!(run["outcome"], "success", "{run}");
+}
+
 /// Spec §6.9: a question ends the run (no slot held); the answer wakes a fresh run.
 #[tokio::test]
 async fn question_ends_run_and_answer_wakes_agent() {

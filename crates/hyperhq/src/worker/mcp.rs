@@ -32,6 +32,8 @@ pub struct RunCaller {
     pub mentioned: bool,
     /// A run woken to review the task (review gate or after completion): it may move the task on.
     pub reviewing: bool,
+    /// A department lead woken to give an inbox task to someone: it must not close the task itself.
+    pub triaging: bool,
     /// A live chat: no task of its own (`task_id` is empty), so only `CHAT_TOOLS`.
     pub chat: bool,
 }
@@ -79,6 +81,7 @@ impl FromRequestParts<Arc<WorkerState>> for RunCaller {
                             "mention" | "agent_mention" | "mention_retry"
                         ),
                         reviewing: r.get::<_, String>(4)? == "review",
+                        triaging: r.get::<_, String>(4)? == "triage",
                         chat: r.get::<_, String>(5)? == "chat",
                     })
                 },
@@ -134,7 +137,7 @@ pub fn tools() -> Vec<Value> {
         json!({"name": "list_inbox", "description": "Department leads: the tasks waiting in your department's inbox for someone to assign them.",
                "inputSchema": schema(json!({}), &[])}),
         json!({"name": "triage", "description": "Department leads: give a task from your department's inbox to an agent or a person of your department, optionally in one of its projects.",
-               "inputSchema": schema(json!({"task_id": {"type": "string"}, "assignee": {"type": "string", "description": "Agent name"}, "person": {"type": "string", "description": "A person (member name) instead of an agent"}, "project": {"type": "string", "description": "Project name"}}), &["task_id"])}),
+               "inputSchema": schema(json!({"task_id": task_id, "assignee": {"type": "string", "description": "Agent name"}, "person": {"type": "string", "description": "A person (member name) instead of an agent"}, "project": {"type": "string", "description": "Project name"}}), &[])}),
         json!({"name": "read_knowledge", "description": "Read the company's documents (wiki). With `id` or `title`: the page, its revision and open passage comments. With `query`: matching pages. With neither: all page titles.",
                "inputSchema": schema(json!({"id": {"type": "string"}, "title": {"type": "string"}, "query": {"type": "string"}}), &[])}),
         json!({"name": "write_knowledge", "description": "Create or update a document. A new page belongs to this task's project (or the company if the task has none) and is attached to this task. To update, pass `base_revision` from read_knowledge; if someone changed the page meanwhile, read it again and merge.",
@@ -410,6 +413,11 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             Ok(json!({ "comment_id": c.id }))
         }
         "set_status" => {
+            if caller.triaging {
+                return Err(ApiError::BadRequest(
+                    "You lead this hand-over: give the task to someone with triage, or ask_human.".into(),
+                ));
+            }
             let status = required(&args, "status")?;
             // A reviewer sends work back with `open`, which wakes the assignee.
             let back = caller.reviewing && status == "open";
@@ -528,7 +536,7 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             .await
         }
         "triage" => {
-            let (agent, tid) = (caller.agent_id.clone(), required(&args, "task_id")?);
+            let (agent, tid) = (caller.agent_id.clone(), task_id);
             let (assignee, person, project) = (
                 arg_str(&args, "assignee"),
                 arg_str(&args, "person"),
@@ -2451,6 +2459,15 @@ mod tests {
             true,
             "already assigned"
         );
+    }
+
+    #[tokio::test]
+    async fn a_triaging_lead_cannot_close_the_task() {
+        let fx = fx().await;
+        let token = run_for(&fx, "lead", "triage").await;
+        let (_, v) = call(&fx, &token, "set_status", json!({"status": "done"})).await;
+        assert_eq!(v["isError"], true, "{v}");
+        assert!(text(&v).contains("give the task to someone with triage"), "{v}");
     }
 
     #[tokio::test]
