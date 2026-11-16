@@ -209,8 +209,8 @@ suite("inbox entries", () => {
     const item = (kind: string) => ({ id: kind, kind, user_id: null, agent_id: kind === "question" ? "a1" : null, task_id: "t", message: "m", count: 1, updated_ms: 1 });
     const [open, closed] = toEntries({ ...none, gates: [gate(true), gate(false)] }, call);
     expect([open.yes, closed.yes, closed.note]).toEqual(["Approve", undefined, "Decided at the gate itself."]);
-    const [q, review, notice] = toEntries({ ...none, items: [item("question"), item("delivery_review"), item("run_failed")] }, call);
-    expect([fyi(q), fyi(review), fyi(notice)]).toEqual([false, false, true]);
+    const [q, review, notice, auth] = toEntries({ ...none, items: [item("question"), item("delivery_review"), item("run_failed"), item("auth_failure")] }, call);
+    expect([fyi(q), fyi(review), fyi(notice), fyi(auth)]).toEqual([false, false, true, false]);
     expect([q.decide, review.yes, notice.no]).toEqual([undefined, "Let through", "Dismiss"]);
     expect([q.from, notice.from]).toEqual(["nova", null]);
   });

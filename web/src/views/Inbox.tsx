@@ -93,8 +93,8 @@ export function toEntries(s: Sources, call: Call): Entry[] {
   ];
 }
 
-/// For information only: nothing to decide but dismissing.
-export const fyi = (e: Entry) => !e.yes && e.kind !== "question" && e.kind !== "handover";
+/// For information only: nothing to do but dismissing (an auth failure needs its credential fixed).
+export const fyi = (e: Entry) => !e.yes && !["question", "handover", "auth_failure"].includes(e.kind);
 
 /// Tasks waiting in a department's inbox, as entries: opened and given an assignee in the task.
 export const triageEntries = (tasks: Task[]): Entry[] =>

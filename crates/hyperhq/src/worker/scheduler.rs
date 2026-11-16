@@ -1060,13 +1060,14 @@ impl Scheduler {
                     }
                     Outcome::AuthFailure => {
                         block_unless_finished(&tx, tid)?;
-                        store::upsert_inbox(
-                            &tx,
-                            "auth_failure",
-                            Some(tid),
-                            Some(&run.id),
-                            "The claude CLI is not logged in or its token expired. Log in again, then unblock the task.",
-                        )?;
+                        let msg = if credential == super::credentials::LOGIN {
+                            "The claude CLI is not logged in or its token expired. Log in again, then unblock the task.".to_owned()
+                        } else {
+                            let label = super::credentials::get(&tx, &credential)?
+                                .map_or_else(|| "A removed credential".to_owned(), |x| x.label);
+                            format!("{label} was refused (auth failure). Replace it or move it down under Admin → Claude access (or on the department's page), then unblock the task.")
+                        };
+                        store::upsert_inbox(&tx, "auth_failure", Some(tid), Some(&run.id), &msg)?;
                     }
                     Outcome::RateLimited => {
                         // Go on at once on the next free credential, else when the first one frees up.
@@ -1748,6 +1749,34 @@ mod tests {
         assert_eq!(runs(&f.s, &t).await.len(), 1);
         let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
         assert_eq!(items[0].kind, "auth_failure");
+        assert!(
+            items[0].message.starts_with("The claude CLI is not logged in"),
+            "{}",
+            items[0].message
+        );
+        // A stored credential is named, with where to fix it.
+        credentials(&f.s, &[(None, "api_key", "sk-broken")]).await;
+        let t2 = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t2, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let notice =
+            |items: Vec<store::InboxItem>, t: &str| items.into_iter().find(|i| i.task_id.as_deref() == Some(t));
+        let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
+        let msg = notice(items, &t2).unwrap().message;
+        assert!(
+            msg.starts_with("API key 1 was refused (auth failure). Replace it or move it down"),
+            "{msg}"
+        );
+        // Unblocking the task resolves its notice; the other task's stays.
+        let t3 = t2.clone();
+        f.s.db
+            .call(move |c| store::set_task_status(c, Who::SYSTEM, &t3, "open"))
+            .await
+            .unwrap();
+        let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
+        assert!(notice(items.clone(), &t2).is_none());
+        assert!(notice(items, &t).is_some());
     }
 
     #[tokio::test]
@@ -2270,6 +2299,35 @@ mod tests {
         assert_eq!(rs.last().unwrap().status, "queued", "waiting, not failed");
         let inbox = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
         assert!(inbox.iter().any(|i| i.kind.starts_with("budget_exhausted:company")));
+        // A person dismisses it, then removes the budget: the run starts.
+        f.s.db
+            .call(|c| Ok(c.execute_batch("UPDATE inbox SET resolved_ms=1; DELETE FROM budgets")?))
+            .await
+            .unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        wait_idle(&f.s).await;
+        let exhausted = || {
+            f.s.db.call(|c| {
+                Ok(store::open_inbox(c)?
+                    .iter()
+                    .filter(|i| i.kind.starts_with("budget_exhausted:"))
+                    .count())
+            })
+        };
+        assert_eq!(exhausted().await.unwrap(), 0);
+        // Used up again the same month: a new notice, though the first was dismissed.
+        f.s.db
+            .call(|c| {
+                Ok(c.execute(
+                    "INSERT INTO budgets(scope, scope_id, monthly_tokens) VALUES('company','company',10)",
+                    [],
+                )?)
+            })
+            .await
+            .unwrap();
+        f.s.enqueue(&a, &t, "comment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 0);
+        assert_eq!(exhausted().await.unwrap(), 1);
     }
 
     #[tokio::test]
