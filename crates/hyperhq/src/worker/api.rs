@@ -2400,11 +2400,11 @@ async fn run_events(
 
 async fn stop_run(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
     let rid = id.clone();
-    let who = (actor.kind, actor.id.clone());
-    db(&st, move |c| {
+    let (run, actor) = db(&st, move |c| {
         let (run, project) = run_project(c, &rid)?;
         check(c, &actor, Permission::WriteTasks, project.as_deref())?;
-        may_use_agent(c, &actor, &run.agent_id)
+        may_use_agent(c, &actor, &run.agent_id)?;
+        Ok((run, actor))
     })
     .await?;
     if !st.sched.stop_run(&id, StopReason::User).await {
@@ -2412,11 +2412,28 @@ async fn stop_run(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResu
     }
     // Recorded only once the stop was actually sent.
     db(&st, move |c| {
-        let w = audit::Who {
-            kind: who.0.as_str(),
-            id: &who.1,
-        };
-        audit::record(c, w, "run.stop", &id, &json!({}))?;
+        let tx = c.transaction()?;
+        audit::record(&tx, actor.who(), "run.stop", &id, &json!({}))?;
+        // A person stopping the assignee's run blocks the task for them, as a failed run does;
+        // otherwise it would sit in progress with nothing running.
+        if actor.kind == ActorKind::Human
+            && let Some(tid) = &run.task_id
+        {
+            let task = task_or_404(&tx, tid)?;
+            if task.assignee_agent_id.as_deref() == Some(run.agent_id.as_str())
+                && !matches!(task.status.as_str(), "done" | "cancelled" | "blocked")
+            {
+                let agent: String =
+                    tx.query_row("SELECT name FROM agents WHERE id=?1", [&run.agent_id], |r| r.get(0))?;
+                store::set_task_status(&tx, actor.who(), tid, "blocked")?;
+                let note = format!(
+                    "Run stopped by {}. Set the task back to open (or comment) to let @{agent} continue.",
+                    actor.name
+                );
+                store::insert_comment(&tx, tid, "system", Some(&actor.id), &note)?;
+            }
+        }
+        tx.commit()?;
         Ok(StatusCode::ACCEPTED)
     })
     .await

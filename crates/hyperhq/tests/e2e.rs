@@ -155,6 +155,20 @@ async fn user_stop_interrupts_with_sigint() {
         (run["outcome"].clone(), run["exit_code"].clone()),
         (json!("stopped"), json!(0))
     );
+    // The task waits for the person instead of sitting in progress with nothing running.
+    let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+    assert_eq!(view["task"]["status"], "blocked", "{view}");
+    let system: Vec<_> = view["comments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["author_kind"] == "system")
+        .collect();
+    assert_eq!(system.len(), 1, "{view}");
+    assert!(
+        system[0]["body"].as_str().unwrap().starts_with("Run stopped by "),
+        "{view}"
+    );
 }
 
 #[tokio::test]
@@ -178,6 +192,8 @@ async fn unassigning_a_task_stops_its_running_agent() {
         .await;
     let run = s.wait_run_outcome(&t).await;
     assert_eq!(run["outcome"], "stopped");
+    let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+    assert_ne!(view["task"]["status"], "blocked", "{view}");
 }
 
 /// Real CLI smoke test: `cargo test -p hyperhq --test e2e -- --ignored smoke`.
