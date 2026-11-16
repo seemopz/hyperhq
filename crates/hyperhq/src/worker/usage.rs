@@ -65,6 +65,16 @@ pub struct Limit {
     pub monthly_tokens: i64,
 }
 
+/// The project and department that pay for a run of `agent` on `task`. A chat has no task: no
+/// project, and its agent's department pays. Work on a task is paid by the task's department,
+/// which asked for it.
+fn payers(c: &Connection, agent: &str, task: Option<&str>) -> anyhow::Result<(Option<String>, Option<String>)> {
+    Ok(match task.map(|t| store::get_task(c, t)).transpose()?.flatten() {
+        Some(t) => (t.project_id, Some(t.department_id)),
+        None => (None, store::get_agent(c, agent)?.map(|a| a.department_id)),
+    })
+}
+
 /// The budgets that apply to a run of `agent` on `task`.
 pub fn limits_for(c: &Connection, agent: &str, task: Option<&str>) -> anyhow::Result<Vec<Limit>> {
     let mut out = Vec::new();
@@ -77,12 +87,7 @@ pub fn limits_for(c: &Connection, agent: &str, task: Option<&str>) -> anyhow::Re
             monthly_tokens: t as i64,
         });
     }
-    // A chat has no task: no project budget, and its agent's department pays. Work on a task is
-    // paid by the task's department, which asked for it.
-    let (project, department) = match task.map(|t| store::get_task(c, t)).transpose()?.flatten() {
-        Some(t) => (t.project_id, Some(t.department_id)),
-        None => (None, store::get_agent(c, agent)?.map(|a| a.department_id)),
-    };
+    let (project, department) = payers(c, agent, task)?;
     let budget = |scope: &str, id: &str| -> anyhow::Result<Option<i64>> {
         Ok(c.query_row(
             "SELECT monthly_tokens FROM budgets WHERE scope=?1 AND scope_id=?2",
@@ -170,6 +175,24 @@ pub fn exhausted(c: &Connection, agent: &str, task: Option<&str>, now: i64) -> a
             );
             notify_once(c, &format!("budget_exhausted:{}:{}:{y:04}-{m:02}", l.scope, l.id), &why)?;
             return Ok(Some(why));
+        }
+    }
+    // No budget stops this run (raised, removed, a new month): notices about the budgets it
+    // falls under are out of date. Deleted, not resolved, so a second exhaustion is filed again;
+    // a notice a person dismissed stays resolved.
+    let (project, department) = payers(c, agent, task)?;
+    let scopes = [
+        ("agent", Some(agent.to_owned())),
+        ("project", project),
+        ("department", department),
+        ("company", Some("company".to_owned())),
+    ];
+    for (scope, id) in scopes {
+        if let Some(id) = id {
+            c.execute(
+                "DELETE FROM inbox WHERE resolved_ms IS NULL AND substr(kind, 1, length(?1))=?1",
+                [format!("budget_exhausted:{scope}:{id}:")],
+            )?;
         }
     }
     Ok(None)
