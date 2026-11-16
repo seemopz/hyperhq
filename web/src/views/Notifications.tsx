@@ -45,7 +45,7 @@ const FIELDS: Record<Chan, Input[]> = {
 export const TITLES: Record<Kind, string> = { push: "Push", telegram: "Telegram", email: "E-mail", webhook: "Webhook" };
 const TODO: Record<Chan, string> = { telegram: "Enter your chat id.", email: "Enter your address.", webhook: "Save a URL and a signing secret." };
 
-/// What a channel's legend and the summary say about it.
+/// What a channel's heading and the summary say about it.
 export function channelState(c: Channel | undefined): [string, string] {
   return !c ? ["not set up", "muted"] : c.enabled ? ["on", "vio"] : ["off", "muted"];
 }
@@ -94,7 +94,7 @@ export function Notifications() {
   );
 }
 
-/// One channel: its state in the legend, the saved values on leader lines, Edit opens the form; switch, test and remove once it is saved.
+/// One channel: its state in the heading, the saved values on leader lines, Edit opens the form; switch, test and remove once it is saved.
 export function ChannelPane({ kind, current, edit, done }: { kind: Chan; current?: Channel; edit: () => void; done: () => unknown }) {
   const [st, cls] = channelState(current);
   const title = TITLES[kind];

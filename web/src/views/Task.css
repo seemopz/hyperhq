@@ -19,7 +19,8 @@
 
 /* Thread: one entry per message, left aligned like a document; a follow-up of the same sender drops avatar and name. */
 .tk-thread { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; padding: 20px 22px; }
-.tk-thread > :first-child { margin-top: auto; }
+/* A chat starts at the bottom like a messenger; a task thread reads top down like a document. */
+.chatpane:not(.taskpane) .tk-thread > :first-child { margin-top: auto; }
 .msg { display: flex; gap: 12px; align-items: flex-start; }
 .msg.cont { margin-top: -12px; }
 .msg.cont > .avatar { visibility: hidden; }
@@ -46,7 +47,7 @@
 .tk-who { padding-bottom: 6px; }
 .tk-fold > summary { cursor: pointer; color: var(--vio); padding: 3px 0; list-style: none; font-weight: 500; }
 .tk-fold > summary::-webkit-details-marker { display: none; }
-.tk-fold > summary::before { content: "Show "; }
+.tk-fold > summary::before { content: "Show "; white-space: pre; }
 .tk-fold[open] > summary::before { content: "Hide "; }
 .pane.flush > .tk-fold > summary { padding-inline: 18px; }
 .tk-rows > * + * { border-top: 1px solid var(--line); }

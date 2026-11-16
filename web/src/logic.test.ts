@@ -11,7 +11,7 @@ import { findKey, keyList } from "./hotkeys";
 import { draftTitle, landsIn } from "./views/NewTask";
 import { Pane } from "./views/common";
 import { fyi, toEntries } from "./views/Inbox";
-import { liveText, navBlocks, shellState } from "./App";
+import { jumpHits, liveText, navBlocks, shellState, type JumpItem } from "./App";
 
 suite("router", () => {
   it("round-trips every route", () => {
@@ -255,5 +255,19 @@ suite("live line", () => {
     const usage = { agents: [], total: [{ key: null, tokens: 2_500_000, runs: 9 }], budgets: [] };
     expect(liveText(5, 2, usage)).toBe("2 running · 5 agents · 2.5M tokens this month");
     expect(liveText(5, 0, null)).toBe("Idle · 5 agents · 0.0M tokens this month");
+  });
+});
+
+suite("search", () => {
+  const items: JumpItem[] = [
+    { text: "Board", hint: "Section", route: { view: "board" } },
+    { text: "nova", hint: "Agent", route: { view: "agent", id: "a1" } },
+    { text: "Set up nightly backups", hint: "Task", route: { view: "task", id: "t1" } },
+  ];
+  it("needs every word, ignores case and keeps the order of sections, agents, tasks", () => {
+    expect(jumpHits(items, " ")).toEqual([]);
+    expect(jumpHits(items, "BACK night").map((i) => i.text)).toEqual(["Set up nightly backups"]);
+    expect(jumpHits(items, "o").map((i) => i.hint)).toEqual(["Section", "Agent"]);
+    expect(jumpHits(Array(12).fill(items[0]), "board")).toHaveLength(8);
   });
 });

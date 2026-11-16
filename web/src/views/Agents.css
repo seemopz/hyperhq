@@ -4,7 +4,7 @@
 /* Org chart: the name link stretches over the row, the task link sits above it. Scrolls sideways when narrow. */
 .ag-scroll { overflow-x: auto; position: relative; }
 .org { display: flex; flex-direction: column; min-width: 640px; }
-.orow { position: relative; display: grid; grid-template-columns: minmax(0, 1.3fr) 11ch minmax(0, 1fr) 8ch 17ch; gap: 0 12px; align-items: center; padding: 8px 18px; white-space: nowrap; border-bottom: 1px solid var(--line); }
+.orow { position: relative; display: grid; grid-template-columns: minmax(0, 1.3fr) 15ch minmax(0, 1fr) 10ch 17ch; gap: 0 12px; align-items: center; padding: 8px 18px; white-space: nowrap; border-bottom: 1px solid var(--line); }
 .orow > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .orow.ohead { color: var(--fg3); font-size: 12px; font-weight: 500; border-bottom: 1px solid var(--line); padding-block: 8px; }
 .orow:not(.ohead):hover { background: var(--hover); }
@@ -51,7 +51,7 @@ label.ag-switch { align-items: flex-start; padding: 6px 0; border-bottom: 1px so
 /* Folded panes: always open on wide screens (summary hidden), closed on phones until tapped. */
 .ag-fold > summary { cursor: pointer; color: var(--vio); padding: 3px 0; list-style: none; font-weight: 500; }
 .ag-fold > summary::-webkit-details-marker { display: none; }
-.ag-fold > summary::before { content: "Show "; }
+.ag-fold > summary::before { content: "Show "; white-space: pre; }
 .ag-fold[open] > summary::before { content: "Hide "; }
 .ag-fold > div { padding-top: 4px; }
 @media (min-width: 721px) { .ag-fold > summary { display: none; } }
@@ -61,6 +61,7 @@ label.ag-switch { align-items: flex-start; padding: 6px 0; border-bottom: 1px so
   .org { min-width: 0; }
   .orow { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name stat" "task bud"; gap: 0 10px; padding-block: 6px 0; }
   .orow.ohead, .omodel, .obud .ag-bar { display: none; }
+  .orow[aria-current="true"] { background: none; box-shadow: none; }
   .oname { grid-area: name; min-height: 44px; }
   .ostat { grid-area: stat; justify-self: end; }
   .otask { grid-area: task; }

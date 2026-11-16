@@ -111,7 +111,7 @@ export function ChatView({ id }: { id: string }) {
         <Composer value={text} onChange={setText} placeholder="Message" send={(body) => call("POST", `/chats/${id}/messages`, { body })} onSent={reload} />
       </Pane>
       <div className="col side chatside">
-        <Pane name="agent" title={`@${name}`}>
+        <Pane name="agent" title="agent">
           <Fold summary={`about @${name}`} className="stack gap6">
             <Leader label="status">{paused ? <span className="warn">paused</span> : "active"}</Leader>
             {(agent?.title || agent?.role) && <Leader label="role">{agent.title || agent.role}</Leader>}

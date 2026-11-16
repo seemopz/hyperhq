@@ -334,14 +334,14 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | File | Responsibility |
 |---|---|
 | `main.tsx` | Mounts `<App/>`. |
-| `App.tsx` | Session check (`/auth/me`), login form, re-login overlay on `SESSION_ENDED`, the shell (`navBlocks`: work, team, company and, for admins, admin; keys 1-9) and view selection by route. |
+| `App.tsx` | Session check (`/auth/me`), login form, re-login overlay on `SESSION_ENDED`, the shell (sidebar from `navBlocks`: work, team, company and, for admins, admin; keys 1-9; top bar with search (`jumpHits`), team and New task) and view selection by route. |
 | `api.ts` | `api()` fetch wrapper (always JSON, raises `ApiError`, fires `SESSION_ENDED` on 401), `apiText()`, `co(method, path)` for company calls (`/api/company/…`), shared types. |
 | `router.ts` | Hash routes without a company: `#/inbox`, `#/tasks/<id>`, `#/notes/<id>`, `#/team/agents`, `#/team/people`, `#/company/mission|costs`, `#/admin/<section>` (`ADMIN_SECTIONS`) and `#/me`: `parse`, `href`, `useRoute`. |
 | `poll.ts` | `usePoll`: load now and every N ms while the tab is visible; only the newest answer wins. |
 | `events.ts` | Turns stored stream-json lines into readable lines for the live run view. |
 | `board.ts` | Board columns and sorting. |
 | `markdown.tsx` | Minimal Markdown → React elements (no HTML), for result previews. |
-| `styles.css` | All styles. |
+| `styles.css` | Design tokens (light and dark via `prefers-color-scheme`) and shared styles; each view adds `views/<View>.css`. |
 | `logic.test.ts` | Vitest unit tests for router, board, events, documents, labels, markdown. |
 | `views/Inbox.tsx` | "Waiting for me": inbox items, approvals, plans, proposals, mails, gate requests, task release. |
 | `views/Board.tsx` | Kanban by status, filters, new task. |
@@ -354,7 +354,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `views/Docs.tsx` | Documents: search, list, page with revisions and passage comments. |
 | `views/Notes.tsx` | Private notes: list, note page with editor, sharing and turn into a task. |
 | `views/Notifications.tsx` | The person's profile: notification channels (incl. Web Push via `public/sw.js`), password change. |
-| `views/common.tsx` | `ErrorLine`, `useAction`, `when`, `Badge`. |
+| `views/common.tsx` | `Pane` (card), `Modal`, `Button`, `Leader`, `Meter`, `Spinner`, `ErrorLine`, `useAction`, `when`, `Badge`. |
 
 ---
 

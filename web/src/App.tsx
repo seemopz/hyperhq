@@ -110,6 +110,9 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
   const mainRef = useRef<HTMLElement>(null);
   const first = useRef(true);
   const [drawer, setDrawer] = useState(false);
+  // The admin group folds away (the sidebar fits a laptop screen); it is open on admin pages until folded by hand.
+  const [adminOpen, setAdminOpen] = useState<boolean | null>(null);
+  const adminShown = adminOpen ?? route.view === "admin";
   useEffect(() => {
     window.scrollTo(0, 0);
     setDrawer(false);
@@ -172,12 +175,18 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
     <ShellContext.Provider value={{ newTask, role: role ?? "member", ...depts, refreshUser: () => { api<{ user: User }>("GET", "/auth/me").then((r) => onUser(r.user), () => undefined); }, agents, refreshAgents: agentsPoll.reload }}>
       <div className="app" id="app">
         <a className="skip" href="#main" onClick={(e) => { e.preventDefault(); mainRef.current?.focus(); }}>Skip to content</a>
-        <aside className={drawer ? "sidebar open" : "sidebar"} id="sidebar" aria-label="Sections">
+        <aside className={drawer ? "sidebar open" : "sidebar"} id="sidebar" aria-label="Sections" onKeyDown={(e) => { if (e.key === "Escape") setDrawer(false); }}>
           <a className="brand" href={href({ view: "inbox" })}><span className="logo" aria-hidden="true">H</span>HyperHQ</a>
           {ready && blocks.map((b) => (
             <nav key={b.title} className="navgrp" aria-labelledby={`nav-${b.title}`}>
-              <h2 id={`nav-${b.title}`}>{b.title}</h2>
-              {b.items.filter((i) => !isOff(i.route.view)).map((i) => (
+              {b.title === "admin" ? (
+                <h2 id={`nav-${b.title}`}>
+                  <button type="button" className="navfold" aria-expanded={adminShown} onClick={() => setAdminOpen(!adminShown)}>
+                    {b.title}{!adminShown && notices > 0 && <span className="n" aria-label={`${notices} open`}>{notices}</span>}
+                  </button>
+                </h2>
+              ) : <h2 id={`nav-${b.title}`}>{b.title}</h2>}
+              {(b.title !== "admin" || adminShown) && b.items.filter((i) => !isOff(i.route.view)).map((i) => (
                 <a key={itemId(i.route)} href={href(i.route)} aria-current={current === itemId(i.route) ? "page" : undefined} aria-keyshortcuts={i.key === " " ? undefined : i.key}>
                   {i.text}
                   {i.route.view === "inbox" && waiting > 0 && <span className="n" aria-label={`${waiting} waiting`}>{waiting}</span>}
@@ -206,11 +215,10 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
         <div className={drawer ? "scrim open" : "scrim"} onClick={() => setDrawer(false)} aria-hidden="true" />
         <div className="appmain">
           <header className="topbar">
-            <Button variant="ghost" className="menu" aria-label="Menu" aria-expanded={drawer} aria-controls="sidebar" onClick={() => setDrawer(!drawer)}>☰</Button>
+            <Button variant="ghost" className="menu" aria-label={waiting > 0 ? `Menu, ${waiting} waiting in the inbox` : "Menu"} aria-expanded={drawer} aria-controls="sidebar" onClick={() => setDrawer(!drawer)}>☰{waiting > 0 && <span className="n" aria-hidden="true">{waiting}</span>}</Button>
             {ready && <Jump inputRef={searchRef} sections={sections} agents={agents} />}
             {ready && <TeamBar agents={agents} runs={runs} working={working} />}
-            <span className="spacer" />
-            <Button variant="ghost" aria-label="Keyboard shortcuts" aria-keyshortcuts="?" onClick={() => setPopup("help")}>?</Button>
+            <Button variant="ghost" className="push" aria-label="Keyboard shortcuts" aria-keyshortcuts="?" onClick={() => setPopup("help")}>?</Button>
             {ready && <Button variant="primary" className="newtask" aria-label="New task" onClick={() => newTask()}>+<span className="lbl"> New task</span></Button>}
           </header>
           {/* Keyed by item: switching never carries a draft over to the next one. */}

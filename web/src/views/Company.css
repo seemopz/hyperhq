@@ -1,5 +1,6 @@
 /* Company sections, Connectors and Secrets: one card per page, rows split by hairlines, the cursor row tinted. */
 .co .co-sub { color: var(--fg3); }
+.co-line > h2::first-letter { text-transform: uppercase; }
 .co-line { padding: 12px 18px; border-bottom: 1px solid var(--line); min-width: 0; }
 .co-line:last-child { border-bottom: none; }
 .pane:not(.flush) > .co-line { padding-inline: 0; }
@@ -18,7 +19,6 @@
 .co .field > select { align-self: flex-start; }
 .co-grow { flex: 1 1 16ch; min-width: 0; }
 .co-search { flex: 0 1 260px; min-width: 0; }
-.co-list { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 4px; }
 .co-sethint { padding-left: 24px; }
 .co-rights { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
 .co-diff { max-height: 50dvh; overflow: auto; }

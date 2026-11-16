@@ -103,11 +103,10 @@ export function Modal({ title, onClose, narrow, children }: { title: ReactNode; 
   }, []);
   return createPortal(
     <dialog ref={ref} className={narrow ? "modal narrow" : "modal"} aria-labelledby={id} onCancel={(e) => { e.preventDefault(); onClose(); }}>
-      <header className="modal-h">
-        <h2 id={id}>{title}</h2>
-        <Button variant="ghost" size="sm" aria-label="Close" onClick={onClose}>✕</Button>
-      </header>
+      <header className="modal-h"><h2 id={id}>{title}</h2></header>
       <div className="modal-b">{children}</div>
+      {/* Last in the DOM, shown top right: opening the dialog focuses its first control, which must stay the form's. */}
+      <Button variant="ghost" size="sm" className="modal-x" aria-label="Close" onClick={onClose}>✕</Button>
     </dialog>,
     document.body,
   );
