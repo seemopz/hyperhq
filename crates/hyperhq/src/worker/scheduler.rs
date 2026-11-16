@@ -1071,20 +1071,6 @@ impl Scheduler {
                             let msg = format!("{agent} ended its run on {title:?} without setting a status; check the result and set it to done or back to open.");
                             store::notify_review(&tx, tid, Some(&run.id), &msg)?;
                         }
-                        // A lead that gave the task to nobody: a person decides who does it.
-                        if run.trigger == "triage"
-                            && let Some((dept, title)) = rusqlite::OptionalExtension::optional(tx.query_row(
-                                "SELECT department_id, title FROM tasks WHERE id=?1 AND triage=1 AND status NOT IN ('done', 'cancelled')",
-                                [tid],
-                                |r| Ok::<_, rusqlite::Error>((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                            ))?
-                        {
-                            let msg = format!("The department's lead agent did not assign {title:?}; choose who does it.");
-                            match super::departments::lead_user(&tx, &dept)? {
-                                Some(u) => store::notify_user(&tx, &u, "handover", Some(tid), &msg)?,
-                                None => store::upsert_inbox(&tx, "handover", Some(tid), Some(&run.id), &msg)?,
-                            }
-                        }
                     }
                     Outcome::AuthFailure => {
                         block_unless_finished(&tx, tid)?;
@@ -1143,6 +1129,22 @@ impl Scheduler {
                                 store::upsert_inbox(&tx, "run_failed", Some(tid), Some(&run.id), &msg)?;
                             }
                         }
+                    }
+                }
+                // A lead that gave the task to nobody: a person decides who does it. Also after the
+                // lead asked a person, as an answer wakes only an assignee and there is none yet.
+                if run.trigger == "triage"
+                    && matches!(outcome, Outcome::Success | Outcome::WaitingHuman | Outcome::Stopped)
+                    && let Some((dept, title)) = rusqlite::OptionalExtension::optional(tx.query_row(
+                        "SELECT department_id, title FROM tasks WHERE id=?1 AND triage=1 AND status NOT IN ('done', 'cancelled')",
+                        [tid],
+                        |r| Ok::<_, rusqlite::Error>((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    ))?
+                {
+                    let msg = format!("The department's lead agent did not assign {title:?}; choose who does it.");
+                    match super::departments::lead_user(&tx, &dept)? {
+                        Some(u) => store::notify_user(&tx, &u, "handover", Some(tid), &msg)?,
+                        None => store::upsert_inbox(&tx, "handover", Some(tid), Some(&run.id), &msg)?,
                     }
                 }
                 tx.commit()?;

@@ -377,6 +377,53 @@ async fn an_untriaged_task_reaches_a_person() {
     );
 }
 
+/// A lead that asks a person instead: the answer wakes nobody (no assignee yet), so a person also
+/// gets the hand-over card.
+#[tokio::test]
+async fn a_lead_asking_a_person_leaves_a_handover_card() {
+    let s = Stack::start("").await;
+    let t = inbox_task(&s, "fake:ask_then_finish").await;
+    assert_eq!(s.wait_run_outcome(&t).await["outcome"], "waiting_human");
+    let inbox = s.api("GET", "/inbox", Value::Null).await;
+    let kinds: Vec<&str> = inbox
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["kind"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"question") && kinds.contains(&"handover"), "{inbox}");
+}
+
+/// A person reassigning a task does not cut off an agent answering a mention on it.
+#[tokio::test]
+async fn reassigning_keeps_a_mentioned_agents_answer() {
+    let s = Stack::start("").await;
+    s.agent("expert", "fake:tool_call_long", Value::Null).await;
+    let helper = s.agent("helper", "fake:success", Value::Null).await;
+    let t = s.task(None).await;
+    s.api(
+        "POST",
+        &format!("/tasks/{t}/comments"),
+        json!({"body": "@expert any idea?"}),
+    )
+    .await;
+    let (me, tr) = (&s, &t);
+    wait_for("the mention run starts", || async move {
+        me.runs(tr).await.into_iter().find(|r| r["status"] == "running")
+    })
+    .await;
+    s.api("PATCH", &format!("/tasks/{t}"), json!({"assignee_agent_id": helper}))
+        .await;
+    let run = wait_for("the mention run ends", || async move {
+        me.runs(tr)
+            .await
+            .into_iter()
+            .find(|r| r["trigger"] == "mention" && r["status"] == "finished")
+    })
+    .await;
+    assert_eq!(run["outcome"], "success", "{run}");
+}
+
 /// Spec §6.9: a question ends the run (no slot held); the answer wakes a fresh run.
 #[tokio::test]
 async fn question_ends_run_and_answer_wakes_agent() {
