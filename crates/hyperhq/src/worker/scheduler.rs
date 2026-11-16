@@ -815,10 +815,15 @@ impl Scheduler {
                 } else {
                     String::new()
                 };
-                Ok(Some((agent, task, comments, why, names, team)))
+                let answer = if answered(c, &tid, &agent.id, &rid)? {
+                    briefing::ANSWER_NOTE
+                } else {
+                    ""
+                };
+                Ok(Some((agent, task, comments, why, names, team, answer)))
             })
             .await?;
-        let Some((agent, task, comments, why, names, team)) = ready else {
+        let Some((agent, task, comments, why, names, team, answer)) = ready else {
             return Ok(());
         };
 
@@ -845,6 +850,7 @@ impl Scheduler {
         };
         let note = [
             briefing::trigger_note(&run.trigger, &task.status).unwrap_or_default(),
+            answer,
             briefing::title_note(&run.trigger, &task.title, &task.description),
             &team,
         ]
@@ -1132,7 +1138,7 @@ impl Scheduler {
                     }
                 }
                 // A lead that gave the task to nobody: a person decides who does it. Also after the
-                // lead asked a person, as an answer wakes only an assignee and there is none yet.
+                // lead asked a person, who may rather choose than answer (an answer wakes the lead).
                 if run.trigger == "triage"
                     && matches!(outcome, Outcome::Success | Outcome::WaitingHuman | Outcome::Stopped)
                     && let Some((dept, title)) = rusqlite::OptionalExtension::optional(tx.query_row(
@@ -1295,7 +1301,21 @@ fn mountable_program(p: &std::path::Path, data_dir: Option<&std::path::Path>) ->
 }
 
 /// Wakes a person caused; they may start a run on a blocked task. Automatic wakes may not.
-const HUMAN_WAKES: &[&str] = &["assignment", "comment", "mention", "reopened", "approval"];
+/// A lead's triage counts: a person handed the task over, or answered the lead's question.
+const HUMAN_WAKES: &[&str] = &["assignment", "comment", "mention", "reopened", "approval", "triage"];
+
+/// Whether a person answered the agent's question on the task and no run of it has used the
+/// answer yet (a run cut off by a rate limit, crash or restart did not).
+fn answered(c: &rusqlite::Connection, task: &str, agent: &str, run: &str) -> anyhow::Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM inbox i JOIN runs r ON r.id=i.run_id
+         WHERE i.kind='question' AND i.task_id=?1 AND r.agent_id=?2 AND i.resolved_ms IS NOT NULL
+           AND NOT EXISTS(SELECT 1 FROM runs n WHERE n.task_id=?1 AND n.agent_id=?2 AND n.id<>?3
+                          AND n.started_ms > i.resolved_ms AND n.outcome IN ('success', 'waiting_human')))",
+        [task, agent, run],
+        |r| r.get(0),
+    )?)
+}
 
 /// For a lead choosing who does a task: who is in its department, by the names `triage` takes.
 fn department_note(c: &rusqlite::Connection, department: &str, lead: &str) -> anyhow::Result<String> {
@@ -1454,6 +1474,45 @@ mod tests {
         assert_eq!(not_runnable(&t, "lead", "triage", true), None);
         assert!(not_runnable(&t, "lead", "assignment", false).is_some());
         assert_eq!(requeue_trigger("triage", "retry"), "triage");
+        // Its own question blocked the task; the answer wakes it to triage again.
+        let t = store::Task {
+            status: "blocked".into(),
+            ..t
+        };
+        assert_eq!(not_runnable(&t, "lead", "triage", false), None);
+    }
+
+    #[test]
+    fn an_answered_question_is_noted_once() {
+        let c = crate::db::open_memory(crate::db::COMPANY_MIGRATIONS).unwrap();
+        let a = store::insert_agent(&c, "a", "m", "medium", "p", &Default::default()).unwrap();
+        let t = store::insert_simple_task(&c, "t", "", Some(&a.id)).unwrap();
+        let run = |id: &str, started: i64, outcome: &str| {
+            c.execute(
+                "INSERT INTO runs(id, agent_id, task_id, kind, trigger, status, not_before_ms, started_ms, outcome, created_ms)
+                 VALUES(?1, ?2, ?3, 'task', 'comment', 'finished', 0, ?4, ?5, 0)",
+                rusqlite::params![id, a.id, t.id, started, outcome],
+            )
+            .unwrap();
+        };
+        run("asked", 10, "waiting_human");
+        c.execute(
+            "INSERT INTO inbox(id, kind, task_id, run_id, message, created_ms, updated_ms)
+             VALUES('q', 'question', ?1, 'asked', 'a asks', 10, 10)",
+            [&t.id],
+        )
+        .unwrap();
+        assert!(!answered(&c, &t.id, &a.id, "now").unwrap(), "not answered yet");
+        c.execute("UPDATE inbox SET resolved_ms=20", []).unwrap();
+        assert!(answered(&c, &t.id, &a.id, "now").unwrap());
+        assert!(!answered(&c, &t.id, "someone-else", "now").unwrap());
+        run("cut_off", 30, "rate_limited");
+        assert!(
+            answered(&c, &t.id, &a.id, "now").unwrap(),
+            "a cut-off run did not use it"
+        );
+        run("used", 40, "success");
+        assert!(!answered(&c, &t.id, &a.id, "now").unwrap(), "the answer was used");
     }
 
     #[test]

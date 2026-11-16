@@ -76,6 +76,10 @@ pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
     }
 }
 
+/// For an agent whose question a person answered since its last run.
+pub const ANSWER_NOTE: &str = "\n# Your question\n\nA person answered your question; the answer is the latest comment \
+                               in the thread. Do not ask it again; continue with the answer.\n";
+
 /// Asks the assignee for a real title when the task's title is only the start of its description
 /// (the web form drafts it that way). Reviewers, leads and mentioned agents leave it alone.
 pub fn title_note(trigger: &str, title: &str, description: &str) -> &'static str {
