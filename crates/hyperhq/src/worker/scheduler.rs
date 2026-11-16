@@ -1066,6 +1066,20 @@ impl Scheduler {
                         // The agent's short report goes into the thread (spec §6.2).
                         if let Some(text) = text.as_deref().filter(|t| !t.trim().is_empty()) {
                             store::insert_comment(&tx, tid, "agent", Some(&run.agent_id), text)?;
+                            // A mentioned agent answers through its report, so it wakes the assignee
+                            // like its comment would. Reviews and triage move the task by status or
+                            // assignment, which already woke the assignee (maybe already running).
+                            if matches!(run.trigger.as_str(), "mention" | "agent_mention" | "mention_retry")
+                                && let Some(a) = rusqlite::OptionalExtension::optional(tx.query_row(
+                                    "SELECT assignee_agent_id FROM tasks WHERE id=?1 AND status NOT IN ('done', 'cancelled')",
+                                    [tid],
+                                    |r| r.get::<_, Option<String>>(0),
+                                ))?
+                                .flatten()
+                                .filter(|a| *a != run.agent_id)
+                            {
+                                store::enqueue_run(&tx, &a, tid, "agent_comment", 1, now_ms())?;
+                            }
                         }
                         // A run that ended without a word about the status must not leave the task
                         // looking alive: a person checks it, unless something will still move it
@@ -1726,6 +1740,29 @@ mod tests {
                 .unwrap();
         assert!(ev.len() >= 3, "init, assistant, result stored");
         assert_eq!(ev[0].seq, 0);
+    }
+
+    #[tokio::test]
+    async fn a_mentioned_agents_report_wakes_the_assignee_once() {
+        let f = fixture(Limits::default());
+        let worker = agent(&f.s, "worker", "fake:success", RetryPolicy::default()).await;
+        let atlas = agent(&f.s, "atlas", "fake:success", RetryPolicy::default()).await;
+        let t = task(&f.s, &worker).await;
+        f.s.enqueue(&atlas, &t, "mention").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let queued = |r: &[Run]| -> Vec<(String, String)> {
+            r.iter()
+                .filter(|r| r.status == "queued")
+                .map(|r| (r.agent_id.clone(), r.trigger.clone()))
+                .collect()
+        };
+        assert_eq!(queued(&runs(&f.s, &t).await), [(worker, "agent_comment".to_owned())]);
+        // The assignee's own report wakes nobody.
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let r = runs(&f.s, &t).await;
+        assert_eq!((r.len(), queued(&r).len()), (2, 0));
     }
 
     #[tokio::test]

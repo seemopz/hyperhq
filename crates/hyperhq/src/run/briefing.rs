@@ -70,6 +70,12 @@ pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
         ),
         // A mentioned agent only answers; it cannot set the status.
         ("mention" | "agent_mention" | "mention_retry", _) => None,
+        ("comment" | "agent_comment", _) => Some(
+            "# Your part\n\nA new comment was posted in this task's thread (the latest one); read it and respond \
+             or act on it. Comments without an @name on your own task are addressed to you.\n\n\
+             # When you are finished\n\nSet the status to done with the set_status tool. If you end without it, \
+             a person has to check the task before it moves on.\n",
+        ),
         _ => Some(
             "# When you are finished\n\nSet the status to done with the set_status tool. If you end without it, \
              a person has to check the task before it moves on.\n",
@@ -201,6 +207,21 @@ mod tests {
             resume.contains("set_status"),
             "a resumed run still finishes the task: {resume}"
         );
+    }
+
+    #[test]
+    fn a_comment_wake_says_to_answer_the_latest_comment() {
+        for trigger in ["comment", "agent_comment"] {
+            let note = trigger_note(trigger, "in_progress").unwrap();
+            assert!(
+                note.contains("(the latest one)")
+                    && note.contains("without an @name on your own task are addressed to you"),
+                "{note}"
+            );
+            assert!(note.contains("set_status"), "{note}");
+        }
+        assert!(!trigger_note("assignment", "open").unwrap().contains("latest one"));
+        assert_eq!(trigger_note("mention", "in_progress"), None);
     }
 
     #[test]

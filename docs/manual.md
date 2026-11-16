@@ -275,7 +275,7 @@ What a comment does:
 
 - It wakes the task's agent, unless that agent wrote it, or the comment @mentions only other agents and answers no question.
 - It answers the agent's open questions on the task.
-- `@name` wakes the named agent on this task. It can read the task and reply in the thread, but not change the task. Names are matched without regard to case. Mentions inside code blocks or `inline code` are ignored. Someone else's personal agent is not woken.
+- `@name` wakes the named agent on this task. It can read the task and reply in the thread, but not change the task; its reply, a comment or its final report, wakes the task's agent. Names are matched without regard to case. Mentions inside code blocks or `inline code` are ignored. Someone else's personal agent is not woken.
 
 Comments on `done` or `cancelled` tasks wake nobody.
 
