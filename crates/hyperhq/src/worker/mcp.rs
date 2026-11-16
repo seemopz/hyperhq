@@ -100,7 +100,7 @@ fn schema(props: Value, required: &[&str]) -> Value {
 pub fn tools() -> Vec<Value> {
     let task_id = json!({"type": "string", "description": "Defaults to the task of this run."});
     vec![
-        json!({"name": "get_task", "description": "Read a task: title, description, status, labels, dependencies and sub-tasks.",
+        json!({"name": "get_task", "description": "Read a task: title, description, status, labels, and its dependencies and sub-tasks, each with title, status and assignee.",
                "inputSchema": schema(json!({"task_id": task_id}), &[])}),
         json!({"name": "get_comments", "description": "Read a task's comments, newest first. Page back with `before` (the id of the oldest comment you have).",
                "inputSchema": schema(json!({"task_id": task_id, "before": {"type": "string"}, "before_ms": {"type": "integer"}, "limit": {"type": "integer", "maximum": 50}}), &[])}),
@@ -234,6 +234,20 @@ async fn writable_task(st: &WorkerState, caller: &RunCaller, task_id: String) ->
     .await
 }
 
+/// Tasks linked to `task` with what an agent needs to judge them: title, status, assignee's name.
+fn linked_tasks(c: &Connection, filter: &str, task: &str) -> anyhow::Result<Vec<Value>> {
+    let mut st = c.prepare(&format!(
+        "SELECT t.id, t.title, t.status, COALESCE(a.name, m.name) FROM tasks t
+         LEFT JOIN agents a ON a.id=t.assignee_agent_id LEFT JOIN members m ON m.user_id=t.assignee_user_id
+         WHERE {filter} ORDER BY t.created_ms"
+    ))?;
+    let rows = st.query_map([task], |r| {
+        Ok(json!({"id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?,
+                  "status": r.get::<_, String>(2)?, "assignee": r.get::<_, Option<String>>(3)?}))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value) -> ApiResult<Value> {
     if caller.chat && !CHAT_TOOLS.contains(&name) {
         return Err(ApiError::BadRequest(
@@ -251,8 +265,12 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             let actor = caller.actor();
             db(st, move |c| {
                 let task = api::seen_task(c, &actor, &task_id)?;
-                let deps = domain::dependencies(c, &task_id)?;
-                let children = domain::children(c, &task_id)?;
+                let deps = linked_tasks(
+                    c,
+                    "t.id IN (SELECT depends_on FROM task_deps WHERE task_id=?1)",
+                    &task_id,
+                )?;
+                let children = linked_tasks(c, "t.parent_task_id=?1", &task_id)?;
                 let documents = api::seen_documents(&actor, documents::attached(c, &task_id)?);
                 Ok(json!({ "task": task, "depends_on": deps, "children": children, "documents": documents }))
             })
@@ -1462,6 +1480,29 @@ mod tests {
         )
         .await;
         assert_eq!(v["isError"], false, "{v}");
+        // get_task shows sub-tasks and dependencies with their state, not bare ids.
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "create_subtask",
+            json!({"title": "report", "depends_on": [sub_id]}),
+        )
+        .await;
+        let next: Value = serde_json::from_str(&text(&v)).unwrap();
+        let (_, v) = call(&fx, &fx.token, "get_task", json!({})).await;
+        let view: Value = serde_json::from_str(&text(&v)).unwrap();
+        let disks = json!({"id": sub_id, "title": "check disks", "status": "done", "assignee": "helper"});
+        let children = view["children"].as_array().unwrap();
+        assert!(children.contains(&disks), "{view}");
+        assert!(
+            children
+                .iter()
+                .any(|c| c["title"] == "report" && c["assignee"].is_null()),
+            "{view}"
+        );
+        let (_, v) = call(&fx, &fx.token, "get_task", json!({"task_id": next["task_id"]})).await;
+        let view: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(view["depends_on"], json!([disks]), "{view}");
         let (_, v) = call(
             &fx,
             &fx.token,
