@@ -1304,13 +1304,14 @@ fn mountable_program(p: &std::path::Path, data_dir: Option<&std::path::Path>) ->
 /// A lead's triage counts: a person handed the task over, or answered the lead's question.
 const HUMAN_WAKES: &[&str] = &["assignment", "comment", "mention", "reopened", "approval", "triage"];
 
-/// Whether a person answered the agent's question on the task since its last run started.
+/// Whether a person answered the agent's question on the task and no run of it has used the
+/// answer yet (a run cut off by a rate limit, crash or restart did not).
 fn answered(c: &rusqlite::Connection, task: &str, agent: &str, run: &str) -> anyhow::Result<bool> {
     Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM inbox i JOIN runs r ON r.id=i.run_id
          WHERE i.kind='question' AND i.task_id=?1 AND r.agent_id=?2 AND i.resolved_ms IS NOT NULL
            AND NOT EXISTS(SELECT 1 FROM runs n WHERE n.task_id=?1 AND n.agent_id=?2 AND n.id<>?3
-                          AND n.started_ms > i.resolved_ms))",
+                          AND n.started_ms > i.resolved_ms AND n.outcome IN ('success', 'waiting_human')))",
         [task, agent, run],
         |r| r.get(0),
     )?)
@@ -1486,29 +1487,32 @@ mod tests {
         let c = crate::db::open_memory(crate::db::COMPANY_MIGRATIONS).unwrap();
         let a = store::insert_agent(&c, "a", "m", "medium", "p", &Default::default()).unwrap();
         let t = store::insert_simple_task(&c, "t", "", Some(&a.id)).unwrap();
-        let run = |id: &str, started: Option<i64>| {
+        let run = |id: &str, started: i64, outcome: &str| {
             c.execute(
-                "INSERT INTO runs(id, agent_id, task_id, kind, trigger, status, not_before_ms, started_ms, created_ms)
-                 VALUES(?1, ?2, ?3, 'task', 'comment', 'finished', 0, ?4, 0)",
-                rusqlite::params![id, a.id, t.id, started],
+                "INSERT INTO runs(id, agent_id, task_id, kind, trigger, status, not_before_ms, started_ms, outcome, created_ms)
+                 VALUES(?1, ?2, ?3, 'task', 'comment', 'finished', 0, ?4, ?5, 0)",
+                rusqlite::params![id, a.id, t.id, started, outcome],
             )
             .unwrap();
         };
-        run("asked", Some(10));
+        run("asked", 10, "waiting_human");
         c.execute(
             "INSERT INTO inbox(id, kind, task_id, run_id, message, created_ms, updated_ms)
              VALUES('q', 'question', ?1, 'asked', 'a asks', 10, 10)",
             [&t.id],
         )
         .unwrap();
-        run("next", None);
-        assert!(!answered(&c, &t.id, &a.id, "next").unwrap(), "not answered yet");
+        assert!(!answered(&c, &t.id, &a.id, "now").unwrap(), "not answered yet");
         c.execute("UPDATE inbox SET resolved_ms=20", []).unwrap();
-        assert!(answered(&c, &t.id, &a.id, "next").unwrap());
-        assert!(!answered(&c, &t.id, "someone-else", "next").unwrap());
-        c.execute("UPDATE runs SET started_ms=30 WHERE id='next'", []).unwrap();
-        run("later", None);
-        assert!(!answered(&c, &t.id, &a.id, "later").unwrap(), "the answer was seen");
+        assert!(answered(&c, &t.id, &a.id, "now").unwrap());
+        assert!(!answered(&c, &t.id, "someone-else", "now").unwrap());
+        run("cut_off", 30, "rate_limited");
+        assert!(
+            answered(&c, &t.id, &a.id, "now").unwrap(),
+            "a cut-off run did not use it"
+        );
+        run("used", 40, "success");
+        assert!(!answered(&c, &t.id, &a.id, "now").unwrap(), "the answer was used");
     }
 
     #[test]
