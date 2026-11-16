@@ -2,7 +2,7 @@
    From 721px: thread and side column stay side by side (the side column has a fixed width, the thread takes the rest),
    the chat pane fills the screen height, only its thread scrolls; the side column scrolls on its own.
    Phones: the page is the only scroller, the composer stays at the bottom, the side panes fold behind one line. */
-.chatpane { display: flex; flex-direction: column; gap: 0; height: calc(100dvh - var(--shell-h, 52px) - var(--status-h, 32px) - 32px); min-height: 380px; overflow: hidden; }
+.chatpane { display: flex; flex-direction: column; gap: 0; height: calc(100dvh - var(--shell-h, 52px) - var(--status-h, 32px) - 32px); min-height: 380px; }
 .tk-head { display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; border-bottom: 1px solid var(--line-soft); }
 .tk-title { align-items: baseline; gap: 8px 12px; }
 .tk-title .back { color: var(--fg3); text-decoration: none; white-space: nowrap; font-family: var(--mono); font-size: 12px; }
@@ -43,11 +43,11 @@
 
 /* Side column: details as leader lines, rows of links, results and runs. */
 .tk-who { padding-bottom: 6px; }
-.tk-fold > summary { cursor: pointer; color: var(--vio); padding: 3px 0; list-style: none; }
+.tk-fold > summary { cursor: pointer; color: var(--vio); padding: 3px 0; list-style: none; font-family: var(--mono); font-size: 13px; }
 .tk-fold > summary::-webkit-details-marker { display: none; }
 .tk-fold > summary::before { content: "▸ show "; white-space: pre; }
 .tk-fold[open] > summary::before { content: "▾ hide "; }
-.pane.flush > .tk-fold > summary { padding-inline: 12px; }
+.pane.flush > .tk-fold > summary { padding-inline: 16px; }
 .tk-rows > * + * { border-top: 1px solid var(--line-soft); }
 .tk-line { padding-block: 10px; }
 .tk-preview { padding: 8px 10px; border: 1px solid var(--line-soft); border-radius: var(--radius-sm); background: var(--sunk); }
@@ -64,7 +64,7 @@
 .tk-log > div > :first-child { flex: none; width: 1ch; }
 @media (min-width: 721px) {
   .tk-fold > summary { display: none; }
-  .pane.chatpane { flex: 1 1 0; min-width: 340px; }
+  .pane.chatpane { flex: 1 1 0; min-width: 340px; overflow: hidden; } /* clips the composer to the rounded corners */
   .col.taskside, .col.chatside { flex: 0 0 clamp(260px, 32%, 340px); max-height: calc(100dvh - var(--shell-h, 52px) - var(--status-h, 32px) - 32px); overflow-y: auto; scrollbar-width: thin; }
 }
 @media (pointer: coarse) { .kbd { display: none; } }

@@ -142,6 +142,7 @@ form.pane-form { display: contents; }
 .navgrp a:hover:not([aria-current="page"]), .navgrp .navbtn:hover { background: var(--raised); color: var(--fg); }
 .navgrp a[aria-current="page"] { background: var(--vio-bg); color: var(--fg); box-shadow: inset 2px 0 var(--vio); }
 .navgrp a[aria-current="page"] .k { border-color: var(--vio-line); color: var(--vio); }
+@media (pointer: coarse) { .navgrp .k { display: none; } }
 
 /* Status line: always at the bottom edge, keys of this page, live info on the right. */
 .status { position: sticky; bottom: 0; z-index: 10; display: flex; flex-wrap: nowrap; align-items: center; gap: 4px 14px; min-height: 32px; border-top: 1px solid var(--line-soft); background: var(--sunk); margin-inline: calc(-1 * var(--gutter)) calc(-1 * var(--gutter-r)); padding: 0 var(--gutter-r) env(safe-area-inset-bottom, 0px) var(--gutter); font-family: var(--mono); font-size: 12px; overflow: hidden; }
@@ -210,7 +211,7 @@ dialog.modal.drawer .navgroups { min-height: 0; flex: 1; }
 .segmented { display: inline-flex; flex-wrap: wrap; align-self: flex-start; border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; font-family: var(--mono); font-size: 13px; }
 .segmented button { padding: 4px 12px; color: var(--fg2); }
 .segmented button[aria-checked="true"] { background: var(--vio); color: var(--on-vio); }
-.more > summary { cursor: pointer; color: var(--vio); list-style: none; padding: 3px 0; }
+.more > summary { cursor: pointer; color: var(--vio); list-style: none; padding: 3px 0; font-family: var(--mono); font-size: 13px; }
 .more > summary::-webkit-details-marker { display: none; }
 .more > summary::before { content: "▸ "; white-space: pre; }
 .more[open] > summary::before { content: "▾ "; }

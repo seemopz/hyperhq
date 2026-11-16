@@ -1,6 +1,6 @@
 /* Company sections, Connectors and Secrets: one pane per page, rows split by soft lines, the cursor row tinted. */
 .co .co-sub { color: var(--fg3); }
-.co-line { padding: 8px 12px; border-bottom: 1px solid var(--line-soft); min-width: 0; }
+.co-line { padding: 10px 16px; border-bottom: 1px solid var(--line-soft); min-width: 0; }
 .co-line:last-child { border-bottom: none; }
 .pane:not(.flush) > .co-line { padding-inline: 0; }
 .co-sub-line { padding: 6px 0 2px; border-top: 1px solid var(--line-soft); }
@@ -13,7 +13,7 @@
 .co-meta .chip { margin-left: 6px; }
 .co-small { font-size: 14px; }
 .co-block { display: block; }
-.co-tree { white-space: pre; }
+.co-tree { white-space: pre; font-family: var(--mono); }
 .co .mini > select { min-width: 0; }
 .co .field > select { align-self: flex-start; }
 .co-grow { flex: 1 1 16ch; min-width: 0; }
