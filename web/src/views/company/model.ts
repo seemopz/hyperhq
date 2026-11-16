@@ -129,7 +129,7 @@ export const step = (n: number, at: number, dir: number) => (n ? Math.max(0, Mat
 // ---- Claude credentials for runs ----------------------------------------------------------------
 
 export interface Cred { id: string; department_id: string | null; kind: "api_key" | "subscription"; label: string; position: number }
-export interface CredBlock { state: "exhausted" | "rate_limited"; since_ms: number; until_ms: number | null }
+export interface CredBlock { state: "exhausted" | "refused" | "rate_limited"; since_ms: number; until_ms: number | null }
 export interface CredStatus extends Cred { updated_ms: number | null; block: CredBlock | null }
 export interface CredActive { credential: Cred | null; skipped: CredStatus[] }
 export interface Credentials {
@@ -145,7 +145,9 @@ export const isCredential = (name: string) =>
 /// Why a credential is skipped, in words: "credit used up since 14:02".
 export function blockText(b: CredBlock | null, at: (ms: number) => string): string {
   if (!b) return "";
-  return b.state === "exhausted" ? `credit used up since ${at(b.since_ms)}` : `rate-limited until ${at(b.until_ms ?? 0)}`;
+  if (b.state === "exhausted") return `credit used up since ${at(b.since_ms)}`;
+  if (b.state === "refused") return `refused (auth failure) since ${at(b.since_ms)}`;
+  return `rate-limited until ${at(b.until_ms ?? 0)}`;
 }
 
 /// The active line: which credential runs use, since when, and why the ones before it are skipped.
