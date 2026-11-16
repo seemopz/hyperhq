@@ -106,8 +106,34 @@ export const triageEntries = (tasks: Task[]): Entry[] =>
 const kindColor = (e: Entry) =>
   e.kind === "mail" ? "muted" : e.kind === "gate" || /^(run_|auth_)/.test(e.kind) ? "warn" : fyi(e) ? "muted" : "vio";
 
-// shortcut: a decision waits 6 s for [u] Undo before it is sent; closing the tab in that time drops it (the item stays open). Send on pagehide if that bites.
+/// A decision waits 6 s for [u] Undo before it is sent.
 const UNDO_MS = 6000;
+
+/// Decisions inside their undo window: each runs when the window ends, or at once on `flush`.
+/// `add` returns the undo, which says whether it still caught the decision.
+export function undoWindow(ms: number) {
+  const waiting = new Map<ReturnType<typeof setTimeout>, () => void>();
+  return {
+    add(run: () => void) {
+      const t = setTimeout(() => {
+        waiting.delete(t);
+        run();
+      }, ms);
+      waiting.set(t, run);
+      return () => {
+        clearTimeout(t);
+        return waiting.delete(t);
+      };
+    },
+    flush() {
+      waiting.forEach((run, t) => {
+        clearTimeout(t);
+        run();
+      });
+      waiting.clear();
+    },
+  };
+}
 
 /// Everything waiting for a person: a list (needs you, for info) and the selected entry's detail with its decision.
 export function Inbox() {
@@ -136,7 +162,7 @@ export function Inbox() {
         plans: plans.filter((p) => p.status === "pending"),
         proposals: proposals.filter((p) => p.status === "pending"),
         names: new Map(agents.map((a) => [a.id, a.name])),
-      }, call).concat(triageEntries(tasks));
+      }, (method, path, body) => call(method, path, body, true)).concat(triageEntries(tasks));
       const mine = tasks.filter((t) => t.assignee_user_id === me.user_id && !t.held && !["done", "cancelled"].includes(t.status));
       return { entries, mine, tasks: new Map(tasks.map((t) => [t.id, t])) };
     },
@@ -179,22 +205,33 @@ export function Inbox() {
     focusItem.current = focus;
   };
 
+  // Leaving the inbox or the page sends the waiting decisions at once instead of dropping them.
+  const [queue] = useState(() => undoWindow(UNDO_MS));
+  useEffect(() => {
+    addEventListener("pagehide", queue.flush);
+    return () => {
+      removeEventListener("pagehide", queue.flush);
+      queue.flush();
+    };
+  }, [queue]);
+
   /// Decides at once in the list; the call goes out when the undo window has passed.
   const send = (list: Entry[], yes: boolean, text: string, r = "") => {
     const ids = list.map((e) => e.id);
     hide(ids, true);
     setOpen(false);
     focusItem.current = !!document.activeElement?.closest("[data-pane='list'], [data-pane='detail']");
-    const t = setTimeout(async () => {
+    const undo = queue.add(async () => {
       const failed: string[] = [];
-      for (const e of list) await e.decide!(yes, r).catch((err) => failed.push(`${e.title}: ${err.message ?? err}`));
+      // All at once: on pagehide only the requests started right away still go out.
+      await Promise.all(list.map((e) => e.decide!(yes, r).catch((err) => failed.push(`${e.title}: ${err.message ?? err}`))));
       await reloadRef.current();
       hide(ids, false);
       if (failed.length) toast(`Not sent: ${failed.join("; ")}`);
-    }, UNDO_MS);
+    });
     toast(text, () => {
-      clearTimeout(t);
-      hide(ids, false);
+      if (undo()) hide(ids, false);
+      else toast("Already sent: the inbox was left.");
     });
   };
   const decide = (e: Entry, yes: boolean) => {
