@@ -94,7 +94,6 @@ export function Costs() {
             {kpi("avg per run", usd(per(total)), delta(per(total), was ? per(was) : undefined, usd(was ? per(was) : 0)))}
           </div>
         )}
-        <p className="hint">Tokens and cost of a single run: not available yet (the run API does not return them).</p>
       </Pane>
       <Pane name="budgets" title="budgets" className="half">
         <div className="tools">

@@ -201,6 +201,8 @@ export function TaskView({ id }: { id: string }) {
   const agent = agents.find((a) => a.id === task.assignee_agent_id);
   const assignee = agent ? `@${agent.name}` : task.assignee_user_id ? people.get(task.assignee_user_id) ?? "a person" : null;
   const live = runs.find((r) => r.status === "running");
+  // The server wakes nobody on a comment to a finished task.
+  const closed = task.status === "done" || task.status === "cancelled";
   const liveName = live && `@${names.get(live.agent_id) ?? "agent"}`;
   const list = numbered(runs);
   const liveN = live && list.find((x) => x.run === live)?.n;
@@ -251,8 +253,9 @@ export function TaskView({ id }: { id: string }) {
       <Pane name="chat" title={`thread ${comments.length}`} className="flush grow chatpane taskpane">
         {head}
         <Thread msgs={msgs} typing={liveName && `${liveName} is working on it…`}
-          empty={<p className="muted">No comments yet. Write one below; @name wakes that agent.</p>} />
-        <Composer value={comment} onChange={setComment} placeholder="Write a comment; @name wakes that agent" to={agent && `@${agent.name}`}
+          empty={<p className="muted">No comments yet.{!closed && " Write one below; @name wakes that agent."}</p>} />
+        <Composer value={comment} onChange={setComment} to={closed ? null : agent && `@${agent.name}`}
+          placeholder={closed ? `This task is ${task.status}: comments wake nobody. Reopen it to wake its agent.` : "Write a comment; @name wakes that agent"}
           send={(body) => call("POST", `/tasks/${id}/comments`, { body })} onSent={reload} />
       </Pane>
       <div className="col side taskside" role="region" aria-label="Task details">
