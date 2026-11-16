@@ -144,6 +144,10 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
   const [popup, setPopup] = useState<null | "help" | "settings" | "logout" | "menu" | { newTask: string }>(null);
   // Narrow screens: the nav column becomes a drawer behind the menu button (g).
   const narrow = useMedia(NARROW);
+  // Widened past the breakpoint with the drawer open: the nav column is back, the drawer goes.
+  useEffect(() => {
+    if (!narrow) setPopup((p) => (p === "menu" ? null : p));
+  }, [narrow]);
   const close = () => setPopup(null);
   const newTask = (project?: string) => {
     if (!ready) return toast("No company yet.");
@@ -206,7 +210,8 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
         );
         // Admin is the long group: folded unless an admin page is open (or open notices wait in System).
         return b.title === "admin" ? (
-          <details key={b.title} className="navgrp fold" open={onAdmin || notices > 0 || undefined}>
+          // Keyed by page: the fold is re-applied on every navigation.
+          <details key={current} className="navgrp fold" open={onAdmin || undefined}>
             <summary className="navh">admin{notices > 0 && !onAdmin && <span className="n" aria-label={`${notices} open`}>{notices}</span>}</summary>
             {links}
           </details>

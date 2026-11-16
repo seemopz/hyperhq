@@ -22,7 +22,7 @@
   --bot-hat-l: #ffd9a3; --bot-hat-d: #b07a33; --bot-tie-d: #a84343; --bot-glass: #d6d6e2; --bot-blush: #ff8fb8;
   --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
   --sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --radius: 8px; --radius-sm: 5px;
+  --radius: 8px; --radius-sm: 5px; --radius-xs: 4px; --radius-pill: 99px;
   --gutter: max(16px, env(safe-area-inset-left, 0px));
   --gutter-r: max(16px, env(safe-area-inset-right, 0px));
   color-scheme: dark;
@@ -77,7 +77,7 @@ label > input, label > select, label > textarea { color: var(--fg); }
    Header: a marker square, the title in mono. The page's main pane (h1) reads larger. Only the innermost focused pane lights up. */
 .pane { margin: 0; min-width: 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); padding: 0 16px 16px; display: flex; flex-direction: column; gap: 12px; }
 .pane > legend { float: left; display: flex; align-items: center; gap: 8px; width: calc(100% + 32px); margin: 0 -16px; padding: 10px 16px; border-bottom: 1px solid var(--line-soft); font-family: var(--mono); font-size: 12px; line-height: 1.4; color: var(--fg2); }
-.pane > legend::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 1px; background: var(--line2); }
+.pane > legend::before { content: ""; flex: none; width: 6px; height: 6px; background: var(--line2); }
 .pane > legend > h1, .pane > legend > h2 { display: inline; font: inherit; min-width: 0; }
 .pane > legend > h1 { font-size: 14px; font-weight: 600; color: var(--fg); }
 .pane:focus-within:not(:has(.pane:focus-within)) { border-color: var(--vio-line); }
@@ -137,8 +137,8 @@ form.pane-form { display: contents; }
 .navgrp .links { display: flex; flex-direction: column; gap: 1px; }
 .navgrp a, .navgrp .navbtn { display: flex; align-items: center; gap: 8px; padding: 5px 10px; border-radius: var(--radius-sm); text-decoration: none; color: var(--fg2); text-align: left; }
 .navgrp .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.navgrp .k { flex: none; min-width: 18px; padding: 0 4px; text-align: center; border: 1px solid var(--line); border-radius: 4px; color: var(--fg3); font-size: 11px; line-height: 16px; }
-.navgrp .n, .navh .n { flex: none; padding: 0 6px; border-radius: 99px; background: var(--vio-bg); color: var(--vio); font-size: 12px; }
+.navgrp .k { flex: none; min-width: 18px; padding: 0 4px; text-align: center; border: 1px solid var(--line); border-radius: var(--radius-xs); color: var(--fg3); font-size: 11px; line-height: 16px; }
+.navgrp .n, .navh .n { flex: none; padding: 0 6px; border-radius: var(--radius-pill); background: var(--vio-bg); color: var(--vio); font-size: 12px; }
 .navgrp a:hover:not([aria-current="page"]), .navgrp .navbtn:hover { background: var(--raised); color: var(--fg); }
 .navgrp a[aria-current="page"] { background: var(--vio-bg); color: var(--fg); box-shadow: inset 2px 0 var(--vio); }
 .navgrp a[aria-current="page"] .k { border-color: var(--vio-line); color: var(--vio); }
@@ -147,8 +147,10 @@ form.pane-form { display: contents; }
 /* Status line: always at the bottom edge, keys of this page, live info on the right. */
 .status { position: sticky; bottom: 0; z-index: 10; display: flex; flex-wrap: nowrap; align-items: center; gap: 4px 14px; min-height: 32px; border-top: 1px solid var(--line-soft); background: var(--sunk); margin-inline: calc(-1 * var(--gutter)) calc(-1 * var(--gutter-r)); padding: 0 var(--gutter-r) env(safe-area-inset-bottom, 0px) var(--gutter); font-family: var(--mono); font-size: 12px; overflow: hidden; }
 .status .key { display: flex; flex: none; align-items: center; gap: 6px; white-space: nowrap; }
-.status .key b { font-weight: 500; padding: 0 6px; border: 1px solid var(--line2); border-radius: 4px; color: var(--fg); line-height: 18px; }
+.status .key b { font-weight: 500; padding: 0 6px; border: 1px solid var(--line2); border-radius: var(--radius-xs); color: var(--fg); line-height: 18px; }
 .status .key span { color: var(--fg3); }
+/* Help comes first: it is the only pointer route to the keys, and narrow status lines cut off at the end. */
+.status button.key { order: -1; }
 .status button.key:hover b { border-color: var(--vio); color: var(--vio); }
 .status .live { margin-left: auto; color: var(--fg2); flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -179,7 +181,7 @@ dialog.modal.drawer .navgroups { min-height: 0; flex: 1; }
 .alert::before { content: "! "; }
 .prose { font-family: var(--sans); font-size: 15px; line-height: 1.6; }
 .sr, .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.chip, .badge { display: inline-flex; align-items: center; gap: 4px; padding: 0 8px; border: 1px solid var(--line2); border-radius: 99px; white-space: nowrap; color: var(--fg2); font-family: var(--mono); font-size: 12px; line-height: 20px; }
+.chip, .badge { display: inline-flex; align-items: center; gap: 4px; padding: 0 8px; border: 1px solid var(--line2); border-radius: var(--radius-pill); white-space: nowrap; color: var(--fg2); font-family: var(--mono); font-size: 12px; line-height: 20px; }
 .chip.sky, .b-running, .b-queued { border-color: var(--sky); color: var(--sky); }
 .chip.vio, .b-in_review { border-color: var(--vio); color: var(--vio); }
 .chip.warn, .b-waiting_human, .b-blocked { border-color: var(--warn); color: var(--warn); }
@@ -322,7 +324,7 @@ pre.cmd, pre.doc, .markdown pre, .code { white-space: pre-wrap; overflow-wrap: a
 .table { font-variant-numeric: tabular-nums; }
 .table td:not(:first-child), .table th:not(:first-child) { text-align: right; }
 .table th, .table td { white-space: nowrap; }
-.bar { height: 6px; background: var(--line); border-radius: 99px; overflow: hidden; margin-top: 6px; }
+.bar { height: 6px; background: var(--line); border-radius: var(--radius-pill); overflow: hidden; margin-top: 6px; }
 .bar > div { height: 100%; background: var(--vio); }
 .bar > div.warn { background: var(--warn); }
 .bar > div.full { background: var(--danger); }
@@ -348,7 +350,7 @@ blockquote { margin: 0; padding: 2px 12px; border-left: 2px solid var(--line2); 
 .editor .pane.wide { grid-column: 1 / -1; }
 .editor input, .editor select { width: 100%; }
 textarea.prompt { min-height: 16rem; font-family: var(--sans); font-size: 15px; line-height: 1.6; }
-.tag { display: inline-flex; align-items: center; gap: 2px; padding: 0 2px 0 8px; border: 1px solid var(--line2); border-radius: 99px; font-family: var(--mono); font-size: 12px; }
+.tag { display: inline-flex; align-items: center; gap: 2px; padding: 0 2px 0 8px; border: 1px solid var(--line2); border-radius: var(--radius-pill); font-family: var(--mono); font-size: 12px; }
 .tag button { color: var(--fg3); padding: 0 6px; }
 .tag button:hover { color: var(--fg); }
 .toggle { flex-direction: row; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--line-soft); color: var(--fg); cursor: pointer; }
@@ -369,7 +371,8 @@ textarea.prompt { min-height: 16rem; font-family: var(--sans); font-size: 15px; 
   .pane > legend { width: calc(100% + 24px); margin: 0 -12px; padding-inline: 12px; }
   .pane.flush { padding: 0; }
   .pane.flush > legend { width: 100%; margin: 0; }
-  .navgrp a, .navgrp .navbtn { min-height: 44px; }
+  .navgrp a, .navgrp .navbtn, .fold > summary.navh { min-height: 44px; }
+  .btn.sm { min-height: 44px; }
   .btn, .tabs button, .segmented button, .more > summary, .tmore > summary { min-height: 44px; }
   .btn, .segmented button { min-width: 44px; }
   .more > summary { display: flex; align-items: center; }
