@@ -121,7 +121,7 @@ export function NoteView({ id }: { id: string }) {
       <Pane name="note" h1 title="note" className="grow">
         <ErrorLine error={error} />
         {!error && <p className="muted">Loading…</p>}
-        <a className="docback" href={back}>← notes</a>
+        <a className="docback" href={back}>← Notes</a>
       </Pane>
     );
   }
@@ -131,7 +131,7 @@ export function NoteView({ id }: { id: string }) {
         <div className="tools">
           {note.own && !editing && <Button onClick={() => setEditing(true)}>Edit<kbd>e</kbd></Button>}
           {note.own && !editing && <Button variant="danger" onClick={() => setDeleting(true)}>Delete</Button>}
-          <a className="docback" href={back}>← notes</a>
+          <a className="docback" href={back}>← Notes</a>
         </div>
         <ErrorLine error={error} />
         {editing

@@ -7,7 +7,7 @@
 .tk-title { align-items: center; gap: 8px 10px; }
 .tk-title h1 { flex: 1 1 100%; font-size: 22px; }
 .tk-title .back { white-space: nowrap; }
-.back, .docback, .ag-back { text-transform: capitalize; }
+.back { text-transform: capitalize; }
 .tk-sm { font-size: 14px; }
 .tk-clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
 .tk-link { text-align: left; overflow-wrap: anywhere; text-decoration: none; font-weight: 500; }

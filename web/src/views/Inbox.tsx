@@ -250,11 +250,11 @@ export function Inbox() {
       )}
       {data && !shown.length ? <Empty title="Nothing is waiting." /> : (
         <div className="list">
-          {need.length > 0 && <div className="ibx-grp"><h3>needs you {need.length}</h3></div>}
+          {need.length > 0 && <div className="ibx-grp"><h3>Needs you {need.length}</h3></div>}
           {need.map((e, i) => item(e, i))}
           {info.length > 0 && (
             <div className="ibx-grp">
-              <h3>for info {info.length}</h3>
+              <h3>For info {info.length}</h3>
               {info.some((e) => e.decide) && <Button size="sm" onClick={dismissAll}>Dismiss all</Button>}
             </div>
           )}
@@ -307,7 +307,7 @@ function Detail(
   }, [back]);
   return (
     <div className="stack ibx-body">
-      {back && <div><Button onClick={back}>← inbox</Button></div>}
+      {back && <div><Button onClick={back}>← Inbox</Button></div>}
       <div className="row">
         {e.from && <Avatar name={e.from} agent size={48} />}
         <div className="stack gap2">

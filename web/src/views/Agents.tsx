@@ -453,7 +453,7 @@ export function AgentView({ id }: { id: string }) {
     { key: "p", text: data?.agent.paused ? "resume" : "pause", run: pause },
     { key: "esc", text: "agents", run: () => (location.hash = href({ view: "agents" })) },
   ]);
-  const back = <a className="btn ghost ag-back" href={href({ view: "agents" })}>← agents</a>;
+  const back = <a className="btn ghost ag-back" href={href({ view: "agents" })}>← Agents</a>;
   if (!data) {
     return (
       <Pane name="main" h1 title="agent" className="full">
@@ -579,7 +579,7 @@ function Activity({ agent, agents, report }: { agent: Agent; agents: Agent[]; re
       )}
       <Leader label="cost">${s.cost.toFixed(2)} <span className="muted">API equivalent</span></Leader>
       <Leader label="reports to">{boss ? <a className="vio" href={href({ view: "agent", id: boss.id })}>{boss.name}</a> : agent.reports_to ?? "nobody"}</Leader>
-      <h3 className="muted">recent runs</h3>
+      <h3 className="muted">Recent runs</h3>
       <p className="muted">Not available yet: the API has no list of runs per agent. Runs show on their task.</p>
     </Pane>
   );

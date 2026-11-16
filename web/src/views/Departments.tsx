@@ -51,7 +51,7 @@ export function Departments() {
             {d.description && <span className="muted">{d.description}</span>}
             {orgOrder(agents).map(({ agent: a, branch }) => (
               <span key={a.id}>
-                <span className="muted" aria-hidden="true">{branch}</span>
+                <span className="opre" aria-hidden="true">{branch}</span>
                 <a href={href({ view: "agent", id: a.id })}>{a.name}</a>
                 {a.id === d.lead_agent_id && <> <span className="chip">lead</span></>}
                 {a.title && <span className="muted"> {a.title}</span>}
@@ -164,7 +164,7 @@ export function DepartmentView({ id }: { id: string }) {
             {runs && <Button onClick={() => setPopup("edit")}>Edit</Button>}
             {admin && others.length > 0 && <Button onClick={() => { setInto(others[0].id); setPopup("merge"); }}>Merge into…</Button>}
             {admin && others.length > 0 && <Button variant="danger" onClick={() => setPopup("delete")}>Delete</Button>}
-            <a className="btn ghost" href={href({ view: "departments" })}>← departments</a>
+            <a className="btn ghost" href={href({ view: "departments" })}>← Departments</a>
           </div>
         </div>
       </SectionPane>
@@ -206,7 +206,7 @@ export function DepartmentView({ id }: { id: string }) {
         {agents.length === 0 && <p className="muted">No agents. {admin ? "Create one here, or move" : "An admin creates one here, or moves"} one here from its page.</p>}
         {orgOrder(agents).map(({ agent: a, branch }) => (
           <div key={a.id} className="co-line">
-            <span className="muted" aria-hidden="true">{branch}</span>
+            <span className="opre" aria-hidden="true">{branch}</span>
             <a href={href({ view: "agent", id: a.id })}>{a.name}</a>
             {a.id === d.lead_agent_id && <> <span className="chip">lead</span></>}
             {a.title && <span className="muted"> {a.title}</span>}

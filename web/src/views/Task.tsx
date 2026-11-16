@@ -408,7 +408,7 @@ function Links(
         {task.parent_task_id && <div className="row"><span className="muted">part of</span>{link(task.parent_task_id)}</div>}
         {subtasks.length > 0 && <div className="stack gap2"><span className="muted">sub-tasks</span>{subtasks.map((c) => <div key={c} className="row">{link(c)}</div>)}</div>}
         <div className="stack gap4">
-          <h3 className="muted">waits for</h3>
+          <h3 className="muted">Waits for</h3>
           {dependsOn.map((d) => (
             <div key={d} className="row">{link(d)}
               <Button variant="danger" size="sm" aria-label={`Stop waiting for ${title(d)}`} disabled={act.busy}
@@ -424,7 +424,7 @@ function Links(
           </form>
         </div>
         <div className="stack gap4">
-          <div className="row"><h3 className="muted fill">documents</h3>
+          <div className="row"><h3 className="muted fill">Documents</h3>
             {all === null && <Button size="sm" onClick={() => act.run(async () => setAll(await call("GET", "/documents")))}>Attach</Button>}
           </div>
           {docs.map((d) => (

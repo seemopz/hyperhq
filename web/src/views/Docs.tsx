@@ -241,7 +241,7 @@ export function DocView({ id }: { id: string }) {
       <Pane name="doc" h1 title="doc" className="grow">
         <ErrorLine error={error} />
         {!error && <p className="muted">Loading…</p>}
-        <a className="docback" href={back}>← docs</a>
+        <a className="docback" href={back}>← Docs</a>
       </Pane>
     );
   }
@@ -259,7 +259,7 @@ export function DocView({ id }: { id: string }) {
       <Pane name="doc" h1 title={<>{d.title} <span className="muted">· {ownerName} · rev {d.revision} · {when(d.updated_ms)}</span></>} className="grow docpane">
         <div className="tools">
           {!editing && <Button onClick={startEdit}>Edit<kbd>e</kbd></Button>}
-          <a className="docback" href={back}>← docs</a>
+          <a className="docback" href={back}>← Docs</a>
           {!editing && phone && (
             <button type="button" className="doclink" onClick={() => document.querySelector<HTMLElement>("[data-pane='comments']")?.scrollIntoView()}>
               {open.length ? `${open.length} comment${open.length === 1 ? "" : "s"}` : "comments"} ↓

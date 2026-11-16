@@ -42,7 +42,7 @@ export function ChatView({ id }: { id: string }) {
 
   if (!data) {
     return error ? (
-      <Pane title="chat" h1 className="full"><Empty title={error} action={<a className="btn" href={back}>← agents</a>} /></Pane>
+      <Pane title="chat" h1 className="full"><Empty title={error} action={<a className="btn" href={back}>← Agents</a>} /></Pane>
     ) : null;
   }
   const { chat, live } = data;
@@ -81,7 +81,7 @@ export function ChatView({ id }: { id: string }) {
         )}
         {live && <Button disabled={act.busy} onClick={() => act.run(() => call("POST", `/chats/${id}/close`), reload)}>End chat</Button>}
         <Button disabled={act.busy} onClick={() => act.run(async () => go(await call("POST", "/chats", { agent_id: chat.agent_id })))}>New chat</Button>
-        <a className="back" href={back}>← agents</a>
+        <a className="back" href={back}>← Agents</a>
       </span>
     </header>
   );

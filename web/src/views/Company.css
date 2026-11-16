@@ -23,7 +23,7 @@
 .co-rights { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
 .co-diff { max-height: 50dvh; overflow: auto; }
 .co-seg button[aria-pressed="true"], .co-seg button[aria-pressed="true"] .muted { background: var(--panel); color: var(--fg); box-shadow: var(--shadow); }
-.co .co-audit > summary { color: var(--fg); overflow-wrap: anywhere; }
+.co .co-audit > summary { display: block; color: var(--fg); overflow-wrap: anywhere; }
 .co .co-audit > summary::before { color: var(--vio); }
 .co-audit > pre { margin-top: 6px; }
 /* Connectors: name, command, Edit/Remove on the right; on phones name and buttons share the first line, the command goes below. */
