@@ -36,11 +36,11 @@ export function Notes() {
   const index = Math.min(at, notes.length - 1);
   const [adding, setAdding] = useState(false);
   useHotkeys([
-    { key: "j/k", text: "move", status: true, run: (k) => setAt(Math.max(0, Math.min(notes.length - 1, index + (k === "j" ? 1 : -1)))) },
-    { key: "enter", text: "open", status: true, run: () => { if (notes[index]) location.hash = href({ view: "note", id: notes[index].id }); } },
-    { key: "n", text: "new note", status: true, run: () => setAdding(true) },
+    { key: "j/k", text: "move", run: (k) => setAt(Math.max(0, Math.min(notes.length - 1, index + (k === "j" ? 1 : -1)))) },
+    { key: "enter", text: "open", run: () => { if (notes[index]) location.hash = href({ view: "note", id: notes[index].id }); } },
+    { key: "n", text: "new note", run: () => setAdding(true) },
   ]);
-  const add = <Button variant="primary" onClick={() => setAdding(true)}>[n] New note</Button>;
+  const add = <Button variant="primary" onClick={() => setAdding(true)}>New note<kbd>n</kbd></Button>;
   return (
     <Pane name="notes" h1 title={`notes${data ? ` · ${notes.length}` : ""}`} className="flush full">
       <div className="tools">
@@ -113,15 +113,15 @@ export function NoteView({ id }: { id: string }) {
   const note = data?.note;
   const act = useAction();
   useHotkeys(editing ? [] : [
-    ...(note?.own ? [{ key: "e", text: "edit", status: true, run: () => setEditing(true) }] : []),
-    { key: "esc", text: "notes", status: true, run: () => (location.hash = back) },
+    ...(note?.own ? [{ key: "e", text: "edit", run: () => setEditing(true) }] : []),
+    { key: "esc", text: "notes", run: () => (location.hash = back) },
   ]);
   if (!note) {
     return (
       <Pane name="note" h1 title="note" className="grow">
         <ErrorLine error={error} />
         {!error && <p className="muted">Loading…</p>}
-        <a className="docback" href={back}>esc ← notes</a>
+        <a className="docback" href={back}>← notes</a>
       </Pane>
     );
   }
@@ -129,9 +129,9 @@ export function NoteView({ id }: { id: string }) {
     <>
       <Pane name="note" h1 title={<>{noteTitle(note.body)} <span className="muted">· {note.own ? "your note" : `shared by ${note.author}`} · {when(note.updated_ms)}</span></>} className="grow docpane">
         <div className="tools">
-          {note.own && !editing && <Button onClick={() => setEditing(true)}>[e] Edit</Button>}
+          {note.own && !editing && <Button onClick={() => setEditing(true)}>Edit<kbd>e</kbd></Button>}
           {note.own && !editing && <Button variant="danger" onClick={() => setDeleting(true)}>Delete</Button>}
-          <a className="docback" href={back}>esc ← notes</a>
+          <a className="docback" href={back}>← notes</a>
         </div>
         <ErrorLine error={error} />
         {editing
@@ -170,7 +170,7 @@ function Editor({ note, close }: { note: Note; close: () => void }) {
     close();
   };
   const save = () => { if (!act.busy) act.run(() => co("PATCH", `/notes/${note.id}`, { body }), end); };
-  useHotkeys([{ key: "esc", text: "cancel", status: true, run: end }]);
+  useHotkeys([{ key: "esc", text: "cancel", run: end }]);
   return (
     <form className="stack" onSubmit={(e) => { e.preventDefault(); save(); }}
       onKeyDown={(e) => {

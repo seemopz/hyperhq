@@ -23,12 +23,12 @@ export function Templates({ done }: { done: () => unknown }) {
   const [update, setUpdate] = useState<Source | null>(null);
   const act = useAction();
   const refresh = async () => { await reload(); await done(); };
-  useHotkeys(error === "not allowed" ? [] : [{ key: "n", text: "add source", status: true, run: () => setAdding(true) }]);
+  useHotkeys(error === "not allowed" ? [] : [{ key: "n", text: "add source", run: () => setAdding(true) }]);
   if (error === "not allowed") return <SectionPane title="agent templates"><NotAllowed what="Agent templates" /></SectionPane>;
   return (
     <SectionPane title="agent templates" className="flush">
       <div className="tools">
-        <Button variant="primary" onClick={() => setAdding(true)}>[n] Add source</Button>
+        <Button variant="primary" onClick={() => setAdding(true)}>Add source<kbd>n</kbd></Button>
         <span className="muted fill">Git repositories with AGENT.md templates, pinned to a commit.</span>
       </div>
       <ErrorLine error={error ?? act.error} />

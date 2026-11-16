@@ -1,89 +1,89 @@
-/* Task and chat pages: the conversation pane (header, thread, composer) and a side column of panes.
-   Wide screens: the chat pane fills the screen height, only its thread scrolls; the side column scrolls on its own.
-   Phones: the page is the only scroller, the composer stays at the bottom, the side panes fold behind one line. */
-.chatpane { display: flex; flex-direction: column; gap: 0; height: calc(100dvh - var(--shell-h, 45px) - var(--status-h, 32px) - 24px); min-height: 380px; }
-.tk-head { display: flex; flex-direction: column; gap: 6px; padding: 6px 12px 10px; border-bottom: 1px dashed var(--line); }
-.tk-title { align-items: baseline; gap: 8px 12px; }
-.tk-title .back { color: var(--fg3); text-decoration: none; white-space: nowrap; }
-.tk-title .back:hover { color: var(--fg); }
+/* Task and chat pages: the conversation card (header, thread, composer) and a details column of cards.
+   Wide screens: the conversation card fills the screen height, only its thread scrolls; the details column scrolls on its own.
+   Phones: the page is the only scroller, the composer stays at the bottom, the side cards fold behind one line. */
+.chatpane { display: flex; flex-direction: column; gap: 0; height: calc(100dvh - var(--topbar-h) - 48px); min-height: 420px; }
+.chatpane > .pane-h { display: none; }
+.tk-head { display: flex; flex-direction: column; gap: 10px; padding: 18px 22px 16px; border-bottom: 1px solid var(--line); }
+.tk-title { align-items: center; gap: 8px 10px; }
+.tk-title h1 { flex: 1 1 100%; font-size: 22px; }
+.tk-title .back { white-space: nowrap; }
+.back, .docback, .ag-back { text-transform: capitalize; }
 .tk-sm { font-size: 14px; }
 .tk-clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
-.tk-link { text-align: left; overflow-wrap: anywhere; text-decoration: none; }
-.tk-link:hover .vio { text-decoration: underline; }
+.tk-link { text-align: left; overflow-wrap: anywhere; text-decoration: none; font-weight: 500; }
+.tk-link:hover { text-decoration: underline; }
 .stack > .tk-link { align-self: flex-start; }
 .chip.tk-live { background: var(--sky-bg); border-color: transparent; color: var(--sky); }
-.tk-approve { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 8px 10px; border: 1px solid var(--warn); background: var(--warn-bg); }
+.tk-approve { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 10px 12px; border-radius: var(--r); background: var(--warn-bg); }
 .tk-approve p { flex: 1 1 28ch; min-width: 0; }
 
-/* Thread: bubbles in Inter, mine on the right in violet; a follow-up of the same sender drops avatar and name. */
-.tk-thread { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; padding: 14px 16px; }
+/* Thread: one entry per message, left aligned like a document; a follow-up of the same sender drops avatar and name. */
+.tk-thread { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; padding: 20px 22px; }
 .tk-thread > :first-child { margin-top: auto; }
-.msg { display: flex; gap: 10px; align-items: flex-end; }
-.msg.me { flex-direction: row-reverse; }
-.msg.cont { margin-top: -8px; }
+.msg { display: flex; gap: 12px; align-items: flex-start; }
+.msg.cont { margin-top: -12px; }
 .msg.cont > .avatar { visibility: hidden; }
-.msg-body { position: relative; max-width: 72%; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.msg.me .msg-body { align-items: flex-end; }
-.msg .bubble { margin: 0; padding: 9px 13px; background: var(--panel); border: 1px solid var(--line); font-family: var(--sans); font-size: 15px; line-height: 1.55; }
-.msg.me .bubble { background: var(--vio-bg); border-color: var(--vio); }
-.ev { display: flex; gap: 10px; align-items: center; color: var(--fg3); }
-.ev::before, .ev::after { content: ""; flex: 1; border-top: 1px dashed var(--line); }
-.typing { gap: 8px; }
+.msg-body { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; max-width: 68ch; }
+.msg-who { font-size: 13px; }
+.msg-who .muted { margin-left: 4px; font-size: 12px; }
+.msg .bubble { margin: 0; font-size: 15px; line-height: 1.6; }
+.msg.me .msg-body { padding: 8px 12px; border-radius: var(--r-lg); background: var(--vio-bg); }
+.ev { display: flex; gap: 8px; align-items: center; color: var(--fg3); font-size: 12px; }
+.ev::before, .ev::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+.typing { gap: 8px; font-size: 13px; }
 
-/* Composer: a › prompt and the text in Inter; the focus ring sits on the box. */
-.tk-composer { display: flex; flex-direction: column; gap: 8px; padding: 12px 16px 14px; border-top: 1px solid var(--line); background: var(--panel); }
-.tk-composer:has(textarea:focus-visible) { outline: 2px solid var(--sky); outline-offset: -2px; }
-.tk-composer > .tk-input { flex-direction: row; align-items: flex-start; gap: 10px; color: var(--fg); }
-.tk-composer textarea { flex: 1; min-width: 0; background: transparent; border: none; outline: none; padding: 0; font-family: var(--sans); font-size: 15px; line-height: 1.5; }
-.tk-note { padding: 10px 16px; border-top: 1px solid var(--line); }
-.starters { padding: 10px 16px; gap: 6px; border-top: 1px dashed var(--line); }
-.starters .btn { font-family: var(--sans); font-size: 14px; }
+/* Composer: a rounded box at the bottom of the card; the focus ring sits on the box. */
+.tk-composer { display: flex; flex-direction: column; gap: 8px; margin: 0 16px 16px; padding: 12px 14px; border: 1px solid var(--line2); border-radius: var(--r-lg); background: var(--panel); }
+.tk-composer:has(textarea:focus-visible) { border-color: var(--vio); outline: 2px solid var(--vio-bg); }
+.tk-composer > .tk-input { color: var(--fg); }
+.tk-composer textarea { flex: 1; min-width: 0; background: transparent; border: none; outline: none; padding: 0; font-size: 15px; line-height: 1.5; }
+.tk-composer textarea:focus { outline: none; }
+.tk-composer > p.muted, .tk-composer .muted { font-size: 12px; }
+.tk-note { padding: 10px 22px; border-top: 1px solid var(--line); }
+.starters { padding: 10px 22px; gap: 6px; border-top: 1px solid var(--line); }
 
-/* Side column: details as leader lines, rows of links, results and runs. */
+/* Details column: label and value rows, links, results and runs. */
 .tk-who { padding-bottom: 6px; }
-.tk-fold > summary { cursor: pointer; color: var(--vio); padding: 3px 0; list-style: none; }
+.tk-fold > summary { cursor: pointer; color: var(--vio); padding: 3px 0; list-style: none; font-weight: 500; }
 .tk-fold > summary::-webkit-details-marker { display: none; }
-.tk-fold > summary::before { content: "▸ show "; white-space: pre; }
-.tk-fold[open] > summary::before { content: "▾ hide "; }
-.pane.flush > .tk-fold > summary { padding-inline: 12px; }
-.tk-rows > * + * { border-top: 1px dashed var(--line); }
+.tk-fold > summary::before { content: "Show "; }
+.tk-fold[open] > summary::before { content: "Hide "; }
+.pane.flush > .tk-fold > summary { padding-inline: 18px; }
+.tk-rows > * + * { border-top: 1px solid var(--line); }
 .tk-line { padding-block: 10px; }
-.tk-preview { padding: 8px 10px; border: 1px solid var(--line); background: var(--sunk); }
-.tk-run > summary { cursor: pointer; padding: 6px 0; list-style: none; }
+.tk-preview { padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r); background: var(--sunk); }
+.tk-run > summary { cursor: pointer; padding: 8px 0; list-style: none; }
 .tk-run > summary::-webkit-details-marker { display: none; }
-.tk-run > summary::after { content: "▸"; color: var(--fg3); }
-.tk-run[open] > summary::after { content: "▾"; }
+.tk-run > summary::after { content: "›"; color: var(--fg3); transition: transform .15s; }
+.tk-run[open] > summary::after { transform: rotate(90deg); }
 .tk-glyph { width: 1ch; flex: none; }
 .tk-state { min-width: 9ch; }
-.tk-when { white-space: nowrap; }
+.tk-when { white-space: nowrap; font-size: 12px; }
 .tk-runbody { padding: 2px 0 10px; }
-.tk-log { max-height: 320px; overflow: auto; display: flex; flex-direction: column; gap: 2px; }
+.tk-log { max-height: 320px; overflow: auto; display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border-radius: var(--r); background: var(--sunk); font-family: var(--mono); font-size: 12px; }
 .tk-log > div { display: flex; gap: 10px; }
 .tk-log > div > :first-child { flex: none; width: 1ch; }
 @media (min-width: 721px) {
   .tk-fold > summary { display: none; }
-  .taskside, .chatside { max-height: calc(100dvh - var(--shell-h, 45px) - var(--status-h, 32px) - 24px); overflow-y: auto; scrollbar-width: thin; }
+  .taskside, .chatside { position: sticky; top: calc(var(--topbar-h) + 24px); align-self: flex-start; max-height: calc(100dvh - var(--topbar-h) - 48px); overflow-y: auto; scrollbar-width: thin; }
 }
-@media (pointer: coarse) { .kbd { display: none; } }
 @media (max-width: 720px) {
-  .chatpane { height: auto; min-height: 0; }
-  .tk-thread { overflow: visible; }
-  .chatpane > .tk-composer { position: sticky; bottom: var(--status-h, 52px); z-index: 5; }
+  .chatpane { height: auto; min-height: 0; overflow: visible; }
+  .tk-head { padding: 14px; }
+  .tk-thread { overflow: visible; padding: 14px; }
+  .chatpane > .tk-composer { position: sticky; bottom: 8px; z-index: 5; margin: 0 8px 8px; box-shadow: var(--shadow-pop); }
   /* One row (text, send) and no hint lines, so the sticky composer covers less of the thread. */
-  .chatpane > form.tk-composer { flex-direction: row; flex-wrap: wrap; align-items: flex-end; padding: 8px 12px; }
+  .chatpane > form.tk-composer { flex-direction: row; flex-wrap: wrap; align-items: flex-end; padding: 8px 10px; }
   .chatpane > form.tk-composer > p.muted { display: none; }
   .tk-composer > .tk-input { flex: 1; }
   .tk-composer textarea { max-height: 30vh; }
-  .tk-composer .kbd { display: none; }
-  .chathead .back, .tk-title .back { display: none; } /* the nav and the browser lead back; esc means nothing on a phone */
+  .chathead .back, .tk-title .back { display: none; } /* the menu and the browser lead back; esc means nothing on a phone */
   .chatacts { flex-basis: 100%; margin-left: 0; }
   .tk-link, .tk-run > summary, .tk-fold > summary { min-height: 44px; }
   .tk-fold > summary, .tk-run > summary { display: flex; align-items: center; }
-  .msg-body { max-width: 85%; }
 }
 
 /* Chat page: one-row header with the actions on the right. */
-.chathead { gap: 6px 10px; padding: 6px 12px 10px; border-bottom: 1px dashed var(--line); }
+.chathead { gap: 6px 10px; padding: 16px 22px; border-bottom: 1px solid var(--line); }
 .chatacts { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-left: auto; }
-.chatacts .back { color: var(--fg3); text-decoration: none; white-space: nowrap; }
-.chatacts .back:hover { color: var(--fg); }
+.chatacts .back { white-space: nowrap; }

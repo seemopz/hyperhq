@@ -2,7 +2,7 @@ import { describe as suite, expect, it } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Agent, Department, Task } from "../api";
-import { blocks, defaultDepartment, DepartmentField, inDepartment, orgOrder, OrgRows, shortModel, spend, tokens } from "./Agents";
+import { defaultDepartment, DepartmentField, inDepartment, orgOrder, OrgRows, shortModel, spend, tokens } from "./Agents";
 import { summaries, type Front } from "./AgentEditor";
 
 suite("new agent department", () => {
@@ -61,11 +61,9 @@ suite("org chart", () => {
 });
 
 suite("agent helpers", () => {
-  it("shortens models, draws bars, formats tokens", () => {
+  it("shortens models, formats tokens", () => {
     expect(shortModel("claude-opus-5-5")).toBe("opus");
     expect(shortModel("sonnet")).toBe("sonnet");
-    expect(blocks(50, 10)).toBe("█████░░░░░");
-    expect(blocks(140, 4)).toBe("████");
     expect(tokens(1_250_000)).toBe("1.3M");
     expect(tokens(12_400)).toBe("12k");
   });

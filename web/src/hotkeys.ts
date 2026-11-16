@@ -1,13 +1,12 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
 
-/// One registry drives the status line, the ? help and the keydown handler, so a key is shown only where it works.
+/// One registry drives the ? help and the keydown handler, so a key is shown only where it works.
 /// key: one key, keys joined by "/" ("j/k", "[/]"), "enter", "esc", "space" or a digit range ("1-8").
-/// pane: the key works only while focus is in the pane with this data-pane name. status: shown in the status line.
+/// pane: the key works only while focus is in the card with this data-pane name.
 export interface Hotkey {
   key: string;
   text: string;
   run: (key: string, e: KeyboardEvent) => void;
-  status?: boolean;
   pane?: string;
 }
 
@@ -49,8 +48,8 @@ const subscribe = (f: () => void) => {
 export function useHotkeys(keys: Hotkey[], scope: Scope = "page") {
   const id = useRef(-1);
   if (id.current < 0) id.current = nextId++;
-  const sig = keys.map((k) => `${k.key}\t${k.text}\t${k.status ?? ""}\t${k.pane ?? ""}`).join("\n");
-  // The newest run functions without re-announcing: the status line only re-renders when a key or text changes.
+  const sig = keys.map((k) => `${k.key}\t${k.text}\t${k.pane ?? ""}`).join("\n");
+  // The newest run functions without re-announcing: the help only re-renders when a key or text changes.
   const entry = layers[scope].get(id.current);
   if (entry) entry.keys = keys;
   useEffect(() => {
@@ -64,7 +63,7 @@ export function useHotkeys(keys: Hotkey[], scope: Scope = "page") {
   }, [scope]);
 }
 
-/// The registered keys, for the status line and the help.
+/// The registered keys, for the help.
 export const useHotkeyList = () => useSyncExternalStore(subscribe, () => snap, () => snap);
 
 /// The one keydown handler; mounted once by the app frame.
@@ -112,5 +111,5 @@ export function movePane(dir: 1 | -1) {
   focusIn(panes[(at + dir + panes.length) % panes.length]);
 }
 
-/// The label as the status line shows it.
+/// The label as the help shows it.
 export const keyText = (label: string) => (label === "[/]" ? "[ ]" : label);

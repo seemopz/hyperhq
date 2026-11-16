@@ -54,7 +54,7 @@ const TONE: Record<string, string> = { in_progress: "vio", in_review: "vio", blo
 
 const focusComposer = () => document.querySelector<HTMLTextAreaElement>("[data-composer]")?.focus();
 
-/// The conversation: bubbles (mine on the right), events as rules, the typing line with the spinner while an agent works.
+/// The conversation: one entry per message (avatar, name, time, text), events as quiet lines, the typing line with the spinner while an agent works.
 /// Scrolls to the end only when new lines arrive and the reader was already at the end.
 export function Thread({ msgs, typing, empty }: { msgs: Msg[]; typing?: string | null; empty?: ReactNode }) {
   const box = useRef<HTMLDivElement>(null);
@@ -82,7 +82,7 @@ export function Thread({ msgs, typing, empty }: { msgs: Msg[]; typing?: string |
         <div key={m.id} className={["msg", m.me && "me", m.cont && "cont"].filter(Boolean).join(" ")}>
           <Avatar name={m.who} agent={m.agent} size={28} />
           <div className="msg-body">
-            <span className={m.cont ? "sr" : "muted"}><span className={m.me ? "vio" : undefined}>{m.who}</span> · {when(m.ms)}</span>
+            <span className={m.cont ? "sr" : "msg-who"}><b>{m.who}</b> <span className="muted">{when(m.ms)}</span></span>
             <p className="bubble pre">{m.body}</p>
           </div>
         </div>
@@ -110,7 +110,7 @@ export function Composer(
   return (
     <form className="tk-composer" onSubmit={submit}>
       {to && <p className="muted">to <span className="vio">{to}</span> (assignee) · @name also wakes another agent</p>}
-      <label className="tk-input"><span className="vio" aria-hidden="true">›</span>
+      <label className="tk-input">
         <textarea data-composer rows={2} aria-label="Message" placeholder={placeholder} value={value} onChange={(e) => onChange(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !matchMedia("(pointer: coarse)").matches) submit(e);
@@ -118,8 +118,8 @@ export function Composer(
       </label>
       <ErrorLine error={act.error} />
       <div className="row wrap">
-        <Button variant="primary" type="submit" disabled={act.busy || !value.trim()}><span className="kbd">[enter] </span>send</Button>
-        <span className="muted kbd">shift+enter new line</span>
+        <Button variant="primary" type="submit" disabled={act.busy || !value.trim()}>Send<kbd>↵</kbd></Button>
+        <span className="muted kbd">Shift+Enter for a new line</span>
       </div>
     </form>
   );
@@ -177,9 +177,9 @@ export function TaskView({ id }: { id: string }) {
     setDesc(data.task.description);
   };
   useHotkeys([
-    { key: "i", text: "write", status: true, run: focusComposer },
-    { key: "e", text: "edit", status: true, run: () => (edit ? endEdit() : startEdit()) },
-    { key: "esc", text: back.label, status: true, run: () => (location.hash = back.href) },
+    { key: "i", text: "write", run: focusComposer },
+    { key: "e", text: "edit", run: () => (edit ? endEdit() : startEdit()) },
+    { key: "esc", text: back.label, run: () => (location.hash = back.href) },
   ]);
 
   if (!data) {
@@ -220,8 +220,8 @@ export function TaskView({ id }: { id: string }) {
         {prio && <span className={`chip ${prio[1]}`}>{prio[0]} {task.priority}</span>}
         <span className="muted">updated {when(task.updated_ms)}</span>
         <span className="row push">
-          {!edit && <Button data-edit onClick={startEdit}>[e] Edit</Button>}
-          <a className="back" href={back.href}>esc ← {back.label}</a>
+          {!edit && <Button data-edit onClick={startEdit}>Edit<kbd>e</kbd></Button>}
+          <a className="back" href={back.href}>← {back.label}</a>
         </span>
       </div>
       {edit ? (

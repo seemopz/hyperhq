@@ -31,7 +31,7 @@ export function AuditLog({ members, projects }: { members: Member[]; projects: P
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const allowed = act.error !== "not allowed";
-  useHotkeys(allowed ? [{ key: "/", text: "search", status: true, run: () => search.current?.focus() }] : []);
+  useHotkeys(allowed ? [{ key: "/", text: "search", run: () => search.current?.focus() }] : []);
   if (!allowed) return <SectionPane title="audit log"><NotAllowed what="the audit log" /></SectionPane>;
   const kinds = [...new Set((entries ?? []).map((e) => auditKind(e.action)))].sort();
   const shown = filterAudit(entries ?? [], who, kind, q, names);
@@ -48,7 +48,7 @@ export function AuditLog({ members, projects }: { members: Member[]; projects: P
         </select>
         <input ref={search} type="search" className="co-search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="search"
           aria-label="Search the loaded audit entries" autoComplete="off" spellCheck={false} onKeyDown={(e) => { if (e.key === "Escape" && q) setQ(""); }} />
-        <span className="fhint">[/] search</span>
+        <span className="fhint">search<kbd>/</kbd></span>
       </div>
       <ErrorLine error={act.error} />
       {entries && shown.length === 0 && <Empty title={entries.length ? "No entries match." : "No entries yet."} hint={entries.length ? "Try another filter, or load older entries." : undefined} />}

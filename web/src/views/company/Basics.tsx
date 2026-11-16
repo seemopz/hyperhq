@@ -20,7 +20,7 @@ export function Mission({ text, error, done }: { text: string; error: string | n
     setDraft("");
     setEditing(false);
   };
-  useHotkeys(admin && !editing ? [{ key: "e", text: "edit mission", status: true, run: edit }] : []);
+  useHotkeys(admin && !editing ? [{ key: "e", text: "edit mission", run: edit }] : []);
   return (
     <SectionPane title="mission" className="stack">
       <ErrorLine error={error ?? act.error} />
@@ -32,7 +32,7 @@ export function Mission({ text, error, done }: { text: string; error: string | n
       ) : (
         <div className="row wrap co-top">
           <p className="prose pre fill">{text || <span className="muted">No mission yet.</span>}</p>
-          {admin && <Button onClick={edit}>[e] Edit</Button>}
+          {admin && <Button onClick={edit}>Edit<kbd>e</kbd></Button>}
         </div>
       )}
       <p className="muted">Every agent reads this at the start of each run.</p>
@@ -121,17 +121,17 @@ export function Projects(
   const cur = projects.find((p) => p.id === cursor.cur) ?? null;
   const overrides = (id: string) => settings?.projects.filter((o) => o.project_id === id) ?? [];
   useHotkeys([
-    { key: "j/k", text: "select", status: true, run: (k) => cursor.move(k === "j" ? 1 : -1) },
+    { key: "j/k", text: "select", run: (k) => cursor.move(k === "j" ? 1 : -1) },
     ...(admin ? [
-      { key: "e", text: "edit", status: true, run: () => cur && setEdit(cur) },
-      ...(settings ? [{ key: "s", text: "settings", status: true, run: () => cur && setOwn(cur) }] : []),
-      { key: "n", text: "new project", status: true, run: () => setCreating(true) },
+      { key: "e", text: "edit", run: () => cur && setEdit(cur) },
+      ...(settings ? [{ key: "s", text: "settings", run: () => cur && setOwn(cur) }] : []),
+      { key: "n", text: "new project", run: () => setCreating(true) },
     ] : []),
   ]);
   return (
     <SectionPane title={`projects ${projects.length}`} className="flush">
       <div className="tools">
-        {admin ? <Button variant="primary" onClick={() => setCreating(true)}>[n] New project</Button> : <span className="muted">Only company admins change projects.</span>}
+        {admin ? <Button variant="primary" onClick={() => setCreating(true)}>New project<kbd>n</kbd></Button> : <span className="muted">Only company admins change projects.</span>}
         <span className="fhint">{admin ? "j/k select · e edit · s settings" : "j/k select"}</span>
       </div>
       <ErrorLine error={error} />

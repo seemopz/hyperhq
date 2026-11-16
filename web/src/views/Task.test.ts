@@ -54,7 +54,7 @@ describe("task page", () => {
     expect(renderToStaticMarkup(createElement(Thread, { msgs: [], empty: "No comments yet." }))).toContain("No comments yet.");
     const html = renderToStaticMarkup(createElement(Composer, { value: "", onChange: () => undefined, send: async () => undefined, placeholder: "Message", to: "@coder" }));
     expect(html).toContain("@coder");
-    expect(html).toContain("shift+enter new line");
+    expect(html).toContain("Shift+Enter for a new line");
     expect(html).toMatch(/<button[^>]*disabled/);
   });
 });

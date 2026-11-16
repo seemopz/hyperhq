@@ -35,12 +35,12 @@ export function Members(
     toast(`Removed ${m.name}.`, () => act.run(() => call("PUT", `/members/${encodeURIComponent(m.user_id)}`, { name: m.name, role: m.role, reports_to: m.reports_to }), done));
   };
   const canAdd = admin && users !== null;
-  useHotkeys(canAdd ? [{ key: "n", text: "add person", status: true, run: () => setPopup("add") }] : []);
+  useHotkeys(canAdd ? [{ key: "n", text: "add person", run: () => setPopup("add") }] : []);
   return (
     <SectionPane title={`members ${members.length}`} className="flush">
       <div className="tools">
         {canAdd ? <>
-          <Button variant="primary" onClick={() => setPopup("add")}>[n] Add person</Button>
+          <Button variant="primary" onClick={() => setPopup("add")}>Add person<kbd>n</kbd></Button>
           <Button onClick={() => setPopup("login")}>New login</Button>
         </> : <span className="muted">{admin ? "Only the Owner adds people and creates logins." : "Only company admins change members."}</span>}
       </div>

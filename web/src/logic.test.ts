@@ -186,11 +186,11 @@ suite("new task", () => {
 });
 
 suite("pane", () => {
-  it("is a fieldset with its title as legend heading, a form with onSubmit", () => {
+  it("is a section with its title as heading, a form with onSubmit", () => {
     expect(renderToStaticMarkup(createElement(Pane, { title: "inbox", h1: true, name: "list", children: "x" })))
-      .toBe('<fieldset class="pane" data-pane="list" tabindex="-1"><legend><h1>inbox</h1></legend>x</fieldset>');
+      .toBe('<section class="pane" data-pane="list" tabindex="-1"><header class="pane-h"><h1>inbox</h1></header>x</section>');
     expect(renderToStaticMarkup(createElement(Pane, { title: "new", onSubmit: () => undefined, children: "x" })))
-      .toBe('<form class="pane-form"><fieldset class="pane" tabindex="-1"><legend><h2>new</h2></legend>x</fieldset></form>');
+      .toBe('<form class="pane-form"><section class="pane" tabindex="-1"><header class="pane-h"><h2>new</h2></header>x</section></form>');
   });
 });
 
@@ -250,10 +250,10 @@ suite("shellState", () => {
   });
 });
 
-suite("status line", () => {
+suite("live line", () => {
   it("counts running runs before the month", () => {
     const usage = { agents: [], total: [{ key: null, tokens: 2_500_000, runs: 9 }], budgets: [] };
-    expect(liveText(5, 2, usage)).toBe("● 2 running · 5 agents · 2.5M tokens this month");
-    expect(liveText(5, 0, null)).toBe("○ idle · 5 agents · 0.0M tokens this month");
+    expect(liveText(5, 2, usage)).toBe("2 running · 5 agents · 2.5M tokens this month");
+    expect(liveText(5, 0, null)).toBe("Idle · 5 agents · 0.0M tokens this month");
   });
 });

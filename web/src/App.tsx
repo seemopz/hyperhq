@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, ApiError, co, getLive, SESSION_ENDED, type Agent, type User } from "./api";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { api, ApiError, co, getLive, SESSION_ENDED, type Agent, type Task, type User } from "./api";
 import { ADMIN_SECTIONS, href, useRoute, type Route } from "./router";
 import { keyText, movePane, useHotkeyHandler, useHotkeyList, useHotkeys, type Hotkey } from "./hotkeys";
 import { Inbox } from "./views/Inbox";
@@ -87,12 +87,6 @@ function thisMonth(): string {
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
 }
 
-/// The path in the prompt: ~/<url path>, ids cut to 8 characters.
-function shellPath(route: Route): string {
-  // shortcut: ids are UUIDs, so the prompt shows their first 8 characters; titles would need one more request per page.
-  return "~/" + href(route).slice(2).split("/").map((p, i, all) => (i === all.length - 1 && "id" in route ? p.slice(0, 8) : p)).join("/");
-}
-
 function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => void; onLogout: () => void }) {
   const route = useRoute();
   const toast = useToast();
@@ -112,10 +106,13 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
   }, [attempt]);
   const ready = status === "ready" && role !== null;
   // A new page starts at its top with the focus on its content (not on the first render: the page has nothing to announce yet).
+  // On phones it also closes the menu drawer.
   const mainRef = useRef<HTMLElement>(null);
   const first = useRef(true);
+  const [drawer, setDrawer] = useState(false);
   useEffect(() => {
     window.scrollTo(0, 0);
+    setDrawer(false);
     if (first.current) first.current = false;
     else mainRef.current?.focus({ preventScroll: true });
   }, [route]);
@@ -149,6 +146,7 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
   };
   const go = (r: Route) => (location.hash = href(r));
   const blocks = navBlocks(role ?? "member", user.instance_admin);
+  const searchRef = useRef<HTMLInputElement>(null);
   useHotkeyHandler();
   useHotkeys([
     { key: "1-9", text: "go to a section", run: (k) => {
@@ -158,84 +156,76 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
       go(item.route);
     } },
     { key: "0", text: "notifications", run: () => go({ view: "me" }) },
+    { key: "f", text: "search", run: () => searchRef.current?.focus() },
     { key: "q", text: "log out", run: () => setPopup("logout") },
-    { key: "[/]", text: "pane", run: (k) => movePane(k === "]" ? 1 : -1), status: true },
-    { key: "?", text: "help", run: () => setPopup("help"), status: true },
+    { key: "[/]", text: "previous or next card", run: (k) => movePane(k === "]" ? 1 : -1) },
+    { key: "?", text: "keyboard shortcuts", run: () => setPopup("help") },
   ], "global");
-
-  // Status line and shell heights for the sticky nav column, composers and the toast.
-  const shellRef = useRef<HTMLElement>(null);
-  const statusRef = useRef<HTMLElement>(null);
-  useLayoutEffect(() => {
-    const ro = new ResizeObserver(() => {
-      const root = document.documentElement.style;
-      if (shellRef.current) root.setProperty("--shell-h", `${shellRef.current.offsetHeight}px`);
-      if (statusRef.current) root.setProperty("--status-h", `${statusRef.current.offsetHeight}px`);
-    });
-    if (shellRef.current) ro.observe(shellRef.current);
-    if (statusRef.current) ro.observe(statusRef.current);
-    return () => ro.disconnect();
-  }, []);
 
   // The nav item a page belongs to.
   const current: string =
     route.view === "task" ? "board" : route.view === "department" ? "departments" : route.view === "agent" || route.view === "chat" ? "agents" : route.view === "doc" ? "docs" : route.view === "note" ? "notes" : route.view === "admin" ? `admin/${route.section}` : route.view;
   const itemId = (r: Route) => (r.view === "admin" ? `admin/${r.section}` : r.view);
   const runs = new Map(usage?.agents.map((u) => [u.key, u.runs]));
+  const sections = blocks.flatMap((b) => b.items).filter((i) => !isOff(i.route.view));
   return (
     <ShellContext.Provider value={{ newTask, role: role ?? "member", ...depts, refreshUser: () => { api<{ user: User }>("GET", "/auth/me").then((r) => onUser(r.user), () => undefined); }, agents, refreshAgents: agentsPoll.reload }}>
       <div className="app" id="app">
         <a className="skip" href="#main" onClick={(e) => { e.preventDefault(); mainRef.current?.focus(); }}>Skip to content</a>
-        <header className="shell" ref={shellRef}>
-          <span className="prompt">
-            <span className="user">{user.username}@hyperhq</span>:<span className="path">{shellPath(route)}</span>$ <span className="cursor" aria-hidden="true">_</span>
-          </span>
-          {ready && <TeamBar agents={agents} runs={runs} working={working} />}
-        </header>
-        <div className="body">
-          <div className="navcol">
-            {ready && <Button variant="primary" onClick={() => newTask()}>+ New task</Button>}
-            {ready && blocks.map((b) => (
-              <Pane key={b.title} className="nav" title={b.title}>
-                <nav className="links" aria-label={b.title}>
-                  {b.items.filter((i) => !isOff(i.route.view)).map((i) => (
-                    <a key={itemId(i.route)} href={href(i.route)} aria-current={current === itemId(i.route) ? "page" : undefined} aria-keyshortcuts={i.key === " " ? undefined : i.key}>
-                      <span className="k" aria-hidden="true">{i.key}</span>{i.text}
-                      {i.route.view === "inbox" && waiting > 0 && <span className="n" aria-label={`${waiting} waiting`}>{waiting}</span>}
-                      {i.route.view === "admin" && i.route.section === "system" && notices > 0 && <span className="n" aria-label={`${notices} open`}>{notices}</span>}
-                    </a>
-                  ))}
-                </nav>
-              </Pane>
-            ))}
-            {!ready && status !== "loading" && user.instance_admin && (
-              <Pane className="nav" title="owner">
-                <nav className="links" aria-label="owner">
-                  <a href={href({ view: "admin", section: "system" })} aria-current={route.view === "admin" ? "page" : undefined}>System</a>
-                </nav>
-              </Pane>
-            )}
-            <Pane className="nav navfoot" title="account">
-              <a href={href({ view: "me" })} aria-current={route.view === "me" ? "page" : undefined} aria-keyshortcuts="0">
-                <span className="k" aria-hidden="true">0</span>Notifications
-              </a>
-              <button type="button" className="navbtn" onClick={() => setPopup("settings")}><span className="k" aria-hidden="true"> </span>Settings</button>
-              <button type="button" className="navbtn" onClick={() => setPopup("logout")} aria-keyshortcuts="q"><span className="k" aria-hidden="true">q</span>Log out</button>
-            </Pane>
+        <aside className={drawer ? "sidebar open" : "sidebar"} id="sidebar" aria-label="Sections">
+          <a className="brand" href={href({ view: "inbox" })}><span className="logo" aria-hidden="true">H</span>HyperHQ</a>
+          {ready && blocks.map((b) => (
+            <nav key={b.title} className="navgrp" aria-labelledby={`nav-${b.title}`}>
+              <h2 id={`nav-${b.title}`}>{b.title}</h2>
+              {b.items.filter((i) => !isOff(i.route.view)).map((i) => (
+                <a key={itemId(i.route)} href={href(i.route)} aria-current={current === itemId(i.route) ? "page" : undefined} aria-keyshortcuts={i.key === " " ? undefined : i.key}>
+                  {i.text}
+                  {i.route.view === "inbox" && waiting > 0 && <span className="n" aria-label={`${waiting} waiting`}>{waiting}</span>}
+                  {i.route.view === "admin" && i.route.section === "system" && notices > 0 && <span className="n" aria-label={`${notices} open`}>{notices}</span>}
+                  {i.key !== " " && <kbd className="kbd" aria-hidden="true">{i.key}</kbd>}
+                </a>
+              ))}
+            </nav>
+          ))}
+          {!ready && status !== "loading" && user.instance_admin && (
+            <nav className="navgrp" aria-labelledby="nav-owner">
+              <h2 id="nav-owner">owner</h2>
+              <a href={href({ view: "admin", section: "system" })} aria-current={route.view === "admin" ? "page" : undefined}>System</a>
+            </nav>
+          )}
+          <div className="sidefoot">
+            {ready && <p className="live">{live.length > 0 ? <Spinner className="sky" /> : null}{liveText(agents.length, live.length, usage)}</p>}
+            <div className="me"><Avatar name={user.name || user.username} size={24} /><span>{user.name || user.username}</span></div>
+            <nav className="navgrp" aria-label="Account">
+              <a href={href({ view: "me" })} aria-current={route.view === "me" ? "page" : undefined} aria-keyshortcuts="0">Notifications<kbd className="kbd" aria-hidden="true">0</kbd></a>
+              <button type="button" className="navbtn" onClick={() => setPopup("settings")}>Settings</button>
+              <button type="button" className="navbtn" onClick={() => setPopup("logout")} aria-keyshortcuts="q">Log out<kbd className="kbd" aria-hidden="true">q</kbd></button>
+            </nav>
           </div>
+        </aside>
+        <div className={drawer ? "scrim open" : "scrim"} onClick={() => setDrawer(false)} aria-hidden="true" />
+        <div className="appmain">
+          <header className="topbar">
+            <Button variant="ghost" className="menu" aria-label="Menu" aria-expanded={drawer} aria-controls="sidebar" onClick={() => setDrawer(!drawer)}>☰</Button>
+            {ready && <Jump inputRef={searchRef} sections={sections} agents={agents} />}
+            {ready && <TeamBar agents={agents} runs={runs} working={working} />}
+            <span className="spacer" />
+            <Button variant="ghost" aria-label="Keyboard shortcuts" aria-keyshortcuts="?" onClick={() => setPopup("help")}>?</Button>
+            {ready && <Button variant="primary" className="newtask" aria-label="New task" onClick={() => newTask()}>+<span className="lbl"> New task</span></Button>}
+          </header>
           {/* Keyed by item: switching never carries a draft over to the next one. */}
           <main className="main" id="main" tabIndex={-1} ref={mainRef}>
             {route.view === "me" ? <Notifications /> : route.view === "admin" && route.section === "system" && user.instance_admin ? <System />
               : status === "no-company" ? (
-                <Pane title="no company" h1 className="full">
-                  <div className="empty"><p>No company yet.</p><p className="muted">The Owner sets it up with <code>hyperhq admin company-add</code>. Your notifications stay under 0.</p></div>
+                <Pane title="No company" h1 className="full">
+                  <div className="empty"><p>No company yet.</p><p className="muted">The Owner sets it up with <code>hyperhq admin company-add</code>. Your notifications stay under Notifications.</p></div>
                 </Pane>
               ) : status === "not-member" ? (
-                <Pane title="no access" h1 className="full">
-                  <div className="empty"><p>You are not a member of this company yet. Ask an admin to add you.</p><p className="muted">Your notifications stay under 0.</p></div>
+                <Pane title="No access" h1 className="full">
+                  <div className="empty"><p>You are not a member of this company yet. Ask an admin to add you.</p><p className="muted">Your notifications stay under Notifications.</p></div>
                 </Pane>
               ) : status === "unreachable" ? (
-                <Pane title="unreachable" h1 className="full">
+                <Pane title="Unreachable" h1 className="full">
                   <div className="empty"><p>The company is not reachable right now.</p><div><Button onClick={() => setAttempt((n) => n + 1)}>Retry</Button></div></div>
                 </Pane>
               ) : !ready ? null : isOff(current) ? (
@@ -270,24 +260,23 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
               )}
           </main>
         </div>
-        <StatusLine ref={statusRef} live={ready ? liveText(agents.length, live.length, usage) : ""} onHelp={() => setPopup("help")} />
       </div>
       {popup === "help" && <Help close={close} />}
       {popup === "settings" && (
-        <Modal title="settings" onClose={close}>
+        <Modal title="Settings" onClose={close}>
           <h3>Appearance</h3>
           <label>Design
-            <select disabled aria-describedby="set-theme-h"><option>dark</option></select>
-            <span className="hint" id="set-theme-h">Dark is the only design for now. Other designs will be picked here.</span>
+            <select disabled aria-describedby="set-theme-h"><option>Fresh</option></select>
+            <span className="hint" id="set-theme-h">Light or dark follows your system setting.</span>
           </label>
           <h3>Account</h3>
-          <p>Signed in as <span className="vio">{user.username}</span>.</p>
+          <p>Signed in as <b>{user.username}</b>.</p>
           <details className="more"><summary>Change password</summary><PasswordForm /></details>
           <div><Button variant="primary" onClick={close}>Close</Button></div>
         </Modal>
       )}
       {popup === "logout" && (
-        <Modal title="log out" onClose={close} narrow>
+        <Modal title="Log out" onClose={close} narrow>
           <p>Log out of HyperHQ? You come back to the login.</p>
           <div className="row wrap">
             <Button variant="primary" onClick={logout} autoFocus>Log out</Button>
@@ -307,10 +296,88 @@ export function liveText(agents: number, running: number, usage: Report | null |
   const month = co && co.monthly_tokens > 0
     ? `${Math.round((co.used / co.monthly_tokens) * 100)} % of the token budget`
     : `${((total?.tokens ?? 0) / 1e6).toFixed(1)}M tokens`;
-  return `${running ? `● ${running} running` : "○ idle"} · ${agents} agents · ${month} this month`;
+  return `${running ? `${running} running` : "Idle"} · ${agents} agents · ${month} this month`;
 }
 
-/// One row: working agents first, then by runs this month, paused ones last; those that do not fit go under +N.
+export interface JumpItem { text: string; hint: string; route: Route }
+
+/// The search hits: every word must appear in the text, sections and agents before tasks, at most 8.
+export function jumpHits(items: JumpItem[], query: string): JumpItem[] {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return [];
+  return items.filter((i) => words.every((w) => i.text.toLowerCase().includes(w))).slice(0, 8);
+}
+
+/// The search in the top bar: jumps to a section, an agent or a task. Tasks load when the field gets the focus.
+// shortcut: searches titles on the client; a server search is worth it once a company has thousands of tasks.
+function Jump({ inputRef, sections, agents }: { inputRef: RefObject<HTMLInputElement | null>; sections: { text: string; route: Route }[]; agents: Agent[] }) {
+  const [q, setQ] = useState("");
+  const [at, setAt] = useState(0);
+  const [open, setOpen] = useState(false);
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const load = () => {
+    setOpen(true);
+    (co("GET", "/tasks") as Promise<Task[]>).then(setTasks, () => undefined);
+  };
+  const items: JumpItem[] = [
+    ...sections.map((s) => ({ text: s.text, hint: "Section", route: s.route })),
+    ...agents.map((a): JumpItem => ({ text: a.name, hint: "Agent", route: { view: "agent", id: a.id } })),
+    ...tasks.map((t): JumpItem => ({ text: t.title, hint: `Task · ${t.status.replace(/_/g, " ")}`, route: { view: "task", id: t.id } })),
+  ];
+  const hits = jumpHits(items, q);
+  const pick = (i: JumpItem | undefined) => {
+    if (!i) return;
+    location.hash = href(i.route);
+    setQ("");
+    inputRef.current?.blur();
+  };
+  // Cmd+K / Ctrl+K as in other work apps; the hotkey handler leaves modified keys alone.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        inputRef.current?.focus();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [inputRef]);
+  const shown = open && q.trim() !== "";
+  return (
+    <div className="jump">
+      <span className="glass" aria-hidden="true">⌕</span>
+      <input ref={inputRef} type="search" role="combobox" aria-label="Search sections, agents and tasks" placeholder="Search…" autoComplete="off"
+        aria-expanded={shown} aria-controls="jump-list" aria-activedescendant={shown && hits[at] ? `jump-${at}` : undefined}
+        value={q} onFocus={load} onBlur={() => setOpen(false)}
+        onChange={(e) => { setQ(e.target.value); setAt(0); setOpen(true); }}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            setAt((n) => Math.max(0, Math.min(hits.length - 1, n + (e.key === "ArrowDown" ? 1 : -1))));
+          } else if (e.key === "Enter") {
+            e.preventDefault();
+            pick(hits[at]);
+          } else if (e.key === "Escape" && q) {
+            e.stopPropagation();
+            setQ("");
+          }
+        }} />
+      <kbd className="kbd" aria-hidden="true">f</kbd>
+      {shown && (
+        <ul className="jlist" id="jump-list" role="listbox" aria-label="Results">
+          {hits.length === 0 ? <li className="muted" role="option" aria-disabled="true" aria-selected="false">Nothing found</li> : hits.map((h, i) => (
+            // mousedown, not click: the field's blur would close the list first.
+            <li key={href(h.route)} id={`jump-${i}`} role="option" aria-selected={i === at} onMouseDown={(e) => { e.preventDefault(); pick(h); }} onMouseEnter={() => setAt(i)}>
+              <span>{h.text}</span><span className="muted">{h.hint}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+/// One row of avatars: working agents first, then by runs this month, paused ones last; those that do not fit go under +N.
 function TeamBar({ agents, runs, working }: { agents: Agent[]; runs: Map<string | null, number>; working: Set<string> }) {
   const busy = (a: Agent) => Number(working.has(a.id));
   const list = agents.slice().sort((a, b) => busy(b) - busy(a) || Number(a.paused) - Number(b.paused) || (runs.get(b.id) ?? 0) - (runs.get(a.id) ?? 0));
@@ -327,7 +394,7 @@ function TeamBar({ agents, runs, working }: { agents: Agent[]; runs: Map<string 
   useLayoutEffect(() => {
     const box = ref.current;
     if (fit !== null || !box) return;
-    const gap = 14, more = 48;
+    const gap = 6, more = 40;
     const widths = [...box.querySelectorAll<HTMLElement>(":scope > a")].map((a) => a.offsetWidth);
     const room = box.clientWidth;
     const all = widths.reduce((s, w) => s + w, 0) + gap * Math.max(0, widths.length - 1);
@@ -337,10 +404,10 @@ function TeamBar({ agents, runs, working }: { agents: Agent[]; runs: Map<string 
     setFit(n);
   }, [fit, ids]);
   const shown = fit ?? list.length;
-  const glyph = (a: Agent) => (working.has(a.id) ? <Spinner className="sky" /> : <span className="muted" aria-hidden="true">{a.paused ? "‖" : "○"}</span>);
   const link = (a: Agent) => (
-    <a key={a.id} href={href({ view: "agent", id: a.id })} aria-label={working.has(a.id) ? `${a.name}, working` : a.paused ? `${a.name}, paused` : a.name}>
-      <Avatar name={a.name} agent bot={a} status={working.has(a.id) ? "running" : undefined} size={16} /><span className="name" aria-hidden="true">{a.name}</span>{glyph(a)}
+    <a key={a.id} href={href({ view: "agent", id: a.id })} title={a.name} aria-label={working.has(a.id) ? `${a.name}, working` : a.paused ? `${a.name}, paused` : a.name}>
+      <Avatar name={a.name} agent bot={a} status={working.has(a.id) ? "running" : undefined} size={24} /><span className="name" aria-hidden="true">{a.name}</span>
+      {(working.has(a.id) || a.paused) && <span className={working.has(a.id) ? "tdot" : "tdot paused"} aria-hidden="true" />}
     </a>
   );
   return (
@@ -356,21 +423,6 @@ function TeamBar({ agents, runs, working }: { agents: Agent[]; runs: Map<string 
   );
 }
 
-function StatusLine({ ref, live, onHelp }: { ref: React.Ref<HTMLElement>; live: string; onHelp: () => void }) {
-  const keys = useHotkeyList();
-  const shown = [...keys.page, ...keys.global].filter((k) => k.status);
-  return (
-    <footer className="status" ref={ref}>
-      {shown.map((k) => k.key === "?" ? (
-        <button key="?" type="button" className="key" onClick={onHelp} aria-keyshortcuts="?"><b>?</b><span>{k.text}</span></button>
-      ) : (
-        <span key={k.key} className="key"><b>{keyText(k.key)}</b><span>{k.text}</span></span>
-      ))}
-      <span className="live">{live}</span>
-    </footer>
-  );
-}
-
 // Backend gaps the design waits for; listed in the help so nobody looks for them in vain.
 const NOT_YET = [
   "Run logs stream: they are polled once a second.",
@@ -379,13 +431,13 @@ const NOT_YET = [
 
 function Help({ close }: { close: () => void }) {
   const keys = useHotkeyList();
-  const rows = (list: Pick<Hotkey, "key" | "text">[]) => list.map((k) => <tr key={k.key}><td>{keyText(k.key)}</td><td>{k.text}</td></tr>);
+  const rows = (list: Pick<Hotkey, "key" | "text">[]) => list.map((k) => <tr key={k.key}><td><kbd>{keyText(k.key)}</kbd></td><td>{k.text}</td></tr>);
   return (
-    <Modal title="keys" onClose={close} narrow>
+    <Modal title="Keyboard shortcuts" onClose={close} narrow>
       <div className="stack help">
         {keys.page.length > 0 && <><h3>On this page</h3><table><tbody>{rows(keys.page)}</tbody></table></>}
         <h3>Everywhere</h3>
-        <table><tbody>{rows([...keys.global, { key: "tab", text: "next control" }, { key: "enter", text: "activate the focused control" }, { key: "esc", text: "leave a field, close this help" }])}</tbody></table>
+        <table><tbody>{rows([...keys.global, { key: "⌘K", text: "search (also Ctrl+K)" }, { key: "tab", text: "next control" }, { key: "enter", text: "activate the focused control" }, { key: "esc", text: "leave a field, close this help" }])}</tbody></table>
         <details className="more"><summary>Not yet available</summary><ul className="steps">{NOT_YET.map((t) => <li key={t} className="muted">{t}</li>)}</ul></details>
         <div><Button variant="primary" onClick={close} autoFocus>Close</Button></div>
       </div>

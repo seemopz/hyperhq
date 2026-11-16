@@ -3,7 +3,7 @@ import { co, type Department, type Project } from "../api";
 import { useHotkeys } from "../hotkeys";
 import { href } from "../router";
 import { usePoll } from "../poll";
-import { Button, Empty, ErrorLine, Field, Leader, Modal, Pane, useAction, useDraft, usePhone, useToast } from "./common";
+import { Button, Empty, ErrorLine, Field, Leader, Meter, Modal, Pane, useAction, useDraft, useToast } from "./common";
 import "./Costs.css";
 
 export interface Usage { key: string | null; name: string | null; tokens: number; cost_usd: number; runs: number }
@@ -14,11 +14,6 @@ export interface Report { month: string; total: Usage | null; agents: Usage[]; p
 export const tok = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
 export const usd = (n: number) => `$${n.toFixed(2)}`;
 export const percent = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 100) : 0);
-/// Block bar; decoration only, the percentage always stands next to it as text.
-export function blocks(pct: number, n: number): string {
-  const f = Math.max(0, Math.min(n, Math.round((pct / 100) * n)));
-  return "█".repeat(f) + "░".repeat(n - f);
-}
 
 export function thisMonth(now = new Date()): string {
   return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
@@ -35,7 +30,6 @@ export const monthName = (m: string, style: "long" | "short" = "long") =>
 export function Costs() {
   const call = co;
   const toast = useToast();
-  const phone = usePhone();
   const [month, setMonth] = useState(() => thisMonth());
   const [current, before] = months(month, 2);
   const now = month === thisMonth();
@@ -49,8 +43,8 @@ export function Costs() {
   const [budgeting, setBudgeting] = useState(false);
   const monthRef = useRef<HTMLSelectElement>(null);
   useHotkeys([
-    { key: "m", text: "month", status: true, run: () => monthRef.current?.focus() },
-    { key: "b", text: "set budget", status: true, run: () => setBudgeting(true) },
+    { key: "m", text: "month", run: () => monthRef.current?.focus() },
+    { key: "b", text: "set budget", run: () => setBudgeting(true) },
   ]);
 
   const act = useAction();
@@ -99,7 +93,7 @@ export function Costs() {
       <Pane name="budgets" title="budgets" className="half">
         <div className="tools">
           <span className="hint fill chint">Runs stop when a budget reaches 100 %. Agent budgets are set on the agent's page.</span>
-          <Button onClick={() => setBudgeting(true)}>[b] Set a budget</Button>
+          <Button onClick={() => setBudgeting(true)}>Set a budget<kbd>b</kbd></Button>
         </div>
         {!now && <p className="dim">Today's limits against what {monthName(month)} used.</p>}
         {r && (r.budgets.length ? (
@@ -115,7 +109,7 @@ export function Costs() {
                   <div className="row">
                     <span className={`cbar ${!now ? "past" : pct >= 80 ? "warn" : ""}`} role="progressbar" aria-label={`Budget used: ${label}`}
                       aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100, pct)}>
-                      <span aria-hidden="true">{blocks(pct, phone ? 22 : 40)}</span>
+                      <Meter pct={pct} />
                     </span>
                     {pct >= 100 && <span className="danger">full</span>}
                     {b.scope !== "agent" && (
@@ -169,7 +163,7 @@ export function CostTable({ title, what, rows, name }: { title: string; what: st
         <tbody>
           {rows.map((u, i) => {
             const s = percent(u.tokens, sum.tokens);
-            return <tr key={u.key ?? `none-${i}`}><td>{name(u)}</td>{cells(u, <><span className="cbar" aria-hidden="true">{blocks(s, 10)}</span> {s} %</>)}</tr>;
+            return <tr key={u.key ?? `none-${i}`}><td>{name(u)}</td>{cells(u, <><span className="cbar" aria-hidden="true"><Meter pct={s} /></span> {s} %</>)}</tr>;
           })}
         </tbody>
         <tfoot><tr><td>Total</td>{cells(sum, "100 %")}</tr></tfoot>

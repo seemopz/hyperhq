@@ -29,7 +29,7 @@ export function Gates() {
   );
   const [adding, setAdding] = useState(false);
   const act = useAction();
-  useHotkeys(error === "not allowed" ? [] : [{ key: "n", text: "new gate", status: true, run: () => setAdding(true) }]);
+  useHotkeys(error === "not allowed" ? [] : [{ key: "n", text: "new gate", run: () => setAdding(true) }]);
   if (error === "not allowed") return <SectionPane title="approval gates"><NotAllowed what="Approval gates" /></SectionPane>;
   const remove = async (g: Gate) => {
     if (!(await act.run(() => call("DELETE", `/gates/${encodeURIComponent(g.name)}`), reload))) return;
@@ -38,7 +38,7 @@ export function Gates() {
   return (
     <SectionPane title={`approval gates ${data?.gates.length ?? ""}`} className="flush">
       <div className="tools">
-        <Button variant="primary" onClick={() => setAdding(true)}>[n] New gate</Button>
+        <Button variant="primary" onClick={() => setAdding(true)}>New gate<kbd>n</kbd></Button>
         <span className="muted fill">Before steps like a deploy, an agent asks a gate. HyperHQ calls the gate's URL with its token; the gate approves, denies or asks its own approvers, and the inbox shows the answer.</span>
       </div>
       <ErrorLine error={error ?? act.error} />

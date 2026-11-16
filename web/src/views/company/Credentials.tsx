@@ -78,15 +78,15 @@ export function CredentialList({ list, dept, reload, pane }: { list: CredStatus[
     rowAt([...(listEl.current?.querySelectorAll<HTMLElement>("[data-cred]") ?? [])].map((e) => e.getBoundingClientRect()), y);
 
   useHotkeys([
-    { key: "j/k", text: "select", status: true, pane, run: (k) => cursor.move(k === "j" ? 1 : -1) },
-    { key: "J/K", text: "move", status: true, pane, run: (k) => (cur ? move(at, at + (k === "J" ? 1 : -1)) : toast("No credential to move.")) },
-    { key: "a", text: "add credential", status: true, pane, run: () => setPopup({ kind: "add" }) },
+    { key: "j/k", text: "select", pane, run: (k) => cursor.move(k === "j" ? 1 : -1) },
+    { key: "J/K", text: "move", pane, run: (k) => (cur ? move(at, at + (k === "J" ? 1 : -1)) : toast("No credential to move.")) },
+    { key: "a", text: "add credential", pane, run: () => setPopup({ kind: "add" }) },
   ]);
 
   return (
     <>
       <div className="tools">
-        <Button variant="primary" onClick={() => setPopup({ kind: "add" })}>[a] Add credential</Button>
+        <Button variant="primary" onClick={() => setPopup({ kind: "add" })}>Add credential<kbd>a</kbd></Button>
         {rows.length > 1 && <span className="fhint">drag ⠿, or J/K</span>}
       </div>
       <ErrorLine error={act.error} />

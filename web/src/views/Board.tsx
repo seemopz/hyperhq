@@ -109,12 +109,12 @@ export function Board() {
 
   const filter = useRef<HTMLInputElement>(null);
   useHotkeys([
-    { key: "h/l", text: "column", status: true, run: (k) => { const p = moveCursor(sizes, pos, k === "l" ? 1 : -1, 0); pick(p.c, p.r, true); } },
-    { key: "j/k", text: "card", status: true, run: (k) => { const p = moveCursor(sizes, pos, 0, k === "j" ? 1 : -1); pick(p.c, p.r, true); } },
-    { key: "H/L", text: "move card", status: true, run: (k: string) => shift(k === "L" ? 1 : -1) },
-    { key: "enter", text: "open", status: true, run: () => { if (cur) location.hash = href({ view: "task", id: cur.id }); } },
-    { key: "/", text: "filter", status: true, run: () => filter.current?.focus() },
-    { key: "n", text: "new task", status: true, run: () => newTask(project) },
+    { key: "h/l", text: "column", run: (k) => { const p = moveCursor(sizes, pos, k === "l" ? 1 : -1, 0); pick(p.c, p.r, true); } },
+    { key: "j/k", text: "card", run: (k) => { const p = moveCursor(sizes, pos, 0, k === "j" ? 1 : -1); pick(p.c, p.r, true); } },
+    { key: "H/L", text: "move card", run: (k: string) => shift(k === "L" ? 1 : -1) },
+    { key: "enter", text: "open", run: () => { if (cur) location.hash = href({ view: "task", id: cur.id }); } },
+    { key: "/", text: "filter", run: () => filter.current?.focus() },
+    { key: "n", text: "new task", run: () => newTask(project) },
   ]);
 
   const card = (t: Task, c: number, r: number) => {

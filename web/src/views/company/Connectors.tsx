@@ -48,18 +48,18 @@ export function ConnectorsView() {
     toast(`Connector ${k.name} removed.`, () => act.run(() => call("PUT", `/connectors/${encodeURIComponent(k.name)}?create=true`, k), reload));
   };
   useHotkeys([
-    { key: "j/k", text: "select", status: true, run: (key) => cursor.move(key === "j" ? 1 : -1) },
+    { key: "j/k", text: "select", run: (key) => cursor.move(key === "j" ? 1 : -1) },
     ...(admin ? [
-      { key: "e", text: "edit", status: true, run: () => (cur ? setEditing(cur) : toast("No connectors yet. Press n to add one.")) },
-      { key: "x", text: "remove", status: true, run: () => (cur ? remove(cur) : toast("No connectors yet. Press n to add one.")) },
-      { key: "n", text: "new connector", status: true, run: () => setEditing("") },
+      { key: "e", text: "edit", run: () => (cur ? setEditing(cur) : toast("No connectors yet. Press n to add one.")) },
+      { key: "x", text: "remove", run: () => (cur ? remove(cur) : toast("No connectors yet. Press n to add one.")) },
+      { key: "n", text: "new connector", run: () => setEditing("") },
     ] : []),
   ]);
   return (
     <Pane name="list" h1 className="full flush co" title={<>connectors <span className="co-sub">· {list.length}{missing > 0 && <span className="warn"> · {missing} missing a secret</span>}</span></>}>
       <div className="tools">
         <span className="muted fill">Agents list the ones they use under <code>connectors:</code> in their AGENT.md. Projects add theirs to every run.</span>
-        {admin ? <Button variant="primary" onClick={() => setEditing("")}>[n] New connector</Button> : <span className="muted">Only company admins change connectors.</span>}
+        {admin ? <Button variant="primary" onClick={() => setEditing("")}>New connector<kbd>n</kbd></Button> : <span className="muted">Only company admins change connectors.</span>}
         <span className="fhint">{admin ? "j/k select · e edit · x remove" : "j/k select"}</span>
       </div>
       <ErrorLine error={error ?? act.error} />

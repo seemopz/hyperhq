@@ -88,10 +88,10 @@ export function Docs() {
   const [adding, setAdding] = useState(false);
   const search = useRef<HTMLInputElement>(null);
   useHotkeys([
-    { key: "/", text: "search", status: true, run: () => search.current?.focus() },
-    { key: "j/k", text: "move", status: true, run: (k) => pick(Math.max(0, Math.min(shown.length - 1, index + (k === "j" ? 1 : -1))), !!document.activeElement?.closest("[data-doc]")) },
-    { key: "enter", text: "open", status: true, run: () => { if (selected) location.hash = href({ view: "doc", id: selected.id }); } },
-    { key: "n", text: "new page", status: true, run: () => setAdding(true) },
+    { key: "/", text: "search", run: () => search.current?.focus() },
+    { key: "j/k", text: "move", run: (k) => pick(Math.max(0, Math.min(shown.length - 1, index + (k === "j" ? 1 : -1))), !!document.activeElement?.closest("[data-doc]")) },
+    { key: "enter", text: "open", run: () => { if (selected) location.hash = href({ view: "doc", id: selected.id }); } },
+    { key: "n", text: "new page", run: () => setAdding(true) },
   ]);
 
   return (
@@ -107,7 +107,7 @@ export function Docs() {
             }
             if (e.key === "Escape" && q) setQ("");
           }} />
-        <Button variant="primary" onClick={() => setAdding(true)}>[n] New page</Button>
+        <Button variant="primary" onClick={() => setAdding(true)}>New page<kbd>n</kbd></Button>
         {owners.length > 1 && (
           <span className="docseg" role="group" aria-label="Belongs to">
             <button type="button" aria-pressed={cur === null} onClick={() => setProj(null)}>all <span className="muted">{all.length}</span></button>
@@ -231,9 +231,9 @@ export function DocView({ id }: { id: string }) {
   const back = href({ view: "docs" });
   const startEdit = () => reload().then(() => setEditing(true));
   useHotkeys(editing ? [] : [
-    { key: "e", text: "edit", status: true, run: () => { if (data) startEdit(); } },
-    { key: "c", text: "comment", status: true, run: takeQuote },
-    { key: "esc", text: "docs", status: true, run: () => (location.hash = back) },
+    { key: "e", text: "edit", run: () => { if (data) startEdit(); } },
+    { key: "c", text: "comment", run: takeQuote },
+    { key: "esc", text: "docs", run: () => (location.hash = back) },
   ]);
 
   if (!data) {
@@ -241,7 +241,7 @@ export function DocView({ id }: { id: string }) {
       <Pane name="doc" h1 title="doc" className="grow">
         <ErrorLine error={error} />
         {!error && <p className="muted">Loading…</p>}
-        <a className="docback" href={back}>esc ← docs</a>
+        <a className="docback" href={back}>← docs</a>
       </Pane>
     );
   }
@@ -258,8 +258,8 @@ export function DocView({ id }: { id: string }) {
     <>
       <Pane name="doc" h1 title={<>{d.title} <span className="muted">· {ownerName} · rev {d.revision} · {when(d.updated_ms)}</span></>} className="grow docpane">
         <div className="tools">
-          {!editing && <Button onClick={startEdit}>[e] Edit</Button>}
-          <a className="docback" href={back}>esc ← docs</a>
+          {!editing && <Button onClick={startEdit}>Edit<kbd>e</kbd></Button>}
+          <a className="docback" href={back}>← docs</a>
           {!editing && phone && (
             <button type="button" className="doclink" onClick={() => document.querySelector<HTMLElement>("[data-pane='comments']")?.scrollIntoView()}>
               {open.length ? `${open.length} comment${open.length === 1 ? "" : "s"}` : "comments"} ↓
@@ -309,7 +309,7 @@ export function DocView({ id }: { id: string }) {
         <div className={phone ? "selpop dock" : "selpop"} style={phone ? undefined : { left: Math.max(16, sel.x), top: sel.y + 6 }}
           onMouseDown={(e) => e.preventDefault()}>
           {sel.q
-            ? <Button variant="primary" onClick={takeQuote}><span className="kbd">[c] </span>Comment on “{sel.q.length > 40 ? `${sel.q.slice(0, 40)}…` : sel.q}”</Button>
+            ? <Button variant="primary" onClick={takeQuote}>Comment on “{sel.q.length > 40 ? `${sel.q.slice(0, 40)}…` : sel.q}”<kbd>c</kbd></Button>
             : <span className="warn">{NOT_ONE}</span>}
         </div>
       )}
@@ -345,7 +345,7 @@ function Editor({ doc, close, reopen }: { doc: Doc; close: (saved?: number) => v
       }
     });
   };
-  // Cancel drops the drafts; [u] Undo brings the editor back with them.
+  // Cancel drops the drafts; Undo brings the editor back with them.
   const cancel = () => {
     const kept = { title, body };
     setTitle("");
@@ -359,10 +359,10 @@ function Editor({ doc, close, reopen }: { doc: Doc; close: (saved?: number) => v
       });
     }
   };
-  // The save key is handled here (the registry skips modifier keys); the entry puts it in the status line and help.
+  // The save key is handled here (the registry skips modifier keys); the entry puts it in the help.
   useHotkeys([
-    { key: SAVE_KEY, text: "save", status: true, run: save },
-    { key: "esc", text: "cancel", status: true, run: cancel },
+    { key: SAVE_KEY, text: "save", run: save },
+    { key: "esc", text: "cancel", run: cancel },
   ]);
   return (
     <form ref={form} className="stack" onSubmit={(e) => { e.preventDefault(); save(); }}

@@ -36,8 +36,8 @@ export function ChatView({ id }: { id: string }) {
   const act = useAction();
   const back = href({ view: "agents" });
   useHotkeys([
-    { key: "i", text: "write", status: true, run: () => document.querySelector<HTMLTextAreaElement>("[data-composer]")?.focus() },
-    { key: "esc", text: "agents", status: true, run: () => (location.hash = back) },
+    { key: "i", text: "write", run: () => document.querySelector<HTMLTextAreaElement>("[data-composer]")?.focus() },
+    { key: "esc", text: "agents", run: () => (location.hash = back) },
   ]);
 
   if (!data) {
@@ -81,7 +81,7 @@ export function ChatView({ id }: { id: string }) {
         )}
         {live && <Button disabled={act.busy} onClick={() => act.run(() => call("POST", `/chats/${id}/close`), reload)}>End chat</Button>}
         <Button disabled={act.busy} onClick={() => act.run(async () => go(await call("POST", "/chats", { agent_id: chat.agent_id })))}>New chat</Button>
-        <a className="back" href={back}>esc ← agents</a>
+        <a className="back" href={back}>← agents</a>
       </span>
     </header>
   );

@@ -32,9 +32,9 @@ export function Routines({ projects, department, edit }: { projects: Project[]; 
   const names = new Map(data?.agents.map((a) => [a.id, a.name]));
   const cur = routines.find((r) => r.id === cursor.cur);
   useHotkeys(!edit ? [] : [
-    { key: "j/k", text: "select", status: true, run: (k) => cursor.move(k === "j" ? 1 : -1) },
-    { key: "e", text: "edit", status: true, run: () => cur && setEditing(cur) },
-    { key: "n", text: "new routine", status: true, run: () => setEditing("new") },
+    { key: "j/k", text: "select", run: (k) => cursor.move(k === "j" ? 1 : -1) },
+    { key: "e", text: "edit", run: () => cur && setEditing(cur) },
+    { key: "n", text: "new routine", run: () => setEditing("new") },
   ]);
   const webhook = (r: Routine, on: boolean) =>
     act.run(async () => {
@@ -46,7 +46,7 @@ export function Routines({ projects, department, edit }: { projects: Project[]; 
   return (
     <Pane name="routines" title={`routines ${routines.length}`} className="full co flush">
       <div className="tools">
-        {edit && <Button variant="primary" onClick={() => setEditing("new")}>[n] New routine</Button>}
+        {edit && <Button variant="primary" onClick={() => setEditing("new")}>New routine<kbd>n</kbd></Button>}
         <span className="muted fill">Each firing creates a task in this department, for an agent if one is set.</span>
         {edit && <span className="fhint">j/k select · e edit</span>}
       </div>

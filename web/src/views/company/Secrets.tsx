@@ -34,8 +34,8 @@ export function SecretsView() {
   const [keyForm, setKeyForm] = useState(false);
   const may = (s: { err: string | null } | undefined) => !!s && s.err !== "not allowed";
   useHotkeys([
-    ...(may(data?.secrets) ? [{ key: "n", text: "new secret", status: true, run: () => setSecretForm({ name: "", replace: false }) }] : []),
-    ...(may(data?.keys) ? [{ key: "K", text: "new service key", status: true, run: () => setKeyForm(true) }] : []),
+    ...(may(data?.secrets) ? [{ key: "n", text: "new secret", run: () => setSecretForm({ name: "", replace: false }) }] : []),
+    ...(may(data?.keys) ? [{ key: "K", text: "new service key", run: () => setKeyForm(true) }] : []),
   ]);
   if (!data) return null;
   return (
@@ -71,7 +71,7 @@ function Secrets(
   return (
     <>
       <div className="tools">
-        <Button variant="primary" onClick={() => open("", false)}>[n] New secret</Button>
+        <Button variant="primary" onClick={() => open("", false)}>New secret<kbd>n</kbd></Button>
       </div>
       <p className="muted co-line">Values go in and never come out. Claude credentials are set under Claude access; other secrets only reach agents and connectors that list them. Which agents list a secret is not available yet.</p>
       <ErrorLine error={error} />
@@ -144,7 +144,7 @@ function Keys({ list, error, open, done }: { list: Key[] | null; error: string |
   return (
     <>
       <div className="tools">
-        <Button variant="primary" onClick={open}>[K] New key</Button>
+        <Button variant="primary" onClick={open}>New key<kbd>K</kbd></Button>
       </div>
       <p className="muted co-line">Keys let outside tools (scripts, Deck sync, alerting) call the HyperHQ API. A key can do only what its scopes allow.</p>
       <ErrorLine error={error} />

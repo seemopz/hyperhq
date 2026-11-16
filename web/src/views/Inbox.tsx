@@ -106,7 +106,7 @@ export const triageEntries = (tasks: Task[]): Entry[] =>
 const kindColor = (e: Entry) =>
   e.kind === "mail" ? "muted" : e.kind === "gate" || /^(run_|auth_)/.test(e.kind) ? "warn" : fyi(e) ? "muted" : "vio";
 
-// shortcut: a decision waits 6 s for [u] Undo before it is sent; closing the tab in that time drops it (the item stays open). Send on pagehide if that bites.
+// shortcut: a decision waits 6 s for Undo before it is sent; closing the tab in that time drops it (the item stays open). Send on pagehide if that bites.
 const UNDO_MS = 6000;
 
 /// Everything waiting for a person: a list (needs you, for info) and the selected entry's detail with its decision.
@@ -201,7 +201,7 @@ export function Inbox() {
     const verb = yes ? e.yes : e.no;
     if (!verb || !e.decide) {
       if (e.kind === "question") return toast("Answer in the task thread: press enter to open it.");
-      return toast(e.note ?? `Nothing to ${yes ? "approve" : "reject"} here.${e.no ? ` [x] ${e.no}.` : ""}`);
+      return toast(e.note ?? `Nothing to ${yes ? "approve" : "reject"} here.${e.no ? ` Press x: ${e.no}.` : ""}`);
     }
     const r = e.reason ? reason.trim() : "";
     setReason("");
@@ -220,10 +220,10 @@ export function Inbox() {
     return true;
   };
   useHotkeys([
-    { key: "j/k", text: "move", status: true, run: (k) => pick(Math.max(0, Math.min(ordered.length - 1, index + (k === "j" ? 1 : -1))), !!document.activeElement?.closest("[data-entry]")) },
-    { key: "a", text: "yes", status: true, run: () => cur && inList() && decide(cur, true) },
-    { key: "x", text: "no", status: true, run: () => cur && inList() && decide(cur, false) },
-    { key: "enter", text: "open task", status: true, run: () => {
+    { key: "j/k", text: "move", run: (k) => pick(Math.max(0, Math.min(ordered.length - 1, index + (k === "j" ? 1 : -1))), !!document.activeElement?.closest("[data-entry]")) },
+    { key: "a", text: "yes", run: () => cur && inList() && decide(cur, true) },
+    { key: "x", text: "no", run: () => cur && inList() && decide(cur, false) },
+    { key: "enter", text: "open task", run: () => {
       if (!cur || !inList()) return;
       if (cur.task) location.hash = href({ view: "task", id: cur.task });
       else toast("No task is linked to this item.");
@@ -344,8 +344,8 @@ function Detail(
           </label>
         )}
         <div className="row wrap">
-          {e.yes && <Button variant="primary" type="submit">[a] {e.yes}</Button>}
-          {e.no && <Button onClick={() => decide(false)}>[x] {e.no}</Button>}
+          {e.yes && <Button variant="primary" type="submit">{e.yes}<kbd>a</kbd></Button>}
+          {e.no && <Button onClick={() => decide(false)}>{e.no}<kbd>x</kbd></Button>}
           {e.kind === "question" && taskUrl && <a className="btn primary" href={taskUrl}>Answer in the task thread</a>}
           {e.note && e.kind !== "question" && <p className="muted">{e.note}</p>}
         </div>

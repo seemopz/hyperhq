@@ -22,10 +22,10 @@ export function PageHeader(
   { title, back, meta, actions, leading }:
   { title: ReactNode; back?: { href: string; label: string }; meta?: ReactNode; actions?: ReactNode; leading?: ReactNode },
 ) {
-  useHotkeys(back ? [{ key: "esc", text: back.label, run: () => (location.hash = back.href), status: true }] : []);
+  useHotkeys(back ? [{ key: "esc", text: back.label, run: () => (location.hash = back.href) }] : []);
   return (
     <header className="page-head">
-      {back && <a className="back" href={back.href}>esc ← {back.label}</a>}
+      {back && <a className="back" href={back.href}>← {back.label} <kbd className="kbd">esc</kbd></a>}
       <div className="page-head-row">
         {leading}
         <div className="page-head-text">
@@ -38,18 +38,17 @@ export function PageHeader(
   );
 }
 
-/// A framed pane: fieldset + legend. The legend is the pane's heading (h1 for the page's main pane).
-/// With `onSubmit` it is a form. `name` lets hotkeys bind to it (Hotkey.pane). Focus lights the frame (CSS :focus-within);
-/// tabIndex -1 makes a click on its text focus it, so the pane stays lit without a focusable child.
+/// A card: a section with an optional heading (h1 for the page's main card). With `onSubmit` it is a form.
+/// `name` lets hotkeys bind to it (Hotkey.pane); tabIndex -1 lets a click on its text move the hotkey focus there.
 export function Pane(
   { title, h1, name, className, onSubmit, children }:
   { title?: ReactNode; h1?: boolean; name?: string; className?: string; onSubmit?: (e: FormEvent) => unknown; children: ReactNode },
 ) {
   const set = (
-    <fieldset className={className ? `pane ${className}` : "pane"} data-pane={name} tabIndex={-1}>
-      {title != null && <legend>{h1 ? <h1>{title}</h1> : <h2>{title}</h2>}</legend>}
+    <section className={className ? `pane ${className}` : "pane"} data-pane={name} tabIndex={-1}>
+      {title != null && <header className="pane-h">{h1 ? <h1>{title}</h1> : <h2>{title}</h2>}</header>}
       {children}
-    </fieldset>
+    </section>
   );
   return onSubmit ? <form className="pane-form" onSubmit={(e) => { e.preventDefault(); onSubmit(e); }}>{set}</form> : set;
 }
@@ -68,7 +67,7 @@ export function Card({ title, onSubmit, className, children }: { title?: ReactNo
   return <Pane title={title} onSubmit={onSubmit} className={className}>{children}</Pane>;
 }
 
-/// key ····· value; the value may be a control.
+/// Label on the left, value on the right; the value may be a control.
 export function Leader({ label, children }: { label: ReactNode; children: ReactNode }) {
   return (
     <div className="leader">
@@ -79,30 +78,14 @@ export function Leader({ label, children }: { label: ReactNode; children: ReactN
   );
 }
 
-// The one animation: a shared ticker that runs only while a spinner is mounted, the tab is visible and motion is allowed.
-const FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
-let frame = 0;
-let ticker: ReturnType<typeof setInterval> | undefined;
-const spinSubs = new Set<() => void>();
-function spinSubscribe(f: () => void) {
-  spinSubs.add(f);
-  ticker ??= setInterval(() => {
-    if (document.hidden || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    frame = (frame + 1) % FRAMES.length;
-    spinSubs.forEach((s) => s());
-  }, 110);
-  return () => {
-    spinSubs.delete(f);
-    if (!spinSubs.size) {
-      clearInterval(ticker);
-      ticker = undefined;
-    }
-  };
+/// A small spinning ring in the current colour; it stands still when the system asks for reduced motion.
+export function Spinner({ className }: { className?: string }) {
+  return <span className={className ? `spin ${className}` : "spin"} aria-hidden="true" />;
 }
 
-export function Spinner({ className }: { className?: string }) {
-  const f = useSyncExternalStore(spinSubscribe, () => frame, () => 0);
-  return <span className={className} aria-hidden="true">{FRAMES[f]}</span>;
+/// A thin bar filled to `pct` in the current colour; decoration only, the percentage always stands next to it as text.
+export function Meter({ pct }: { pct: number }) {
+  return <span className="meter" aria-hidden="true"><i style={{ width: `${Math.max(0, Math.min(100, pct))}%` }} /></span>;
 }
 
 /// A popup in a modal <dialog>: Esc and Cancel call onClose, the focus goes back to where it came from.
@@ -120,10 +103,11 @@ export function Modal({ title, onClose, narrow, children }: { title: ReactNode; 
   }, []);
   return createPortal(
     <dialog ref={ref} className={narrow ? "modal narrow" : "modal"} aria-labelledby={id} onCancel={(e) => { e.preventDefault(); onClose(); }}>
-      <fieldset className="pane">
-        <legend><h2 id={id}>{title}</h2></legend>
-        {children}
-      </fieldset>
+      <header className="modal-h">
+        <h2 id={id}>{title}</h2>
+        <Button variant="ghost" size="sm" aria-label="Close" onClick={onClose}>✕</Button>
+      </header>
+      <div className="modal-b">{children}</div>
     </dialog>,
     document.body,
   );
@@ -136,7 +120,7 @@ export const useShell = () => useContext(ShellContext);
 
 type Toast = (text: string, undo?: () => void) => void;
 const ToastContext = createContext<Toast>(() => undefined);
-/// toast(text) after an action; with `undo` the notice offers [u] Undo for six seconds.
+/// toast(text) after an action; with `undo` the notice offers Undo (key u) for six seconds.
 export const useToast = () => useContext(ToastContext);
 
 export function ToastHost({ children }: { children: ReactNode }) {
@@ -155,7 +139,7 @@ export function ToastHost({ children }: { children: ReactNode }) {
   return (
     <ToastContext.Provider value={toast}>
       {children}
-      <div className="toast" role="status">{t && <><span>{t.text}</span>{undo && <Button onClick={undo}>[u] Undo</Button>}</>}</div>
+      <div className="toast" role="status">{t && <><span>{t.text}</span>{undo && <Button onClick={undo}>Undo<kbd>u</kbd></Button>}</>}</div>
     </ToastContext.Provider>
   );
 }

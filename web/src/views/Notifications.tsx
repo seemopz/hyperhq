@@ -63,7 +63,7 @@ export function Notifications() {
   const find = (k: Kind) => data?.channels.find((c) => c.kind === k);
   const devices = data?.channels.filter((c) => c.kind === "push") ?? [];
   useHotkeys(chans.length ? [{
-    key: "e", text: "edit channel", status: true,
+    key: "e", text: "edit channel",
     run: () => {
       const p = document.activeElement?.closest<HTMLElement>("[data-pane]")?.dataset.pane as Chan | undefined;
       if (p && chans.includes(p)) setEditing(p);
@@ -118,7 +118,7 @@ export function ChannelPane({ kind, current, edit, done }: { kind: Chan; current
             ))}
           </div>
           <div className="row wrap">
-            <Button disabled={busy} onClick={edit}>[e] Edit</Button>
+            <Button disabled={busy} onClick={edit}>Edit<kbd>e</kbd></Button>
             <Button disabled={busy} onClick={() => test(kind, title)}>Send test</Button>
             <Button variant="danger" disabled={busy} onClick={() => remove(kind, title)}>Remove</Button>
           </div>
@@ -127,7 +127,7 @@ export function ChannelPane({ kind, current, edit, done }: { kind: Chan; current
       ) : (
         <>
           <p className="muted">Not set up yet. {TODO[kind]}</p>
-          <div><Button variant="primary" onClick={edit}>[e] Set up</Button></div>
+          <div><Button variant="primary" onClick={edit}>Set up<kbd>e</kbd></Button></div>
         </>
       )}
     </Pane>

@@ -3,7 +3,7 @@ import { api, apiText, co, getLive, type Agent, type Department, type LiveRun, t
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { useHotkeys } from "../hotkeys";
-import { Avatar, Button, Empty, ErrorLine, hasDraft, Leader, Modal, Pane, Spinner, useAction, useDraft, useToast, when, useShell } from "./common";
+import { Avatar, Button, Empty, ErrorLine, hasDraft, Leader, Meter, Modal, Pane, Spinner, useAction, useDraft, useToast, when, useShell } from "./common";
 import { AgentEditor, NAME, useJsonDraft, type Doc } from "./AgentEditor";
 import { newSeed } from "../bot";
 import "./Agents.css";
@@ -46,11 +46,6 @@ export function orgOrder(agents: Agent[]): { agent: Agent; branch: string }[] {
 
 /// "claude-sonnet-5-5" → "sonnet"; short names stay.
 export const shortModel = (m: string) => m.replace(/^claude-/, "").replace(/-[\d-]+$/, "");
-/// Block bar, decoration only: the percentage always goes next to it as text.
-export const blocks = (pct: number, n: number) => {
-  const f = Math.max(0, Math.min(n, Math.round((pct / 100) * n)));
-  return "█".repeat(f) + "░".repeat(n - f);
-};
 export const tokens = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
 
 /// Tokens this month against the agent's monthly budget; null percent without a budget.
@@ -113,7 +108,7 @@ export function OrgRows(
             <span className="omodel muted" title={a.model}>{shortModel(a.model)}</span>
             <span className="obud" title={use}>
               <span aria-hidden="true">
-                {s.pct === null ? <span className="muted">no budget</span> : <><span className={s.pct >= 80 ? "ag-bar warn" : "ag-bar"}>{blocks(s.pct, 10)}</span> {s.pct}%</>}
+                {s.pct === null ? <span className="muted">no budget</span> : <><span className={s.pct >= 80 ? "ag-bar warn" : "ag-bar"}><Meter pct={s.pct} /></span> {s.pct}%</>}
               </span>
               <span className="sr">{use}</span>
             </span>
@@ -162,17 +157,17 @@ export function Agents() {
   };
   const act = useAction();
   useHotkeys([
-    { key: "j/k", text: "move", status: true, run: (k) => pick(Math.max(0, Math.min(order.length - 1, index + (k === "j" ? 1 : -1))), true) },
-    { key: "enter", text: "open", status: true, run: () => { if (cur) location.hash = href({ view: "agent", id: cur.id }); } },
-    { key: "c", text: "chat", status: true, run: () => cur ? act.run(() => startChat(cur.id)) : toast("No agent selected.") },
-    { key: "n", text: "new agent", status: true, run: () => setAdding(true) },
+    { key: "j/k", text: "move", run: (k) => pick(Math.max(0, Math.min(order.length - 1, index + (k === "j" ? 1 : -1))), true) },
+    { key: "enter", text: "open", run: () => { if (cur) location.hash = href({ view: "agent", id: cur.id }); } },
+    { key: "c", text: "chat", run: () => cur ? act.run(() => startChat(cur.id)) : toast("No agent selected.") },
+    { key: "n", text: "new agent", run: () => setAdding(true) },
   ]);
 
   return (
     <>
       <Pane name="org" h1 title={`agents${data ? ` · ${data.agents.length}` : ""} · org chart`} className="grow flush">
         <div className="tools">
-          <Button variant="primary" onClick={() => setAdding(true)}>[n] New agent</Button>
+          <Button variant="primary" onClick={() => setAdding(true)}>New agent<kbd>n</kbd></Button>
           <span className="fhint">j/k · enter · c chat · n new</span>
         </div>
         <ErrorLine error={error ?? act.error} />
@@ -454,11 +449,11 @@ export function AgentView({ id }: { id: string }) {
     set(!was).then((ok) => ok && toast(`${was ? "Resumed" : "Paused"} ${data.agent.name}.`, () => set(was)));
   };
   useHotkeys([
-    { key: "c", text: "chat", status: true, run: () => act.run(() => startChat(id)) },
-    { key: "p", text: data?.agent.paused ? "resume" : "pause", status: true, run: pause },
-    { key: "esc", text: "agents", status: true, run: () => (location.hash = href({ view: "agents" })) },
+    { key: "c", text: "chat", run: () => act.run(() => startChat(id)) },
+    { key: "p", text: data?.agent.paused ? "resume" : "pause", run: pause },
+    { key: "esc", text: "agents", run: () => (location.hash = href({ view: "agents" })) },
   ]);
-  const back = <a className="btn ghost ag-back" href={href({ view: "agents" })}>esc ← agents</a>;
+  const back = <a className="btn ghost ag-back" href={href({ view: "agents" })}>← agents</a>;
   if (!data) {
     return (
       <Pane name="main" h1 title="agent" className="full">
@@ -512,8 +507,8 @@ export function AgentView({ id }: { id: string }) {
               : <p><Now agent={a} live={live} link /></p>}
           </div>
           <div className="row wrap ag-acts">
-            <Button variant="primary" disabled={act.busy} onClick={() => act.run(() => startChat(id))}>[c] Chat</Button>
-            <Button disabled={act.busy} onClick={pause}>{a.paused ? "[p] Resume" : "[p] Pause"}</Button>
+            <Button variant="primary" disabled={act.busy} onClick={() => act.run(() => startChat(id))}>Chat<kbd>c</kbd></Button>
+            <Button disabled={act.busy} onClick={pause}>{a.paused ? "Resume" : "Pause"}<kbd>p</kbd></Button>
             {back}
           </div>
         </div>
@@ -579,7 +574,7 @@ function Activity({ agent, agents, report }: { agent: Agent; agents: Agent[]; re
       <Leader label="tokens">{s.limit === null ? `${tokens(s.tokens)} · no budget` : `${tokens(s.tokens)} / ${tokens(s.limit)}`}</Leader>
       {s.pct !== null && (
         <div className={s.pct >= 80 ? "ag-bar warn" : "ag-bar"} role="progressbar" aria-valuenow={s.pct} aria-valuemin={0} aria-valuemax={100} aria-label="Token budget used">
-          <span aria-hidden="true">{blocks(s.pct, 24)}</span> {s.pct}%
+          <Meter pct={s.pct} /> {s.pct}%
         </div>
       )}
       <Leader label="cost">${s.cost.toFixed(2)} <span className="muted">API equivalent</span></Leader>

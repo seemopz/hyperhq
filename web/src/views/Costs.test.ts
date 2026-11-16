@@ -1,19 +1,16 @@
 import { describe as suite, expect, it } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { blocks, CostTable, monthName, months, percent, thisMonth, tok, type Usage } from "./Costs";
+import { CostTable, monthName, months, percent, thisMonth, tok, type Usage } from "./Costs";
 import { ChannelPane, channelState, PasswordForm, type Channel } from "./Notifications";
 
 const u = (key: string | null, tokens: number, cost_usd: number, runs: number): Usage => ({ key, name: key, tokens, cost_usd, runs });
 
 suite("costs", () => {
-  it("formats token counts, percentages and block bars", () => {
+  it("formats token counts and percentages", () => {
     expect([tok(950), tok(12_345), tok(5_000_000)]).toEqual(["950", "12.3k", "5.0M"]);
     expect(percent(83, 100)).toBe(83);
     expect(percent(5, 0)).toBe(0);
-    expect(blocks(50, 10)).toBe("█████░░░░░");
-    expect(blocks(250, 4)).toBe("████");
-    expect(blocks(-5, 3)).toBe("░░░");
   });
 
   it("lists months newest first across a year boundary", () => {
@@ -55,7 +52,7 @@ suite("notifications", () => {
   it("offers set up for a channel that is not saved yet", () => {
     const html = pane("telegram");
     expect(html).toContain("Not set up yet. Enter your chat id.");
-    expect(html).toContain("[e] Set up");
+    expect(html).toContain("Set up<kbd>e</kbd>");
     expect(html).not.toContain("Send test");
   });
 

@@ -1,5 +1,5 @@
 /* Notifications: one pane per channel and one for push devices; saved values on leader lines, forms in popups. */
 .npane .leader .lv { font-variant-numeric: tabular-nums; }
-.nrows > li { padding-block: 8px; border-top: 1px dashed var(--line); }
+.nrows > li { padding-block: 8px; border-top: 1px solid var(--line); }
 .nrows > li:first-child { border-top: none; padding-top: 0; }
 .npass { padding-top: 10px; }

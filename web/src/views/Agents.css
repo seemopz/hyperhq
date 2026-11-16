@@ -4,10 +4,10 @@
 /* Org chart: the name link stretches over the row, the task link sits above it. Scrolls sideways when narrow. */
 .ag-scroll { overflow-x: auto; position: relative; }
 .org { display: flex; flex-direction: column; min-width: 640px; }
-.orow { position: relative; display: grid; grid-template-columns: minmax(0, 1.3fr) 11ch minmax(0, 1fr) 8ch 17ch; gap: 0 12px; align-items: center; padding: 5px 12px; white-space: nowrap; border-bottom: 1px dashed var(--line); }
+.orow { position: relative; display: grid; grid-template-columns: minmax(0, 1.3fr) 11ch minmax(0, 1fr) 8ch 17ch; gap: 0 12px; align-items: center; padding: 8px 18px; white-space: nowrap; border-bottom: 1px solid var(--line); }
 .orow > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.orow.ohead { color: var(--fg3); border-bottom: 1px solid var(--line); padding-block: 4px; }
-.orow:not(.ohead):hover { background: var(--vio-bg); }
+.orow.ohead { color: var(--fg3); font-size: 12px; font-weight: 500; border-bottom: 1px solid var(--line); padding-block: 8px; }
+.orow:not(.ohead):hover { background: var(--hover); }
 .orow[aria-current="true"] { background: var(--vio-bg); box-shadow: inset 2px 0 var(--vio); }
 .orow:has(.oname a:focus-visible) { outline: 2px solid var(--sky); outline-offset: -2px; }
 .oname { display: flex; align-items: center; gap: 8px; }
@@ -15,15 +15,15 @@
 .oname a { text-decoration: none; }
 .oname a:focus-visible { outline: none; }
 .oname a::after { content: ""; position: absolute; inset: 0; }
-.opre { white-space: pre; color: var(--fg3); }
+.opre { white-space: pre; font-family: var(--mono); color: var(--line2); }
 .otask a { position: relative; z-index: 1; text-decoration: none; }
 .otask a:hover { text-decoration: underline; }
 .obud { text-align: right; }
-.ag-bar { color: var(--vio); letter-spacing: -1px; white-space: nowrap; }
+.ag-bar { display: inline-flex; align-items: center; gap: 8px; color: var(--vio); white-space: nowrap; }
 .ag-bar.warn { color: var(--warn); }
-.ag-note { padding: 8px 12px; }
-.ag-line { padding-block: 8px; border-top: 1px dashed var(--line); }
-.ag-prose { font-family: var(--sans); font-size: 14px; line-height: 1.55; }
+.ag-note { padding: 10px 18px; }
+.ag-line { padding-block: 8px; border-top: 1px solid var(--line); }
+.ag-prose { font-size: 15px; line-height: 1.6; }
 textarea.ag-code { font-family: var(--mono); }
 
 /* Agent page: avatar, name and chips, actions on the right; tabs on the head pane's bottom edge. */
@@ -36,11 +36,11 @@ textarea.ag-code { font-family: var(--mono); }
 .ag-panel { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .ag-panel > .pane, .ag-panel > form.pane-form > .pane { flex: none; }
 
-/* Editor: a borderless fieldset laid out like the pane grid. */
+/* Editor: a borderless fieldset laid out like the card grid. */
 fieldset.ag-grid { display: flex; flex-wrap: wrap; gap: 12px 10px; align-content: flex-start; border: 0; margin: 0; padding: 0; min-width: 0; }
 .ag-grid > .pane label, .ag-grid .field { min-width: 0; }
 textarea.ag-instr { min-height: 14rem; font-size: 15px; line-height: 1.6; }
-label.ag-switch { align-items: flex-start; padding: 6px 0; border-bottom: 1px dashed var(--line); }
+label.ag-switch { align-items: flex-start; padding: 6px 0; border-bottom: 1px solid var(--line); }
 .ag-switch:last-child { border-bottom: none; }
 .ag-switch > input { margin-top: 3px; flex: none; }
 .ag-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
@@ -49,10 +49,10 @@ label.ag-switch { align-items: flex-start; padding: 6px 0; border-bottom: 1px da
 .ag-save { flex: 1 1 100%; }
 
 /* Folded panes: always open on wide screens (summary hidden), closed on phones until tapped. */
-.ag-fold > summary { cursor: pointer; color: var(--vio); padding: 3px 0; list-style: none; }
+.ag-fold > summary { cursor: pointer; color: var(--vio); padding: 3px 0; list-style: none; font-weight: 500; }
 .ag-fold > summary::-webkit-details-marker { display: none; }
-.ag-fold > summary::before { content: "▸ show "; white-space: pre; }
-.ag-fold[open] > summary::before { content: "▾ hide "; }
+.ag-fold > summary::before { content: "Show "; }
+.ag-fold[open] > summary::before { content: "Hide "; }
 .ag-fold > div { padding-top: 4px; }
 @media (min-width: 721px) { .ag-fold > summary { display: none; } }
 
