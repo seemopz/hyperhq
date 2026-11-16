@@ -10,10 +10,11 @@
 - [ ] Cutover from Paperclip (`ops/CUTOVER.md`, acceptance checklist in `ops/README.md`): HyperHQ goes fresh onto vm-hyperhq with the company `home`; the try-out instance (company `test`) is removed first
   - [x] Acceptance checklist on vm-hyperhq (2026-11-11, company `test`): health, watchdog/exit 78, login throttle (429 on the sixth), haiku "Reply with: ok" with its report in the thread (after this fix; before it the run was stopped by its own `set_status done`), file permissions, the view inside a run, restart during a run (`interrupted`, requeued as `resume_after_shutdown`), worker keeps its queue with the front stopped, `admin update`/`rollback`, routine disabled/run now/webhook, password change logs out other sessions
   - [ ] Recheck `/health` snapshot ages after a day of running on the fresh instance
-  - [ ] Notification channel "Send test" with a real Telegram or SMTP target
-  - [ ] Merge-less `GITHUB_TOKEN` check with real `GITHUB_TOKEN` / `GITHUB_TOKEN_NO_MERGE` secrets
-  - [ ] An external `/health` monitor: check that it alarms on `systemctl stop hyperhq-front`
-  - [ ] The view inside a run with a project: its repository mounted read-only
+  - [x] Notification channel "Send test" with a real target (2026-11-16): Telegram test and a real ask_human notification arrived; e-mail test sent over SMTP port 465 (delivery to be confirmed by the user)
+  - [x] Merge-less `GITHUB_TOKEN` check with real secrets (2026-11-16): without `may_merge` the merge answers 403, with it 200; same through the `github` connector
+  - [ ] An external `/health` monitor: check that it alarms on `systemctl stop hyperhq-front` (front stop itself checked: /health unreachable, worker keeps running)
+  - [x] The view inside a run with a project (2026-11-16): the repository is a writable clone per task on branch `task/<id>` (by design; agents push their branch), not read-only
+  - [ ] Re-run `cargo test -p hyperhq --test e2e -- --ignored smoke` with a logged-in CLI: confirms the `mcp__hyperhq__*` allow rule (#71) keeps auto mode from refusing HyperHQ tools
 - [ ] Release 1.0 (`Release-As: 1.0.0` after the test company's week)
 
 ## New
@@ -25,6 +26,14 @@
    - Avatars for people (agents have pixel bots, `web/src/bot.ts`); agent avatars show blocked once a live source has it (`status` prop of `Avatar`).
 3. [ ] **Claude login via web terminal.** xterm.js in the browser, PTY on the server, one `CLAUDE_CONFIG_DIR` per person. Depends on 1. ~2–3 days.
 4. [ ] **Remote worker** (variant A): whole worker on another host, sockets forwarded over SSH, one forward user per company. First check whether Tailscale SSH forwards Unix sockets. ~1 day without code, 2–3 days native (TCP + per-company token).
+5. [ ] **Pick a design.** Three to choose from: the current tty, PR #54 (tty reworked) and PR #59 (fresh). Merge one, close the others.
+6. [ ] **Open points from the 2026-11-16 live test** (fixed items are in PRs #52–#71):
+   - Connector presets in PR #48 store tokens as `secret:<name>:token`; the may_merge swap only applies to `GITHUB_TOKEN`, so a GitHub preset gives every agent a merge-capable token.
+   - A reviewer run that ends without setting a status leaves the task blocked (the "ended without a status" fallback covers only the assignee).
+   - An invalid credential at the top of Admin → Claude access blocks every run; consider skipping a credential that fails auth and trying the next.
+   - Inbox decisions go out after a 6 s undo window; leaving the page inside it drops the decision silently.
+   - The routine webhook's 429 carries no `Retry-After` (the front forwards status and body only).
+   - The `github` connector exposes every default toolset (incl. `delete_repository`); consider `--toolsets` in presets.
 
 ## Ideas (not decided)
 

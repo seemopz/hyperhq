@@ -8,7 +8,7 @@ import "./Costs.css";
 
 export interface Usage { key: string | null; name: string | null; tokens: number; cost_usd: number; runs: number }
 export interface Budget { scope: string; id: string; name?: string | null; monthly_tokens: number; used: number }
-export interface Report { month: string; total: Usage | null; agents: Usage[]; projects: Usage[]; departments: Usage[]; models: Usage[]; budgets: Budget[] }
+export interface Report { month: string; total: Usage | null; agents: Usage[]; projects: Usage[]; departments: Usage[]; models: Usage[]; credentials: Usage[]; budgets: Budget[] }
 
 /// 950 → "950", 12_345 → "12.3k", 5_000_000 → "5.0M": short enough for a phone row; the exact count is in the title.
 export const tok = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
@@ -26,7 +26,7 @@ export function months(start: string, n: number): string[] {
 export const monthName = (m: string, style: "long" | "short" = "long") =>
   new Date(`${m}-01T00:00:00Z`).toLocaleDateString("en-US", style === "long" ? { month: "long", year: "numeric", timeZone: "UTC" } : { month: "short", timeZone: "UTC" });
 
-/// Usage is always visible (anti-goal 3): key figures, budgets, and tokens and cost by agent, project, department and model.
+/// Usage is always visible (anti-goal 3): key figures, budgets, and tokens and cost by agent, project, department, model and credential.
 export function Costs() {
   const call = co;
   const toast = useToast();
@@ -88,7 +88,6 @@ export function Costs() {
             {kpi("avg per run", usd(per(total)), delta(per(total), was ? per(was) : undefined, usd(was ? per(was) : 0)))}
           </div>
         )}
-        <p className="hint">Tokens and cost of a single run: not available yet (the run API does not return them).</p>
       </Pane>
       <Pane name="budgets" title="budgets" className="half">
         <div className="tools">
@@ -136,6 +135,9 @@ export function Costs() {
           </Pane>
           <Pane name="models" title="by model" className="half">
             <CostTable title="Model" what="model" rows={r.models} name={(u) => u.name ?? u.key ?? "unknown"} />
+          </Pane>
+          <Pane name="credentials" title="by credential" className="half">
+            <CostTable title="Credential" what="credential" rows={r.credentials} name={(u) => u.name ?? "none or removed"} />
           </Pane>
         </>
       )}

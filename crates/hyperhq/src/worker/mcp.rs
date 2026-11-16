@@ -32,6 +32,8 @@ pub struct RunCaller {
     pub mentioned: bool,
     /// A run woken to review the task (review gate or after completion): it may move the task on.
     pub reviewing: bool,
+    /// A department lead woken to give an inbox task to someone: it must not close the task itself.
+    pub triaging: bool,
     /// A live chat: no task of its own (`task_id` is empty), so only `CHAT_TOOLS`.
     pub chat: bool,
 }
@@ -79,6 +81,7 @@ impl FromRequestParts<Arc<WorkerState>> for RunCaller {
                             "mention" | "agent_mention" | "mention_retry"
                         ),
                         reviewing: r.get::<_, String>(4)? == "review",
+                        triaging: r.get::<_, String>(4)? == "triage",
                         chat: r.get::<_, String>(5)? == "chat",
                     })
                 },
@@ -97,7 +100,7 @@ fn schema(props: Value, required: &[&str]) -> Value {
 pub fn tools() -> Vec<Value> {
     let task_id = json!({"type": "string", "description": "Defaults to the task of this run."});
     vec![
-        json!({"name": "get_task", "description": "Read a task: title, description, status, labels, dependencies and sub-tasks.",
+        json!({"name": "get_task", "description": "Read a task: title, description, status, labels, and its dependencies and sub-tasks, each with title, status and assignee.",
                "inputSchema": schema(json!({"task_id": task_id}), &[])}),
         json!({"name": "get_comments", "description": "Read a task's comments, newest first. Page back with `before` (the id of the oldest comment you have).",
                "inputSchema": schema(json!({"task_id": task_id, "before": {"type": "string"}, "before_ms": {"type": "integer"}, "limit": {"type": "integer", "maximum": 50}}), &[])}),
@@ -134,7 +137,7 @@ pub fn tools() -> Vec<Value> {
         json!({"name": "list_inbox", "description": "Department leads: the tasks waiting in your department's inbox for someone to assign them.",
                "inputSchema": schema(json!({}), &[])}),
         json!({"name": "triage", "description": "Department leads: give a task from your department's inbox to an agent or a person of your department, optionally in one of its projects.",
-               "inputSchema": schema(json!({"task_id": {"type": "string"}, "assignee": {"type": "string", "description": "Agent name"}, "person": {"type": "string", "description": "A person (member name) instead of an agent"}, "project": {"type": "string", "description": "Project name"}}), &["task_id"])}),
+               "inputSchema": schema(json!({"task_id": task_id, "assignee": {"type": "string", "description": "Agent name"}, "person": {"type": "string", "description": "A person (member name) instead of an agent"}, "project": {"type": "string", "description": "Project name"}}), &[])}),
         json!({"name": "read_knowledge", "description": "Read the company's documents (wiki). With `id` or `title`: the page, its revision and open passage comments. With `query`: matching pages. With neither: all page titles.",
                "inputSchema": schema(json!({"id": {"type": "string"}, "title": {"type": "string"}, "query": {"type": "string"}}), &[])}),
         json!({"name": "write_knowledge", "description": "Create or update a document. A new page belongs to this task's project (or the company if the task has none) and is attached to this task. To update, pass `base_revision` from read_knowledge; if someone changed the page meanwhile, read it again and merge.",
@@ -177,7 +180,10 @@ pub async fn call_tool(State(st): State<Arc<WorkerState>>, caller: RunCaller, Js
     };
     let (text, is_error) = match res {
         Ok(v) => (if let Value::String(s) = v { s } else { v.to_string() }, false),
-        Err(ApiError::BadRequest(m)) | Err(ApiError::NotFound(m)) | Err(ApiError::Conflict(m)) => (m, true),
+        Err(ApiError::BadRequest(m))
+        | Err(ApiError::NotFound(m))
+        | Err(ApiError::Conflict(m))
+        | Err(ApiError::TooManyRequests(m)) => (m, true),
         Err(ApiError::Forbidden) => ("Not allowed for this agent.".to_owned(), true),
         Err(ApiError::Unauthorized) => ("This run is not active any more.".to_owned(), true),
         Err(ApiError::Internal(e)) => {
@@ -231,6 +237,20 @@ async fn writable_task(st: &WorkerState, caller: &RunCaller, task_id: String) ->
     .await
 }
 
+/// Tasks linked to `task` with what an agent needs to judge them: title, status, assignee's name.
+fn linked_tasks(c: &Connection, filter: &str, task: &str) -> anyhow::Result<Vec<Value>> {
+    let mut st = c.prepare(&format!(
+        "SELECT t.id, t.title, t.status, COALESCE(a.name, m.name) FROM tasks t
+         LEFT JOIN agents a ON a.id=t.assignee_agent_id LEFT JOIN members m ON m.user_id=t.assignee_user_id
+         WHERE {filter} ORDER BY t.created_ms"
+    ))?;
+    let rows = st.query_map([task], |r| {
+        Ok(json!({"id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?,
+                  "status": r.get::<_, String>(2)?, "assignee": r.get::<_, Option<String>>(3)?}))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value) -> ApiResult<Value> {
     if caller.chat && !CHAT_TOOLS.contains(&name) {
         return Err(ApiError::BadRequest(
@@ -248,8 +268,12 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             let actor = caller.actor();
             db(st, move |c| {
                 let task = api::seen_task(c, &actor, &task_id)?;
-                let deps = domain::dependencies(c, &task_id)?;
-                let children = domain::children(c, &task_id)?;
+                let deps = linked_tasks(
+                    c,
+                    "t.id IN (SELECT depends_on FROM task_deps WHERE task_id=?1)",
+                    &task_id,
+                )?;
+                let children = linked_tasks(c, "t.parent_task_id=?1", &task_id)?;
                 let documents = api::seen_documents(&actor, documents::attached(c, &task_id)?);
                 Ok(json!({ "task": task, "depends_on": deps, "children": children, "documents": documents }))
             })
@@ -410,6 +434,11 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             Ok(json!({ "comment_id": c.id }))
         }
         "set_status" => {
+            if caller.triaging {
+                return Err(ApiError::BadRequest(
+                    "You lead this hand-over: give the task to someone with triage, or ask_human.".into(),
+                ));
+            }
             let status = required(&args, "status")?;
             // A reviewer sends work back with `open`, which wakes the assignee.
             let back = caller.reviewing && status == "open";
@@ -419,11 +448,18 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                 ));
             }
             let task = writable_task(st, caller, task_id).await?;
+            let done = status == "done";
             let u = TaskUpdate {
                 status: Some(status),
                 ..Default::default()
             };
             let t = api::update_task_as(st, caller.actor(), task.id, u).await?;
+            // The review gate turned `done` into `in_review`: without a note agents read that as a failure.
+            if done && t.status == "in_review" {
+                let note = "Your work is done: the task went to review, where its reviewer (an agent or a person) \
+                            decides. Nothing more to do.";
+                return Ok(json!({ "status": t.status, "note": note }));
+            }
             Ok(json!({ "status": t.status }))
         }
         "set_title" => {
@@ -528,7 +564,7 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             .await
         }
         "triage" => {
-            let (agent, tid) = (caller.agent_id.clone(), required(&args, "task_id")?);
+            let (agent, tid) = (caller.agent_id.clone(), task_id);
             let (assignee, person, project) = (
                 arg_str(&args, "assignee"),
                 arg_str(&args, "person"),
@@ -1454,6 +1490,29 @@ mod tests {
         )
         .await;
         assert_eq!(v["isError"], false, "{v}");
+        // get_task shows sub-tasks and dependencies with their state, not bare ids.
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "create_subtask",
+            json!({"title": "report", "depends_on": [sub_id]}),
+        )
+        .await;
+        let next: Value = serde_json::from_str(&text(&v)).unwrap();
+        let (_, v) = call(&fx, &fx.token, "get_task", json!({})).await;
+        let view: Value = serde_json::from_str(&text(&v)).unwrap();
+        let disks = json!({"id": sub_id, "title": "check disks", "status": "done", "assignee": "helper"});
+        let children = view["children"].as_array().unwrap();
+        assert!(children.contains(&disks), "{view}");
+        assert!(
+            children
+                .iter()
+                .any(|c| c["title"] == "report" && c["assignee"].is_null()),
+            "{view}"
+        );
+        let (_, v) = call(&fx, &fx.token, "get_task", json!({"task_id": next["task_id"]})).await;
+        let view: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(view["depends_on"], json!([disks]), "{view}");
         let (_, v) = call(
             &fx,
             &fx.token,
@@ -2045,7 +2104,12 @@ mod tests {
         let fx = fx().await;
         human(&fx, "PUT", "/settings/review_gate", json!({"value": "agent:helper"})).await;
         let (_, v) = call(&fx, &fx.token, "set_status", json!({"status": "done"})).await;
-        assert_eq!(text(&v), r#"{"status":"in_review"}"#);
+        let reply: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(reply["status"], "in_review");
+        assert!(
+            reply["note"].as_str().unwrap().contains("Nothing more to do"),
+            "{reply}"
+        );
         assert_eq!(queued_triggers(&fx).await, ["review"]);
         // The reviewer sends it back: open wakes the assignee again.
         let reviewer = run_for(&fx, "helper", "review").await;
@@ -2081,11 +2145,8 @@ mod tests {
         assert_eq!(queued_triggers(&fx).await, ["review"]);
         let reviewer = run_for(&fx, "helper", "review").await;
         let (_, v) = call(&fx, &reviewer, "set_status", json!({"status": "done"})).await;
-        assert_eq!(
-            text(&v),
-            r#"{"status":"in_review"}"#,
-            "the agent's approval goes on to a person"
-        );
+        let reply: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(reply["status"], "in_review", "the agent's approval goes on to a person");
         let (_, inbox) = human(&fx, "GET", "/inbox", json!(null)).await;
         assert_eq!(inbox[0]["kind"], "review");
         assert!(inbox[0]["message"].as_str().unwrap().contains("approved"), "{inbox}");
@@ -2451,6 +2512,15 @@ mod tests {
             true,
             "already assigned"
         );
+    }
+
+    #[tokio::test]
+    async fn a_triaging_lead_cannot_close_the_task() {
+        let fx = fx().await;
+        let token = run_for(&fx, "lead", "triage").await;
+        let (_, v) = call(&fx, &token, "set_status", json!({"status": "done"})).await;
+        assert_eq!(v["isError"], true, "{v}");
+        assert!(text(&v).contains("give the task to someone with triage"), "{v}");
     }
 
     #[tokio::test]

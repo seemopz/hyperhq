@@ -61,7 +61,7 @@ export function Routines({ projects, department, edit }: { projects: Project[]; 
                 <span className={r.enabled ? "vio" : "muted"} aria-hidden="true">{r.enabled ? "●" : "○"}</span> {r.name}
                 <span className="sr">, {r.enabled ? "enabled" : "disabled"}</span>
               </span>
-              <span>{r.cron ? <>{words || r.cron} {words && <code className="muted">{r.cron}</code>}</> : <span className="muted">by hand or webhook only</span>}</span>
+              <span>{r.cron ? <>{words || r.cron} (server time) {words && <code className="muted">{r.cron}</code>}</> : <span className="muted">by hand or webhook only</span>}</span>
               <span className="muted">
                 → {r.task_title}{r.assignee_agent_id ? ` @${names.get(r.assignee_agent_id) ?? "agent"}` : ""} · {r.overlap}
                 {r.webhook ? " · webhook" : ""}{r.enabled && r.next_fire_ms ? ` · next ${when(r.next_fire_ms)}` : ""}

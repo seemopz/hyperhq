@@ -34,7 +34,8 @@ fn cut(s: &str, max: usize) -> &str {
 /// Why this run was woken, where the task text alone does not say it.
 pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
     match (trigger, status) {
-        ("review", "in_review") => Some(
+        // Blocked: the reviewer asked a person, and the answer woke it to finish the review.
+        ("review", "in_review" | "blocked") => Some(
             "# Your part\n\nYou are this task's reviewer. Check the result (thread, attached documents, results). \
              If it is good, set the status to done. Otherwise comment what is missing and set the status to open, \
              which sends it back to its assignee.\n",
@@ -44,9 +45,9 @@ pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
              If something is missing, comment what and set the status to open.\n",
         ),
         ("triage", _) => Some(
-            "# Your part\n\nYou lead the department this task was handed to. Do not do the work yourself: \
-             decide who in your department should, and give it to them with the triage tool (list_inbox shows \
-             everything that waits).\n",
+            "# Your part\n\nYou lead the department this task was handed to. Do not do the work yourself and \
+             do not set a status: decide who in your department should do it, and give it to them with the \
+             triage tool (list_inbox shows everything that waits). If nobody fits, ask a person with ask_human.\n",
         ),
         ("approval", _) => Some(
             "# Your part\n\nWhat you asked for was decided (or, for a gate request, may have expired).\n\n\
@@ -69,12 +70,40 @@ pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
         ),
         // A mentioned agent only answers; it cannot set the status.
         ("mention" | "agent_mention" | "mention_retry", _) => None,
+        ("comment" | "agent_comment", _) => Some(
+            "# Your part\n\nA new comment was posted in this task's thread (the latest one); read it and respond \
+             or act on it. Comments without an @name on your own task are addressed to you. Where a person's \
+             newer comment differs from the task description, the comment wins.\n\n\
+             # When you are finished\n\nSet the status to done with the set_status tool. If you end without it, \
+             a person has to check the task before it moves on.\n",
+        ),
         _ => Some(
             "# When you are finished\n\nSet the status to done with the set_status tool. If you end without it, \
              a person has to check the task before it moves on.\n",
         ),
     }
 }
+
+/// Who the agent is: an AGENT.md body need not repeat the name people @mention it by.
+pub fn identity(name: &str, title: Option<&str>, department: &str) -> String {
+    // Titles and department names are not length-checked; the line must stay far below the cap.
+    let title = title
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| format!("{}, ", cut(t, 200)));
+    format!(
+        "You are @{name} ({}department {}).\n\n",
+        title.unwrap_or_default(),
+        cut(department, 200)
+    )
+}
+
+/// `finish` posts the run's last message (or its `report`) as a comment, whatever the trigger.
+pub const REPORT_NOTE: &str = "\n# Your report\n\nYour final message is posted to the thread as your report; \
+                               do not post the same text with the comment tool.\n";
+
+/// For an agent whose question a person answered since its last run.
+pub const ANSWER_NOTE: &str = "\n# Your question\n\nA person answered your question; the answer is the latest comment \
+                               in the thread. Do not ask it again; continue with the answer.\n";
 
 /// Asks the assignee for a real title when the task's title is only the start of its description
 /// (the web form drafts it that way). Reviewers, leads and mentioned agents leave it alone.
@@ -182,6 +211,22 @@ mod tests {
     }
 
     #[test]
+    fn a_comment_wake_says_to_answer_the_latest_comment() {
+        for trigger in ["comment", "agent_comment"] {
+            let note = trigger_note(trigger, "in_progress").unwrap();
+            assert!(
+                note.contains("(the latest one)")
+                    && note.contains("without an @name on your own task are addressed to you")
+                    && note.contains("differs from the task description, the comment wins"),
+                "{note}"
+            );
+            assert!(note.contains("set_status"), "{note}");
+        }
+        assert!(!trigger_note("assignment", "open").unwrap().contains("latest one"));
+        assert_eq!(trigger_note("mention", "in_progress"), None);
+    }
+
+    #[test]
     fn asks_for_a_title_only_when_it_is_drafted_from_the_description() {
         let desc = "Please look at the login page, it breaks on phones since the last release";
         assert!(
@@ -196,6 +241,23 @@ mod tests {
         assert_eq!(title_note("assigned", "Login breaks on phones", desc), "");
         assert_eq!(title_note("assigned", "Fix login", "Fix login"), "");
         assert_eq!(title_note("mention", "Please look at the login", desc), "");
+    }
+
+    #[test]
+    fn names_the_agent_as_people_mention_it() {
+        assert_eq!(
+            identity("ops-lead", Some("Head of Ops"), "Ops"),
+            "You are @ops-lead (Head of Ops, department Ops).\n\n"
+        );
+        assert_eq!(
+            identity("dev", None, "General"),
+            "You are @dev (department General).\n\n"
+        );
+        assert_eq!(
+            identity("dev", Some(" "), "General"),
+            "You are @dev (department General).\n\n"
+        );
+        assert!(REPORT_NOTE.contains("final message is posted") && REPORT_NOTE.contains("comment tool"));
     }
 
     #[test]

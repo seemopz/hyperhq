@@ -494,7 +494,8 @@ pub fn permission_rules(perms: &BTreeMap<String, bool>) -> serde_json::Value {
     if !may("may_send_mail") {
         ask.extend(["Bash(sendmail *)", "Bash(mail *)", "Bash(mutt *)"]);
     }
-    serde_json::json!({ "permissions": { "deny": deny, "ask": ask } })
+    // HyperHQ's own tools are never left to auto mode's classifier, which once refused set_status.
+    serde_json::json!({ "permissions": { "allow": ["mcp__hyperhq__*"], "deny": deny, "ask": ask } })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -601,6 +602,7 @@ You are Heimdall, the server operator… (job description = prompt)
     #[test]
     fn permission_rules_follow_rights() {
         let none = permission_rules(&BTreeMap::new());
+        assert_eq!(none["permissions"]["allow"], serde_json::json!(["mcp__hyperhq__*"]));
         let deny = none["permissions"]["deny"].as_array().unwrap();
         assert!(deny.contains(&serde_json::json!("Bash(git push *)")));
         assert!(deny.contains(&serde_json::json!("Bash(gh pr merge *)")));

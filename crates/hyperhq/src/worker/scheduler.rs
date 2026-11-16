@@ -94,6 +94,7 @@ pub(super) struct Running {
     handle: JoinHandle<()>,
     agent_id: String,
     task_id: Option<String>,
+    trigger: String,
 }
 
 pub struct Scheduler {
@@ -687,7 +688,12 @@ impl Scheduler {
         let (tx, rx) = watch::channel(None);
         let rx2 = tx.subscribe();
         let this = self.clone();
-        let entry_ids = (run.id.clone(), run.agent_id.clone(), run.task_id.clone());
+        let entry_ids = (
+            run.id.clone(),
+            run.agent_id.clone(),
+            run.task_id.clone(),
+            run.trigger.clone(),
+        );
         // Hold the map lock while spawning so the task cannot remove its entry before it exists.
         let mut map = self.running.lock().await;
         let handle = tokio::spawn(async move {
@@ -714,7 +720,7 @@ impl Scheduler {
             this.running.lock().await.remove(&id);
             this.poke();
         });
-        let (id, agent_id, task_id) = entry_ids;
+        let (id, agent_id, task_id, trigger) = entry_ids;
         map.insert(
             id,
             Running {
@@ -722,6 +728,7 @@ impl Scheduler {
                 handle,
                 agent_id,
                 task_id,
+                trigger,
             },
         );
     }
@@ -766,7 +773,8 @@ impl Scheduler {
                 let task = store::get_task(c, &tid)?.ok_or_else(|| anyhow::anyhow!("task {tid} missing"))?;
                 let tx = c.transaction()?;
                 let waiting = domain::has_open_dependencies(&tx, &tid)?;
-                if let Some(why) = not_runnable(&task, &agent_id, &trigger, waiting) {
+                let answer = answered(&tx, &tid, &agent_id, &rid)?;
+                if let Some(why) = not_runnable(&task, &agent_id, &trigger, waiting, answer) {
                     let f = Finish {
                         outcome: Outcome::Stopped.as_str(),
                         detail: Some(why),
@@ -779,8 +787,12 @@ impl Scheduler {
                     tx.commit()?;
                     return Ok(None);
                 }
-                // A task waiting for dependencies has not started, even if someone talks to its agent.
-                if matches!(task.status.as_str(), "open" | "blocked") && !waiting {
+                // A task waiting for dependencies has not started, even if someone talks to its agent;
+                // nor has one whose lead is still choosing who does it, or whose reviewer is checking it.
+                if matches!(task.status.as_str(), "open" | "blocked")
+                    && !waiting
+                    && !matches!(trigger.as_str(), "triage" | "review")
+                {
                     store::set_task_status(&tx, Who::SYSTEM, &tid, "in_progress")?;
                 }
                 tx.commit()?;
@@ -802,10 +814,22 @@ impl Scheduler {
                         names.insert(id, n);
                     }
                 }
-                Ok(Some((agent, task, comments, why, names)))
+                let team = if trigger == "triage" {
+                    department_note(c, &task.department_id, &agent.id)?
+                } else {
+                    String::new()
+                };
+                let answer = if answer { briefing::ANSWER_NOTE } else { "" };
+                let dept: String = c.query_row(
+                    "SELECT name FROM departments WHERE id=?1",
+                    [&agent.department_id],
+                    |r| r.get(0),
+                )?;
+                let me = briefing::identity(&agent.name, agent.title.as_deref(), &dept);
+                Ok(Some((agent, task, comments, why, names, team, answer, me)))
             })
             .await?;
-        let Some((agent, task, comments, why, names)) = ready else {
+        let Some((agent, task, comments, why, names, team, answer, me)) = ready else {
             return Ok(());
         };
 
@@ -832,10 +856,13 @@ impl Scheduler {
         };
         let note = [
             briefing::trigger_note(&run.trigger, &task.status).unwrap_or_default(),
+            answer,
             briefing::title_note(&run.trigger, &task.title, &task.description),
+            &team,
+            briefing::REPORT_NOTE,
         ]
         .concat();
-        let brief = briefing::build(&tv, &views, BRIEFING_CAP - note.len()) + &note;
+        let brief = me.clone() + &briefing::build(&tv, &views, BRIEFING_CAP - me.len() - note.len()) + &note;
         let setup = self.process_setup(&run.id, &agent.id).await?;
         let credential = setup.credential.clone();
         let private = setup.private.clone();
@@ -1039,6 +1066,20 @@ impl Scheduler {
                         // The agent's short report goes into the thread (spec §6.2).
                         if let Some(text) = text.as_deref().filter(|t| !t.trim().is_empty()) {
                             store::insert_comment(&tx, tid, "agent", Some(&run.agent_id), text)?;
+                            // A mentioned agent answers through its report, so it wakes the assignee
+                            // like its comment would. Reviews and triage move the task by status or
+                            // assignment, which already woke the assignee (maybe already running).
+                            if matches!(run.trigger.as_str(), "mention" | "agent_mention" | "mention_retry")
+                                && let Some(a) = rusqlite::OptionalExtension::optional(tx.query_row(
+                                    "SELECT assignee_agent_id FROM tasks WHERE id=?1 AND status NOT IN ('done', 'cancelled')",
+                                    [tid],
+                                    |r| r.get::<_, Option<String>>(0),
+                                ))?
+                                .flatten()
+                                .filter(|a| *a != run.agent_id)
+                            {
+                                store::enqueue_run(&tx, &a, tid, "agent_comment", 1, now_ms())?;
+                            }
                         }
                         // A run that ended without a word about the status must not leave the task
                         // looking alive: a person checks it, unless something will still move it
@@ -1055,6 +1096,24 @@ impl Scheduler {
                             store::set_task_status(&tx, Who::SYSTEM, tid, "in_review")?;
                             store::insert_comment(&tx, tid, "system", None, "The run ended without setting a status; the task waits for a person's review.")?;
                             let msg = format!("{agent} ended its run on {title:?} without setting a status; check the result and set it to done or back to open.");
+                            store::notify_review(&tx, tid, Some(&run.id), &msg)?;
+                        }
+                        // The same for a reviewer without a verdict, on review or on the task its own
+                        // answered question blocked; an open item means a person was already told.
+                        // Other runs do not count: only the reviewer decides (the assignee's may still be ending).
+                        if run.trigger == "review"
+                            && let Some((agent, status)) = rusqlite::OptionalExtension::optional(tx.query_row(
+                                "SELECT a.name, t.status FROM tasks t JOIN agents a ON a.id=?2
+                                 WHERE t.id=?1 AND t.status IN ('in_review', 'blocked')
+                                   AND NOT EXISTS(SELECT 1 FROM inbox WHERE task_id=t.id AND resolved_ms IS NULL
+                                                  AND kind IN ('review', 'question', 'approval'))",
+                                [tid, &run.agent_id],
+                                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                            ))?
+                            && (status == "in_review" || answered(&tx, tid, &run.agent_id, &run.id)?)
+                        {
+                            store::set_task_status(&tx, Who::SYSTEM, tid, "in_review")?;
+                            let msg = format!("@{agent} finished its review without a verdict; decide: done or back to open.");
                             store::notify_review(&tx, tid, Some(&run.id), &msg)?;
                         }
                     }
@@ -1117,6 +1176,22 @@ impl Scheduler {
                         }
                     }
                 }
+                // A lead that gave the task to nobody: a person decides who does it. Also after the
+                // lead asked a person, who may rather choose than answer (an answer wakes the lead).
+                if run.trigger == "triage"
+                    && matches!(outcome, Outcome::Success | Outcome::WaitingHuman | Outcome::Stopped)
+                    && let Some((dept, title)) = rusqlite::OptionalExtension::optional(tx.query_row(
+                        "SELECT department_id, title FROM tasks WHERE id=?1 AND triage=1 AND status NOT IN ('done', 'cancelled')",
+                        [tid],
+                        |r| Ok::<_, rusqlite::Error>((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    ))?
+                {
+                    let msg = format!("The department's lead agent did not assign {title:?}; choose who does it.");
+                    match super::departments::lead_user(&tx, &dept)? {
+                        Some(u) => store::notify_user(&tx, &u, "handover", Some(tid), &msg)?,
+                        None => store::upsert_inbox(&tx, "handover", Some(tid), Some(&run.id), &msg)?,
+                    }
+                }
                 tx.commit()?;
                 Ok(())
             })
@@ -1130,12 +1205,12 @@ impl Scheduler {
         }
     }
 
-    /// Stops the running runs of a task, except those of `keep_agent` (the current assignee).
-    pub async fn stop_task_runs(&self, task_id: &str, keep_agent: Option<&str>) -> usize {
+    /// Stops the running runs of a task, except those `keep(agent_id, trigger)` keeps.
+    pub async fn stop_task_runs(&self, task_id: &str, keep: impl Fn(&str, &str) -> bool) -> usize {
         let map = self.running.lock().await;
         let mut n = 0;
         for r in map.values() {
-            if r.task_id.as_deref() == Some(task_id) && Some(r.agent_id.as_str()) != keep_agent {
+            if r.task_id.as_deref() == Some(task_id) && !keep(&r.agent_id, &r.trigger) {
                 let _ = r.stop.send(Some(StopReason::User));
                 n += 1;
             }
@@ -1265,10 +1340,62 @@ fn mountable_program(p: &std::path::Path, data_dir: Option<&std::path::Path>) ->
 }
 
 /// Wakes a person caused; they may start a run on a blocked task. Automatic wakes may not.
-const HUMAN_WAKES: &[&str] = &["assignment", "comment", "mention", "reopened", "approval"];
+/// A lead's triage counts: a person handed the task over, or answered the lead's question.
+const HUMAN_WAKES: &[&str] = &["assignment", "comment", "mention", "reopened", "approval", "triage"];
+
+/// Whether a person answered the agent's question on the task and no run of it has used the
+/// answer yet (a run cut off by a rate limit, crash or restart did not).
+fn answered(c: &rusqlite::Connection, task: &str, agent: &str, run: &str) -> anyhow::Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM inbox i JOIN runs r ON r.id=i.run_id
+         WHERE i.kind='question' AND i.task_id=?1 AND r.agent_id=?2 AND i.resolved_ms IS NOT NULL
+           AND NOT EXISTS(SELECT 1 FROM runs n WHERE n.task_id=?1 AND n.agent_id=?2 AND n.id<>?3
+                          AND n.started_ms > i.resolved_ms AND n.outcome IN ('success', 'waiting_human')))",
+        [task, agent, run],
+        |r| r.get(0),
+    )?)
+}
+
+/// For a lead choosing who does a task: who is in its department, by the names `triage` takes.
+fn department_note(c: &rusqlite::Connection, department: &str, lead: &str) -> anyhow::Result<String> {
+    // Paused agents would not start the task; LIMIT keeps the briefing inside its cap.
+    let mut q = c.prepare(
+        "SELECT '- ' || name || COALESCE(': ' || NULLIF(title, ''), '') || COALESCE(', ' || NULLIF(role, ''), '')
+         FROM agents WHERE department_id=?1 AND id<>?2 AND paused=0 ORDER BY name LIMIT 50",
+    )?;
+    let agents: Vec<String> = q
+        .query_map([department, lead], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut q = c.prepare(
+        "SELECT '- ' || m.name FROM members m JOIN department_members dm ON dm.user_id=m.user_id
+         WHERE dm.department_id=?1 ORDER BY m.name LIMIT 50",
+    )?;
+    let people: Vec<String> = q.query_map([department], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    if agents.is_empty() && people.is_empty() {
+        return Ok(
+            "\n# Your department\n\nNobody else is in it: ask a person with ask_human who should do the task.\n".into(),
+        );
+    }
+    let mut out = String::from("\n# Your department\n\n");
+    for (list, what) in [
+        (agents, "Agents (triage `assignee`)"),
+        (people, "People (triage `person`)"),
+    ] {
+        if !list.is_empty() {
+            out.push_str(&format!("{what}:\n{}\n\n", list.join("\n")));
+        }
+    }
+    Ok(out)
+}
 
 /// Why a queued run must not start any more, if it must not.
-fn not_runnable(task: &store::Task, agent_id: &str, trigger: &str, waiting_on_deps: bool) -> Option<&'static str> {
+fn not_runnable(
+    task: &store::Task,
+    agent_id: &str,
+    trigger: &str,
+    waiting_on_deps: bool,
+    answered: bool,
+) -> Option<&'static str> {
     // A review of finished work runs on a done task; nothing else does.
     if matches!(task.status.as_str(), "done" | "cancelled") && trigger != "review" {
         return Some("task is done or cancelled");
@@ -1286,7 +1413,9 @@ fn not_runnable(task: &store::Task, agent_id: &str, trigger: &str, waiting_on_de
     {
         return Some("task is no longer assigned to this agent");
     }
-    if task.status == "blocked" && !HUMAN_WAKES.contains(&trigger) {
+    // A reviewer's own question blocked the task; a person's answer lets its review go on.
+    let answered_review = trigger == "review" && answered;
+    if task.status == "blocked" && !HUMAN_WAKES.contains(&trigger) && !answered_review {
         return Some("task is blocked; waiting for a person");
     }
     // While dependencies are open only a direct word from someone (comment, mention) gets an answer;
@@ -1387,11 +1516,83 @@ mod tests {
     fn a_lead_triages_a_task_it_is_not_assigned_to() {
         let c = crate::db::open_memory(crate::db::COMPANY_MIGRATIONS).unwrap();
         let t = store::insert_simple_task(&c, "t", "", None).unwrap();
-        assert!(not_runnable(&t, "lead", "triage", true).is_some(), "not in the inbox");
+        assert!(
+            not_runnable(&t, "lead", "triage", true, false).is_some(),
+            "not in the inbox"
+        );
         let t = store::Task { triage: true, ..t };
-        assert_eq!(not_runnable(&t, "lead", "triage", true), None);
-        assert!(not_runnable(&t, "lead", "assignment", false).is_some());
+        assert_eq!(not_runnable(&t, "lead", "triage", true, false), None);
+        assert!(not_runnable(&t, "lead", "assignment", false, false).is_some());
         assert_eq!(requeue_trigger("triage", "retry"), "triage");
+        // Its own question blocked the task; the answer wakes it to triage again.
+        let t = store::Task {
+            status: "blocked".into(),
+            ..t
+        };
+        assert_eq!(not_runnable(&t, "lead", "triage", false, false), None);
+        // A reviewer runs on it only once a person answered its question.
+        assert!(not_runnable(&t, "rev", "review", false, false).is_some());
+        assert_eq!(not_runnable(&t, "rev", "review", false, true), None);
+    }
+
+    #[test]
+    fn an_answered_question_is_noted_once() {
+        let c = crate::db::open_memory(crate::db::COMPANY_MIGRATIONS).unwrap();
+        let a = store::insert_agent(&c, "a", "m", "medium", "p", &Default::default()).unwrap();
+        let t = store::insert_simple_task(&c, "t", "", Some(&a.id)).unwrap();
+        let run = |id: &str, started: i64, outcome: &str| {
+            c.execute(
+                "INSERT INTO runs(id, agent_id, task_id, kind, trigger, status, not_before_ms, started_ms, outcome, created_ms)
+                 VALUES(?1, ?2, ?3, 'task', 'comment', 'finished', 0, ?4, ?5, 0)",
+                rusqlite::params![id, a.id, t.id, started, outcome],
+            )
+            .unwrap();
+        };
+        run("asked", 10, "waiting_human");
+        c.execute(
+            "INSERT INTO inbox(id, kind, task_id, run_id, message, created_ms, updated_ms)
+             VALUES('q', 'question', ?1, 'asked', 'a asks', 10, 10)",
+            [&t.id],
+        )
+        .unwrap();
+        assert!(!answered(&c, &t.id, &a.id, "now").unwrap(), "not answered yet");
+        c.execute("UPDATE inbox SET resolved_ms=20", []).unwrap();
+        assert!(answered(&c, &t.id, &a.id, "now").unwrap());
+        assert!(!answered(&c, &t.id, "someone-else", "now").unwrap());
+        run("cut_off", 30, "rate_limited");
+        assert!(
+            answered(&c, &t.id, &a.id, "now").unwrap(),
+            "a cut-off run did not use it"
+        );
+        run("used", 40, "success");
+        assert!(!answered(&c, &t.id, &a.id, "now").unwrap(), "the answer was used");
+    }
+
+    #[test]
+    fn a_triaging_lead_is_told_who_is_in_its_department() {
+        let c = crate::db::open_memory(crate::db::COMPANY_MIGRATIONS).unwrap();
+        let lead = store::insert_agent(&c, "lead", "m", "medium", "p", &Default::default()).unwrap();
+        let note = department_note(&c, "general", &lead.id).unwrap();
+        assert!(note.contains("Nobody else") && note.contains("ask_human"), "{note}");
+        let dev = store::insert_agent(&c, "dev", "m", "medium", "p", &Default::default()).unwrap();
+        c.execute(
+            "UPDATE agents SET title='Engineer', role='backend' WHERE id=?1",
+            [&dev.id],
+        )
+        .unwrap();
+        let idle = store::insert_agent(&c, "idle", "m", "medium", "p", &Default::default()).unwrap();
+        c.execute("UPDATE agents SET paused=1 WHERE id=?1", [&idle.id]).unwrap();
+        c.execute_batch(
+            "INSERT INTO members(user_id, name, role, created_ms) VALUES('u1', 'Ada', 'member', 0);
+             INSERT INTO department_members(department_id, user_id, joined_ms) VALUES('general', 'u1', 0);",
+        )
+        .unwrap();
+        let note = department_note(&c, "general", &lead.id).unwrap();
+        assert!(
+            note.contains("- dev: Engineer, backend\n") && note.contains("- Ada\n"),
+            "{note}"
+        );
+        assert!(!note.contains("lead") && !note.contains("idle"), "{note}");
     }
 
     #[test]
@@ -1525,6 +1726,16 @@ mod tests {
             (r[0].trigger.as_str(), r[0].outcome.as_deref()),
             ("review", Some("success"))
         );
+        // It set no verdict: a person decides.
+        let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            (items[0].kind.as_str(), items[0].message.as_str()),
+            (
+                "review",
+                "@reviewer finished its review without a verdict; decide: done or back to open."
+            )
+        );
     }
 
     #[tokio::test]
@@ -1557,6 +1768,29 @@ mod tests {
                 .unwrap();
         assert!(ev.len() >= 3, "init, assistant, result stored");
         assert_eq!(ev[0].seq, 0);
+    }
+
+    #[tokio::test]
+    async fn a_mentioned_agents_report_wakes_the_assignee_once() {
+        let f = fixture(Limits::default());
+        let worker = agent(&f.s, "worker", "fake:success", RetryPolicy::default()).await;
+        let atlas = agent(&f.s, "atlas", "fake:success", RetryPolicy::default()).await;
+        let t = task(&f.s, &worker).await;
+        f.s.enqueue(&atlas, &t, "mention").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let queued = |r: &[Run]| -> Vec<(String, String)> {
+            r.iter()
+                .filter(|r| r.status == "queued")
+                .map(|r| (r.agent_id.clone(), r.trigger.clone()))
+                .collect()
+        };
+        assert_eq!(queued(&runs(&f.s, &t).await), [(worker, "agent_comment".to_owned())]);
+        // The assignee's own report wakes nobody.
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let r = runs(&f.s, &t).await;
+        assert_eq!((r.len(), queued(&r).len()), (2, 0));
     }
 
     #[tokio::test]
@@ -2093,14 +2327,30 @@ mod tests {
     #[tokio::test]
     async fn reassignment_stops_old_agents_run() {
         let f = fixture(Limits::default());
-        let a = agent(&f.s, "a", "fake:sigint_graceful", RetryPolicy::default()).await;
+        // The run already emitted a `result` and lingers on a background command.
+        let a = agent(&f.s, "a", "fake:result_then_linger", RetryPolicy::default()).await;
         let t = task(&f.s, &a).await;
-        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        let run_id = f.s.enqueue(&a, &t, "assignment").await.unwrap().unwrap();
         f.s.tick().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(f.s.stop_task_runs(&t, Some("someone-else")).await, 1);
+        for _ in 0..400 {
+            let r = run_id.clone();
+            let evs = f.s.db.call(move |c| store::events_after(c, &r, -1, 100)).await.unwrap();
+            if evs.iter().any(|e| e.event.contains(r#""type":"result""#)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        // The caller sees each run's trigger, so it can keep answers and reviews going.
+        assert_eq!(f.s.stop_task_runs(&t, |_, trigger| trigger == "assignment").await, 0);
+        assert_eq!(f.s.stop_task_runs(&t, |a, _| a == "someone-else").await, 1);
         wait_idle(&f.s).await;
         assert_eq!(runs(&f.s, &t).await[0].outcome.as_deref(), Some("stopped"));
+        let tt = t.clone();
+        let comments = f.s.db.call(move |c| store::recent_comments(c, &tt, 10)).await.unwrap();
+        assert!(
+            comments.iter().all(|c| c.author_kind != "agent"),
+            "no report from a stopped run"
+        );
     }
 
     #[tokio::test]
