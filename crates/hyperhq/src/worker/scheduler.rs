@@ -820,10 +820,16 @@ impl Scheduler {
                 } else {
                     ""
                 };
-                Ok(Some((agent, task, comments, why, names, team, answer)))
+                let dept: String = c.query_row(
+                    "SELECT name FROM departments WHERE id=?1",
+                    [&agent.department_id],
+                    |r| r.get(0),
+                )?;
+                let me = briefing::identity(&agent.name, agent.title.as_deref(), &dept);
+                Ok(Some((agent, task, comments, why, names, team, answer, me)))
             })
             .await?;
-        let Some((agent, task, comments, why, names, team, answer)) = ready else {
+        let Some((agent, task, comments, why, names, team, answer, me)) = ready else {
             return Ok(());
         };
 
@@ -853,9 +859,10 @@ impl Scheduler {
             answer,
             briefing::title_note(&run.trigger, &task.title, &task.description),
             &team,
+            briefing::REPORT_NOTE,
         ]
         .concat();
-        let brief = briefing::build(&tv, &views, BRIEFING_CAP - note.len()) + &note;
+        let brief = me.clone() + &briefing::build(&tv, &views, BRIEFING_CAP - me.len() - note.len()) + &note;
         let setup = self.process_setup(&run.id, &agent.id).await?;
         let credential = setup.credential.clone();
         let private = setup.private.clone();

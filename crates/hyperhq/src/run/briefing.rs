@@ -76,6 +76,23 @@ pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
     }
 }
 
+/// Who the agent is: an AGENT.md body need not repeat the name people @mention it by.
+pub fn identity(name: &str, title: Option<&str>, department: &str) -> String {
+    // Titles and department names are not length-checked; the line must stay far below the cap.
+    let title = title
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| format!("{}, ", cut(t, 200)));
+    format!(
+        "You are @{name} ({}department {}).\n\n",
+        title.unwrap_or_default(),
+        cut(department, 200)
+    )
+}
+
+/// `finish` posts the run's last message (or its `report`) as a comment, whatever the trigger.
+pub const REPORT_NOTE: &str = "\n# Your report\n\nYour final message is posted to the thread as your report; \
+                               do not post the same text with the comment tool.\n";
+
 /// For an agent whose question a person answered since its last run.
 pub const ANSWER_NOTE: &str = "\n# Your question\n\nA person answered your question; the answer is the latest comment \
                                in the thread. Do not ask it again; continue with the answer.\n";
@@ -200,6 +217,23 @@ mod tests {
         assert_eq!(title_note("assigned", "Login breaks on phones", desc), "");
         assert_eq!(title_note("assigned", "Fix login", "Fix login"), "");
         assert_eq!(title_note("mention", "Please look at the login", desc), "");
+    }
+
+    #[test]
+    fn names_the_agent_as_people_mention_it() {
+        assert_eq!(
+            identity("ops-lead", Some("Head of Ops"), "Ops"),
+            "You are @ops-lead (Head of Ops, department Ops).\n\n"
+        );
+        assert_eq!(
+            identity("dev", None, "General"),
+            "You are @dev (department General).\n\n"
+        );
+        assert_eq!(
+            identity("dev", Some(" "), "General"),
+            "You are @dev (department General).\n\n"
+        );
+        assert!(REPORT_NOTE.contains("final message is posted") && REPORT_NOTE.contains("comment tool"));
     }
 
     #[test]
