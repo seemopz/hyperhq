@@ -2182,16 +2182,30 @@ mod tests {
     #[tokio::test]
     async fn reassignment_stops_old_agents_run() {
         let f = fixture(Limits::default());
-        let a = agent(&f.s, "a", "fake:sigint_graceful", RetryPolicy::default()).await;
+        // The run already emitted a `result` and lingers on a background command.
+        let a = agent(&f.s, "a", "fake:result_then_linger", RetryPolicy::default()).await;
         let t = task(&f.s, &a).await;
-        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        let run_id = f.s.enqueue(&a, &t, "assignment").await.unwrap().unwrap();
         f.s.tick().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        for _ in 0..400 {
+            let r = run_id.clone();
+            let evs = f.s.db.call(move |c| store::events_after(c, &r, -1, 100)).await.unwrap();
+            if evs.iter().any(|e| e.event.contains(r#""type":"result""#)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         // The caller sees each run's trigger, so it can keep answers and reviews going.
         assert_eq!(f.s.stop_task_runs(&t, |_, trigger| trigger == "assignment").await, 0);
         assert_eq!(f.s.stop_task_runs(&t, |a, _| a == "someone-else").await, 1);
         wait_idle(&f.s).await;
         assert_eq!(runs(&f.s, &t).await[0].outcome.as_deref(), Some("stopped"));
+        let tt = t.clone();
+        let comments = f.s.db.call(move |c| store::recent_comments(c, &tt, 10)).await.unwrap();
+        assert!(
+            comments.iter().all(|c| c.author_kind != "agent"),
+            "no report from a stopped run"
+        );
     }
 
     #[tokio::test]
