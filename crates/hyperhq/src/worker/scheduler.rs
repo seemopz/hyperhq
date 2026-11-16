@@ -773,7 +773,8 @@ impl Scheduler {
                 let task = store::get_task(c, &tid)?.ok_or_else(|| anyhow::anyhow!("task {tid} missing"))?;
                 let tx = c.transaction()?;
                 let waiting = domain::has_open_dependencies(&tx, &tid)?;
-                if let Some(why) = not_runnable(&task, &agent_id, &trigger, waiting) {
+                let answer = answered(&tx, &tid, &agent_id, &rid)?;
+                if let Some(why) = not_runnable(&task, &agent_id, &trigger, waiting, answer) {
                     let f = Finish {
                         outcome: Outcome::Stopped.as_str(),
                         detail: Some(why),
@@ -787,8 +788,11 @@ impl Scheduler {
                     return Ok(None);
                 }
                 // A task waiting for dependencies has not started, even if someone talks to its agent;
-                // nor has one whose lead is still choosing who does it.
-                if matches!(task.status.as_str(), "open" | "blocked") && !waiting && trigger != "triage" {
+                // nor has one whose lead is still choosing who does it, or whose reviewer is checking it.
+                if matches!(task.status.as_str(), "open" | "blocked")
+                    && !waiting
+                    && !matches!(trigger.as_str(), "triage" | "review")
+                {
                     store::set_task_status(&tx, Who::SYSTEM, &tid, "in_progress")?;
                 }
                 tx.commit()?;
@@ -815,11 +819,7 @@ impl Scheduler {
                 } else {
                     String::new()
                 };
-                let answer = if answered(c, &tid, &agent.id, &rid)? {
-                    briefing::ANSWER_NOTE
-                } else {
-                    ""
-                };
+                let answer = if answer { briefing::ANSWER_NOTE } else { "" };
                 let dept: String = c.query_row(
                     "SELECT name FROM departments WHERE id=?1",
                     [&agent.department_id],
@@ -1357,7 +1357,13 @@ fn department_note(c: &rusqlite::Connection, department: &str, lead: &str) -> an
 }
 
 /// Why a queued run must not start any more, if it must not.
-fn not_runnable(task: &store::Task, agent_id: &str, trigger: &str, waiting_on_deps: bool) -> Option<&'static str> {
+fn not_runnable(
+    task: &store::Task,
+    agent_id: &str,
+    trigger: &str,
+    waiting_on_deps: bool,
+    answered: bool,
+) -> Option<&'static str> {
     // A review of finished work runs on a done task; nothing else does.
     if matches!(task.status.as_str(), "done" | "cancelled") && trigger != "review" {
         return Some("task is done or cancelled");
@@ -1375,7 +1381,9 @@ fn not_runnable(task: &store::Task, agent_id: &str, trigger: &str, waiting_on_de
     {
         return Some("task is no longer assigned to this agent");
     }
-    if task.status == "blocked" && !HUMAN_WAKES.contains(&trigger) {
+    // A reviewer's own question blocked the task; a person's answer lets its review go on.
+    let answered_review = trigger == "review" && answered;
+    if task.status == "blocked" && !HUMAN_WAKES.contains(&trigger) && !answered_review {
         return Some("task is blocked; waiting for a person");
     }
     // While dependencies are open only a direct word from someone (comment, mention) gets an answer;
@@ -1476,17 +1484,23 @@ mod tests {
     fn a_lead_triages_a_task_it_is_not_assigned_to() {
         let c = crate::db::open_memory(crate::db::COMPANY_MIGRATIONS).unwrap();
         let t = store::insert_simple_task(&c, "t", "", None).unwrap();
-        assert!(not_runnable(&t, "lead", "triage", true).is_some(), "not in the inbox");
+        assert!(
+            not_runnable(&t, "lead", "triage", true, false).is_some(),
+            "not in the inbox"
+        );
         let t = store::Task { triage: true, ..t };
-        assert_eq!(not_runnable(&t, "lead", "triage", true), None);
-        assert!(not_runnable(&t, "lead", "assignment", false).is_some());
+        assert_eq!(not_runnable(&t, "lead", "triage", true, false), None);
+        assert!(not_runnable(&t, "lead", "assignment", false, false).is_some());
         assert_eq!(requeue_trigger("triage", "retry"), "triage");
         // Its own question blocked the task; the answer wakes it to triage again.
         let t = store::Task {
             status: "blocked".into(),
             ..t
         };
-        assert_eq!(not_runnable(&t, "lead", "triage", false), None);
+        assert_eq!(not_runnable(&t, "lead", "triage", false, false), None);
+        // A reviewer runs on it only once a person answered its question.
+        assert!(not_runnable(&t, "rev", "review", false, false).is_some());
+        assert_eq!(not_runnable(&t, "rev", "review", false, true), None);
     }
 
     #[test]
