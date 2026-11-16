@@ -16,7 +16,7 @@ import { Notifications, PasswordForm } from "./views/Notifications";
 import { openNotices, System } from "./views/System";
 import { NewTask } from "./views/NewTask";
 import { Login } from "./views/Login";
-import { Avatar, Button, Modal, Pane, ShellContext, Spinner, ToastHost, useToast } from "./views/common";
+import { Avatar, Button, Modal, NARROW, Pane, ShellContext, Spinner, ToastHost, useMedia, useToast } from "./views/common";
 import { NotAllowed, SectionPane } from "./views/company/parts";
 import { usePoll } from "./poll";
 
@@ -141,7 +141,9 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
   const live = usePoll(async () => (ready ? getLive() : []), 5_000, [ready]).data ?? [];
   const working = new Set(live.map((r) => r.agent_id));
 
-  const [popup, setPopup] = useState<null | "help" | "settings" | "logout" | { newTask: string }>(null);
+  const [popup, setPopup] = useState<null | "help" | "settings" | "logout" | "menu" | { newTask: string }>(null);
+  // Narrow screens: the nav column becomes a drawer behind the menu button (g).
+  const narrow = useMedia(NARROW);
   const close = () => setPopup(null);
   const newTask = (project?: string) => {
     if (!ready) return toast("No company yet.");
@@ -159,6 +161,7 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
     } },
     { key: "0", text: "notifications", run: () => go({ view: "me" }) },
     { key: "q", text: "log out", run: () => setPopup("logout") },
+    ...(narrow ? [{ key: "g", text: "menu", run: () => setPopup("menu"), status: true }] : []),
     { key: "[/]", text: "pane", run: (k) => movePane(k === "]" ? 1 : -1), status: true },
     { key: "?", text: "help", run: () => setPopup("help"), status: true },
   ], "global");
@@ -182,47 +185,64 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
     route.view === "task" ? "board" : route.view === "department" ? "departments" : route.view === "agent" || route.view === "chat" ? "agents" : route.view === "doc" ? "docs" : route.view === "note" ? "notes" : route.view === "admin" ? `admin/${route.section}` : route.view;
   const itemId = (r: Route) => (r.view === "admin" ? `admin/${r.section}` : r.view);
   const runs = new Map(usage?.agents.map((u) => [u.key, u.runs]));
+  // In the drawer a click on a link also closes it (the link may point at the page already open).
+  const link = (r: Route, text: string, key: string, extra?: React.ReactNode) => (
+    <a key={itemId(r)} href={href(r)} aria-current={current === itemId(r) ? "page" : undefined}
+      aria-keyshortcuts={key.trim() ? key : undefined} onClick={popup === "menu" ? close : undefined}>
+      <span className="t">{text}</span>{extra}{key.trim() && <kbd className="k" aria-hidden="true">{key}</kbd>}
+    </a>
+  );
+  const onAdmin = route.view === "admin";
+  const nav = (
+    <div className="navgroups">
+      {ready && blocks.map((b) => {
+        const links = (
+          <nav className="links" aria-label={b.title}>
+            {b.items.filter((i) => !isOff(i.route.view)).map((i) => link(i.route, i.text, i.key,
+              i.route.view === "inbox" && waiting > 0 ? <span className="n" aria-label={`${waiting} waiting`}>{waiting}</span>
+              : i.route.view === "admin" && i.route.section === "system" && notices > 0 ? <span className="n" aria-label={`${notices} open`}>{notices}</span>
+              : null))}
+          </nav>
+        );
+        // Admin is the long group: folded unless an admin page is open (or open notices wait in System).
+        return b.title === "admin" ? (
+          <details key={b.title} className="navgrp fold" open={onAdmin || notices > 0 || undefined}>
+            <summary className="navh">admin{notices > 0 && !onAdmin && <span className="n" aria-label={`${notices} open`}>{notices}</span>}</summary>
+            {links}
+          </details>
+        ) : (
+          <div key={b.title} className="navgrp"><h2 className="navh">{b.title}</h2>{links}</div>
+        );
+      })}
+      {!ready && status !== "loading" && user.instance_admin && (
+        <div className="navgrp"><h2 className="navh">owner</h2>
+          <nav className="links" aria-label="owner">{link({ view: "admin", section: "system" }, "System", " ")}</nav>
+        </div>
+      )}
+      <div className="navgrp navfoot">
+        <h2 className="navh">account · {user.username}</h2>
+        <nav className="links" aria-label="account">
+          {link({ view: "me" }, "Notifications", "0")}
+          <button type="button" className="navbtn" onClick={() => setPopup("settings")}><span className="t">Settings</span></button>
+          <button type="button" className="navbtn" onClick={() => setPopup("logout")} aria-keyshortcuts="q"><span className="t">Log out</span><kbd className="k" aria-hidden="true">q</kbd></button>
+        </nav>
+      </div>
+    </div>
+  );
   return (
     <ShellContext.Provider value={{ newTask, role: role ?? "member", ...depts, refreshUser: () => { api<{ user: User }>("GET", "/auth/me").then((r) => onUser(r.user), () => undefined); }, agents, refreshAgents: agentsPoll.reload }}>
       <div className="app" id="app">
         <a className="skip" href="#main" onClick={(e) => { e.preventDefault(); mainRef.current?.focus(); }}>Skip to content</a>
         <header className="shell" ref={shellRef}>
+          {narrow && <button type="button" className="btn ghost menubtn" onClick={() => setPopup("menu")} aria-label="Menu" aria-keyshortcuts="g">☰</button>}
           <span className="prompt">
             <span className="user">{user.username}@hyperhq</span>:<span className="path">{shellPath(route)}</span>$ <span className="cursor" aria-hidden="true">_</span>
           </span>
           {ready && <TeamBar agents={agents} runs={runs} working={working} />}
+          {ready && <Button variant="primary" className="newtask" onClick={() => newTask()}>+ New task</Button>}
         </header>
         <div className="body">
-          <div className="navcol">
-            {ready && <Button variant="primary" onClick={() => newTask()}>+ New task</Button>}
-            {ready && blocks.map((b) => (
-              <Pane key={b.title} className="nav" title={b.title}>
-                <nav className="links" aria-label={b.title}>
-                  {b.items.filter((i) => !isOff(i.route.view)).map((i) => (
-                    <a key={itemId(i.route)} href={href(i.route)} aria-current={current === itemId(i.route) ? "page" : undefined} aria-keyshortcuts={i.key === " " ? undefined : i.key}>
-                      <span className="k" aria-hidden="true">{i.key}</span>{i.text}
-                      {i.route.view === "inbox" && waiting > 0 && <span className="n" aria-label={`${waiting} waiting`}>{waiting}</span>}
-                      {i.route.view === "admin" && i.route.section === "system" && notices > 0 && <span className="n" aria-label={`${notices} open`}>{notices}</span>}
-                    </a>
-                  ))}
-                </nav>
-              </Pane>
-            ))}
-            {!ready && status !== "loading" && user.instance_admin && (
-              <Pane className="nav" title="owner">
-                <nav className="links" aria-label="owner">
-                  <a href={href({ view: "admin", section: "system" })} aria-current={route.view === "admin" ? "page" : undefined}>System</a>
-                </nav>
-              </Pane>
-            )}
-            <Pane className="nav navfoot" title="account">
-              <a href={href({ view: "me" })} aria-current={route.view === "me" ? "page" : undefined} aria-keyshortcuts="0">
-                <span className="k" aria-hidden="true">0</span>Notifications
-              </a>
-              <button type="button" className="navbtn" onClick={() => setPopup("settings")}><span className="k" aria-hidden="true"> </span>Settings</button>
-              <button type="button" className="navbtn" onClick={() => setPopup("logout")} aria-keyshortcuts="q"><span className="k" aria-hidden="true">q</span>Log out</button>
-            </Pane>
-          </div>
+          {!narrow && <aside className="navcol">{nav}</aside>}
           {/* Keyed by item: switching never carries a draft over to the next one. */}
           <main className="main" id="main" tabIndex={-1} ref={mainRef}>
             {route.view === "me" ? <Notifications /> : route.view === "admin" && route.section === "system" && user.instance_admin ? <System />
@@ -273,6 +293,7 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
         <StatusLine ref={statusRef} live={ready ? liveText(agents.length, live.length, usage) : ""} onHelp={() => setPopup("help")} />
       </div>
       {popup === "help" && <Help close={close} />}
+      {popup === "menu" && <Modal title="menu" onClose={close} drawer>{nav}</Modal>}
       {popup === "settings" && (
         <Modal title="settings" onClose={close}>
           <h3>Appearance</h3>

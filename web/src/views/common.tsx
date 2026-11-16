@@ -106,7 +106,8 @@ export function Spinner({ className }: { className?: string }) {
 }
 
 /// A popup in a modal <dialog>: Esc and Cancel call onClose, the focus goes back to where it came from.
-export function Modal({ title, onClose, narrow, children }: { title: ReactNode; onClose: () => void; narrow?: boolean; children: ReactNode }) {
+/// `drawer` slides it in from the left edge (the menu on narrow screens); a click beside it closes it.
+export function Modal({ title, onClose, narrow, drawer, children }: { title: ReactNode; onClose: () => void; narrow?: boolean; drawer?: boolean; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
   const id = useId();
   useEffect(() => {
@@ -119,7 +120,8 @@ export function Modal({ title, onClose, narrow, children }: { title: ReactNode; 
     };
   }, []);
   return createPortal(
-    <dialog ref={ref} className={narrow ? "modal narrow" : "modal"} aria-labelledby={id} onCancel={(e) => { e.preventDefault(); onClose(); }}>
+    <dialog ref={ref} className={["modal", narrow && "narrow", drawer && "drawer"].filter(Boolean).join(" ")} aria-labelledby={id}
+      onCancel={(e) => { e.preventDefault(); onClose(); }} onClick={drawer ? (e) => { if (e.target === e.currentTarget) onClose(); } : undefined}>
       <fieldset className="pane">
         <legend><h2 id={id}>{title}</h2></legend>
         {children}
@@ -161,18 +163,22 @@ export function ToastHost({ children }: { children: ReactNode }) {
 }
 
 const PHONE = "(max-width: 720px)";
-/// True on phone widths (the CSS breakpoint), for views that switch layout there, not only style.
-export function usePhone() {
+/// Below this width the nav column folds into a drawer behind the menu button (styles.css uses the same breakpoint).
+export const NARROW = "(max-width: 1023px)";
+/// True while the media query matches, for views that switch layout there, not only style.
+export function useMedia(query: string) {
   return useSyncExternalStore(
     (f) => {
-      const m = matchMedia(PHONE);
+      const m = matchMedia(query);
       m.addEventListener("change", f);
       return () => m.removeEventListener("change", f);
     },
-    () => matchMedia(PHONE).matches,
+    () => matchMedia(query).matches,
     () => false,
   );
 }
+/// True on phone widths (the CSS breakpoint).
+export const usePhone = () => useMedia(PHONE);
 
 // Drafts live outside React, so a remount (poll, route change, a popup closed and opened) keeps what was typed. Until reload.
 const drafts = new Map<string, string>();

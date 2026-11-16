@@ -19,7 +19,7 @@
 .doc-text :is(ul, ol) { margin: 0; padding-left: 22px; }
 .doc-text code { font-family: var(--mono); font-size: .9em; background: var(--sunk); padding: 1px 4px; }
 .doc-text blockquote { margin: 0; padding: 2px 12px; border-left: 2px solid var(--line2); color: var(--fg2); }
-.doc-text hr { border: none; border-top: 1px dashed var(--line); width: 100%; }
+.doc-text hr { border: none; border-top: 1px solid var(--line-soft); width: 100%; }
 /* Code blocks keep their columns and scroll sideways (aligned tables in plain text). */
 .doc-text .markdown pre, .docpane pre.code, .docsrc { margin: 0; padding: 8px 10px; background: var(--sunk); border: 1px solid var(--line); white-space: pre; overflow-x: auto; overflow-wrap: normal; font-family: var(--mono); font-size: 13px; }
 .doc-text .markdown pre code { background: none; padding: 0; font-size: inherit; }
@@ -30,13 +30,13 @@
 
 /* Comments: quote, text, author line; resolved ones fold away. */
 .doccomments blockquote, .docquote blockquote { margin: 0; padding: 6px 10px; background: var(--sunk); border: 1px solid var(--line); font-family: var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
-.doccmt { gap: 6px; padding-bottom: 10px; border-bottom: 1px dashed var(--line); }
+.doccmt { gap: 6px; padding-bottom: 10px; border-bottom: 1px solid var(--line-soft); }
 .doccmt .row { gap: 6px 10px; }
 .docquote { align-items: flex-start; }
 .docquote blockquote { flex: 1; min-width: 0; }
 .doccomments > .more > .doccmt { opacity: .7; padding-top: 10px; }
 .docrevs { display: flex; flex-direction: column; }
-.docrevs > * { padding-block: 8px; border-top: 1px dashed var(--line); }
+.docrevs > * { padding-block: 8px; border-top: 1px solid var(--line-soft); }
 
 /* The Comment button at a selection (phones: docked above the status line, clear of the system menu). */
 .selpop { position: fixed; z-index: 15; display: flex; align-items: center; max-width: min(440px, calc(100vw - 32px)); background: var(--panel); border: 1px solid var(--vio); padding: 6px; }

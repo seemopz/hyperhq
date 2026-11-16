@@ -4,7 +4,7 @@
 /* Org chart: the name link stretches over the row, the task link sits above it. Scrolls sideways when narrow. */
 .ag-scroll { overflow-x: auto; position: relative; }
 .org { display: flex; flex-direction: column; min-width: 640px; }
-.orow { position: relative; display: grid; grid-template-columns: minmax(0, 1.3fr) 11ch minmax(0, 1fr) 8ch 17ch; gap: 0 12px; align-items: center; padding: 5px 12px; white-space: nowrap; border-bottom: 1px dashed var(--line); }
+.orow { position: relative; display: grid; grid-template-columns: minmax(0, 1.3fr) 11ch minmax(0, 1fr) 8ch 17ch; gap: 0 12px; align-items: center; padding: 5px 12px; white-space: nowrap; border-bottom: 1px solid var(--line-soft); }
 .orow > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .orow.ohead { color: var(--fg3); border-bottom: 1px solid var(--line); padding-block: 4px; }
 .orow:not(.ohead):hover { background: var(--vio-bg); }
@@ -22,7 +22,7 @@
 .ag-bar { color: var(--vio); letter-spacing: -1px; white-space: nowrap; }
 .ag-bar.warn { color: var(--warn); }
 .ag-note { padding: 8px 12px; }
-.ag-line { padding-block: 8px; border-top: 1px dashed var(--line); }
+.ag-line { padding-block: 8px; border-top: 1px solid var(--line-soft); }
 .ag-prose { font-family: var(--sans); font-size: 14px; line-height: 1.55; }
 textarea.ag-code { font-family: var(--mono); }
 
@@ -40,7 +40,7 @@ textarea.ag-code { font-family: var(--mono); }
 fieldset.ag-grid { display: flex; flex-wrap: wrap; gap: 12px 10px; align-content: flex-start; border: 0; margin: 0; padding: 0; min-width: 0; }
 .ag-grid > .pane label, .ag-grid .field { min-width: 0; }
 textarea.ag-instr { min-height: 14rem; font-size: 15px; line-height: 1.6; }
-label.ag-switch { align-items: flex-start; padding: 6px 0; border-bottom: 1px dashed var(--line); }
+label.ag-switch { align-items: flex-start; padding: 6px 0; border-bottom: 1px solid var(--line-soft); }
 .ag-switch:last-child { border-bottom: none; }
 .ag-switch > input { margin-top: 3px; flex: none; }
 .ag-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }

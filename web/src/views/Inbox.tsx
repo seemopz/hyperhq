@@ -280,7 +280,7 @@ export function Inbox() {
         reason={reason} setReason={setReason} decide={(yes) => decide(cur, yes)} back={phone ? () => setOpen(false) : undefined} />
     </Pane>
   ) : !phone && data ? (
-    <Pane name="detail" title="detail" className="grow"><Empty title="Nothing is waiting." hint="Questions, approvals and failing runs show up here." /></Pane>
+    <Pane name="detail" title="detail" className="grow ibx-detail"><Empty title="Nothing is waiting." hint="Questions, approvals and failing runs show up here." /></Pane>
   ) : null;
   return (
     <>
