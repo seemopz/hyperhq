@@ -724,11 +724,19 @@ async fn routine_webhook_through_front() {
                 .header("x-hyperhq-token", tok)
                 .body(http_body_util::Full::new(hyper::body::Bytes::new()))
                 .unwrap();
-            sender.send_request(req).await.unwrap().status().as_u16()
+            let resp = sender.send_request(req).await.unwrap();
+            let retry = resp
+                .headers()
+                .get("retry-after")
+                .map(|v| v.to_str().unwrap().parse::<u64>().unwrap());
+            (resp.status().as_u16(), retry)
         }
     };
-    assert_eq!(call("wrong".into()).await, 401);
-    assert_eq!(call(token).await, 200);
+    assert_eq!(call("wrong".into()).await.0, 401);
+    assert_eq!(call(token.clone()).await, (200, None));
+    let (status, retry) = call(token).await;
+    assert_eq!(status, 429, "fired a moment ago");
+    assert!(retry.is_some_and(|s| (1..=60).contains(&s)), "Retry-After {retry:?}");
     let tasks = s.api("GET", "/tasks", Value::Null).await;
     let t = tasks[0]["id"].as_str().unwrap().to_owned();
     assert_eq!(s.wait_run_outcome(&t).await["outcome"], "success");

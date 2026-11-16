@@ -32,7 +32,6 @@
    - A reviewer run that ends without setting a status leaves the task blocked (the "ended without a status" fallback covers only the assignee).
    - An invalid credential at the top of Admin → Claude access blocks every run; consider skipping a credential that fails auth and trying the next.
    - Inbox decisions go out after a 6 s undo window; leaving the page inside it drops the decision silently.
-   - The routine webhook's 429 carries no `Retry-After` (the front forwards status and body only).
    - The `github` connector exposes every default toolset (incl. `delete_repository`); consider `--toolsets` in presets.
 
 ## Ideas (not decided)
