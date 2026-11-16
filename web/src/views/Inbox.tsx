@@ -231,7 +231,7 @@ export function Inbox() {
     });
     toast(text, () => {
       if (undo()) hide(ids, false);
-      else toast("Already sent: the inbox was left.");
+      else toast("Already sent.");
     });
   };
   const decide = (e: Entry, yes: boolean) => {
