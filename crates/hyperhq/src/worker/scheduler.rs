@@ -1098,6 +1098,24 @@ impl Scheduler {
                             let msg = format!("{agent} ended its run on {title:?} without setting a status; check the result and set it to done or back to open.");
                             store::notify_review(&tx, tid, Some(&run.id), &msg)?;
                         }
+                        // The same for a reviewer without a verdict, on review or on the task its own
+                        // answered question blocked; an open item means a person was already told.
+                        // Other runs do not count: only the reviewer decides (the assignee's may still be ending).
+                        if run.trigger == "review"
+                            && let Some((agent, status)) = rusqlite::OptionalExtension::optional(tx.query_row(
+                                "SELECT a.name, t.status FROM tasks t JOIN agents a ON a.id=?2
+                                 WHERE t.id=?1 AND t.status IN ('in_review', 'blocked')
+                                   AND NOT EXISTS(SELECT 1 FROM inbox WHERE task_id=t.id AND resolved_ms IS NULL
+                                                  AND kind IN ('review', 'question', 'approval'))",
+                                [tid, &run.agent_id],
+                                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                            ))?
+                            && (status == "in_review" || answered(&tx, tid, &run.agent_id, &run.id)?)
+                        {
+                            store::set_task_status(&tx, Who::SYSTEM, tid, "in_review")?;
+                            let msg = format!("@{agent} finished its review without a verdict; decide: done or back to open.");
+                            store::notify_review(&tx, tid, Some(&run.id), &msg)?;
+                        }
                     }
                     Outcome::AuthFailure => {
                         block_unless_finished(&tx, tid)?;
@@ -1707,6 +1725,16 @@ mod tests {
         assert_eq!(
             (r[0].trigger.as_str(), r[0].outcome.as_deref()),
             ("review", Some("success"))
+        );
+        // It set no verdict: a person decides.
+        let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            (items[0].kind.as_str(), items[0].message.as_str()),
+            (
+                "review",
+                "@reviewer finished its review without a verdict; decide: done or back to open."
+            )
         );
     }
 

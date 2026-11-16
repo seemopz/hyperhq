@@ -535,44 +535,73 @@ async fn a_lead_asking_a_person_is_woken_by_the_answer() {
 }
 
 /// A reviewer that asks a person blocks the task; the answer wakes the reviewer (not the
-/// assignee) to finish its review on the blocked task.
+/// assignee) to finish its review on the blocked task. Without a verdict a person decides; with
+/// one, a person is told only when the gate says so.
 #[tokio::test]
 async fn a_reviewer_asking_a_person_is_woken_by_the_answer() {
-    let s = Stack::start("").await;
-    let reviewer = s.agent("reviewer", "fake:ask_then_finish", Value::Null).await;
-    s.api("PUT", "/settings/review_gate", json!({"value": "agent:reviewer"}))
+    let cases = [
+        ("agent:reviewer", "fake:set_done", "done", None),
+        (
+            "agent:reviewer",
+            "fake:success",
+            "in_review",
+            Some("@reviewer finished its review without a verdict"),
+        ),
+        (
+            "agent:reviewer+human",
+            "fake:set_done",
+            "in_review",
+            Some("reviewer approved"),
+        ),
+    ];
+    for (gate, model, status, review) in cases {
+        let s = Stack::start("").await;
+        let reviewer = s.agent("reviewer", "fake:ask_then_finish", Value::Null).await;
+        s.api("PUT", "/settings/review_gate", json!({"value": gate})).await;
+        let worker = s.agent("worker", "fake:set_done", Value::Null).await;
+        let t = s.task(Some(&worker)).await;
+        let (me, tr) = (&s, &t);
+        wait_for("the reviewer asks", || async move {
+            me.runs(tr)
+                .await
+                .into_iter()
+                .find(|r| r["trigger"] == "review" && r["outcome"] == "waiting_human")
+        })
         .await;
-    let worker = s.agent("worker", "fake:set_done", Value::Null).await;
-    let t = s.task(Some(&worker)).await;
-    let (me, tr) = (&s, &t);
-    wait_for("the reviewer asks", || async move {
-        me.runs(tr)
-            .await
-            .into_iter()
-            .find(|r| r["trigger"] == "review" && r["outcome"] == "waiting_human")
-    })
-    .await;
-    let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
-    assert_eq!(view["task"]["status"], "blocked");
-    s.api(
-        "PUT",
-        &format!("/agents/{reviewer}/agent.md"),
-        json!({"agent_md": "---\nname: reviewer\nmodel: fake:set_done\n---\nx"}),
-    )
-    .await;
-    s.api("POST", &format!("/tasks/{t}/comments"), json!({"body": "Use sdb."}))
+        let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+        assert_eq!(view["task"]["status"], "blocked");
+        s.api(
+            "PUT",
+            &format!("/agents/{reviewer}/agent.md"),
+            json!({"agent_md": format!("---\nname: reviewer\nmodel: {model}\n---\nx")}),
+        )
         .await;
-    wait_for("the reviewer finishes its review", || async move {
-        me.runs(tr)
-            .await
-            .into_iter()
-            .find(|r| r["trigger"] == "review" && r["outcome"] == "success")
-    })
-    .await;
-    let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
-    assert_eq!(view["task"]["status"], "done");
-    let worker_runs = s.runs(&t).await.into_iter().filter(|r| r["agent_id"] == worker).count();
-    assert_eq!(worker_runs, 1, "the answer was not for the assignee");
+        s.api("POST", &format!("/tasks/{t}/comments"), json!({"body": "Use sdb."}))
+            .await;
+        wait_for("the reviewer finishes its review", || async move {
+            me.runs(tr)
+                .await
+                .into_iter()
+                .find(|r| r["trigger"] == "review" && r["outcome"] == "success")
+        })
+        .await;
+        let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+        assert_eq!(view["task"]["status"], status, "{gate} {model}");
+        let worker_runs = s.runs(&t).await.into_iter().filter(|r| r["agent_id"] == worker).count();
+        assert_eq!(worker_runs, 1, "the answer was not for the assignee");
+        let inbox = s.api("GET", "/inbox", Value::Null).await;
+        let reviews: Vec<&str> = inbox
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["kind"] == "review")
+            .map(|i| i["message"].as_str().unwrap())
+            .collect();
+        match review {
+            None => assert!(reviews.is_empty(), "{inbox}"),
+            Some(w) => assert!(reviews.len() == 1 && reviews[0].starts_with(w), "{inbox}"),
+        }
+    }
 }
 
 /// A person reassigning a task does not cut off an agent answering a mention on it.
