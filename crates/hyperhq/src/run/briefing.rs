@@ -72,7 +72,8 @@ pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
         ("mention" | "agent_mention" | "mention_retry", _) => None,
         ("comment" | "agent_comment", _) => Some(
             "# Your part\n\nA new comment was posted in this task's thread (the latest one); read it and respond \
-             or act on it. Comments without an @name on your own task are addressed to you.\n\n\
+             or act on it. Comments without an @name on your own task are addressed to you. Where a person's \
+             newer comment differs from the task description, the comment wins.\n\n\
              # When you are finished\n\nSet the status to done with the set_status tool. If you end without it, \
              a person has to check the task before it moves on.\n",
         ),
@@ -215,7 +216,8 @@ mod tests {
             let note = trigger_note(trigger, "in_progress").unwrap();
             assert!(
                 note.contains("(the latest one)")
-                    && note.contains("without an @name on your own task are addressed to you"),
+                    && note.contains("without an @name on your own task are addressed to you")
+                    && note.contains("differs from the task description, the comment wins"),
                 "{note}"
             );
             assert!(note.contains("set_status"), "{note}");

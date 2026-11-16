@@ -448,11 +448,18 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                 ));
             }
             let task = writable_task(st, caller, task_id).await?;
+            let done = status == "done";
             let u = TaskUpdate {
                 status: Some(status),
                 ..Default::default()
             };
             let t = api::update_task_as(st, caller.actor(), task.id, u).await?;
+            // The review gate turned `done` into `in_review`: without a note agents read that as a failure.
+            if done && t.status == "in_review" {
+                let note = "Your work is done: the task went to review, where its reviewer (an agent or a person) \
+                            decides. Nothing more to do.";
+                return Ok(json!({ "status": t.status, "note": note }));
+            }
             Ok(json!({ "status": t.status }))
         }
         "set_title" => {
@@ -2097,7 +2104,12 @@ mod tests {
         let fx = fx().await;
         human(&fx, "PUT", "/settings/review_gate", json!({"value": "agent:helper"})).await;
         let (_, v) = call(&fx, &fx.token, "set_status", json!({"status": "done"})).await;
-        assert_eq!(text(&v), r#"{"status":"in_review"}"#);
+        let reply: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(reply["status"], "in_review");
+        assert!(
+            reply["note"].as_str().unwrap().contains("Nothing more to do"),
+            "{reply}"
+        );
         assert_eq!(queued_triggers(&fx).await, ["review"]);
         // The reviewer sends it back: open wakes the assignee again.
         let reviewer = run_for(&fx, "helper", "review").await;
@@ -2133,11 +2145,8 @@ mod tests {
         assert_eq!(queued_triggers(&fx).await, ["review"]);
         let reviewer = run_for(&fx, "helper", "review").await;
         let (_, v) = call(&fx, &reviewer, "set_status", json!({"status": "done"})).await;
-        assert_eq!(
-            text(&v),
-            r#"{"status":"in_review"}"#,
-            "the agent's approval goes on to a person"
-        );
+        let reply: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(reply["status"], "in_review", "the agent's approval goes on to a person");
         let (_, inbox) = human(&fx, "GET", "/inbox", json!(null)).await;
         assert_eq!(inbox[0]["kind"], "review");
         assert!(inbox[0]["message"].as_str().unwrap().contains("approved"), "{inbox}");
