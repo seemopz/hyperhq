@@ -178,8 +178,8 @@ pub fn exhausted(c: &Connection, agent: &str, task: Option<&str>, now: i64) -> a
         }
     }
     // No budget stops this run (raised, removed, a new month): notices about the budgets it
-    // falls under are out of date. Deleted, not resolved, so a second exhaustion is filed again;
-    // a notice a person dismissed stays resolved.
+    // falls under are out of date. Deleted, dismissed ones too, so a second exhaustion is filed
+    // again (`notify_once` looks at every row).
     let (project, department) = payers(c, agent, task)?;
     let scopes = [
         ("agent", Some(agent.to_owned())),
@@ -190,7 +190,7 @@ pub fn exhausted(c: &Connection, agent: &str, task: Option<&str>, now: i64) -> a
     for (scope, id) in scopes {
         if let Some(id) = id {
             c.execute(
-                "DELETE FROM inbox WHERE resolved_ms IS NULL AND substr(kind, 1, length(?1))=?1",
+                "DELETE FROM inbox WHERE substr(kind, 1, length(?1))=?1",
                 [format!("budget_exhausted:{scope}:{id}:")],
             )?;
         }

@@ -2299,9 +2299,9 @@ mod tests {
         assert_eq!(rs.last().unwrap().status, "queued", "waiting, not failed");
         let inbox = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
         assert!(inbox.iter().any(|i| i.kind.starts_with("budget_exhausted:company")));
-        // The budget is removed: the run starts and the notice goes.
+        // A person dismisses it, then removes the budget: the run starts.
         f.s.db
-            .call(|c| Ok(c.execute("DELETE FROM budgets", [])?))
+            .call(|c| Ok(c.execute_batch("UPDATE inbox SET resolved_ms=1; DELETE FROM budgets")?))
             .await
             .unwrap();
         assert_eq!(f.s.tick().await.unwrap(), 1);
@@ -2315,7 +2315,7 @@ mod tests {
             })
         };
         assert_eq!(exhausted().await.unwrap(), 0);
-        // Used up again the same month: a new notice.
+        // Used up again the same month: a new notice, though the first was dismissed.
         f.s.db
             .call(|c| {
                 Ok(c.execute(
