@@ -247,8 +247,9 @@ pub fn report(c: &Connection, y: i64, m: i64) -> anyhow::Result<Value> {
         "SELECT r.department_id, d.name, {sum} FROM runs r LEFT JOIN departments d ON d.id=r.department_id
          WHERE {window} GROUP BY r.department_id ORDER BY 3 DESC"
     ))?;
+    // Runs that ended before the CLI named a model (an auth failure, say) form a NULL row, so models add up to the total.
     let models = group(&format!(
-        "SELECT r.model, r.model, {sum} FROM runs r WHERE {window} AND r.model IS NOT NULL GROUP BY r.model ORDER BY 3 DESC"
+        "SELECT r.model, r.model, {sum} FROM runs r WHERE {window} GROUP BY r.model ORDER BY 3 DESC"
     ))?;
     let mut budgets = Vec::new();
     let mut q = c.prepare(
@@ -367,8 +368,17 @@ mod tests {
             [],
         )
         .unwrap();
+        // A run that failed before the CLI named a model still counts under the models.
+        run_with_tokens(&c, &a, &t, 0, now);
+        c.execute("UPDATE runs SET model=NULL WHERE tokens=0", []).unwrap();
         let r = report(&c, 2026, 10).unwrap();
         assert_eq!(r["total"]["tokens"], 1050);
+        let models = r["models"].as_array().unwrap();
+        assert_eq!(
+            models.iter().map(|m| m["runs"].as_i64().unwrap()).sum::<i64>(),
+            r["total"]["runs"].as_i64().unwrap()
+        );
+        assert!(models.iter().any(|m| m["key"].is_null()), "{models:?}");
         assert_eq!(r["agents"][0]["name"], "a");
         assert_eq!(r["budgets"].as_array().unwrap().len(), 2);
     }
