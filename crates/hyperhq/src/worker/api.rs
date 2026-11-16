@@ -2418,20 +2418,17 @@ async fn stop_run(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResu
         // otherwise it would sit in progress with nothing running.
         if actor.kind == ActorKind::Human
             && let Some(tid) = &run.task_id
+            && let Some(task) = store::get_task(&tx, tid)?
+            && task.assignee_agent_id.as_deref() == Some(run.agent_id.as_str())
+            && !matches!(task.status.as_str(), "done" | "cancelled" | "blocked")
         {
-            let task = task_or_404(&tx, tid)?;
-            if task.assignee_agent_id.as_deref() == Some(run.agent_id.as_str())
-                && !matches!(task.status.as_str(), "done" | "cancelled" | "blocked")
-            {
-                let agent: String =
-                    tx.query_row("SELECT name FROM agents WHERE id=?1", [&run.agent_id], |r| r.get(0))?;
-                store::set_task_status(&tx, actor.who(), tid, "blocked")?;
-                let note = format!(
-                    "Run stopped by {}. Set the task back to open (or comment) to let @{agent} continue.",
-                    actor.name
-                );
-                store::insert_comment(&tx, tid, "system", Some(&actor.id), &note)?;
-            }
+            let agent: String = tx.query_row("SELECT name FROM agents WHERE id=?1", [&run.agent_id], |r| r.get(0))?;
+            store::set_task_status(&tx, actor.who(), tid, "blocked")?;
+            let note = format!(
+                "Run stopped by {}. Set the task back to open (or comment) to let @{agent} continue.",
+                actor.name
+            );
+            store::insert_comment(&tx, tid, "system", Some(&actor.id), &note)?;
         }
         tx.commit()?;
         Ok(StatusCode::ACCEPTED)
