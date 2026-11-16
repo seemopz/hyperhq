@@ -337,6 +337,104 @@ async fn a_status_the_agent_set_stays() {
     assert_eq!(s.api("GET", "/inbox", Value::Null).await, json!([]));
 }
 
+/// A document attached to a task reaches its agent: `get_task` lists it, `read_knowledge` reads it.
+#[tokio::test]
+async fn agent_finds_and_reads_an_attached_document() {
+    let s = Stack::start("").await;
+    let doc = s
+        .api(
+            "POST",
+            "/documents",
+            json!({"title": "Vault", "body": "VAULT-CODE-4711"}),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let a = s.agent("reader", "fake:attachments", Value::Null).await;
+    // Attach before assigning, so the run cannot start before the document is there.
+    let t = s.task(None).await;
+    s.api("POST", &format!("/tasks/{t}/documents"), json!({"document_id": doc}))
+        .await;
+    s.api("PATCH", &format!("/tasks/{t}"), json!({"assignee_agent_id": a}))
+        .await;
+    let run = s.wait_run_outcome(&t).await;
+    let events = s
+        .api(
+            "GET",
+            &format!("/runs/{}/events", run["id"].as_str().unwrap()),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(run["outcome"], "success", "{run}");
+    let result_of = |tool: &str| {
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["event"].as_str())
+            .find(|l| l.contains("\"tool_result\"") && l.contains(&format!("toolu_fake_{tool}")))
+            .unwrap_or_else(|| panic!("no {tool} result in {events}"))
+            .to_owned()
+    };
+    assert!(
+        result_of("get_task").contains(&doc),
+        "get_task lists the attached document"
+    );
+    assert!(
+        result_of("read_knowledge").contains("VAULT-CODE-4711"),
+        "read_knowledge returns its text"
+    );
+}
+
+/// A file the agent writes into `results/` is listed and downloads byte-exact under a sandbox
+/// policy; nothing outside `results/` can be fetched through the route.
+#[tokio::test]
+async fn result_files_are_listed_and_served_only_from_results() {
+    let s = Stack::start("").await;
+    let a = s.agent("writer", "fake:attachments", Value::Null).await;
+    let t = s.task(Some(&a)).await;
+    assert_eq!(s.wait_run_outcome(&t).await["outcome"], "success");
+    let list = s.api("GET", &format!("/tasks/{t}/artifacts"), Value::Null).await;
+    let content = "The code is 4711.\nGrüße\n";
+    let entry = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"] == "answer.txt")
+        .unwrap_or_else(|| panic!("answer.txt not listed: {list}"));
+    assert_eq!(entry["bytes"], content.len());
+    let me = &s;
+    let get = |path: String| async move { me.raw_bytes("GET", &path, Value::Null, Some(&me.cookie)).await };
+    let base = format!("/api/company/tasks/{t}/artifacts");
+    let (status, headers, body) = get(format!("{base}/answer.txt")).await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(&body[..], content.as_bytes());
+    assert_eq!(headers["content-type"], "text/plain; charset=utf-8");
+    assert!(headers["content-disposition"].to_str().unwrap().starts_with("inline"));
+    assert!(
+        headers["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .starts_with("sandbox")
+    );
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+
+    let dir = s.task_dir(&t);
+    std::fs::write(dir.join("secret.txt"), "SECRET").unwrap();
+    std::os::unix::fs::symlink(dir.join("secret.txt"), dir.join("results/link.txt")).unwrap();
+    for bad in ["../secret.txt", "..%2Fsecret.txt", "link.txt", "%2Fetc%2Fpasswd"] {
+        let (status, _, body) = get(format!("{base}/{bad}")).await.unwrap();
+        assert_eq!(status, 404, "{bad}");
+        assert!(!String::from_utf8_lossy(&body).contains("SECRET"), "{bad}");
+    }
+    let list = s.api("GET", &format!("/tasks/{t}/artifacts"), Value::Null).await;
+    assert!(
+        list.as_array().unwrap().iter().all(|e| e["path"] != "link.txt"),
+        "{list}"
+    );
+}
+
 /// A task in the inbox of a department an agent leads; that lead is woken to triage it.
 async fn inbox_task(s: &Stack, lead_model: &str) -> String {
     let lead = s.agent("lead", lead_model, Value::Null).await;
