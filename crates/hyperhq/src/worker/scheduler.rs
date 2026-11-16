@@ -1117,16 +1117,29 @@ impl Scheduler {
                             store::notify_review(&tx, tid, Some(&run.id), &msg)?;
                         }
                     }
-                    Outcome::AuthFailure => {
+                    Outcome::AuthFailure if credential == super::credentials::LOGIN => {
                         block_unless_finished(&tx, tid)?;
-                        let msg = if credential == super::credentials::LOGIN {
-                            "The claude CLI is not logged in or its token expired. Log in again, then unblock the task.".to_owned()
+                        let msg = "The claude CLI is not logged in or its token expired. Log in again, then unblock the task.";
+                        store::upsert_inbox(&tx, "auth_failure", Some(tid), Some(&run.id), msg)?;
+                    }
+                    Outcome::AuthFailure => {
+                        // A refused credential is skipped from now on: the run goes on with the next one.
+                        let now = now_ms();
+                        let fresh = super::credentials::mark_refused(&tx, &credential, now)?;
+                        let dept = run_department(&tx, &run.id)?;
+                        let label = super::credentials::get(&tx, &credential)?
+                            .map_or_else(|| "A removed credential".to_owned(), |x| x.label);
+                        if let Some(next) = super::credentials::choose(&tx, dept.as_deref(), now)? {
+                            if fresh {
+                                let msg = format!("{label} was refused (auth failure). Runs use {} until it is replaced under Admin → Claude access (or on the department's page).", next.label);
+                                store::upsert_inbox(&tx, "auth_failure", None, Some(&run.id), &msg)?;
+                            }
+                            store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(&run.trigger, "credential_switch"), run.attempt, now)?;
                         } else {
-                            let label = super::credentials::get(&tx, &credential)?
-                                .map_or_else(|| "A removed credential".to_owned(), |x| x.label);
-                            format!("{label} was refused (auth failure). Replace it or move it down under Admin → Claude access (or on the department's page), then unblock the task.")
-                        };
-                        store::upsert_inbox(&tx, "auth_failure", Some(tid), Some(&run.id), &msg)?;
+                            block_unless_finished(&tx, tid)?;
+                            let msg = format!("{label} was refused (auth failure) and no other Claude credential is free. Replace it under Admin → Claude access (or on the department's page), then unblock the task.");
+                            store::upsert_inbox(&tx, "auth_failure", Some(tid), Some(&run.id), &msg)?;
+                        }
                     }
                     Outcome::RateLimited => {
                         // Go on at once on the next free credential, else when the first one frees up.
@@ -1973,7 +1986,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auth_failure_blocks_without_retry() {
+    async fn auth_failure_blocks_when_no_other_credential_is_left() {
         let f = fixture(Limits::default());
         let a = agent(&f.s, "a", "fake:auth_error", RetryPolicy::default()).await;
         let t = task(&f.s, &a).await;
@@ -1988,7 +2001,7 @@ mod tests {
             "{}",
             items[0].message
         );
-        // A stored credential is named, with where to fix it.
+        // A stored credential is named, with where to fix it, and skipped from now on.
         credentials(&f.s, &[(None, "api_key", "sk-broken")]).await;
         let t2 = task(&f.s, &a).await;
         f.s.enqueue(&a, &t2, "assignment").await.unwrap();
@@ -1999,9 +2012,10 @@ mod tests {
         let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
         let msg = notice(items, &t2).unwrap().message;
         assert!(
-            msg.starts_with("API key 1 was refused (auth failure). Replace it or move it down"),
+            msg.starts_with("API key 1 was refused (auth failure) and no other Claude credential is free"),
             "{msg}"
         );
+        assert!(!f.s.credential_free(None).await.unwrap());
         // Unblocking the task resolves its notice; the other task's stays.
         let t3 = t2.clone();
         f.s.db
@@ -2011,6 +2025,63 @@ mod tests {
         let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
         assert!(notice(items.clone(), &t2).is_none());
         assert!(notice(items, &t).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_refused_credential_switches_to_the_next_and_retries() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:auth_error", RetryPolicy::Fixed { attempts: 1 }).await;
+        let t = task(&f.s, &a).await;
+        let ids = credentials(
+            &f.s,
+            &[(None, "api_key", "sk-broken"), (None, "subscription", "sk-oauth")],
+        )
+        .await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        wait_idle(&f.s).await;
+        let rs = runs(&f.s, &t).await;
+        assert_eq!(rs[0].outcome.as_deref(), Some("auth_failure"));
+        assert_eq!(
+            (rs[1].status.as_str(), rs[1].attempt),
+            ("queued", 1),
+            "queued again, not blocked"
+        );
+        let tt = t.clone();
+        let task = f.s.db.call(move |c| store::get_task(c, &tt)).await.unwrap().unwrap();
+        assert_ne!(task.status, "blocked");
+        let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            (items[0].kind.as_str(), items[0].task_id.as_deref()),
+            ("auth_failure", None)
+        );
+        assert!(
+            items[0]
+                .message
+                .starts_with("API key 1 was refused (auth failure). Runs use Subscription"),
+            "{}",
+            items[0].message
+        );
+        // The retry runs on the subscription.
+        let aid = a.clone();
+        f.s.db
+            .call(move |c| Ok(c.execute("UPDATE agents SET model='fake:success' WHERE id=?1", [aid])?))
+            .await
+            .unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        wait_idle(&f.s).await;
+        let envs = recorded_envs(&f.s, &t);
+        assert_eq!(envs[0]["ANTHROPIC_API_KEY"], "sk-broken");
+        assert_eq!(envs[1]["CLAUDE_CODE_OAUTH_TOKEN"], "sk-oauth");
+        assert!(envs[1].get("ANTHROPIC_API_KEY").is_none());
+        let id = ids[0].clone();
+        let state: String =
+            f.s.db
+                .call(move |c| Ok(c.query_row("SELECT state FROM credential_state WHERE name=?1", [id], |r| r.get(0))?))
+                .await
+                .unwrap();
+        assert_eq!(state, crate::worker::credentials::REFUSED);
     }
 
     #[tokio::test]

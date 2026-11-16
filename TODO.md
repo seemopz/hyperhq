@@ -30,7 +30,6 @@
 6. [ ] **Open points from the 2026-11-16 live test** (fixed items are in PRs #52–#71):
    - Connector presets in PR #48 store tokens as `secret:<name>:token`; the may_merge swap only applies to `GITHUB_TOKEN`, so a GitHub preset gives every agent a merge-capable token.
    - A reviewer run that ends without setting a status leaves the task blocked (the "ended without a status" fallback covers only the assignee).
-   - An invalid credential at the top of Admin → Claude access blocks every run; consider skipping a credential that fails auth and trying the next.
    - Inbox decisions go out after a 6 s undo window; leaving the page inside it drops the decision silently.
    - The `github` connector exposes every default toolset (incl. `delete_repository`); consider `--toolsets` in presets.
 
