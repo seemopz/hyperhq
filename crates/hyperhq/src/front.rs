@@ -205,7 +205,7 @@ async fn authenticate(
         } else {
             Err(Box::new(error(
                 StatusCode::UNAUTHORIZED,
-                "this key does not belong to this company",
+                "unknown service key, or a key of another company",
             )))
         };
     }
