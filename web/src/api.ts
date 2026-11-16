@@ -10,12 +10,14 @@ export class ApiError extends Error {
   }
 }
 
-export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
+/// `keepalive`: the request outlives the page (a small body sent on pagehide).
+export async function api<T>(method: string, path: string, body?: unknown, keepalive = false): Promise<T> {
   const res = await fetch(path, {
     method,
     headers: { "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
     credentials: "same-origin",
+    keepalive,
   });
   const text = await res.text();
   let data: unknown = null;
@@ -46,7 +48,7 @@ export async function apiText(path: string): Promise<string> {
 }
 
 /// Shorthand for the company's API.
-export const co = (method: string, path: string, body?: unknown) => api<any>(method, `/api/company${path}`, body);
+export const co = (method: string, path: string, body?: unknown, keepalive?: boolean) => api<any>(method, `/api/company${path}`, body, keepalive);
 
 export interface User {
   id: string;
