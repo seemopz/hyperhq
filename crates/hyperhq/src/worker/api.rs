@@ -2192,7 +2192,7 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
         return Err(bad("body is required"));
     }
     let mentioner = actor.clone();
-    let (task, comment) = db(st, move |c| {
+    let (task, comment, lead) = db(st, move |c| {
         let task = task_or_404(c, &id)?;
         check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
         // The author is whoever is calling; clients cannot claim to be someone else.
@@ -2206,18 +2206,31 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
         let comment = store::insert_comment(&tx, &id, kind, Some(&author), &body)?;
         audit::record(&tx, actor.who(), "comment.create", &id, &json!({"comment": comment.id}))?;
         // A person's comment answers the agent's open questions on this task.
+        let mut lead = None;
         if actor.kind == ActorKind::Human {
+            // A lead that asked while triaging is not the assignee, so the answer must wake it itself.
+            lead = tx
+                .query_row(
+                    "SELECT r.agent_id FROM inbox i JOIN runs r ON r.id=i.run_id
+                     WHERE i.task_id=?1 AND i.kind='question' AND i.resolved_ms IS NULL AND r.trigger='triage'",
+                    [&id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
             tx.execute(
                 "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='question' AND resolved_ms IS NULL",
                 params![id, now_ms()],
             )?;
         }
         tx.commit()?;
-        Ok((task, comment))
+        Ok((task, comment, lead))
     })
     .await?;
     if matches!(task.status.as_str(), "done" | "cancelled") {
         return Ok(comment);
+    }
+    if let Some(l) = lead.filter(|l| task.assignee_agent_id.as_deref() != Some(l.as_str())) {
+        st.sched.enqueue(&l, &task.id, "triage").await?;
     }
     let wrote = |agent: &str| comment.author_kind == "agent" && comment.author_id.as_deref() == Some(agent);
     // A new comment wakes the assignee, unless the assignee wrote it (spec §6.2).

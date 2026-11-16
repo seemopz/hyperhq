@@ -377,13 +377,15 @@ async fn an_untriaged_task_reaches_a_person() {
     );
 }
 
-/// A lead that asks a person instead: the answer wakes nobody (no assignee yet), so a person also
-/// gets the hand-over card.
+/// A lead that asks a person instead: a person also gets the hand-over card, and an answer wakes
+/// the lead (no assignee yet) to triage again, on the task its question blocked.
 #[tokio::test]
-async fn a_lead_asking_a_person_leaves_a_handover_card() {
+async fn a_lead_asking_a_person_is_woken_by_the_answer() {
     let s = Stack::start("").await;
+    let helper = s.agent("helper", "fake:success", Value::Null).await;
     let t = inbox_task(&s, "fake:ask_then_finish").await;
-    assert_eq!(s.wait_run_outcome(&t).await["outcome"], "waiting_human");
+    let run = s.wait_run_outcome(&t).await;
+    assert_eq!(run["outcome"], "waiting_human");
     let inbox = s.api("GET", "/inbox", Value::Null).await;
     let kinds: Vec<&str> = inbox
         .as_array()
@@ -392,6 +394,30 @@ async fn a_lead_asking_a_person_leaves_a_handover_card() {
         .map(|i| i["kind"].as_str().unwrap())
         .collect();
     assert!(kinds.contains(&"question") && kinds.contains(&"handover"), "{inbox}");
+    let lead = run["agent_id"].as_str().unwrap();
+    s.api(
+        "PUT",
+        &format!("/agents/{lead}/agent.md"),
+        json!({"agent_md": "---\nname: lead\nmodel: fake:triage\n---\nx"}),
+    )
+    .await;
+    s.api(
+        "POST",
+        &format!("/tasks/{t}/comments"),
+        json!({"body": "Give it to helper."}),
+    )
+    .await;
+    let (me, tr) = (&s, &t);
+    let run = wait_for("the lead's second triage run ends", || async move {
+        me.runs(tr)
+            .await
+            .into_iter()
+            .find(|r| r["trigger"] == "triage" && r["outcome"] == "success")
+    })
+    .await;
+    assert_eq!(run["agent_id"], lead);
+    let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+    assert_eq!(view["task"]["assignee_agent_id"], helper);
 }
 
 /// A person reassigning a task does not cut off an agent answering a mention on it.
