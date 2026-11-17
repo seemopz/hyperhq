@@ -15,8 +15,27 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # A pull request that only touches web/, docs/ or Markdown skips the Rust job (about 6 minutes).
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    outputs:
+      rust: ${{ steps.files.outputs.rust }}
+    steps:
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate -q '.[].filename')
+          if echo "$files" | grep -qvE '^(web/|docs/)|\.md$'; then echo rust=true; else echo rust=false; fi >> "$GITHUB_OUTPUT"
+
   # Also runs on main: tests the merged state and fills the cache PRs restore from.
   rust:
+    needs: changes
+    # always(): on main the changes job is skipped, and a skipped need would skip this job too.
+    if: always() && (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
