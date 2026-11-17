@@ -34,6 +34,11 @@
    - The intro on Admin → Claude access still says runs move on only for used-up credit and rate limits; add "or when it is refused" (`web/src/views/company/Credentials.tsx`, also touched by PR #50).
    - An open browser tab keeps running the old web bundle after a deploy until it is reloaded; consider a "new version, reload" hint.
 
+5. [ ] **Onboarding guide (Hypi) leftovers** (branch `feat/onboarding-guide`, review minors):
+   - Two tabs: no `storage` listener, so a second tab shows Hypi's old state until it reloads (writes already read before they write).
+   - A toast sits on the same spot as Hypi and covers its buttons for its 6 s.
+   - Progress is per browser (`localStorage`); move it to a per-member column if the tour showing again on a new device annoys people.
+
 ## Ideas (not decided)
 
 - Live output via SSE instead of 1 s polling
