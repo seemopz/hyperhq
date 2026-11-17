@@ -32,7 +32,7 @@ export function Mission({ text, error, done }: { text: string; error: string | n
       ) : (
         <div className="row wrap co-top">
           <p className="prose pre fill">{text || <span className="muted">No mission yet.</span>}</p>
-          {admin && <Button onClick={edit}>[e] Edit</Button>}
+          {admin && <Button onClick={edit} data-guide="mission-edit">[e] Edit</Button>}
         </div>
       )}
       <p className="muted">Every agent reads this at the start of each run.</p>
@@ -90,7 +90,7 @@ export function Goals({ goals, error, done }: { goals: Goal[]; error: string | n
         );
       })}
       {admin && (
-        <form className="co-line row wrap" onSubmit={(e) => {
+        <form className="co-line row wrap" data-guide="goal-new" onSubmit={(e) => {
           e.preventDefault();
           act.run(() => call("POST", "/goals", { title: title.trim(), ...(parent ? { parent_goal_id: parent } : {}) }), async () => { await done(); setTitle(""); setParent(""); });
         }}>
