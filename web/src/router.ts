@@ -30,11 +30,12 @@ export const adminGroup = (section: AdminSection) => ADMIN_GROUPS.find(([, list]
 
 export type Route =
   | { view: "me" | "dashboard" | "inbox" | "board" | "docs" | "notes" | "projects" | "departments" | "agents" | "people" | "mission" | "costs" }
-  | { view: "task" | "department" | "agent" | "chat" | "doc" | "note"; id: string }
+  | { view: "task"; id: string; run?: string }
+  | { view: "department" | "agent" | "chat" | "doc" | "note"; id: string }
   | { view: "admin"; section: AdminSection };
 
 export function parse(hash: string): Route {
-  const [a, b, c] = hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
+  const [a, b, c, d] = hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
   switch (a) {
     case "me":
     case "dashboard":
@@ -42,7 +43,8 @@ export function parse(hash: string): Route {
     case "projects":
       return { view: a };
     case "tasks":
-      return b ? { view: "task", id: b } : { view: "board" };
+      // `#/tasks/<id>/runs/<run>` opens that run's protocol.
+      return b ? { view: "task", id: b, ...(c === "runs" && d ? { run: d } : {}) } : { view: "board" };
     case "docs":
       return b ? { view: "doc", id: b } : { view: "docs" };
     case "notes":
@@ -68,7 +70,7 @@ export function href(route: Route): string {
   const id = "id" in route ? encodeURIComponent(route.id) : "";
   switch (route.view) {
     case "task":
-      return `#/tasks/${id}`;
+      return `#/tasks/${id}${route.run ? `/runs/${encodeURIComponent(route.run)}` : ""}`;
     case "doc":
       return `#/docs/${id}`;
     case "note":

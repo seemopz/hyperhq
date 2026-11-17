@@ -207,7 +207,7 @@ function Fold({ summary, className, children }: { summary: string; className?: s
 }
 
 /// One choice as a radio group: the label names it, arrow keys move the choice, one tab stop.
-export function Segmented({ label, value, options, onChange }: { label: string; value: string; options: [string, string][]; onChange: (v: string) => void }) {
+export function Segmented({ label, hideLabel, value, options, onChange }: { label: string; hideLabel?: boolean; value: string; options: [string, string][]; onChange: (v: string) => void }) {
   const id = `seg-${label.toLowerCase().replace(/\W+/g, "-")}`;
   const at = Math.max(0, options.findIndex(([v]) => v === value));
   const key = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -220,7 +220,7 @@ export function Segmented({ label, value, options, onChange }: { label: string; 
   };
   return (
     <div className="field">
-      <span id={id}>{label}</span>
+      <span id={id} className={hideLabel ? "sr" : undefined}>{label}</span>
       <div className="segmented" role="radiogroup" aria-labelledby={id} onKeyDown={key}>
         {options.map(([v, text], i) => (
           <button key={v} type="button" role="radio" aria-checked={i === at} tabIndex={i === at ? 0 : -1} onClick={() => onChange(v)}>{text}</button>
