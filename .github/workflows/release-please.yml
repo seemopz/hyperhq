@@ -1,9 +1,17 @@
 # Versions and the changelog come from Conventional Commits; release-please opens the release PR.
+# Merging that PR creates the release; the artifacts job then attaches the Linux package that
+# ops/update.sh installs. Run it by hand (Actions → release-please → Run workflow, with a tag)
+# to rebuild the package of an existing release.
 name: release-please
 
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build the package for (e.g. v0.1.0)
+        required: true
 
 permissions:
   contents: write
@@ -12,6 +20,52 @@ permissions:
 
 jobs:
   release-please:
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
+    outputs:
+      created: ${{ steps.release.outputs['crates/hyperhq--release_created'] }}
+      tag: ${{ steps.release.outputs['crates/hyperhq--tag_name'] }}
     steps:
       - uses: googleapis/release-please-action@v4
+        id: release
+
+  # Linux x86_64 only: the one platform HyperHQ runs on in production (docs/release-plan.md).
+  artifacts:
+    needs: release-please
+    # !cancelled(): on a manual run the release-please job is skipped, and a skipped need would skip this job too.
+    if: ${{ !cancelled() && (needs.release-please.outputs.created == 'true' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || needs.release-please.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      # rustup installs the toolchain pinned in rust-toolchain.toml.
+      - run: rustup show active-toolchain
+      - run: cargo build --release --locked -p hyperhq
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile && pnpm build
+        working-directory: web
+      - name: Package
+        run: |
+          name="hyperhq-$TAG-x86_64-linux"
+          mkdir -p "dist/$name"
+          cp target/release/hyperhq "dist/$name/"
+          cp -R web/dist "dist/$name/web"
+          cp -R ops "dist/$name/ops"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > SHA256SUMS)
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "dist/hyperhq-$TAG-x86_64-linux.tar.gz" dist/SHA256SUMS --clobber

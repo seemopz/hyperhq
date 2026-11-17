@@ -45,7 +45,7 @@ Rejected:
 
 | Where | Install path | Sandbox | Updates | Backups | Status |
 |---|---|---|---|---|---|
-| Linux server (Debian 13, systemd) | native: build or release binary, `ops/install.sh` | bwrap per run, `hq-<slug>` per company, nftables per user | `admin update <binary>` (snapshot, swap, restart, health check, automatic rollback) | six-hourly snapshots in the data dir, `admin snapshot`; host backup (PBS for the owner) | **phase 1** |
+| Linux server (Debian 13, systemd) | native: build or release binary, `ops/install.sh` | bwrap per run, `hq-<slug>` per company, nftables per user | `hyperhq-update [tag]`: the release package from GitHub, then `admin update` (snapshot, swap, restart, health check, automatic rollback) and the web UI | six-hourly snapshots in the data dir, `admin snapshot`; host backup (PBS for the owner) | **phase 1** |
 | Proxmox LXC (unprivileged, `nesting=1`) | native, as on a server | bwrap if nested user namespaces work | as server | as server; vzdump of the container | unverified: run `sandbox-check.sh` |
 | Windows | native install inside WSL2 (Debian, `[boot] systemd=true` in `/etc/wsl.conf`) | as server, if the WSL kernel allows unprivileged user namespaces | as server | as server; the WSL disk (`ext4.vhdx`) belongs in the Windows backup | phase 2, unverified: run `sandbox-check.sh` |
 | macOS, Windows, Linux with Docker | OCI image, `docker compose up -d` | bwrap inside the container, options per spike | pull a new image tag, recreate the container (see below) | snapshots inside the data volume; host backs up the volume | phase 2, blocked on the spike |
@@ -129,9 +129,10 @@ the Docker VM's disk, which Time Machine does not see as files: the image README
 copy `admin-snapshots/` out (or bind-mount only that folder). SQLite itself stays on the named
 volume, not on a macOS bind mount.
 
-**Release artifacts.** Per release-please version: Linux binaries (`x86_64`, `aarch64`) and the
-web UI tarball on GitHub Releases for the native path; the image on `ghcr.io` with the same tag.
-Built in CI.
+**Release artifacts.** Per release-please version: Linux packages (binary, web UI, `ops/`) on
+GitHub Releases for the native path; the image on `ghcr.io` with the same tag. Built in CI. Phase 1
+already builds the `x86_64` package (`.github/workflows/release-please.yml`); `aarch64` and the
+image come with phase 2.
 
 **Code and ops changes, phase 2:**
 

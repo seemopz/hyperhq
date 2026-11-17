@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs or updates HyperHQ on a Debian host. Idempotent; run as root.
 #   sh install.sh [--binary ./hyperhq] [--web ./web/dist] [--company home]
-# --binary installs the binary (later updates: `hyperhq admin update`), --web the built UI.
+# --binary installs the binary (later updates: `hyperhq-update`, i.e. ops/update.sh), --web the built UI.
 # It never starts services and never touches nftables; ops/README.md has the next steps.
 # It stops early when ops/spikes/sandbox-check.sh fails: agents only run sandboxed in production.
 set -eu
@@ -71,6 +71,7 @@ fi
 install -m 0644 "$here/systemd/hyperhq-front.service" /etc/systemd/system/hyperhq-front.service
 install -m 0644 "$here/systemd/hyperhq-worker@.service" /etc/systemd/system/hyperhq-worker@.service
 install -m 0644 "$here/systemd/hyperhq.tmpfiles.conf" /etc/tmpfiles.d/hyperhq.conf
+install -m 0755 "$here/update.sh" /usr/local/sbin/hyperhq-update
 systemd-tmpfiles --create /etc/tmpfiles.d/hyperhq.conf
 
 if [ -n "$slug" ]; then
