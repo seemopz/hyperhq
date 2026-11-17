@@ -19,6 +19,8 @@ import { Login } from "./views/Login";
 import { Avatar, Button, Key, Modal, NARROW, Pane, ShellContext, Spinner, ToastHost, useMedia, useToast } from "./views/common";
 import { NotAllowed, SectionPane } from "./views/company/parts";
 import { usePoll } from "./poll";
+import { markSeen, resetGuide } from "./guide";
+import { Guide } from "./views/Guide";
 
 export function App() {
   const [user, setUser] = useState<User | null | undefined>(undefined);
@@ -151,6 +153,7 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
   const close = () => setPopup(null);
   const newTask = (project?: string) => {
     if (!ready) return toast("No company yet.");
+    if (role !== "admin") markSeen(user.id, "task"); // admins: /tasks says whether a task exists
     setPopup({ newTask: project ?? "" });
   };
   const go = (r: Route) => (location.hash = href(r));
@@ -209,7 +212,7 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
   const runs = new Map(usage?.agents.map((u) => [u.key, u.runs]));
   // In the drawer a click on a link also closes it (the link may point at the page already open).
   const link = (r: Route, text: string, key: string, extra?: React.ReactNode) => (
-    <a key={itemId(r)} href={href(r)} aria-current={current === itemId(r) ? "page" : undefined}
+    <a key={itemId(r)} data-guide={`nav-${itemId(r)}`} href={href(r)} aria-current={current === itemId(r) ? "page" : undefined}
       aria-keyshortcuts={key.trim() ? key : undefined} onClick={popup === "menu" ? close : undefined}>
       <span className="t">{text}</span>{extra}{key.trim() && <kbd className="k" aria-hidden="true">{key}</kbd>}
     </a>
@@ -264,12 +267,12 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
       <div className="app" id="app">
         <a className="skip" href="#main" onClick={(e) => { e.preventDefault(); mainRef.current?.focus(); }}>Skip to content</a>
         <header className="shell" ref={shellRef}>
-          {narrow && <button type="button" className="btn ghost menubtn" onClick={() => setPopup("menu")} aria-label="Menu" aria-keyshortcuts="g">☰</button>}
+          {narrow && <button type="button" className="btn ghost menubtn" data-guide="menu" onClick={() => setPopup("menu")} aria-label="Menu" aria-keyshortcuts="g">☰</button>}
           <span className="prompt">
             <span className="user">{user.username}@hyperhq</span>:<span className="path">{shellPath(route)}</span>$ <span className="cursor" aria-hidden="true">_</span>
           </span>
           {ready && <TeamBar agents={agents} runs={runs} working={working} />}
-          {ready && <Button variant="primary" className="newtask" onClick={() => newTask()}>+ New task</Button>}
+          {ready && <Button variant="primary" className="newtask" onClick={() => newTask()} data-guide="new-task">+ New task</Button>}
         </header>
         <div className="body">
           {!narrow && <aside className="navcol">{nav}</aside>}
@@ -323,7 +326,8 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
         </div>
         <StatusLine ref={statusRef} live={ready ? liveText(agents.length, live.length, usage) : ""} onHelp={() => setPopup("help")} />
       </div>
-      {popup === "help" && <Help close={close} />}
+      {ready && <Guide user={user} role={role} route={route} />}
+      {popup === "help" && <Help close={close} onGuide={() => { resetGuide(user.id); close(); }} />}
       {popup === "menu" && <Modal title="menu" onClose={close} drawer>{nav}</Modal>}
       {popup === "settings" && (
         <Modal title="settings" onClose={close}>
@@ -442,7 +446,7 @@ const NOT_YET = [
   "Avatars for people: only agents have a pixel avatar.",
 ];
 
-function Help({ close }: { close: () => void }) {
+function Help({ close, onGuide }: { close: () => void; onGuide: () => void }) {
   const keys = useHotkeyList();
   const rows = (list: Pick<Hotkey, "key" | "text">[]) => list.map((k) => <tr key={k.key}><td><Key k={k.key} /></td><td>{k.text}</td></tr>);
   return (
@@ -452,7 +456,10 @@ function Help({ close }: { close: () => void }) {
         <h3>Everywhere</h3>
         <table><tbody>{rows([...keys.global, { key: "⌘K", text: "search (also Ctrl+K)" }, { key: "tab", text: "next control" }, { key: "enter", text: "activate the focused control" }, { key: "esc", text: "leave a field, close this help" }])}</tbody></table>
         <details className="more"><summary>Not yet available</summary><ul className="steps">{NOT_YET.map((t) => <li key={t} className="muted">{t}</li>)}</ul></details>
-        <div><Button variant="primary" onClick={close} autoFocus>Close</Button></div>
+        <div className="row wrap">
+          <Button variant="primary" onClick={close} autoFocus>Close</Button>
+          <Button onClick={onGuide}>Show the guide again</Button>
+        </div>
       </div>
     </Modal>
   );

@@ -1,0 +1,19 @@
+/* Hypi, the onboarding guide: fixed above the status line, under the toast and the popups. */
+.guide { position: fixed; right: var(--gutter-r); bottom: calc(var(--status-h, 32px) + 12px); z-index: 15; width: min(340px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; background: var(--panel); border: 1px solid var(--vio); }
+.guide.mini { width: auto; padding: 0; border: 0; background: none; }
+.guide-bot { display: block; padding: 6px; background: var(--panel); border: 1px solid var(--vio); cursor: pointer; }
+.guide-bot:hover { background: var(--vio-bg); }
+.guide-head { display: flex; align-items: center; gap: 10px; }
+.guide-who { margin: 0; flex: 1; }
+.guide-later { align-self: flex-start; }
+.guide-say { margin: 0; color: var(--fg); }
+.guide-steps { list-style: none; margin: 0; padding: 8px 0 0; border-top: 1px solid var(--line); display: flex; flex-direction: column; }
+.guide-steps button { width: 100%; text-align: left; padding: 2px 0; background: none; border: 0; color: var(--fg2); font: inherit; cursor: pointer; }
+.guide-steps button:hover:not(:disabled) { color: var(--fg); }
+.guide-steps button:disabled { cursor: default; }
+.guide-steps .done button { color: var(--ok); }
+.guide-steps .skipped button { color: var(--fg3); }
+
+/* The thing "Show me" points at. */
+.guide-glow { outline: 2px solid var(--vio); outline-offset: 3px; box-shadow: 0 0 14px 3px var(--vio); animation: guide-pulse 1.2s ease-in-out infinite; }
+@keyframes guide-pulse { 50% { box-shadow: 0 0 2px 0 var(--vio); outline-color: var(--sky); } }
