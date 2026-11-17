@@ -81,10 +81,12 @@ suite("connectors and secrets", () => {
 
   const preset = (id: string) => PRESETS.find((p) => p.id === id)!;
   it("builds connectors from presets, with tokens as secrets", () => {
-    expect(preset("github").build("gh", { token: " pat1 " })).toEqual({
-      connector: { name: "gh", kind: "http", url: "https://api.githubcopilot.com/mcp/", headers: { Authorization: "secret:gh:token" } },
-      secrets: { "gh:token": "Bearer pat1" },
+    const gh = preset("github").build("gh", { nomerge: " pat1 ", merge: "" });
+    expect(gh).toEqual({
+      connector: { name: "gh", kind: "http", url: "https://api.githubcopilot.com/mcp/", headers: { Authorization: "Bearer secret:GITHUB_TOKEN" } },
+      secrets: { GITHUB_TOKEN_NO_MERGE: "pat1" },
     });
+    expect(connectorSecrets(gh.connector)).toEqual(["GITHUB_TOKEN", "GITHUB_TOKEN_NO_MERGE"]);
     const nc = preset("nextcloud").build("nc", { host: "https://c.org", user: "bot", password: "pw", command: "/bin/uvx" });
     expect(nc.connector.env).toEqual({ NEXTCLOUD_HOST: "https://c.org", NEXTCLOUD_USERNAME: "bot", NEXTCLOUD_PASSWORD: "secret:nc:password" });
     expect(connectorSecrets(nc.connector)).toEqual(Object.keys(nc.secrets));

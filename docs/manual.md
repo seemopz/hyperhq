@@ -776,10 +776,10 @@ Tick **people may use it for personal agents** on a template to approve it for p
 Connectors are MCP servers agents may use. Admins manage them under **Integrations → Connectors**.
 
 1. Click **New connector**.
-2. Pick a kind: **GitHub** (GitHub's hosted server; enter a personal access token), **Nextcloud** (`nextcloud-mcp-server` through `uvx`; enter URL, user and an app password), **Other server (URL)** (an optional token is sent as `Authorization: Bearer`), **Program on the server**, or **JSON**.
+2. Pick a kind: **GitHub** (GitHub's hosted server; enter a token without merge rights and one that may merge), **Nextcloud** (`nextcloud-mcp-server` through `uvx`; enter URL, user and an app password), **Other server (URL)** (an optional token is sent as `Authorization: Bearer`), **Program on the server**, or **JSON**.
 3. Fill in the fields. Click **Add connector**.
 
-Tokens and passwords become company secrets named `<connector>:token` or `<connector>:password`; the connector refers to them. **Edit** shows a connector as JSON, for example:
+Tokens and passwords become company secrets named `<connector>:token` or `<connector>:password`; the connector refers to them. **GitHub** saves its two tokens as `GITHUB_TOKEN_NO_MERGE` and `GITHUB_TOKEN` instead, so the `may_merge` lock applies; an empty field keeps the saved token. **Edit** shows a connector as JSON, for example:
 
 ```json
 {
@@ -792,7 +792,7 @@ Tokens and passwords become company secrets named `<connector>:token` or `<conne
 ```
 
 - `kind` is `stdio` (a program on the server, absolute path) or `http` (a `url`, optional `headers`).
-- A value `secret:NAME` is replaced by the company secret `NAME` for each run. The `may_merge` lock applies here too.
+- A value `secret:NAME` is replaced by the company secret `NAME` for each run; `Bearer secret:NAME` puts `Bearer ` before it (for an `Authorization` header). The `may_merge` lock applies here too.
 - Names use `a-z`, `0-9`, `-`. `hyperhq` is reserved.
 
 Agents get the connectors listed under `connectors:` that the task's department or project was granted (see [Grants](#grants)), plus their project's. **Edit** and **Remove** change or delete one.
