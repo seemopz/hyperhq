@@ -985,8 +985,8 @@ Replying in Telegram:
 
 - Reply (Telegram's reply function) to a notification about a task. Your text becomes a comment on that task, written as you, with your rights. If the agent has an open question on the task, the comment answers it, and the bot says so.
 - A reply decides nothing. Approvals, plans, mail drafts, delivery reviews, agent changes and gate requests are still decided in HyperHQ; the bot says so and links to it.
-- After a suspected account compromise, remove Telegram under Notifications and connect it again.
-- Only text works, and only as a reply to a notification. Other messages, photos, and replies to test messages get a short answer from the bot.
+- Changing your password does not remove the Telegram link. After a suspected account compromise, remove Telegram under Notifications and connect it again.
+- Only text works, and only as a reply to a notification. A photo's caption is posted as the comment (the photo itself is not). Other messages, photos without a caption, and replies to test messages get a short answer from the bot.
 
 What you receive:
 

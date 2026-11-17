@@ -53,6 +53,7 @@
     - DB errors in `handle` give misleading "can't reply" / "not linked" texts
     - Every `link()` error shows "expired"
     - A refused link (disabled person, DB error) still spends the code
+    - The "bad token" warning resets on a new bot id, not a new token: a second wrong token for the same bot logs no new warning
     - A worker timeout can still post the comment late while the person is told it failed
     - The linking UI's polling and `window.open` have no unit tests
     - The `getMe` failure log prints `Ok("…")`
