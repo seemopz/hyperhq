@@ -20,6 +20,8 @@ pub const LEGACY_FALLBACK: &str = "ANTHROPIC_API_KEY_FALLBACK";
 
 pub const EXHAUSTED: &str = "exhausted";
 pub const RATE_LIMITED: &str = "rate_limited";
+/// It failed authentication (a broken or revoked value): skipped until replaced or reset.
+pub const REFUSED: &str = "refused";
 
 /// The vault secret holding a credential's value.
 pub fn secret_name(id: &str) -> String {
@@ -136,9 +138,10 @@ fn row(c: &Connection, id: &str) -> anyhow::Result<Option<Block>> {
     .optional()?)
 }
 
-/// Why `cred` cannot be used now, if it cannot: its credit is used up, or it is rate-limited.
+/// Why `cred` cannot be used now, if it cannot: its credit is used up, it was refused, or it is
+/// rate-limited.
 pub fn blocked(c: &Connection, cred: &Credential, now: i64) -> anyhow::Result<Option<Block>> {
-    Ok(row(c, &cred.id)?.filter(|b| b.state == EXHAUSTED || b.until_ms.is_some_and(|u| u > now)))
+    Ok(row(c, &cred.id)?.filter(|b| b.state == EXHAUSTED || b.state == REFUSED || b.until_ms.is_some_and(|u| u > now)))
 }
 
 /// The credential a run of `dept` uses now, if any is free.
@@ -165,13 +168,23 @@ pub fn next_free_ms(c: &Connection, dept: Option<&str>, now: i64) -> anyhow::Res
 /// Marks the credential's credit as used up. True when it was not marked yet (the first run to
 /// notice files the inbox notice).
 pub fn mark_exhausted(c: &Connection, id: &str, now: i64) -> anyhow::Result<bool> {
-    if row(c, id)?.is_some_and(|b| b.state == EXHAUSTED) {
+    mark(c, id, EXHAUSTED, now)
+}
+
+/// Marks the credential as refused (auth failure). True when it was not marked yet.
+pub fn mark_refused(c: &Connection, id: &str, now: i64) -> anyhow::Result<bool> {
+    mark(c, id, REFUSED, now)
+}
+
+/// A state without end, until someone clears it.
+fn mark(c: &Connection, id: &str, state: &str, now: i64) -> anyhow::Result<bool> {
+    if row(c, id)?.is_some_and(|b| b.state == state) {
         return Ok(false);
     }
     c.execute(
         "INSERT INTO credential_state(name, state, since_ms, until_ms) VALUES(?1, ?2, ?3, NULL)
          ON CONFLICT(name) DO UPDATE SET state=?2, since_ms=?3, until_ms=NULL",
-        params![id, EXHAUSTED, now],
+        params![id, state, now],
     )?;
     Ok(true)
 }
@@ -488,6 +501,23 @@ mod tests {
         assert_eq!(why, [ops.id.as_str(), k.id.as_str()]);
         // A new value starts fresh.
         set_value(&v, &c, &k.id, "topped-up", Who::SYSTEM).unwrap();
+        assert_eq!(chosen(&c, None, 10_000).as_deref(), Some("API key 1"));
+    }
+
+    #[test]
+    fn a_refused_credential_is_skipped_until_replaced() {
+        let (c, _d, v) = setup();
+        let k = add(&v, &c, None, API_KEY, None, "broken", Who::SYSTEM).unwrap();
+        add(&v, &c, None, SUBSCRIPTION, None, "tok", Who::SYSTEM).unwrap();
+        assert!(mark_refused(&c, &k.id, 5).unwrap());
+        assert!(!mark_refused(&c, &k.id, 6).unwrap(), "only the first notices");
+        mark_limited(&c, &k.id, 900, 7).unwrap();
+        let b = blocked(&c, &k, 10_000).unwrap().unwrap();
+        assert_eq!((b.state.as_str(), b.since_ms, b.until_ms), (REFUSED, 5, None));
+        let a = active(&c, None, 10_000).unwrap();
+        assert_eq!(a.credential.map(|x| x.label).as_deref(), Some("Subscription"));
+        assert_eq!(a.skipped[0].credential.id, k.id);
+        set_value(&v, &c, &k.id, "fixed", Who::SYSTEM).unwrap();
         assert_eq!(chosen(&c, None, 10_000).as_deref(), Some("API key 1"));
     }
 

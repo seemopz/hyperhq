@@ -373,6 +373,13 @@ pub fn set_task_status(c: &Connection, who: Who, id: &str, status: &str) -> anyh
         "UPDATE tasks SET status=?2, updated_ms=?3 WHERE id=?1",
         params![id, status, now_ms()],
     )?;
+    // Unblocked: the credential that blocked it has been dealt with.
+    if old.as_deref() == Some("blocked") {
+        c.execute(
+            "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='auth_failure' AND resolved_ms IS NULL",
+            params![id, now_ms()],
+        )?;
+    }
     audit::record(
         c,
         who,

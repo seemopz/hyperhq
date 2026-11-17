@@ -112,5 +112,8 @@ export function movePane(dir: 1 | -1) {
   focusIn(panes[(at + dir + panes.length) % panes.length]);
 }
 
-/// The label as the status line shows it.
-export const keyText = (label: string) => (label === "[/]" ? "[ ]" : label);
+const SYMBOLS: Record<string, string> = { enter: "↵", esc: "⎋", tab: "⇥", space: "␣", shift: "⇧", ctrl: "⌃" };
+
+/// The label as the status line shows it: key names as symbols ("shift+enter" → "⇧↵").
+export const keyText = (label: string) =>
+  label === "[/]" ? "[ ]" : label.replace(/\b(enter|esc|tab|space|shift|ctrl)\b(\+)?/g, (_, name: string) => SYMBOLS[name]);

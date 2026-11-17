@@ -44,8 +44,10 @@ scenarios!(
     "result_then_linger",
     "delegate",
     "set_done",
+    "triage",
     "ask_then_finish",
     "approval_then_finish",
+    "attachments",
 );
 
 /// What to do when a signal arrives.
@@ -287,6 +289,10 @@ async fn main() {
         } else if let Some(call) = step.get("mcp_call") {
             let text = mcp_call(&args, call["name"].as_str().unwrap_or(""), call["arguments"].clone());
             emit_tool_pair(call["name"].as_str().unwrap_or(""), &text);
+        } else if let Some(f) = step.get("write_file") {
+            // Relative to the working directory, which is the task folder.
+            let path = f["path"].as_str().expect("write_file path");
+            std::fs::write(path, f["content"].as_str().unwrap_or("")).expect("write_file");
         } else if let Some(req) = step.get("permission") {
             // What the CLI does before a tool call no rule decided: ask the permission-prompt tool.
             let tool = arg_value(&args, "--permission-prompt-tool").unwrap_or_default();

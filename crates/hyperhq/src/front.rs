@@ -124,6 +124,12 @@ async fn routine_hook(State(st): S, Path(routine): Path<String>, headers: Header
         Ok(r) => {
             let mut resp = Response::new(Body::from(r.body));
             *resp.status_mut() = r.status;
+            // Only `Retry-After` (on a 429): nothing else of the worker's reaches an anonymous caller.
+            if let Some((_, v)) = r.passed.iter().find(|(k, _)| k == "retry-after")
+                && let Ok(v) = HeaderValue::from_str(v)
+            {
+                resp.headers_mut().insert(axum::http::header::RETRY_AFTER, v);
+            }
             resp
         }
         // The same answer as a wrong token: callers learn nothing about the instance.
