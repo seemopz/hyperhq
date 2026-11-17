@@ -79,6 +79,20 @@ export interface Task {
   triage: boolean;
 }
 
+/// One hit of the company-wide search (`GET /search`).
+export interface SearchHit {
+  /// The task, comment or document id; for a result file, its path.
+  id: string;
+  task_id: string | null;
+  /// The task's or document's title.
+  title: string;
+  status: string | null;
+  /// Text around the match; the match sits between \u0002 and \u0003.
+  snippet: string;
+}
+
+export interface SearchHits { tasks: SearchHit[]; comments: SearchHit[]; documents: SearchHit[]; results: SearchHit[] }
+
 export interface Department {
   id: string;
   name: string;

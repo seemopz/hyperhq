@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { api, ApiError, co, getLive, SESSION_ENDED, type Agent, type Task, type User } from "./api";
+import { api, ApiError, co, getLive, SESSION_ENDED, type Agent, type SearchHits, type Task, type User } from "./api";
 import { ADMIN_GROUPS, ADMIN_SECTIONS, adminGroup, groupSections, href, useRoute, type AdminSection, type Route } from "./router";
 import { movePane, useHotkeyHandler, useHotkeyList, useHotkeys, type Hotkey } from "./hotkeys";
 import { Inbox } from "./views/Inbox";
@@ -465,7 +465,8 @@ function Help({ close, onGuide }: { close: () => void; onGuide: () => void }) {
   );
 }
 
-export interface JumpItem { text: string; hint: string; route: Route }
+export interface JumpItem { text: string; hint: string; route: Route; snippet?: string; key?: string }
+export interface JumpGroup { label: string; items: JumpItem[] }
 
 /// The search hits: every word must appear in the text, sections and agents before tasks, at most 8.
 export function jumpHits(items: JumpItem[], query: string): JumpItem[] {
@@ -474,8 +475,32 @@ export function jumpHits(items: JumpItem[], query: string): JumpItem[] {
   return items.filter((i) => words.every((w) => i.text.toLowerCase().includes(w))).slice(0, 8);
 }
 
-/// The search at the top of the nav: jumps to a section, an agent or a task. Tasks load when the field gets the focus.
-// shortcut: searches titles on the client; a server search is worth it once a company has thousands of tasks.
+const status = (s: string | null) => (s ? ` · ${s.replace(/_/g, " ")}` : "");
+
+/// The title hits first, then the server's full-text hits grouped by kind; a task already among
+/// the title hits is not repeated.
+export function jumpGroups(local: JumpItem[], found: SearchHits | undefined): JumpGroup[] {
+  const shown = new Set(local.map((i) => href(i.route)));
+  const task = (id: string): Route => ({ view: "task", id });
+  const groups: JumpGroup[] = [{ label: "", items: local }];
+  if (found) groups.push(
+    { label: "tasks", items: found.tasks.filter((h) => !shown.has(href(task(h.id))))
+      .map((h) => ({ text: h.title, hint: `task${status(h.status)}`, route: task(h.id), snippet: h.snippet })) },
+    { label: "comments", items: found.comments.map((h) => ({ text: h.title, hint: `comment on a task${status(h.status)}`, route: task(h.task_id ?? ""), snippet: h.snippet, key: `comment:${h.id}` })) },
+    { label: "documents", items: found.documents.map((h) => ({ text: h.title, hint: "document", route: { view: "doc", id: h.id }, snippet: h.snippet })) },
+    { label: "result files", items: found.results.map((h) => ({ text: h.id, hint: `result of ${h.title}`, route: task(h.task_id ?? ""), key: `result:${h.task_id}/${h.id}` })) },
+  );
+  return groups.filter((g) => g.items.length > 0);
+}
+
+/// A snippet split at its match marks (\u0002 … \u0003); odd parts are matches.
+export function snippetParts(snippet: string): string[] {
+  return snippet.split(/[\u0002\u0003]/);
+}
+
+/// The search at the top of the nav: jumps to a section, an agent or a task by title, and finds
+/// words in tasks, comments, documents and result file names (`GET /search`). Tasks load when the
+/// field gets the focus.
 function Jump({ inputRef, sections, agents, onPick }: {
   inputRef: RefObject<HTMLInputElement | null>; sections: { text: string; route: Route }[]; agents: Agent[]; onPick?: () => void;
 }) {
@@ -483,16 +508,28 @@ function Jump({ inputRef, sections, agents, onPick }: {
   const [at, setAt] = useState(0);
   const [open, setOpen] = useState(false);
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [found, setFound] = useState<SearchHits>();
   const load = () => {
     setOpen(true);
     (co("GET", "/tasks") as Promise<Task[]>).then(setTasks, () => undefined);
   };
+  // Asks the server once typing pauses; an answer to an older query never lands.
+  useEffect(() => {
+    const term = q.trim();
+    if (!term) return setFound(undefined);
+    let live = true;
+    const t = setTimeout(() => {
+      (co("GET", `/search?q=${encodeURIComponent(term)}`) as Promise<SearchHits>).then((h) => live && setFound(h), () => undefined);
+    }, 150);
+    return () => { live = false; clearTimeout(t); };
+  }, [q]);
   const items: JumpItem[] = [
     ...sections.map((s) => ({ text: s.text, hint: "section", route: s.route })),
     ...agents.map((a): JumpItem => ({ text: a.name, hint: "agent", route: { view: "agent", id: a.id } })),
     ...tasks.map((t): JumpItem => ({ text: t.title, hint: `task · ${t.status.replace(/_/g, " ")}`, route: { view: "task", id: t.id } })),
   ];
-  const hits = jumpHits(items, q);
+  const groups = jumpGroups(jumpHits(items, q), found);
+  const hits = groups.flatMap((g) => g.items);
   const pick = (i: JumpItem | undefined) => {
     if (!i) return;
     location.hash = href(i.route);
@@ -501,9 +538,10 @@ function Jump({ inputRef, sections, agents, onPick }: {
     onPick?.();
   };
   const shown = open && q.trim() !== "";
+  let n = -1;
   return (
     <div className="jump">
-      <input ref={inputRef} type="search" role="combobox" aria-label="Search sections, agents and tasks" placeholder="search" autoComplete="off" spellCheck={false}
+      <input ref={inputRef} type="search" role="combobox" aria-label="Search sections, agents, tasks, comments, documents and result files" placeholder="search" autoComplete="off" spellCheck={false}
         aria-expanded={shown} aria-controls="jump-list" aria-activedescendant={shown && hits[at] ? `jump-${at}` : undefined}
         value={q} onFocus={load} onBlur={() => setOpen(false)}
         onChange={(e) => { setQ(e.target.value); setAt(0); setOpen(true); }}
@@ -522,12 +560,19 @@ function Jump({ inputRef, sections, agents, onPick }: {
       <kbd className="k" aria-hidden="true">f</kbd>
       {shown && (
         <ul className="jlist" id="jump-list" role="listbox" aria-label="Results">
-          {hits.length === 0 ? <li className="muted" role="option" aria-disabled="true" aria-selected="false">nothing found</li> : hits.map((h, i) => (
-            // mousedown, not click: the field's blur would close the list first.
-            <li key={href(h.route)} id={`jump-${i}`} role="option" aria-selected={i === at} onMouseDown={(e) => { e.preventDefault(); pick(h); }} onMouseEnter={() => setAt(i)}>
-              <span className="t">{h.text}</span><span className="muted">{h.hint}</span>
-            </li>
-          ))}
+          {hits.length === 0 ? <li className="muted" role="option" aria-disabled="true" aria-selected="false">nothing found</li> : groups.map((g) => [
+            g.label && <li key={`g:${g.label}`} className="jgroup" role="presentation">{g.label}</li>,
+            ...g.items.map((h) => {
+              const i = ++n;
+              return (
+                // mousedown, not click: the field's blur would close the list first.
+                <li key={h.key ?? href(h.route)} id={`jump-${i}`} role="option" aria-selected={i === at} onMouseDown={(e) => { e.preventDefault(); pick(h); }} onMouseEnter={() => setAt(i)}>
+                  <span className="t">{h.text}</span><span className="muted">{h.hint}</span>
+                  {h.snippet && <span className="snip">{snippetParts(h.snippet).map((p, j) => (j % 2 ? <mark key={j}>{p}</mark> : p))}</span>}
+                </li>
+              );
+            }),
+          ])}
         </ul>
       )}
     </div>
