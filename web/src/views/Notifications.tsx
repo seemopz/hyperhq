@@ -120,6 +120,7 @@ export function ChannelPane({ kind, current, edit, done }: { kind: Chan; current
             ))}
           </div>
           {kind === "telegram" && !current.verified && <p className="muted">Replies need a fresh link.</p>}
+          {link.url && <TelegramWait url={link.url} />}
           <div className="row wrap">
             {kind !== "telegram" && <Button disabled={busy} onClick={edit}>[e] Edit</Button>}
             {kind === "telegram" && !current.verified && <Button variant="primary" disabled={link.busy} onClick={link.connect}>Connect again</Button>}
@@ -132,6 +133,7 @@ export function ChannelPane({ kind, current, edit, done }: { kind: Chan; current
         <>
           <p className="muted">Not connected yet.</p>
           <div><Button variant="primary" disabled={link.busy} onClick={link.connect}>Connect Telegram</Button></div>
+          {link.url && <TelegramWait url={link.url} />}
           <ErrorLine error={link.error} />
         </>
       ) : (
@@ -144,23 +146,35 @@ export function ChannelPane({ kind, current, edit, done }: { kind: Chan; current
   );
 }
 
+/// Shown while a Telegram link waits for Start; the link is the fallback for a blocked popup.
+export function TelegramWait({ url }: { url: string }) {
+  return (
+    <p className="hint">
+      <a href={url} target="_blank" rel="noopener noreferrer">Open Telegram</a> and press Start. This page updates once you're connected.
+    </p>
+  );
+}
+
 /// Opens the Telegram deep link, then reloads every 3 s (at most 10 min, the link's lifetime) until the link is verified.
 function useTelegramLink(done: () => unknown, verified: boolean) {
   const act = useAction();
-  const [waiting, setWaiting] = useState(false);
+  // The pending link; set while we wait for the person to press Start.
+  const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
-    if (!waiting || verified) return;
+    if (verified) { setUrl(null); return; }
+    if (!url) return;
     const tick = setInterval(() => void done(), 3000);
-    const stop = setTimeout(() => setWaiting(false), 10 * 60 * 1000);
+    const stop = setTimeout(() => setUrl(null), 10 * 60 * 1000);
     return () => { clearInterval(tick); clearTimeout(stop); };
-  }, [waiting, verified, done]);
+  }, [url, verified, done]);
   return {
+    url,
     busy: act.busy,
     error: act.error,
     connect: () => act.run(async () => {
       const { url } = await api<{ url: string }>("POST", "/api/me/channels/telegram/link");
-      window.open(url, "_blank", "noopener");
-      setWaiting(true);
+      window.open(url, "_blank", "noopener"); // may be blocked after the await, hence the visible link
+      setUrl(url);
     }),
   };
 }

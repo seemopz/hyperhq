@@ -2,7 +2,7 @@ import { describe as suite, expect, it } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { blocks, CostTable, monthName, months, percent, thisMonth, tok, type Usage } from "./Costs";
-import { ChannelPane, channelState, PasswordForm, type Channel } from "./Notifications";
+import { ChannelPane, channelState, PasswordForm, TelegramWait, type Channel } from "./Notifications";
 
 const u = (key: string | null, tokens: number, cost_usd: number, runs: number): Usage => ({ key, name: key, tokens, cost_usd, runs });
 
@@ -87,6 +87,13 @@ suite("notifications", () => {
     expect(wh).toContain("saved and hidden");
     expect(wh).toMatch(/<input type="checkbox" disabled=""/);
     expect(wh).toContain("switched in Edit");
+  });
+
+  it("shows the Telegram link while waiting, opened safely", () => {
+    const html = renderToStaticMarkup(createElement(TelegramWait, { url: "https://t.me/bot?start=abc" }));
+    expect(html).toContain('href="https://t.me/bot?start=abc"');
+    expect(html).toContain('rel="noopener noreferrer"');
+    expect(html).toContain("Open Telegram");
   });
 
   it("keeps the password form for the settings popup", () => {
