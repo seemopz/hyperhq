@@ -39,6 +39,17 @@
 
 6. [ ] **Dashboard step 2: timeline.** One lane per agent and person for today, 7 d or 30 d: runs as bars (done, running, waiting for a person, failed), decisions by people as marks, a "now" line; a click opens the run protocol; key `t`. The approved design has it (artifact WxcBBbF85AwKxzNWrpTZVD, `project/Main.dc.html`). Also left out of step 1: tokens and the last tool of a running run, "blocks N more" on a failed task, j/k/enter/a on the attention list.
 
+## From the Paperclip comparison (2026-11-17)
+
+- [ ] **Company-wide full-text search** over tasks, comments, documents and results (SQLite FTS5), reachable from the nav search (`f`, ⌘K), which today matches sections, agents and task titles only. ~1–2 days.
+- [ ] **Chat with agents over Telegram (later Slack/Discord)**: reply to a notification to answer a question or decide an approval, or start a chat. Today Telegram only notifies. ~2–3 days.
+- [x] **Dashboard**: one page with what runs now, what waits or hangs, what finished today and the budget state (#88). The timeline is step 2, item 6 under "New".
+- [ ] **Create a sub-task by hand** in the task view (today only agents create them via `create_subtask`).
+- [ ] *Low priority (dropped for now, 2026-11-17):* **Per-tool connector permissions**: each connector tool is allowed, ask first or off. Covers the `github` toolset point above (`delete_repository`). ~1–2 days. Brainstormed so far:
+  - Tool names: a curated list for the `github` preset plus names learned from runs (the CLI's `init` event, else `tool_use` calls; check whether `init` lists deferred MCP tools).
+  - Tools without an entry behave as today (no rule, auto mode decides).
+  - Leaning towards rules in the run's `settings.json` (`mcp__<connector>__<tool>` in `deny`/`ask`/`allow`, next to `agents::permission_rules`); "ask first" then reuses the approval card. Alternatives weighed: GitHub's `X-MCP-Tools` header (GitHub only, no "ask"), an own MCP proxy (weeks).
+
 ## Ideas (not decided)
 
 - Live output via SSE instead of 1 s polling

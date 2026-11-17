@@ -37,6 +37,7 @@ pub const COMPANY_MIGRATIONS: &[&str] = &[
     include_str!("migrations/company/026_task_indexes.sql"),
     include_str!("migrations/company/027_notes.sql"),
     include_str!("migrations/company/028_credentials.sql"),
+    include_str!("migrations/company/029_search.sql"),
 ];
 pub const INSTANCE_MIGRATIONS: &[&str] = &[
     include_str!("migrations/instance/001_init.sql"),

@@ -341,6 +341,7 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/tasks/{id}/comments", post(create_comment))
         .route("/tasks/{id}/release", post(release_task))
         .route("/tasks/{id}/handover", post(handover_task))
+        .route("/search", get(search))
         .route("/settings", get(get_settings))
         .route("/documents", get(list_documents).post(create_document))
         .route("/documents/{id}", get(get_document).put(update_document))
@@ -1450,6 +1451,21 @@ async fn list_tasks(State(st): S, actor: Actor, Query(q): Query<TaskQuery>) -> A
     .await
 }
 
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+}
+
+/// Company-wide full-text search, hits grouped by kind; each hit asks `visible`.
+async fn search(State(st): S, actor: Actor, Query(q): Query<SearchQuery>) -> ApiResult<Json<super::search::Hits>> {
+    db(&st, move |c| {
+        see(&actor, &Object::Company)?;
+        Ok(Json(super::search::query(c, &q.q, |o| visible(&actor, o))?))
+    })
+    .await
+}
+
 async fn create_task(State(st): S, actor: Actor, Json(n): Json<NewTask>) -> ApiResult<(StatusCode, Json<store::Task>)> {
     create_task_as(&st, actor, n)
         .await
@@ -1465,16 +1481,21 @@ pub(crate) async fn create_task_as(st: &WorkerState, actor: Actor, mut n: NewTas
     n.assignee_agent_id = n.assignee_agent_id.filter(|a| !a.is_empty());
     n.assignee_user_id = n.assignee_user_id.filter(|u| !u.is_empty());
     let (task, waiting, lead) = db(st, move |c| {
-        // A sub-task belongs to its parent's project, and creating one needs write access there.
+        let named = n.department_id.is_some();
+        // A sub-task belongs to its parent's project and goal unless named otherwise, and creating
+        // one needs write access in the parent's project.
         if let Some(pid) = n.parent_task_id.clone() {
             let parent = store::get_task(c, &pid)?.ok_or_else(|| bad("unknown parent task"))?;
             check(c, &actor, Permission::WriteTasks, parent.project_id.as_deref())?;
+            n.project_id = n.project_id.or(parent.project_id);
+            n.goal_id = n.goal_id.or(parent.goal_id);
+            // Without a project it stays in the parent's department, not the creator's.
             if n.project_id.is_none() {
-                n.project_id = parent.project_id;
+                n.department_id = n.department_id.or(Some(parent.department_id));
             }
         }
         // Naming a department sends the task there: without an assignee, and from someone outside
-        // it, it waits in that department's inbox (org model spec §4).
+        // it, it waits in that department's inbox (org model spec §4). An inherited one does not.
         let mut triage = false;
         match &n.department_id {
             Some(d) => {
@@ -1485,7 +1506,10 @@ pub(crate) async fn create_task_as(st: &WorkerState, actor: Actor, mut n: NewTas
                 {
                     n.project_id = None;
                 }
-                triage = n.assignee_agent_id.is_none() && n.assignee_user_id.is_none() && !belongs(c, &actor, d)?;
+                triage = named
+                    && n.assignee_agent_id.is_none()
+                    && n.assignee_user_id.is_none()
+                    && !belongs(c, &actor, d)?;
             }
             None => {
                 n.department_id = Some(departments::default_for_task(
@@ -1642,8 +1666,11 @@ async fn get_task(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResu
         let deps = domain::dependencies(c, &id)?;
         let children = domain::children(c, &id)?;
         let documents = seen_documents(&actor, documents::attached(c, &id)?);
+        // Whether the reader may change it or add sub-tasks; the UI hides those controls otherwise.
+        let may_write = check(c, &actor, Permission::WriteTasks, task.project_id.as_deref()).is_ok();
         Ok(Json(
-            json!({ "task": task, "comments": comments, "depends_on": deps, "children": children, "documents": documents }),
+            json!({ "task": task, "comments": comments, "depends_on": deps, "children": children,
+            "documents": documents, "may_write": may_write }),
         ))
     })
     .await
@@ -5289,6 +5316,7 @@ mod tests {
         ("/agents/{id}/memory/{file}", 404),
         ("/tasks", 404),
         ("/tasks/{id}", 404),
+        ("/search", 404),
         ("/settings", 404),
         ("/documents", 404),
         ("/documents/{id}", 404),
@@ -5796,6 +5824,43 @@ mod tests {
         call(&app, "PUT", "/settings/documents", json!({"value": "off"})).await;
         let (s, _) = call(&app, "PUT", &doc, json!({"body": "x", "base_revision": 2})).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn search_groups_hits_by_kind_for_members_only() {
+        let (app, _st, _d) = app();
+        member(&app, "m", "member").await;
+        let (_, t) = call(&app, "POST", "/tasks", json!({"title": "Renew the TLS certificate"})).await;
+        let tid = t["id"].as_str().unwrap();
+        call(
+            &app,
+            "POST",
+            &format!("/tasks/{tid}/comments"),
+            json!({"body": "certbot failed"}),
+        )
+        .await;
+        call(
+            &app,
+            "POST",
+            "/documents",
+            json!({"title": "Certificates", "body": "where they live"}),
+        )
+        .await;
+        let (s, h) = call_as(&app, Some(("m", false)), "GET", "/search?q=cert", json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(h["tasks"][0]["id"], tid);
+        assert_eq!(h["comments"][0]["task_id"], tid);
+        assert_eq!(h["comments"][0]["title"], "Renew the TLS certificate");
+        assert_eq!(h["documents"][0]["title"], "Certificates");
+        assert_eq!(h["results"], json!([]));
+        let (s, h) = call_as(&app, Some(("m", false)), "GET", "/search?q=%22%20NOT%20*", json!(null)).await;
+        assert_eq!((s, &h["tasks"]), (StatusCode::OK, &json!([])), "syntax is never a 500");
+        let (s, h) = call_as(&app, Some(("stranger", false)), "GET", "/search?q=cert", json!(null)).await;
+        assert_eq!(
+            s,
+            StatusCode::NOT_FOUND,
+            "a stranger finds nothing, not even empty groups: {h}"
+        );
     }
 
     #[tokio::test]
@@ -6824,6 +6889,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn people_add_subtasks_only_with_write_right_in_the_parents_project() {
+        let (app, st, _d) = app();
+        member(&app, "w", "member").await;
+        member(&app, "r", "member").await;
+        let lead = agent_id(&app, "lead").await;
+        let helper = agent_id(&app, "helper").await;
+        let (_, p) = call(&app, "POST", "/projects", json!({"name": "infra"})).await;
+        let pid = p["id"].as_str().unwrap().to_owned();
+        let (_, other) = call(&app, "POST", "/projects", json!({"name": "other"})).await;
+        let (_, g) = call(&app, "POST", "/goals", json!({"title": "G"})).await;
+        call(
+            &app,
+            "PUT",
+            &format!("/projects/{pid}/rights/r"),
+            json!({"right": "read"}),
+        )
+        .await;
+        let (_, parent) = call(
+            &app,
+            "POST",
+            "/tasks",
+            json!({"title": "P", "assignee_agent_id": lead, "project_id": pid, "goal_id": g["id"]}),
+        )
+        .await;
+        let parent = parent["id"].as_str().unwrap().to_owned();
+        st.sched
+            .db()
+            .call(|c| Ok(c.execute("UPDATE runs SET status='finished'", [])?))
+            .await
+            .unwrap();
+        let view = |u: &'static str| {
+            let (app, uri) = (app.clone(), format!("/tasks/{parent}"));
+            async move { call_as(&app, Some((u, false)), "GET", &uri, json!(null)).await.1 }
+        };
+        assert_eq!(view("w").await["may_write"], true);
+        assert_eq!(view("r").await["may_write"], false);
+
+        // A reader of the parent's project may not add one, not even by naming a project of their own.
+        for body in [
+            json!({"title": "S", "parent_task_id": parent}),
+            json!({"title": "S", "parent_task_id": parent, "project_id": other["id"]}),
+        ] {
+            let (s, _) = call_as(&app, Some(("r", false)), "POST", "/tasks", body).await;
+            assert_eq!(s, StatusCode::FORBIDDEN);
+        }
+
+        let (_, first) = call_as(
+            &app,
+            Some(("w", false)),
+            "POST",
+            "/tasks",
+            json!({"title": "First", "parent_task_id": parent}),
+        )
+        .await;
+        let first = first["id"].as_str().unwrap().to_owned();
+        let (s, second) = call_as(
+            &app,
+            Some(("w", false)),
+            "POST",
+            "/tasks",
+            json!({"title": "Second", "parent_task_id": parent, "assignee_agent_id": helper, "depends_on": [first]}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{second}");
+        assert_eq!(second["project_id"], pid, "the parent's project");
+        assert_eq!(second["goal_id"], g["id"], "the parent's goal");
+        let second = second["id"].as_str().unwrap().to_owned();
+        assert!(queued_for(&st, &second).await.is_empty(), "waits for First");
+
+        call(&app, "PATCH", &format!("/tasks/{first}"), json!({"status": "done"})).await;
+        assert_eq!(queued_for(&st, &second).await, ["dependency_done"]);
+        assert!(queued_for(&st, &parent).await.is_empty(), "Second is still open");
+        call(&app, "PATCH", &format!("/tasks/{second}"), json!({"status": "done"})).await;
+        assert_eq!(queued_for(&st, &parent).await, ["children_done"]);
+    }
+
+    #[tokio::test]
+    async fn a_subtask_without_project_stays_in_the_parents_department_off_its_inbox() {
+        let (app, _st, _d) = app();
+        member(&app, "w", "member").await;
+        let lead = agent_id(&app, "lead").await;
+        let (_, ops) = call(&app, "POST", "/departments", json!({"name": "ops"})).await;
+        let (_, parent) = call(
+            &app,
+            "POST",
+            "/tasks",
+            json!({"title": "P", "department_id": ops["id"], "assignee_agent_id": lead}),
+        )
+        .await;
+        let (s, sub) = call_as(
+            &app,
+            Some(("w", false)),
+            "POST",
+            "/tasks",
+            json!({"title": "S", "parent_task_id": parent["id"]}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{sub}");
+        assert_eq!(
+            sub["department_id"], ops["id"],
+            "the parent's department, not the creator's"
+        );
+        assert_eq!(sub["triage"], false, "an inherited department is no handover");
+    }
+
+    #[tokio::test]
     async fn agent_md_import_edit_restore_and_pause() {
         let (app, st, _d) = app();
         member(&app, "m", "member").await;
@@ -7222,6 +7393,7 @@ mod tests {
             ("GET", "/agents"),
             ("GET", "/service-keys"),
             ("GET", "/mission"),
+            ("GET", "/search?q=t"),
         ] {
             assert_eq!(
                 call_bearer(&app, &token, m, uri, json!(null)).await,
