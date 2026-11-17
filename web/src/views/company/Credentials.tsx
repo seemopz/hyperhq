@@ -24,7 +24,7 @@ export function ClaudeAccess() {
   const c = data.ok;
   return (
     <SectionPane title="claude access" className="flush">
-      <p className="muted co-line">Agents run the claude CLI with exactly one of these, trying the list top to bottom. When a credential's credit is used up or it is rate-limited, runs move to the next one and the inbox says so. Values go in and never come out.</p>
+      <p className="muted co-line">Agents run the claude CLI with exactly one of these, trying the list top to bottom. When a credential's credit is used up, it is rate-limited or Anthropic refuses it, runs move to the next one and the inbox says so. Values go in and never come out.</p>
       <ErrorLine error={data.err} />
       {c && <p className="co-line"><strong>{activeText(c.active, when)}</strong></p>}
       {c && <CredentialList list={c.company} dept={null} reload={reload} />}
