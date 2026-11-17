@@ -29,6 +29,7 @@ pub struct FrontState {
     pub secret: String,
     pub notifier: crate::notify::Notifier,
     pub system: crate::system::SystemState,
+    pub telegram: crate::telegram::Links,
 }
 
 impl FrontState {
@@ -42,6 +43,7 @@ impl FrontState {
             secret,
             notifier,
             system: Default::default(),
+            telegram: Default::default(),
         })
     }
 }
@@ -89,6 +91,7 @@ pub fn public_router(st: Arc<FrontState>) -> Router {
         .route("/hooks/{routine}", post(routine_hook))
         .merge(crate::notify::routes())
         .merge(crate::system::routes())
+        .merge(crate::telegram::routes())
         .route(
             "/api/{*rest}",
             any(|| async { error(StatusCode::NOT_FOUND, "not found") }),
@@ -1008,7 +1011,7 @@ pub fn add_company(cfg: &Config, slug: &str) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
@@ -1096,9 +1099,9 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await });
     }
 
-    const PW: &str = "correct horse battery";
+    pub(crate) const PW: &str = "correct horse battery";
 
-    async fn state(dir: &std::path::Path) -> Arc<FrontState> {
+    pub(crate) async fn state(dir: &std::path::Path) -> Arc<FrontState> {
         let c = cfg(dir);
         add_user(&c, "ada", "ada@example.org", "Ada", PW, false).unwrap();
         add_company(&c, "one").unwrap();
@@ -1107,7 +1110,7 @@ mod tests {
     }
 
     /// Like [`state`], with a Telegram bot (id 123) whose API is the mock at `api`.
-    async fn state_with_telegram(dir: &std::path::Path, api: String) -> Arc<FrontState> {
+    pub(crate) async fn state_with_telegram(dir: &std::path::Path, api: String) -> Arc<FrontState> {
         let c = cfg(dir);
         add_user(&c, "ada", "ada@example.org", "Ada", PW, false).unwrap();
         add_company(&c, "one").unwrap();
@@ -1511,7 +1514,7 @@ mod tests {
             .0
     }
 
-    async fn send_with(
+    pub(crate) async fn send_with(
         router: Router,
         method: &str,
         uri: &str,
@@ -1534,7 +1537,7 @@ mod tests {
     }
 
     /// Logs in as Ada and returns the cookie header value.
-    async fn session(st: &Arc<FrontState>) -> String {
+    pub(crate) async fn session(st: &Arc<FrontState>) -> String {
         let body = json!({"username": "ada", "password": PW}).to_string();
         let ((s, _), h) = send_with(
             public_router(st.clone()),
