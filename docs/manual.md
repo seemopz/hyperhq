@@ -984,7 +984,8 @@ Which channels you see depends on the instance:
 Replying in Telegram:
 
 - Reply (Telegram's reply function) to a notification about a task. Your text becomes a comment on that task, written as you, with your rights. If the agent has an open question on the task, the comment answers it, and the bot says so.
-- A reply decides nothing. Approvals, plans, mail drafts and reviews are still decided in HyperHQ; the bot says so and links to it.
+- A reply decides nothing. Approvals, plans, mail drafts, delivery reviews, agent changes and gate requests are still decided in HyperHQ; the bot says so and links to it.
+- After a suspected account compromise, remove Telegram under Notifications and connect it again.
 - Only text works, and only as a reply to a notification. Other messages, photos, and replies to test messages get a short answer from the bot.
 
 What you receive:
@@ -1008,6 +1009,7 @@ Open **System** in the admin block of the navigation (`#/admin/system`). Each pa
 - The bot token and the password are stored encrypted and never shown again; the pane only says when they were set. To change one, enter a new one. An empty SMTP **Password** keeps the stored one.
 - **Send test to me** sends a test to your own Telegram chat or e-mail address. Add yours under Notifications first.
 - **Telegram replies:** this instance polls the bot (`getUpdates`), so no public URL is needed. Only one HyperHQ instance may use a bot token: do not reuse the token elsewhere and do not set a webhook on the bot, or Telegram answers 409 and replies stop (the server log says so).
+- **Telegram and LDAP:** a directory person's role is re-synced only at sign-in, so someone removed from the LDAP group can still comment from Telegram until their next sign-in. Remove their Telegram link, or the person, when you take someone out of the group.
 - **Remove** turns the channel off for everyone until it is set again; people's chat ids and addresses stay.
 - A part that says *Set in hyperhq.toml* comes from the server's config file, which takes precedence. Change it there (see `ops/README.md`).
 - Every change is recorded with your name in the instance audit (in `instance.db`; it has no page yet).

@@ -911,7 +911,7 @@ worker: mark sent / back off 10 s·2^n up to 1 h; give up after 20 attempts (inb
   sent message (`Notifier::send` returns its `message_id`) in `telegram_sent`. A reply travels:
 
   ```
-  front poll_loop: getUpdates (private chats only) ──▶ verified channel → active person
+  front poll_loop: getUpdates ──▶ handle: private chats only, verified channel → active person
        reply_to_message ──▶ telegram_sent → (company, task) of that person
        ──▶ POST /tasks/<id>/comments as that person, x-hyperhq-via: telegram ──▶ bot answers in the chat
   ```

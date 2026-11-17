@@ -52,10 +52,20 @@
     - A `getUpdates` 2xx answer without a `result` array makes the loop spin without sleeping
     - DB errors in `handle` give misleading "can't reply" / "not linked" texts
     - Every `link()` error shows "expired"
-    - A panic inside `handle` ends `poll_loop` for good
-    - A link code is spent even when `getMe` or the link fails
+    - A refused link (disabled person, DB error) still spends the code
     - A worker timeout can still post the comment late while the person is told it failed
     - The linking UI's polling and `window.open` have no unit tests
+    - The `getMe` failure log prints `Ok("…")`
+    - Test gaps: no 502 test; the new-code test ignores POST statuses; the audit test only counts rows
+    - No test of the 403/404 reply or of `x-hyperhq-front` / `content-type`
+    - `handle` re-reads the token
+    - The link hook runs in every channel pane, and an abandoned flow polls for 10 min
+    - `bot_id` is read after `send`
+    - `PUT` validates `chat_id` before the telegram branch
+    - Channel delete and its audit are not one transaction
+    - [ ] Re-check the LDAP role before posting a Telegram reply (look up the person in LDAP, push `/members/{id}/sync` when it changed)
+    - [ ] Unlink Telegram when other sessions are revoked (password change)
+    - [ ] Reset the 1-hour notification dedup when a question is answered, so a follow-up question reaches Telegram
 - [x] **Dashboard** (step 1; the timeline is item 6 above): one page with what runs now, what waits or hangs, what finished today and the budget state, plus a timeline of runs and status changes. Overlaps the ideas "Agent wall" and "Morning standup". ~2 days.
 - [x] **Create a sub-task by hand** in the task view (today only agents create them via `create_subtask`).
 - [ ] *Low priority (dropped for now, 2026-11-17):* **Per-tool connector permissions**: each connector tool is allowed, ask first or off. Covers the `github` toolset point above (`delete_repository`). ~1–2 days. Brainstormed so far:

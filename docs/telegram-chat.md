@@ -118,7 +118,7 @@ For each `message`:
      happened, the bot adds "This answered the agent's open question." The worker reports it in
      the comment answer (`answered: true`). On a done or cancelled task the comment is saved and
      nobody is woken, also as in the UI. When the original notification's kind asks for a
-     decision (`approval`, `plan`, `mail`, `delivery_review`, `agent_change`), the bot adds "This
+     decision (`approval`, `plan`, `mail`, `delivery_review`, `agent_change`, `gate`), the bot adds "This
      did not decide it; open HyperHQ to decide: <link>" (link when `public_url` is set).
    - 403/404 → "You can't comment on this task."
    - Any other answer → a short error, logged on the server.
@@ -139,6 +139,10 @@ For each `message`:
 - Rights: unchanged. Every action goes through the worker as the person, and Telegram adds no
   rights.
 - Which actions: only "comment on a task" in slice 1.
+- Known limit of slice 1: for directory (LDAP) people, company role and membership are re-synced
+  only at sign-in, and the Telegram path does not re-check. Someone removed from the company's
+  LDAP group can keep commenting from Telegram until their next sign-in (only with `[ldap]` group
+  mappings; comment-only).
 - Secrets: the token is never logged (`without_url`), never put in files by tests. Tests use a
   mock Telegram API (`telegram_api` base URL, as in `notifier_for_tests`).
 
