@@ -114,8 +114,8 @@ pub fn tools() -> Vec<Value> {
                "inputSchema": schema(json!({"title": {"type": "string"}, "description": {"type": "string"}, "assignee": {"type": "string", "description": "Agent name"}, "person": {"type": "string", "description": "A person (member name) instead of an agent"}, "department": {"type": "string", "description": "Hand the sub-task to another department (its name): it lands in that department's inbox, so name no assignee"}, "depends_on": {"type": "array", "items": {"type": "string"}}}), &["title"])}),
         json!({"name": "ask_human", "description": "Ask a person a question you cannot answer yourself. Depending on your settings either this run ends and you are woken with the answer, or you record an assumption and continue.",
                "inputSchema": schema(json!({"question": {"type": "string"}}), &["question"])}),
-        json!({"name": "propose_agent_change", "description": "Propose a new AGENT.md for an agent (yourself or one reporting to you). Applied directly only if you may edit agents and it does not widen your own permissions; otherwise a person decides.",
-               "inputSchema": schema(json!({"agent": {"type": "string", "description": "Agent name"}, "agent_md": {"type": "string"}, "reason": {"type": "string"}}), &["agent", "agent_md", "reason"])}),
+        json!({"name": "propose_agent_change", "description": "Propose a new AGENT.md for an agent (yourself or one reporting to you). Applied directly only if you may edit agents and it does not widen your own permissions; otherwise a person decides. A name no agent has yet proposes a new agent: a person always decides, it starts in your department, and it gets no permission, secret or connector you lack.",
+               "inputSchema": schema(json!({"agent": {"type": "string", "description": "Agent name (an existing one, or a new one for a new agent)"}, "agent_md": {"type": "string"}, "reason": {"type": "string"}}), &["agent", "agent_md", "reason"])}),
         json!({"name": "approve", "description": "Permission prompts of the claude CLI (internal; not for agents).",
                "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"}, "input": {"type": "object"}}, "additionalProperties": true}}),
         json!({"name": "report", "description": "Set the short report posted to the task thread when this run ends (instead of your last message).",
@@ -1124,9 +1124,11 @@ async fn propose_agent_change(st: &WorkerState, caller: &RunCaller, args: Value)
                 Ok((r.get(0)?, r.get(1)?))
             })
             .optional()?;
-        let (target_id, reports_to) = target.ok_or_else(|| ApiError::BadRequest(format!("no agent named {name:?}")))?;
         let me = agents::doc_of(c, &c2.agent_id)?
             .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("caller agent missing")))?;
+        let Some((target_id, reports_to)) = target else {
+            return propose_new_agent(c, &c2, &me.front, &name, &doc, &body, &reason);
+        };
         let may_edit = me.front.permissions.get("may_edit_agents").copied().unwrap_or(false);
         let is_self = target_id == c2.agent_id;
         // A personal agent leads nobody: it could otherwise take over a reporting line whose
@@ -1173,6 +1175,62 @@ async fn propose_agent_change(st: &WorkerState, caller: &RunCaller, args: Value)
         Ok(json!("Proposed. A person decides; you do not need to wait for it."))
     })
     .await
+}
+
+/// A new agent is always a person's decision; it may not get rights its proposer lacks.
+fn propose_new_agent(
+    c: &mut Connection,
+    caller: &RunCaller,
+    me: &agents::Front,
+    name: &str,
+    doc: &agents::AgentDoc,
+    body: &str,
+    reason: &str,
+) -> ApiResult<Value> {
+    if doc.front.name != name {
+        return Err(ApiError::BadRequest(format!(
+            "no agent named {name:?}; for a new agent, use the same name in agent and in the AGENT.md"
+        )));
+    }
+    let personal: bool = c.query_row(
+        "SELECT owner_user_id IS NOT NULL FROM agents WHERE id=?1",
+        [&caller.agent_id],
+        |r| r.get(0),
+    )?;
+    if personal {
+        return Err(ApiError::BadRequest(
+            "a personal agent cannot propose new agents".into(),
+        ));
+    }
+    if agents::grants_beyond(me, None, &doc.front) {
+        return Err(ApiError::BadRequest(
+            "the new agent would get a permission, secret, connector or limit you lack; leave it out, a person can add it later".into(),
+        ));
+    }
+    let tx = c.transaction()?;
+    tx.execute(
+        "INSERT INTO proposals(id, agent_id, target_agent_id, body, reason, task_id, status, created_ms)
+         VALUES(?1, ?2, NULL, ?3, ?4, ?5, 'pending', ?6)",
+        params![
+            crate::db::new_id(),
+            caller.agent_id,
+            body,
+            reason,
+            caller.task_id,
+            crate::db::now_ms()
+        ],
+    )?;
+    store::upsert_inbox(
+        &tx,
+        "agent_change",
+        Some(&caller.task_id),
+        Some(&caller.run_id),
+        &format!("{} proposes a new agent {name}: {reason}", caller.agent_name),
+    )?;
+    tx.commit()?;
+    Ok(json!(
+        "Proposed. A person decides whether to create the agent; you do not need to wait for it."
+    ))
 }
 
 #[cfg(test)]
@@ -1842,6 +1900,71 @@ mod tests {
             Some(&true),
             "a person applied it"
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_agent_is_always_a_persons_decision() {
+        let fx = fx().await;
+        let db = fx.st.sched.db().clone();
+        let lead_id = db
+            .call(|c| Ok(c.query_row("SELECT id FROM agents WHERE name='lead'", [], |r| r.get::<_, String>(0))?))
+            .await
+            .unwrap();
+        let lead_md = "---\nname: lead\nmodel: m\npermissions:\n  may_edit_agents: true\n---\np";
+        let (s, _) = human(
+            &fx,
+            "PUT",
+            &format!("/agents/{lead_id}/agent.md"),
+            json!({"agent_md": lead_md}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let propose = |md: &'static str, agent: &'static str| {
+            call(
+                &fx,
+                &fx.token,
+                "propose_agent_change",
+                json!({"agent": agent, "agent_md": md, "reason": "more hands"}),
+            )
+        };
+        let (_, v) = propose(
+            "---\nname: scribe\nmodel: m\npermissions:\n  may_merge: true\n---\nx",
+            "scribe",
+        )
+        .await;
+        assert!(text(&v).contains("you lack"), "no rights the proposer lacks: {v}");
+        let (_, v) = propose("---\nname: other\nmodel: m\n---\nx", "scribe").await;
+        assert!(text(&v).contains("same name"), "{v}");
+        let (_, v) = propose(
+            "---\nname: scribe\nmodel: m\nreports_to: lead\n---\nWrites docs.",
+            "scribe",
+        )
+        .await;
+        assert!(text(&v).contains("A person decides"), "even with may_edit_agents: {v}");
+        let (_, props) = human(&fx, "GET", "/proposals", Value::Null).await;
+        let p = &props[0];
+        assert_eq!(
+            (p["target"].clone(), p["new_agent"].clone()),
+            (Value::Null, json!("scribe")),
+            "{props}"
+        );
+        let (_, inbox) = human(&fx, "GET", "/inbox", Value::Null).await;
+        assert!(inbox.to_string().contains("proposes a new agent scribe"), "{inbox}");
+        let id = p["id"].as_str().unwrap().to_owned();
+        let (s, _) = human(&fx, "POST", &format!("/proposals/{id}/decide"), json!({"apply": true})).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let (scribe_dept, lead_dept) = db
+            .call(|c| {
+                let dept = |n: &str| {
+                    c.query_row("SELECT department_id FROM agents WHERE name=?1", [n], |r| {
+                        r.get::<_, String>(0)
+                    })
+                };
+                Ok((dept("scribe")?, dept("lead")?))
+            })
+            .await
+            .unwrap();
+        assert_eq!(scribe_dept, lead_dept, "it starts in its proposer's department");
     }
 
     #[tokio::test]

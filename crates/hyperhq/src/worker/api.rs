@@ -4522,9 +4522,13 @@ async fn list_proposals(State(st): S, actor: Actor) -> ApiResult<Json<serde_json
         )?;
         let rows: Vec<serde_json::Value> = q
             .query_map([], |r| {
+                let target = r.get::<_, Option<String>>(2)?;
+                let body = r.get::<_, String>(3)?;
+                // No target: a new agent, named in its AGENT.md.
+                let new_agent = target.is_none().then(|| agents::parse(&body).ok().map(|d| d.front.name)).flatten();
                 Ok(json!({
-                    "id": r.get::<_, String>(0)?, "from": r.get::<_, String>(1)?, "target": r.get::<_, Option<String>>(2)?,
-                    "agent_md": r.get::<_, String>(3)?, "reason": r.get::<_, String>(4)?, "status": r.get::<_, String>(5)?,
+                    "id": r.get::<_, String>(0)?, "from": r.get::<_, String>(1)?, "target": target, "new_agent": new_agent,
+                    "agent_md": body, "reason": r.get::<_, String>(4)?, "status": r.get::<_, String>(5)?,
                     "created_ms": r.get::<_, i64>(6)?,
                 }))
             })?
@@ -4549,21 +4553,40 @@ async fn decide_proposal(
 ) -> ApiResult<StatusCode> {
     db(&st, move |c| {
         check(c, &actor, Permission::ManageAgents, None)?;
-        let row: Option<(Option<String>, String, String, Option<String>)> = c
+        let row = c
             .query_row(
-                "SELECT target_agent_id, body, status, task_id FROM proposals WHERE id=?1",
+                "SELECT target_agent_id, body, status, task_id, agent_id FROM proposals WHERE id=?1",
                 [&id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    let target: Option<String> = r.get(0)?;
+                    let task: Option<String> = r.get(3)?;
+                    Ok((
+                        target,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        task,
+                        r.get::<_, String>(4)?,
+                    ))
+                },
             )
             .optional()?;
-        let (target, body, status, task) = row.ok_or_else(|| ApiError::NotFound(format!("proposal {id}")))?;
+        let (target, body, status, task, proposer) = row.ok_or_else(|| ApiError::NotFound(format!("proposal {id}")))?;
         if status != "pending" {
             return Err(bad("this proposal was already decided"));
         }
         let tx = c.transaction()?;
         if d.apply {
             let doc = agents::parse(&body).map_err(bad)?;
-            agents::save(&tx, target.as_deref(), &doc, actor.who()).map_err(save_error)?;
+            // A proposed new agent starts in its proposer's department.
+            let department: Option<String> = match target {
+                Some(_) => None,
+                None => tx
+                    .query_row("SELECT department_id FROM agents WHERE id=?1", [&proposer], |r| {
+                        r.get(0)
+                    })
+                    .optional()?,
+            };
+            agents::save_in(&tx, target.as_deref(), &doc, actor.who(), department.as_deref()).map_err(save_error)?;
         }
         tx.execute(
             "UPDATE proposals SET status=?2, decided_by=?3, decided_ms=?4 WHERE id=?1",
