@@ -92,11 +92,15 @@ Each department can also get a monthly token budget (Costs → "Set a budget") a
 
 ### GitHub tokens (hard lock)
 
-Store two fine-grained tokens as company secrets: `GITHUB_TOKEN` (may merge) and `GITHUB_TOKEN_NO_MERGE` (contents and pull requests write, no merge or administration). Agents without `may_merge: true` that list `GITHUB_TOKEN` (as a secret or through a connector's `secret:GITHUB_TOKEN`) receive the merge-less one under the same name; if it is missing they get none.
+Store two fine-grained tokens as company secrets: `GITHUB_TOKEN` (may merge) and `GITHUB_TOKEN_NO_MERGE`. Agents without `may_merge: true` that list `GITHUB_TOKEN` (as a secret or through a connector's `secret:GITHUB_TOKEN`) receive the merge-less one under the same name; if it is missing they get none. The swap only applies to the name `GITHUB_TOKEN`: a connector that refers to any other secret name hands its token to every agent.
+
+Fine-grained tokens cannot allow pushing while refusing merges: merging a pull request needs Contents write. Pick one for `GITHUB_TOKEN_NO_MERGE`:
+- Contents **read**, Pull requests and Issues write: agents comment, review and open issues, but cannot push branches (tested: merge and branch creation answer 403).
+- Contents **write**, Pull requests and Issues write, plus a branch ruleset on the default branch that requires an approving review: agents push branches and open pull requests; GitHub refuses their merges until someone else approves. GitHub does not let an author approve their own pull request, so this needs the tokens to belong to a separate account (a machine user), not to the person who approves. Not tested yet.
 
 ### Mail (hard lock)
 
-Agents only write drafts (`send_mail`); a person sends or discards each one in the inbox. Sending uses the company secrets `MAIL_SMTP_URL` (with TLS, e.g. `smtps://user:password@mail.example.org:465`) and `MAIL_FROM`; runs never receive these two, even if an AGENT.md lists them.
+Agents only write drafts (`send_mail`); a person sends or discards each one in the inbox. Sending uses the company secrets `MAIL_SMTP_URL` (with TLS, e.g. `smtps://user:password@mail.example.org:465`) and `MAIL_FROM`; runs never receive these two, even if an AGENT.md lists them. These secrets are only for agent mail: notification e-mail has its own SMTP setting (next section), and setting one does not set the other.
 
 ### Notifications (Telegram, e-mail)
 

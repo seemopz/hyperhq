@@ -1,0 +1,5 @@
+{"emit":{"type":"system","subtype":"init","session_id":"fake-session","model":"fake"}}
+{"mcp_call":{"name":"get_task","arguments":{}}}
+{"mcp_call":{"name":"read_knowledge","arguments":{"title":"Vault"}}}
+{"write_file":{"path":"results/answer.txt","content":"The code is 4711.\nGrüße\n"}}
+{"emit":{"type":"result","subtype":"success","is_error":false,"result":"Done.","num_turns":1,"session_id":"fake-session"}}

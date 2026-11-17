@@ -55,6 +55,11 @@ pub fn decide(r: &RunReport) -> Outcome {
     if r.stop == Some(StopReason::WaitingHuman) {
         return Outcome::WaitingHuman;
     }
+    // A deliberate stop (Stop button, reassign, close) wins over a `result` the CLI emitted
+    // before it lingered: that text is not the agent's final word.
+    if r.stop == Some(StopReason::User) {
+        return Outcome::Stopped;
+    }
     let success = r.result.as_ref().is_some_and(ResultEvent::is_success);
     // The CLI's synthetic message for "Credit balance is too low" (CLI 2.1.312 source).
     if r.api_error.as_deref() == Some("billing_error") && !success {
@@ -168,6 +173,10 @@ mod tests {
             Outcome::TimeoutMaxRuntime
         );
         assert_eq!(decide(&report(None, 0, Some(StopReason::User))), Outcome::Stopped);
+        assert_eq!(
+            decide(&report(res("success", false), 0, Some(StopReason::User))),
+            Outcome::Stopped
+        );
         assert_eq!(
             decide(&report(None, 0, Some(StopReason::Shutdown))),
             Outcome::Interrupted

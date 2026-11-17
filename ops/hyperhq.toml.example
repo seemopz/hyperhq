@@ -37,7 +37,7 @@ chat_pool = 2
 # telegram_bot_token_file = "/var/lib/hyperhq/telegram.token"
 # [notify.smtp]
 # host = "smtp.example.org"
-# port = 587
+# port = 587  # STARTTLS; 465 = implicit TLS
 # username = "hyperhq@example.org"
 # password_file = "/var/lib/hyperhq/smtp.password"
 # from = "HyperHQ <hyperhq@example.org>"

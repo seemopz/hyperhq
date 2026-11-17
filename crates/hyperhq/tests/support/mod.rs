@@ -191,6 +191,18 @@ impl Stack {
         body: Value,
         cookie: Option<&str>,
     ) -> Option<(u16, hyper::HeaderMap, Value)> {
+        let (status, headers, bytes) = self.raw_bytes(method, path, body, cookie).await?;
+        Some((status, headers, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+    }
+
+    /// Like `raw_request`, with the body as sent (for downloads).
+    pub async fn raw_bytes(
+        &self,
+        method: &str,
+        path: &str,
+        body: Value,
+        cookie: Option<&str>,
+    ) -> Option<(u16, hyper::HeaderMap, Bytes)> {
         let stream = tokio::net::TcpStream::connect(("127.0.0.1", self.port)).await.ok()?;
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.ok()?;
         tokio::spawn(conn);
@@ -211,7 +223,7 @@ impl Stack {
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         let bytes = resp.into_body().collect().await.ok()?.to_bytes();
-        Some((status, headers, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+        Some((status, headers, bytes))
     }
 
     pub async fn api(&self, method: &str, path: &str, body: Value) -> Value {

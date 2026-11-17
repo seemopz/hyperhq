@@ -3,7 +3,7 @@ import { api, apiText, co, getLive, type Agent, type Department, type LiveRun, t
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { useHotkeys } from "../hotkeys";
-import { Avatar, Button, Empty, ErrorLine, hasDraft, Leader, Modal, Pane, Spinner, useAction, useDraft, useToast, when, useShell } from "./common";
+import { Avatar, Button, Empty, ErrorLine, hasDraft, Key, Leader, Modal, Pane, Spinner, useAction, useDraft, useToast, when, useShell } from "./common";
 import { AgentEditor, NAME, useJsonDraft, type Doc } from "./AgentEditor";
 import { newSeed } from "../bot";
 import "./Agents.css";
@@ -173,7 +173,7 @@ export function Agents() {
       <Pane name="org" h1 title={`agents${data ? ` · ${data.agents.length}` : ""} · org chart`} className="grow flush">
         <div className="tools">
           <Button variant="primary" onClick={() => setAdding(true)}>[n] New agent</Button>
-          <span className="fhint">j/k · enter · c chat · n new</span>
+          <span className="fhint">j/k · <Key k="enter" /> · c chat · n new</span>
         </div>
         <ErrorLine error={error ?? act.error} />
         {data && data.agents.length === 0 ? <Empty title="No agents yet." hint="Create one, or start from a template." /> : data && (
@@ -458,7 +458,7 @@ export function AgentView({ id }: { id: string }) {
     { key: "p", text: data?.agent.paused ? "resume" : "pause", status: true, run: pause },
     { key: "esc", text: "agents", status: true, run: () => (location.hash = href({ view: "agents" })) },
   ]);
-  const back = <a className="btn ghost ag-back" href={href({ view: "agents" })}>esc ← agents</a>;
+  const back = <a className="btn ghost ag-back" href={href({ view: "agents" })}><Key k="esc" /> ← agents</a>;
   if (!data) {
     return (
       <Pane name="main" h1 title="agent" className="full">
