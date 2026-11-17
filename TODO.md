@@ -26,12 +26,10 @@
    - Avatars for people (agents have pixel bots, `web/src/bot.ts`); agent avatars show blocked once a live source has it (`status` prop of `Avatar`).
 3. [ ] **Claude login via web terminal.** xterm.js in the browser, PTY on the server, one `CLAUDE_CONFIG_DIR` per person. Depends on 1. ~2–3 days.
 4. [ ] **Remote worker** (variant A): whole worker on another host, sockets forwarded over SSH, one forward user per company. First check whether Tailscale SSH forwards Unix sockets. ~1 day without code, 2–3 days native (TCP + per-company token).
-5. [ ] **Pick a design.** Three to choose from: the current tty, PR #54 (tty reworked) and PR #59 (fresh). Merge one, close the others.
-6. [ ] **Open points from the 2026-11-16 live test** (fixed items are in PRs #52–#79; state in `docs/HANDOFF.md`):
-   - Connector presets in PR #48 store tokens as `secret:<name>:token`; the may_merge swap only applies to `GITHUB_TOKEN`, so a GitHub preset gives every agent a merge-capable token.
+5. [x] **Pick a design.** 2026-11-17: the tty rework (#54) is merged, with key symbols and the nav search taken over from the fresh design; #59 is closed.
+6. [ ] **Open points from the 2026-11-16 live test** (fixed items are in PRs #52–#83; state in `docs/HANDOFF.md`):
    - The `github` connector exposes every default toolset (incl. `delete_repository`); consider `--toolsets` in presets.
    - A passing auth error marks a valid credential refused until someone clicks "Use again" or replaces it (#78); consider retrying a refused credential after a while.
-   - The intro on Admin → Claude access still says runs move on only for used-up credit and rate limits; add "or when it is refused" (`web/src/views/company/Credentials.tsx`, also touched by PR #50).
    - An open browser tab keeps running the old web bundle after a deploy until it is reloaded; consider a "new version, reload" hint.
 
 5. [ ] **Onboarding guide (Hypi) leftovers** (branch `feat/onboarding-guide`, review minors):
