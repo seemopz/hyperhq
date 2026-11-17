@@ -76,7 +76,7 @@ The left column has up to four blocks. Admins see all four, members the first th
 
 | Block | Entries (key) | URL |
 |---|---|---|
-| **work** | **Inbox** (`1`), **Board** (`2`), **Projects** (`3`), **Docs** (`4`), **Notes** (`5`) | `#/inbox`, `#/board`, `#/projects`, `#/docs`, `#/notes` |
+| **work** | **Dashboard** (`d`), **Inbox** (`1`), **Board** (`2`), **Projects** (`3`), **Docs** (`4`), **Notes** (`5`) | `#/dashboard`, `#/inbox`, `#/board`, `#/projects`, `#/docs`, `#/notes` |
 | **team** | **Departments** (`6`), **Agents** (`7`), **People** (`8`) | `#/team/departments`, `#/team/agents`, `#/team/people` |
 | **company** | **Mission & goals** (`9`), **Costs** | `#/company/mission`, `#/company/costs` |
 | **admin** | **Settings**, **Claude access**, **Integrations** (tabs: Connectors, Secrets & keys, Approval gates, Nextcloud mirror) and **System** (tabs: Instance for the Owner only, Audit log) | `#/admin/<section>`, e.g. `#/admin/secrets` |
@@ -84,6 +84,18 @@ The left column has up to four blocks. Admins see all four, members the first th
 Single pages: `#/tasks/<id>`, `#/docs/<id>`, `#/notes/<id>`, `#/team/departments/<id>`, `#/team/agents/<id>`, `#/team/chats/<id>`. Routines are on each department's page. Your notifications are under `0` (`#/me`). `q` logs out, `[` and `]` move between panes, `?` lists the keys of the page.
 
 If the Board or Docs are switched off, their links disappear. Until the Owner has set up the company, the page says so and only your notifications work.
+
+### Dashboard
+
+**Dashboard** (`d`) shows the company at a glance and refreshes every 10 seconds. It shows only what you may see elsewhere.
+
+- Five tiles: **running** runs (and how many are queued), **waiting for people** (the cards of your [Inbox](#3-inbox) that need someone, oldest first), **failed or stuck** (failed runs, plus `blocked` tasks the inbox says nothing about, e.g. after a cancelled dependency or a stopped run), **done today** and **tokens this month** (share of the company budget if one is set, with the estimated cost). Each tile opens its page.
+- **needs attention**: those cards, the failed runs, the stuck tasks and every budget at 80 % or more, newest first. **answer** and **open run** open the task, **review** opens the Inbox, where you decide.
+- **budgets**: every budget of this month as a bar; see [Budgets](#budgets).
+- **running now**: the running runs, then the queue in start order, with why a run waits (the agent's current run, a retry time, a paused agent). A run of someone else's chat shows only as "a chat".
+- **recent**: the newest entries of the [audit log](#audit-log). Admins only, as the log itself.
+
+Like the Inbox, cards and tasks count for your departments only; if you are in no department, for all. "Done today" counts tasks set to `done` whose last change was today.
 
 ### Search
 

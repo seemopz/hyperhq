@@ -80,6 +80,8 @@ label > input, label > select, label > textarea { color: var(--fg); }
 .pane > legend::before { content: ""; flex: none; width: 6px; height: 6px; background: var(--line2); }
 .pane > legend > h1, .pane > legend > h2 { display: inline; font: inherit; min-width: 0; }
 .pane > legend > h1 { font-size: 14px; font-weight: 600; color: var(--fg); }
+.pane > legend > .legend-r { margin-left: auto; color: var(--fg3); }
+.pane > legend > .legend-r a { color: var(--vio); text-decoration: none; }
 .pane:focus-within:not(:has(.pane:focus-within)) { border-color: var(--vio-line); }
 .pane:focus-within:not(:has(.pane:focus-within)) > legend::before { background: var(--vio); }
 .pane:focus-within:not(:has(.pane:focus-within)) > legend { color: var(--fg); }

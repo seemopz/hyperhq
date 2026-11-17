@@ -16,7 +16,7 @@ import { jumpGroups, jumpHits, liveText, navBlocks, shellState, snippetParts, ty
 suite("router", () => {
   it("round-trips every route", () => {
     const routes: Route[] = [
-      ...(["me", "inbox", "board", "docs", "notes", "projects", "departments", "agents", "people", "mission", "costs"] as const).map((view) => ({ view })),
+      ...(["me", "dashboard", "inbox", "board", "docs", "notes", "projects", "departments", "agents", "people", "mission", "costs"] as const).map((view) => ({ view })),
       ...(["task", "department", "agent", "chat", "doc", "note"] as const).map((view) => ({ view, id: "x/1" })),
       ...ADMIN_SECTIONS.map(([section]) => ({ view: "admin" as const, section })),
     ];
@@ -236,7 +236,7 @@ suite("nav", () => {
   const texts = (role: string, owner: boolean) => navBlocks(role, owner).map((b) => [b.title, b.items.map((i) => i.text)]);
   it("gives members work, team and company", () => {
     expect(texts("member", false)).toEqual([
-      ["work", ["Inbox", "Board", "Projects", "Docs", "Notes"]],
+      ["work", ["Dashboard", "Inbox", "Board", "Projects", "Docs", "Notes"]],
       ["team", ["Departments", "Agents", "People"]],
       ["company", ["Mission & goals", "Costs"]],
     ]);
@@ -248,8 +248,9 @@ suite("nav", () => {
     expect(system(false)).toEqual({ view: "admin", section: "audit" });
     expect(texts("member", true)).toHaveLength(3);
   });
-  it("numbers the items 1-9 in order", () => {
-    const items = navBlocks("admin", true).flatMap((b) => b.items);
+  it("gives the Dashboard d and numbers the other items 1-9 in order", () => {
+    const items = navBlocks("admin", true).flatMap((b) => b.items).slice(1);
+    expect(navBlocks("member", false)[0].items[0].key).toBe("d");
     expect(items.slice(0, 9).map((i) => [i.key, i.text])).toEqual([
       ["1", "Inbox"], ["2", "Board"], ["3", "Projects"], ["4", "Docs"], ["5", "Notes"], ["6", "Departments"],
       ["7", "Agents"], ["8", "People"], ["9", "Mission & goals"],

@@ -338,13 +338,14 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `main.tsx` | Mounts `<App/>`. |
 | `App.tsx` | Session check (`/auth/me`), login form, re-login overlay on `SESSION_ENDED`, the shell (`navBlocks`: work, team, company and, for admins, admin; keys 1-9), the nav search (`Jump`: title hits on the client, `GET /search` hits grouped by `jumpGroups`) and view selection by route. |
 | `api.ts` | `api()` fetch wrapper (always JSON, raises `ApiError`, fires `SESSION_ENDED` on 401), `apiText()`, `co(method, path)` for company calls (`/api/company/…`), shared types. |
-| `router.ts` | Hash routes without a company: `#/inbox`, `#/tasks/<id>`, `#/notes/<id>`, `#/team/agents`, `#/team/people`, `#/company/mission|costs`, `#/admin/<section>` (`ADMIN_SECTIONS`) and `#/me`: `parse`, `href`, `useRoute`. |
+| `router.ts` | Hash routes without a company: `#/dashboard`, `#/inbox`, `#/tasks/<id>`, `#/notes/<id>`, `#/team/agents`, `#/team/people`, `#/company/mission|costs`, `#/admin/<section>` (`ADMIN_SECTIONS`) and `#/me`: `parse`, `href`, `useRoute`. |
 | `poll.ts` | `usePoll`: load now and every N ms while the tab is visible; only the newest answer wins. |
 | `events.ts` | Turns stored stream-json lines into readable lines for the live run view. |
 | `board.ts` | Board columns and sorting. |
 | `markdown.tsx` | Minimal Markdown → React elements (no HTML), for result previews. |
 | `styles.css` | All styles. |
 | `logic.test.ts` | Vitest unit tests for router, board, events, documents, labels, markdown. |
+| `views/Dashboard.tsx` | The company at a glance: tiles, needs attention, budgets, running and queued runs (`/live`, `/queue`), recent audit entries (admins). Reads the Inbox sources through `loadInbox`. |
 | `views/Inbox.tsx` | "Waiting for me": inbox items, approvals, plans, proposals, mails, gate requests, task release. |
 | `views/Board.tsx` | Kanban by status, filters, new task. |
 | `views/Task.tsx` | Task detail: thread, edit, dependencies, documents, runs with live protocol (polls `/runs/{id}/events?after=`), stop, artifacts. |

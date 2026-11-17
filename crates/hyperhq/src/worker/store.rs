@@ -488,6 +488,14 @@ pub fn queued_runs(c: &Connection, now: i64) -> anyhow::Result<Vec<Run>> {
     Ok(st.query_map([now], run_row)?.collect::<Result<_, _>>()?)
 }
 
+/// Every queued run in start order, also those in backoff or of a paused agent (the dashboard's queue).
+pub fn all_queued_runs(c: &Connection) -> anyhow::Result<Vec<Run>> {
+    let mut st = c.prepare(&format!(
+        "SELECT {RUN_COLS} FROM runs WHERE status='queued' ORDER BY not_before_ms, created_ms, id"
+    ))?;
+    Ok(st.query_map([], run_row)?.collect::<Result<_, _>>()?)
+}
+
 pub fn running_runs(c: &Connection) -> anyhow::Result<Vec<Run>> {
     let mut st = c.prepare(&format!("SELECT {RUN_COLS} FROM runs WHERE status='running'"))?;
     Ok(st.query_map([], run_row)?.collect::<Result<_, _>>()?)

@@ -29,7 +29,7 @@ export const groupSections = (sections: AdminSection[], owner: boolean) => secti
 export const adminGroup = (section: AdminSection) => ADMIN_GROUPS.find(([, list]) => list.includes(section))!;
 
 export type Route =
-  | { view: "me" | "inbox" | "board" | "docs" | "notes" | "projects" | "departments" | "agents" | "people" | "mission" | "costs" }
+  | { view: "me" | "dashboard" | "inbox" | "board" | "docs" | "notes" | "projects" | "departments" | "agents" | "people" | "mission" | "costs" }
   | { view: "task" | "department" | "agent" | "chat" | "doc" | "note"; id: string }
   | { view: "admin"; section: AdminSection };
 
@@ -37,6 +37,7 @@ export function parse(hash: string): Route {
   const [a, b, c] = hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
   switch (a) {
     case "me":
+    case "dashboard":
     case "board":
     case "projects":
       return { view: a };
