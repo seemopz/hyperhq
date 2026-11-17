@@ -1,4 +1,5 @@
-//! Two-way Telegram: linking a person's chat with a one-time deep link.
+//! Two-way Telegram: linking a person's chat with a one-time deep link, and turning replies to
+//! notifications into task comments (design: docs/telegram-chat.md).
 
 use std::{collections::HashMap, sync::Arc, sync::Mutex, time::Duration};
 
@@ -10,10 +11,11 @@ use axum::{
     routing::post,
 };
 use base64ct::Encoding;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 
-use crate::front::{FrontState, csrf_ok, current_user, error};
+use crate::auth::User;
+use crate::front::{Caller, FrontState, csrf_ok, current_user, error, identity_headers, worker};
 
 const CODE_TTL_MS: i64 = 10 * 60_000;
 
@@ -91,9 +93,7 @@ async fn start_link(State(st): State<Arc<FrontState>>, headers: HeaderMap) -> Re
     Json(json!({ "url": format!("https://t.me/{bot}?start={code}") })).into_response()
 }
 
-// Called by the bot's poll loop (next task).
-#[allow(dead_code)]
-/// Consumes `code` and links `chat_id` to the person who asked for it; returns the bot's username.
+/// Consumes `code` and links `chat_id` to the person who asked for it; returns their username.
 pub(crate) async fn link(st: &FrontState, code: &str, chat_id: i64) -> Result<String, &'static str> {
     let taken = st.telegram.codes.lock().unwrap().remove(code);
     let Some((user_id, exp)) = taken else {
@@ -102,23 +102,22 @@ pub(crate) async fn link(st: &FrontState, code: &str, chat_id: i64) -> Result<St
     if exp <= crate::db::now_ms() {
         return Err("link code expired");
     }
-    let bot = bot_username(st).await.ok_or("could not reach Telegram")?;
     let chat = chat_id.to_string();
     let cfg = json!({"kind": "telegram", "chat_id": chat, "verified": true}).to_string();
     st.db
         .call(move |c| {
             let tx = c.transaction()?;
             // A code outlives the session sweep of a disabling: check the person again.
-            let active = tx
+            let Some(username) = tx
                 .query_row(
-                    "SELECT 1 FROM users WHERE id=?1 AND disabled=0 AND directory_missing=0",
+                    "SELECT username FROM users WHERE id=?1 AND disabled=0 AND directory_missing=0",
                     [&user_id],
-                    |_| Ok(()),
+                    |r| r.get::<_, String>(0),
                 )
-                .is_ok();
-            if !active {
-                return Ok(false);
-            }
+                .optional()?
+            else {
+                return Ok(None);
+            };
             // One chat belongs to one person: the last link wins.
             tx.execute(
                 "DELETE FROM user_channels WHERE kind='telegram' AND user_id<>?1
@@ -135,21 +134,231 @@ pub(crate) async fn link(st: &FrontState, code: &str, chat_id: i64) -> Result<St
                 params![crate::db::now_ms(), format!("human:{user_id}"), user_id],
             )?;
             tx.commit()?;
-            Ok(true)
+            Ok(Some(username))
         })
         .await
         .map_err(|e| {
             tracing::error!("telegram link: {e:#}");
             "internal error"
         })?
-        .then_some(bot)
         .ok_or("unknown or used link code")
+}
+
+const NOT_LINKED: &str = "This chat is not linked. Connect Telegram under Notifications in HyperHQ.";
+const EXPIRED: &str = "This link has expired. Open HyperHQ and connect again.";
+/// Notification kinds that ask for a decision; a comment does not make it.
+const DECISIONS: &[&str] = &["approval", "plan", "mail", "delivery_review", "agent_change"];
+
+/// The reply text for one Telegram update, or `None` to stay silent (spec: "Receiving", 1-8).
+pub(crate) async fn handle(st: &FrontState, update: &serde_json::Value) -> Option<String> {
+    let m = &update["message"];
+    let chat = m["chat"]["id"].as_i64()?;
+    if m["chat"]["type"] != "private" || m["from"]["id"].as_i64() != Some(chat) {
+        return None;
+    }
+    let text = m["text"].as_str().unwrap_or("");
+    if text
+        .split_whitespace()
+        .next()
+        .is_some_and(|c| c.split('@').next() == Some("/start"))
+    {
+        let code = text.split_whitespace().nth(1).unwrap_or("");
+        return Some(match link(st, code, chat).await {
+            Ok(name) => format!("Linked to {name}. Reply to a notification to comment on its task."),
+            Err(_) => EXPIRED.into(),
+        });
+    }
+    let chat_s = chat.to_string();
+    let Some(user) = linked_person(st, &chat_s).await else {
+        return Some(NOT_LINKED.into());
+    };
+    let Some(replied) = m["reply_to_message"]["message_id"].as_i64() else {
+        return Some("Reply to a notification to comment on its task.".into());
+    };
+    let (_, token) = st.notifier.telegram()?;
+    let bot = crate::notify::bot_id(&token).to_owned();
+    let uid = user.id.clone();
+    let sent = st
+        .db
+        .call(move |c| {
+            Ok(c.query_row(
+                "SELECT company, task_id, kind FROM telegram_sent
+                 WHERE bot_id=?1 AND chat_id=?2 AND message_id=?3 AND user_id=?4 AND task_id IS NOT NULL",
+                params![bot, chat_s, replied, uid],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            )
+            .optional()?)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!("telegram: looking up the replied-to message: {e:#}");
+            None
+        });
+    let Some((company, task, kind)) = sent else {
+        return Some("You can't reply to this message.".into());
+    };
+    if text.is_empty() {
+        return Some("Only text replies are posted.".into());
+    }
+    let ident = identity_headers(st, &Caller::User(user.clone()));
+    let mut headers: Vec<(&str, &str)> = ident.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    headers.push(("content-type", "application/json"));
+    headers.push(("x-hyperhq-via", "telegram"));
+    let body = json!({ "body": text }).to_string();
+    let uri = format!("/tasks/{task}/comments");
+    let res = worker(st, &company)
+        .request(Method::POST, &uri, &headers, body.into())
+        .await;
+    let res = match res {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(user = %user.id, %company, %task, "telegram comment: worker unreachable: {e:#}");
+            return Some("Could not post the comment. Try again later.".into());
+        }
+    };
+    match res.status {
+        StatusCode::CREATED => {
+            let mut out = String::from("Posted as a comment.");
+            if res.json::<serde_json::Value>().is_ok_and(|v| v["answered"] == true) {
+                out.push_str(" This answered the agent's open question.");
+            }
+            if DECISIONS.contains(&kind.as_str()) {
+                out.push_str(" This did not decide it; open HyperHQ to decide");
+                match st.notifier.link(Some(&task)) {
+                    Some(l) => out.push_str(&format!(": {l}")),
+                    None => out.push('.'),
+                }
+            }
+            Some(out)
+        }
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => Some("You can't comment on this task.".into()),
+        s => {
+            tracing::warn!(user = %user.id, %company, %task, status = %s, "telegram comment: worker refused");
+            Some("Could not post the comment. Try again later.".into())
+        }
+    }
+}
+
+/// The active person whose verified Telegram channel (on or off) has this chat id.
+async fn linked_person(st: &FrontState, chat: &str) -> Option<User> {
+    let chat = chat.to_owned();
+    st.db
+        .call(move |c| {
+            Ok(c.query_row(
+                "SELECT u.id,u.username,u.email,u.name,u.instance_admin
+                 FROM user_channels ch JOIN users u ON u.id=ch.user_id
+                 WHERE ch.kind='telegram' AND json_extract(ch.config,'$.chat_id')=?1
+                   AND json_extract(ch.config,'$.verified')=1
+                   AND u.disabled=0 AND u.directory_missing=0",
+                [chat],
+                |r| {
+                    Ok(User {
+                        id: r.get(0)?,
+                        username: r.get(1)?,
+                        email: r.get(2)?,
+                        name: r.get(3)?,
+                        instance_admin: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!("telegram: finding the person: {e:#}");
+            None
+        })
+}
+
+/// Another poller or a webhook holds the bot.
+#[derive(Debug)]
+struct Conflict;
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Telegram answered 409 Conflict: another poller or a webhook is using this bot")
+    }
+}
+impl std::error::Error for Conflict {}
+
+fn poll_client() -> reqwest::Client {
+    // Above the 25 s long-poll; the shared client's 15 s would cut it off.
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(35))
+        .build()
+        .expect("reqwest client")
+}
+
+/// Long-polls Telegram for replies and answers them, until the process ends.
+pub async fn poll_loop(st: Arc<FrontState>) {
+    let http = poll_client();
+    let (mut offset, mut backoff, mut warned) = (0i64, 5u64, false);
+    loop {
+        match poll_once(&st, &http, &mut offset).await {
+            Ok(false) => tokio::time::sleep(Duration::from_secs(30)).await,
+            Ok(true) => (backoff, warned) = (5, false),
+            Err(e) => {
+                if e.is::<Conflict>() {
+                    if !std::mem::replace(&mut warned, true) {
+                        tracing::warn!("telegram polling: {e}");
+                    }
+                } else {
+                    tracing::warn!("telegram polling failed: {e:#}");
+                }
+                tokio::time::sleep(Duration::from_secs(backoff)).await;
+                backoff = (backoff * 2).min(60);
+            }
+        }
+    }
+}
+
+/// One `getUpdates` round: handles and answers each update. `Ok(false)`: no bot token.
+async fn poll_once(st: &FrontState, http: &reqwest::Client, offset: &mut i64) -> anyhow::Result<bool> {
+    let Some((api, token)) = st.notifier.telegram() else {
+        return Ok(false);
+    };
+    // The URL carries the token: errors leave without it.
+    let r = http
+        .post(format!("{api}/bot{token}/getUpdates"))
+        .json(&json!({"offset": *offset, "timeout": 25, "allowed_updates": ["message"]}))
+        .send()
+        .await
+        .map_err(|e| e.without_url())?;
+    if r.status() == StatusCode::CONFLICT {
+        return Err(Conflict.into());
+    }
+    anyhow::ensure!(r.status().is_success(), "getUpdates answered {}", r.status());
+    let v: serde_json::Value = r.json().await.map_err(|e| e.without_url())?;
+    for u in v["result"].as_array().into_iter().flatten() {
+        if let Some(text) = handle(st, u).await {
+            let m = &u["message"];
+            let sent = http
+                .post(format!("{api}/bot{token}/sendMessage"))
+                .json(&json!({
+                    "chat_id": m["chat"]["id"], "text": text,
+                    "reply_parameters": {"message_id": m["message_id"]},
+                    "link_preview_options": {"is_disabled": true},
+                }))
+                .send()
+                .await;
+            match sent {
+                Ok(r) if r.status().is_success() => {}
+                Ok(r) => tracing::warn!("telegram reply answered {}", r.status()),
+                Err(e) => tracing::warn!("telegram reply failed: {}", e.without_url()),
+            }
+        }
+        // Advance even when the reply failed: a retry would post the comment twice.
+        if let Some(id) = u["update_id"].as_i64() {
+            *offset = (*offset).max(id + 1);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::front::tests::{PW, send_with, session, state_with_telegram};
+    use axum::http::HeaderMap;
     use serde_json::Value;
 
     async fn mock_api() -> String {
@@ -203,7 +412,7 @@ mod tests {
         let code = url.strip_prefix("https://t.me/hq_bot?start=").expect(url);
         assert_eq!(code.len(), 43);
 
-        assert_eq!(link(&st, code, 42).await.as_deref(), Ok("hq_bot"));
+        assert_eq!(link(&st, code, 42).await.as_deref(), Ok("ada"));
         let ada = user_id(&st, "ada").await;
         let r = rows(&st).await;
         assert_eq!(r.len(), 1);
@@ -304,5 +513,223 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(audit, 0);
+    }
+
+    type Seen = Arc<Mutex<Vec<(Option<String>, Option<String>, Value)>>>;
+
+    /// A worker that records `(user id, via, body)` of each comment and answers 201.
+    fn mock_worker(st: &FrontState, answered: bool) -> Seen {
+        let seen: Seen = Default::default();
+        let s = seen.clone();
+        let app = Router::new().route(
+            "/tasks/{id}/comments",
+            post(move |headers: HeaderMap, Json(b): Json<Value>| async move {
+                let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(str::to_owned);
+                s.lock().unwrap().push((h("x-hyperhq-user-id"), h("x-hyperhq-via"), b));
+                (
+                    StatusCode::CREATED,
+                    Json(json!({"id": "c1", "task_id": "t1", "answered": answered})),
+                )
+            }),
+        );
+        std::fs::create_dir_all(&st.cfg.run_dir).unwrap();
+        let l = crate::uds::bind_exclusive(&st.cfg.worker_socket("one")).unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await });
+        seen
+    }
+
+    /// Ada is linked to chat 42; messages 10 (question), 11 (approval) and 12 (somebody else's) exist.
+    async fn seed(st: &FrontState) -> String {
+        let ada = user_id(st, "ada").await;
+        let a = ada.clone();
+        st.db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO user_channels(user_id, kind, config, enabled) VALUES(?1, 'telegram', ?2, 0)",
+                    params![
+                        a,
+                        json!({"kind": "telegram", "chat_id": "42", "verified": true}).to_string()
+                    ],
+                )?;
+                for (id, kind, uid) in [
+                    (10, "question", a.as_str()),
+                    (11, "approval", a.as_str()),
+                    (12, "question", "other"),
+                ] {
+                    c.execute(
+                        "INSERT INTO telegram_sent VALUES('123', '42', ?1, 'one', 't1', ?2, ?3, 0)",
+                        params![id, kind, uid],
+                    )?;
+                }
+                c.execute(
+                    "INSERT INTO telegram_sent VALUES('123', '42', 13, 'one', NULL, 'system', ?1, 0)",
+                    [&a],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        ada
+    }
+
+    fn upd(chat_type: &str, from: i64, text: Option<&str>, reply: Option<i64>) -> Value {
+        let mut m = json!({"message_id": 99, "chat": {"id": 42, "type": chat_type}, "from": {"id": from}});
+        if let Some(t) = text {
+            m["text"] = t.into();
+        }
+        if let Some(r) = reply {
+            m["reply_to_message"] = json!({"message_id": r});
+        }
+        json!({"update_id": 7, "message": m})
+    }
+
+    async fn fixture(answered: bool) -> (tempfile::TempDir, Arc<FrontState>, Seen, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with_telegram(dir.path(), mock_api().await).await;
+        let seen = mock_worker(&st, answered);
+        let ada = seed(&st).await;
+        (dir, st, seen, ada)
+    }
+
+    #[tokio::test]
+    async fn a_reply_becomes_a_comment() {
+        let (_d, st, seen, ada) = fixture(true).await;
+        let r = handle(&st, &upd("private", 42, Some("sda1"), Some(10))).await.unwrap();
+        assert_eq!(r, "Posted as a comment. This answered the agent's open question.");
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(got, vec![(Some(ada), Some("telegram".into()), json!({"body": "sda1"}))]);
+
+        let (_d, st, _seen, _) = fixture(false).await;
+        let r = handle(&st, &upd("private", 42, Some("hi"), Some(10))).await.unwrap();
+        assert_eq!(r, "Posted as a comment.");
+    }
+
+    #[tokio::test]
+    async fn a_reply_to_an_approval_says_it_decided_nothing() {
+        let (_d, st, seen, _) = fixture(false).await;
+        let r = handle(&st, &upd("private", 42, Some("ok"), Some(11))).await.unwrap();
+        assert!(r.starts_with("Posted as a comment."), "{r}");
+        assert!(r.contains("did not decide"), "{r}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn strangers_and_old_links_get_help() {
+        let (_d, st, seen, ada) = fixture(false).await;
+        let not_linked = "This chat is not linked. Connect Telegram under Notifications in HyperHQ.";
+        let mut stranger = upd("private", 55, Some("hi"), Some(10));
+        stranger["message"]["chat"]["id"] = 55.into();
+        assert_eq!(handle(&st, &stranger).await.as_deref(), Some(not_linked));
+        for (cfg, active) in [
+            (json!({"kind": "telegram", "chat_id": "42"}), "disabled=0"),
+            (
+                json!({"kind": "telegram", "chat_id": "42", "verified": true}),
+                "disabled=1",
+            ),
+            (
+                json!({"kind": "telegram", "chat_id": "42", "verified": true}),
+                "directory_missing=1",
+            ),
+        ] {
+            let a = ada.clone();
+            st.db
+                .call(move |c| {
+                    c.execute("UPDATE user_channels SET config=?1", [cfg.to_string()])?;
+                    c.execute(&format!("UPDATE users SET {active} WHERE id=?1"), [a])?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let r = handle(&st, &upd("private", 42, Some("hi"), Some(10))).await;
+            assert_eq!(r.as_deref(), Some(not_linked), "{active}");
+        }
+        assert!(seen.lock().unwrap().is_empty(), "the worker saw nothing");
+    }
+
+    #[tokio::test]
+    async fn a_reply_to_someone_elses_message_is_refused() {
+        let (_d, st, seen, _) = fixture(false).await;
+        for id in [12, 13, 14] {
+            let r = handle(&st, &upd("private", 42, Some("hi"), Some(id))).await;
+            assert_eq!(r.as_deref(), Some("You can't reply to this message."), "{id}");
+        }
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn group_chats_are_ignored() {
+        let (_d, st, seen, _) = fixture(false).await;
+        assert_eq!(handle(&st, &upd("group", 42, Some("hi"), Some(10))).await, None);
+        // A private chat whose sender is somebody else is not the account's own chat either.
+        assert_eq!(handle(&st, &upd("private", 43, Some("hi"), Some(10))).await, None);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_reply_and_no_text_get_help() {
+        let (_d, st, seen, _) = fixture(false).await;
+        let r = handle(&st, &upd("private", 42, Some("hi"), None)).await;
+        assert_eq!(r.as_deref(), Some("Reply to a notification to comment on its task."));
+        let r = handle(&st, &upd("private", 42, None, Some(10))).await;
+        assert_eq!(r.as_deref(), Some("Only text replies are posted."));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_links_or_explains() {
+        let (_d, st, _seen, ada) = fixture(false).await;
+        let r = handle(&st, &upd("private", 42, Some("/start nope"), None)).await;
+        assert_eq!(r.as_deref(), Some(EXPIRED));
+        let r = handle(&st, &upd("private", 42, Some("/start"), None)).await;
+        assert_eq!(r.as_deref(), Some(EXPIRED));
+        let exp = crate::db::now_ms() + 60_000;
+        st.telegram.codes.lock().unwrap().insert("good".into(), (ada, exp));
+        let r = handle(&st, &upd("private", 42, Some("/start good"), None)).await;
+        assert_eq!(
+            r.as_deref(),
+            Some("Linked to ada. Reply to a notification to comment on its task.")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_loop_answers_through_the_mock() {
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Default::default();
+        let (c1, c2) = (calls.clone(), calls.clone());
+        let api = Router::new()
+            .route(
+                "/bot123:TOKEN/getUpdates",
+                post(move |Json(b): Json<Value>| async move {
+                    c1.lock().unwrap().push(("getUpdates".into(), b));
+                    Json(json!({"ok": true, "result": [upd("private", 42, Some("sda1"), Some(10))]}))
+                }),
+            )
+            .route(
+                "/bot123:TOKEN/sendMessage",
+                post(move |Json(b): Json<Value>| async move {
+                    c2.lock().unwrap().push(("sendMessage".into(), b));
+                    Json(json!({"ok": true, "result": {"message_id": 5}}))
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, api).await });
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with_telegram(dir.path(), format!("http://{addr}")).await;
+        let seen = mock_worker(&st, true);
+        seed(&st).await;
+
+        let mut offset = 0;
+        assert!(poll_once(&st, &poll_client(), &mut offset).await.unwrap());
+        assert_eq!(offset, 8);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let calls = calls.lock().unwrap().clone();
+        assert_eq!(
+            calls[0].1,
+            json!({"offset": 0, "timeout": 25, "allowed_updates": ["message"]})
+        );
+        assert_eq!(calls[1].0, "sendMessage");
+        assert_eq!(calls[1].1["reply_parameters"]["message_id"], 99);
+        assert_eq!(calls[1].1["chat_id"], 42);
+        assert!(calls[1].1["text"].as_str().unwrap().starts_with("Posted as a comment."));
     }
 }

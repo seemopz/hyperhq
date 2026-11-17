@@ -169,7 +169,7 @@ pub(crate) async fn current_user(st: &FrontState, headers: &HeaderMap) -> Option
 }
 
 /// Who is calling: a logged-in person, or a company-scoped service key passed through to the worker.
-enum Caller {
+pub(crate) enum Caller {
     User(User),
     ServiceKey(String),
 }
@@ -232,7 +232,7 @@ async fn authenticate(
 
 /// Headers the worker trusts. Built from scratch, so nothing a client sends under these names
 /// reaches the worker.
-fn identity_headers(st: &FrontState, caller: &Caller) -> Vec<(&'static str, String)> {
+pub(crate) fn identity_headers(st: &FrontState, caller: &Caller) -> Vec<(&'static str, String)> {
     match caller {
         Caller::User(u) => vec![
             ("x-hyperhq-front", st.secret.clone()),
@@ -676,6 +676,7 @@ pub async fn serve(st: Arc<FrontState>, shutdown: impl Future<Output = ()> + Sen
         "instance",
     ));
     tokio::spawn(crate::system::check_loop(st.clone()));
+    tokio::spawn(crate::telegram::poll_loop(st.clone()));
     if st.cfg.ldap.is_some() {
         tokio::spawn(crate::directory::sync_loop(st.clone()));
     }
@@ -725,7 +726,7 @@ pub(crate) async fn system_request(
     worker(st, slug).request(method, uri, &headers, body).await
 }
 
-fn worker(st: &FrontState, slug: &str) -> Client {
+pub(crate) fn worker(st: &FrontState, slug: &str) -> Client {
     Client::new(st.cfg.worker_socket(slug))
 }
 
