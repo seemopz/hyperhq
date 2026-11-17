@@ -60,6 +60,9 @@ pub enum Channel {
     },
     Telegram {
         chat_id: String,
+        /// Set only by the deep-link flow, never by a request body: the person proved the chat is theirs.
+        #[serde(default)]
+        verified: bool,
     },
     Email {
         address: String,
@@ -88,7 +91,7 @@ impl Channel {
                 check_webhook_url(url)?;
                 anyhow::ensure!(secret.len() >= 16, "the webhook secret needs at least 16 characters");
             }
-            Channel::Telegram { chat_id } => anyhow::ensure!(
+            Channel::Telegram { chat_id, .. } => anyhow::ensure!(
                 !chat_id.is_empty() && chat_id.len() <= 64 && chat_id.chars().all(|c| c.is_ascii_digit() || c == '-'),
                 "a Telegram chat id is a number"
             ),
@@ -224,7 +227,7 @@ struct Transports {
 
 pub struct Notifier {
     http: reqwest::Client,
-    telegram_api: String,
+    pub(crate) telegram_api: String,
     /// The parts set in `hyperhq.toml`: they win over the System page.
     file: Transports,
     live: std::sync::RwLock<Arc<Transports>>,
@@ -381,7 +384,13 @@ impl Notifier {
         })
     }
 
-    pub async fn send(&self, ch: &Channel, m: &Message) -> anyhow::Result<()> {
+    /// The Bot API base and the token, when Telegram is set up.
+    pub fn telegram(&self) -> Option<(String, String)> {
+        Some((self.telegram_api.clone(), self.now().telegram_token.clone()?))
+    }
+
+    /// Sends `m`; for Telegram, returns the id of the message that was sent (when the answer has one).
+    pub async fn send(&self, ch: &Channel, m: &Message) -> anyhow::Result<Option<i64>> {
         let t = self.now();
         // Telegram takes at most 4096 characters; the link always fits after the text.
         let short = cut(&m.text, 3000);
@@ -408,7 +417,7 @@ impl Notifier {
                     .map_err(|e| e.without_url())?;
                 anyhow::ensure!(r.status().is_success(), "webhook answered {}", r.status());
             }
-            Channel::Telegram { chat_id } => {
+            Channel::Telegram { chat_id, .. } => {
                 let token = t
                     .telegram_token
                     .as_deref()
@@ -422,6 +431,8 @@ impl Notifier {
                     // The URL carries the bot token (and webhook URLs may carry secrets).
                     .map_err(|e| e.without_url())?;
                 anyhow::ensure!(r.status().is_success(), "Telegram answered {}", r.status());
+                let v: serde_json::Value = r.json().await.unwrap_or_default();
+                return Ok(v["result"]["message_id"].as_i64());
             }
             Channel::Push { endpoint, p256dh, auth } => {
                 use web_push_native::{Auth, WebPushBuilder, p256::PublicKey};
@@ -457,8 +468,13 @@ impl Notifier {
                 smtp.send(mail).await?;
             }
         }
-        Ok(())
+        Ok(None)
     }
+}
+
+/// The bot's id: the part of a token before the `:`. Safe to store, unlike the token.
+pub(crate) fn bot_id(token: &str) -> &str {
+    token.split(':').next().unwrap_or(token)
 }
 
 impl Notifier {
@@ -593,19 +609,29 @@ async fn put_channel(
     }
     let cfg = serde_json::to_string(&b.channel).unwrap_or_default();
     let kind = slot(&b.channel);
+    let telegram = matches!(b.channel, Channel::Telegram { .. });
     let res = st
         .db
         .call(move |c| {
+            if telegram {
+                // The chat id comes from the verified deep-link flow only; here a person can
+                // just switch the linked chat on or off.
+                return Ok(c.execute(
+                    "UPDATE user_channels SET enabled=?3 WHERE user_id=?1 AND kind=?2",
+                    params![u.id, kind, b.enabled],
+                )?);
+            }
             c.execute(
                 "INSERT INTO user_channels(user_id, kind, config, enabled) VALUES(?1, ?2, ?3, ?4)
                  ON CONFLICT(user_id, kind) DO UPDATE SET config=excluded.config, enabled=excluded.enabled",
                 params![u.id, kind, cfg, b.enabled],
             )?;
-            Ok(())
+            Ok(1)
         })
         .await;
     match res {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(0) => error(StatusCode::NOT_FOUND, "link Telegram first"),
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => {
             tracing::error!("channel: {e:#}");
             error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
@@ -623,10 +649,17 @@ async fn delete_channel(State(st): S, headers: HeaderMap, Path(kind): Path<Strin
     let _ = st
         .db
         .call(move |c| {
-            Ok(c.execute(
+            let n = c.execute(
                 "DELETE FROM user_channels WHERE user_id=?1 AND kind=?2",
                 params![u.id, kind],
-            )?)
+            )?;
+            if n > 0 && kind == "telegram" {
+                c.execute(
+                    "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'telegram.unlink', ?3, '{}')",
+                    params![crate::db::now_ms(), format!("human:{}", u.id), u.id],
+                )?;
+            }
+            Ok(n)
         })
         .await;
     StatusCode::NO_CONTENT.into_response()
@@ -651,7 +684,7 @@ async fn test_channel(State(st): S, headers: HeaderMap, Path(kind): Path<String>
         link: st.notifier.public_url(),
     };
     match st.notifier.send(&ch, &m).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => error(StatusCode::BAD_GATEWAY, &format!("sending failed: {e:#}")),
     }
 }
@@ -739,7 +772,14 @@ pub(crate) async fn deliver(st: &FrontState, user_id: &str, m: &Message) -> (boo
     {
         tried = true;
         match st.notifier.send(ch, m).await {
-            Ok(()) => delivered = true,
+            Ok(sent) => {
+                delivered = true;
+                if let (Channel::Telegram { chat_id, .. }, Some(id), Some((_, token))) =
+                    (ch, sent, st.notifier.telegram())
+                {
+                    record_sent(st, bot_id(&token).to_owned(), chat_id.clone(), id, user_id, m).await;
+                }
+            }
             Err(e) if e.is::<Gone>() => {
                 // A dropped push subscription never comes back; switch it off for good.
                 let (uid, slot) = (user_id.to_owned(), slot.clone());
@@ -759,6 +799,27 @@ pub(crate) async fn deliver(st: &FrontState, user_id: &str, m: &Message) -> (boo
         }
     }
     (tried, delivered)
+}
+
+/// Remembers which Telegram message carried `m`, and drops rows older than 30 days.
+async fn record_sent(st: &FrontState, bot: String, chat: String, id: i64, user_id: &str, m: &Message) {
+    let (uid, m) = (user_id.to_owned(), m.clone());
+    let now = crate::db::now_ms();
+    let res = st
+        .db
+        .call(move |c| {
+            c.execute("DELETE FROM telegram_sent WHERE sent_ms < ?1", [now - 30 * 86_400_000])?;
+            c.execute(
+                "INSERT OR REPLACE INTO telegram_sent(bot_id, chat_id, message_id, company, task_id, kind, user_id, sent_ms)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![bot, chat, id, m.company, m.task_id, m.kind, uid, now],
+            )?;
+            Ok(())
+        })
+        .await;
+    if let Err(e) = res {
+        tracing::warn!(user = %user_id, "recording the Telegram message failed: {e:#}");
+    }
 }
 
 /// A push service said the subscription no longer exists (404/410).
@@ -833,12 +894,20 @@ mod tests {
         }
         assert!(
             Channel::Telegram {
-                chat_id: "-1001".into()
+                chat_id: "-1001".into(),
+                verified: false
             }
             .validate()
             .is_ok()
         );
-        assert!(Channel::Telegram { chat_id: "@me".into() }.validate().is_err());
+        assert!(
+            Channel::Telegram {
+                chat_id: "@me".into(),
+                verified: false
+            }
+            .validate()
+            .is_err()
+        );
         assert!(Channel::Email { address: "nope".into() }.validate().is_err());
     }
 
@@ -875,7 +944,17 @@ mod tests {
         )
         .await
         .unwrap();
-        n.send(&Channel::Telegram { chat_id: "42".into() }, &m).await.unwrap();
+        let none = n
+            .send(
+                &Channel::Telegram {
+                    chat_id: "42".into(),
+                    verified: true,
+                },
+                &m,
+            )
+            .await
+            .unwrap();
+        assert_eq!(none, None, "a bare 200 still counts as sent, with no id to record");
         let seen = seen.lock().unwrap();
         let (path, headers, body) = &seen[0];
         assert_eq!(path, "/hook");
@@ -1042,6 +1121,12 @@ mod tests {
             slot(&dev("https://push.example/a")),
             slot(&dev("https://push.example/a"))
         );
-        assert_eq!(slot(&Channel::Telegram { chat_id: "1".into() }), "telegram");
+        assert_eq!(
+            slot(&Channel::Telegram {
+                chat_id: "1".into(),
+                verified: false
+            }),
+            "telegram"
+        );
     }
 }
