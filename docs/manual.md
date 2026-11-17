@@ -287,9 +287,16 @@ If a dependency is cancelled, the waiting task becomes `blocked` and a **depende
 
 ### Sub-tasks
 
-Agents create sub-tasks (by delegation or an approved plan). The task page shows **Part of** for the parent and **Sub-tasks** for the children. When all sub-tasks are `done` or `cancelled`, the parent's agent is woken.
+Agents create sub-tasks (by delegation or an approved plan), and so can you. The task page shows **Part of** for the parent and **Sub-tasks** for the children. When all sub-tasks are `done` or `cancelled`, the parent's agent is woken (only if the parent has an agent as assignee).
 
-There is no button for people to create a sub-task.
+Add one by hand (anyone with write right in the parent's project; the control is hidden otherwise and on finished tasks):
+
+1. On the task page, under **Sub-tasks**, type a title into **add a sub-task…**.
+2. Pick an assignee: **nobody**, an agent or a person.
+3. Optionally open **waits for…** and select the open tasks it waits for (Ctrl/⌘-click for several).
+4. Click **Add**.
+
+The sub-task gets the parent's project and goal; a sub-task without a project stays in the parent's department. An assigned agent starts at once unless the sub-task waits for something; a person gets a **task assigned** notice.
 
 ### Hand a task over
 
@@ -1037,7 +1044,6 @@ In a chat, only `get_task`, `get_comments` and `read_knowledge` work.
 
 These exist only in the API or the admin CLI, or not at all:
 
-- Creating a sub-task by hand (agents create them).
 - Listing past chats.
 - Restoring an old document revision.
 - Deleting a skill or editing a skill's extra files.
