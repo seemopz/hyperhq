@@ -80,13 +80,21 @@ new=$("$dir/hyperhq" --version) || die "the packaged binary does not run on this
 old=$("$installed" --version)
 echo "installed: $old, package: $new"
 
+# install.sh runs twice and is written for a first install, so its output is shown only on failure.
+# $1: the message on failure, the rest: install.sh's arguments.
+run_install() {
+    msg=$1; shift
+    sh "$dir/ops/install.sh" "$@" >"$work/install.log" 2>&1 || { cat "$work/install.log" >&2; die "$msg"; }
+}
+
 # Users, units and the update script itself; it runs the sandbox check first.
-sh "$dir/ops/install.sh"
+run_install "install.sh failed, nothing was updated"
+echo "sandbox check passed; users, units and hyperhq-update refreshed"
 if [ "$new" = "$old" ]; then
     echo "binary unchanged: skipping admin update"
 else
     "$installed" --config "$config" admin update "$dir/hyperhq" \
         || die "admin update failed; the previous binary is back and the web UI is unchanged"
 fi
-sh "$dir/ops/install.sh" --web "$dir/web"
+run_install "installing the web UI failed; the binary is $new already" --web "$dir/web"
 echo "updated to $new. Reload open browser tabs."

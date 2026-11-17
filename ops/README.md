@@ -175,7 +175,7 @@ Going back works this way only while the newer version ran no migration: otherwi
 1. On GitHub: Settings → Developer settings → Fine-grained tokens → new token, repository access only `seemopz/hyperhq`, permission **Contents: Read-only**, with an expiry you note down.
 2. On the host: `sudo install -m 0600 /dev/stdin /etc/hyperhq/github.token`, paste the token, Ctrl-D.
 
-What it does: downloads the package, checks it against `SHA256SUMS`, refreshes users, units and itself with `install.sh` (sandbox check included), runs `admin update` (below), and only when that succeeds installs the new web UI. If the package has the version already installed, the binary step is skipped, so running it again only reinstalls the UI and units. `sudo hyperhq-update --file <package>` installs a package already on the host (no token needed). A failed release build can be redone from GitHub: Actions → release-please → Run workflow, with the tag.
+What it does: downloads the package, checks it against `SHA256SUMS`, refreshes users, units and itself with `install.sh` (sandbox check included; its output shows only on failure), runs `admin update` (below), and only when that succeeds installs the new web UI. If the package has the version already installed, the binary step is skipped, so running it again only reinstalls the UI and units. `sudo hyperhq-update --file <package>` installs a package already on the host (no token needed). A failed release build can be redone from GitHub: Actions → release-please → Run workflow, with the tag.
 
 Without a release (a build from a branch), the manual path still works:
 
