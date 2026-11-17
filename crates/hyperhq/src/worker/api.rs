@@ -364,6 +364,7 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/tasks/{id}/artifacts", get(list_artifacts))
         .route("/tasks/{id}/artifacts/{*path}", get(get_artifact))
         .route("/live", get(live_runs))
+        .route("/queue", get(queued_runs))
         .route("/runs/{id}", get(get_run))
         .route("/runs/{id}/events", get(run_events))
         .route("/runs/{id}/stop", post(stop_run))
@@ -2379,13 +2380,8 @@ async fn live_runs(State(st): S, actor: Actor) -> ApiResult<Json<Vec<serde_json:
         see(&actor, &Object::Company)?;
         let mut out = Vec::new();
         for r in store::running_runs(c)? {
-            if !visible(&actor, &Object::Agent(&r.agent_id)) {
+            let Some(seen) = run_seen(c, &actor, &r)? else {
                 continue;
-            }
-            let seen = match seen_run(c, &actor, &r.id) {
-                Ok(_) => true,
-                Err(ApiError::Internal(e)) => return Err(ApiError::Internal(e)),
-                Err(_) => false,
             };
             out.push(json!({
                 "agent_id": r.agent_id,
@@ -2398,6 +2394,43 @@ async fn live_runs(State(st): S, actor: Actor) -> ApiResult<Json<Vec<serde_json:
         Ok(Json(out))
     })
     .await
+}
+
+/// The queued runs in start order, with the same reading rules as `/live` (the dashboard polls it).
+async fn queued_runs(State(st): S, actor: Actor) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    db(&st, move |c| {
+        see(&actor, &Object::Company)?;
+        let mut out = Vec::new();
+        for r in store::all_queued_runs(c)? {
+            let Some(seen) = run_seen(c, &actor, &r)? else {
+                continue;
+            };
+            out.push(json!({
+                "agent_id": r.agent_id,
+                "kind": r.kind,
+                "trigger": r.trigger,
+                "created_ms": r.created_ms,
+                "not_before_ms": r.not_before_ms,
+                "run_id": seen.then_some(&r.id),
+                "task_id": if seen { r.task_id.as_deref() } else { None },
+            }));
+        }
+        Ok(Json(out))
+    })
+    .await
+}
+
+/// None when the run's agent is hidden from the reader; else whether they may see the run and its
+/// task (someone else's chat: no).
+fn run_seen(c: &Connection, actor: &Actor, r: &store::Run) -> ApiResult<Option<bool>> {
+    if !visible(actor, &Object::Agent(&r.agent_id)) {
+        return Ok(None);
+    }
+    match seen_run(c, actor, &r.id) {
+        Ok(_) => Ok(Some(true)),
+        Err(ApiError::Internal(e)) => Err(ApiError::Internal(e)),
+        Err(_) => Ok(Some(false)),
+    }
 }
 
 #[derive(Deserialize)]
@@ -5265,6 +5298,7 @@ mod tests {
         ("/tasks/{id}/artifacts", 404),
         ("/tasks/{id}/artifacts/{*path}", 404),
         ("/live", 404),
+        ("/queue", 404),
         ("/runs/{id}", 404),
         ("/runs/{id}/events", 404),
         ("/inbox", 404),
@@ -5330,6 +5364,41 @@ mod tests {
             v,
             json!([{"agent_id": agent, "kind": "chat", "started_ms": 5, "run_id": null, "task_id": null}])
         );
+    }
+
+    #[tokio::test]
+    async fn queue_lists_queued_runs_in_start_order_and_hides_runs_the_reader_may_not_see() {
+        let (app, st, _d) = app();
+        member(&app, "m", "member").await;
+        let agent = agent_id(&app, "a").await;
+        let chat = call(&app, "POST", "/chats", json!({"agent_id": agent})).await.1["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (a, ch) = (agent.clone(), chat.clone());
+        st.sched
+            .db()
+            .call(move |c| {
+                // The chat run waits in backoff, so it comes after the one that may start now.
+                c.execute(
+                    "INSERT INTO runs(id, agent_id, kind, trigger, status, attempt, not_before_ms, created_ms, chat_id)
+                     VALUES('r-later', ?1, 'chat', 'chat', 'queued', 2, 900, 1, ?2),
+                           ('r-done', ?1, 'chat', 'chat', 'finished', 1, 0, 0, ?2),
+                           ('r-next', ?1, 'chat', 'chat', 'queued', 1, 0, 7, ?2)",
+                    params![a, ch],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (s, v) = call(&app, "GET", "/queue", json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        let row = |id: &str, nb: i64, cr: i64| json!({"agent_id": agent, "kind": "chat", "trigger": "chat", "created_ms": cr, "not_before_ms": nb, "run_id": id, "task_id": null});
+        assert_eq!(v, json!([row("r-next", 0, 7), row("r-later", 900, 1)]));
+        // Another member sees the queue, not whose chat it is.
+        let (_, v) = call_as(&app, Some(("m", false)), "GET", "/queue", json!(null)).await;
+        assert_eq!(v[0]["run_id"], json!(null));
+        assert_eq!(v.as_array().unwrap().len(), 2);
     }
 
     /// The table the org model spec (§6) asks for. A GET route that is missing here fails it.
