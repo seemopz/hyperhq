@@ -609,7 +609,7 @@ name); with the fallback key the subscription stays first.
 
 | Path | Mount | Why |
 |---|---|---|
-| `/usr`, `/etc/ssl`, `/etc/resolv.conf`, `/etc/hosts`, `/etc/passwd`, `/etc/group`, `/etc/nsswitch.conf`, `/etc/ca-certificates`, `/opt` | read-only (`--ro-bind-try`) | The system (`SYSTEM_RO`) |
+| `/usr`, `/etc/ssl`, `/etc/resolv.conf`, `/etc/hosts`, `/etc/passwd`, `/etc/group`, `/etc/nsswitch.conf`, `/etc/ca-certificates`, `/etc/alternatives`, `/opt` | read-only (`--ro-bind-try`) | The system (`SYSTEM_RO`) |
 | `/bin`, `/sbin`, `/lib`, `/lib64` | symlinks into `/usr` | Merged-/usr |
 | `/proc`, `/dev`, `/tmp` | fresh proc, minimal dev, tmpfs | |
 | hyperhq binary, `data_dir/cli`, the fallback CLI's install prefix | read-only | Run the CLI and `mcp-stdio` (`src/worker/mod.rs:102`) |
