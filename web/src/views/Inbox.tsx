@@ -136,40 +136,42 @@ export function undoWindow(ms: number) {
   };
 }
 
+/// Loads every source of the inbox (the dashboard reads the same), plus the visible tasks.
+export async function loadInbox(call: Call = co) {
+  const [items, approvals, proposals, plans, mails, gateRequests, me, tasks, agents] = await Promise.all([
+    call("GET", "/inbox") as Promise<InboxItem[]>,
+    call("GET", "/approvals") as Promise<Approval[]>,
+    call("GET", "/proposals") as Promise<Proposal[]>,
+    call("GET", "/plans") as Promise<Plan[]>,
+    call("GET", "/mails") as Promise<Mail[]>,
+    call("GET", "/gate-requests") as Promise<GateRequest[]>,
+    call("GET", "/me") as Promise<{ user_id: string }>,
+    call("GET", "/tasks") as Promise<Task[]>,
+    (call("GET", "/agents") as Promise<Agent[]>).catch(() => [] as Agent[]),
+  ]);
+  const entries = toEntries({
+    // A handover notice is the same card as the task in its department's inbox (`triageEntries`).
+    items: items.filter((i) => !["approval", "agent_change", "plan", "mail", "gate", "handover"].includes(i.kind)),
+    gates: gateRequests.filter((g) => g.state === "pending"),
+    mails: mails.filter((m) => m.status === "draft"),
+    approvals: approvals.filter((a) => a.status === "pending"),
+    plans: plans.filter((p) => p.status === "pending"),
+    proposals: proposals.filter((p) => p.status === "pending"),
+    names: new Map(agents.map((a) => [a.id, a.name])),
+  }, (method, path, body) => call(method, path, body, true)).concat(triageEntries(tasks));
+  const mine = tasks.filter((t) => t.assignee_user_id === me.user_id && !t.held && !["done", "cancelled"].includes(t.status));
+  return { entries, mine, tasks: new Map(tasks.map((t) => [t.id, t])) };
+}
+
+/// The entries a person sees: addressed to them, or in their departments (all of them with `all`).
+export const forMe = (entries: Entry[], tasks: Map<string, Task>, own: string[], all: boolean) =>
+  entries.filter((e) => e.personal || inMine(e.task ? tasks.get(e.task)?.department_id : null, own, all));
+
 /// Everything waiting for a person: a list (needs you, for info) and the selected entry's detail with its decision.
 export function Inbox() {
-  const call = co;
   const toast = useToast();
   const phone = usePhone();
-  const { data, error, reload } = usePoll(
-    async () => {
-      const [items, approvals, proposals, plans, mails, gateRequests, me, tasks, agents] = await Promise.all([
-        call("GET", "/inbox") as Promise<InboxItem[]>,
-        call("GET", "/approvals") as Promise<Approval[]>,
-        call("GET", "/proposals") as Promise<Proposal[]>,
-        call("GET", "/plans") as Promise<Plan[]>,
-        call("GET", "/mails") as Promise<Mail[]>,
-        call("GET", "/gate-requests") as Promise<GateRequest[]>,
-        call("GET", "/me") as Promise<{ user_id: string }>,
-        call("GET", "/tasks") as Promise<Task[]>,
-        (call("GET", "/agents") as Promise<Agent[]>).catch(() => [] as Agent[]),
-      ]);
-      const entries = toEntries({
-        // A handover notice is the same card as the task in its department's inbox (`triageEntries`).
-        items: items.filter((i) => !["approval", "agent_change", "plan", "mail", "gate", "handover"].includes(i.kind)),
-        gates: gateRequests.filter((g) => g.state === "pending"),
-        mails: mails.filter((m) => m.status === "draft"),
-        approvals: approvals.filter((a) => a.status === "pending"),
-        plans: plans.filter((p) => p.status === "pending"),
-        proposals: proposals.filter((p) => p.status === "pending"),
-        names: new Map(agents.map((a) => [a.id, a.name])),
-      }, (method, path, body) => call(method, path, body, true)).concat(triageEntries(tasks));
-      const mine = tasks.filter((t) => t.assignee_user_id === me.user_id && !t.held && !["done", "cancelled"].includes(t.status));
-      return { entries, mine, tasks: new Map(tasks.map((t) => [t.id, t])) };
-    },
-    10_000,
-    [],
-  );
+  const { data, error, reload } = usePoll(() => loadInbox(), 10_000, []);
   const reloadRef = useRef(reload);
   reloadRef.current = reload;
   // Entries with a decision on its way (inside the undo window or being sent) stay out of the list.
@@ -181,7 +183,7 @@ export function Inbox() {
   });
   const { own } = useShell();
   const [all, setAll] = useState(false);
-  const shown = (data?.entries ?? []).filter((e) => !pending.has(e.id) && (e.personal || inMine(e.task ? data?.tasks.get(e.task)?.department_id : null, own, all)));
+  const shown = data ? forMe(data.entries, data.tasks, own, all).filter((e) => !pending.has(e.id)) : [];
   const need = shown.filter((e) => !fyi(e));
   const info = shown.filter(fyi);
   const ordered = [...need, ...info];

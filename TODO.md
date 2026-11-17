@@ -37,6 +37,8 @@
    - A toast sits on the same spot as Hypi and covers its buttons for its 6 s.
    - Progress is per browser (`localStorage`); move it to a per-member column if the tour showing again on a new device annoys people.
 
+6. [ ] **Dashboard step 2: timeline.** One lane per agent and person for today, 7 d or 30 d: runs as bars (done, running, waiting for a person, failed), decisions by people as marks, a "now" line; a click opens the run protocol; key `t`. The approved design has it (artifact WxcBBbF85AwKxzNWrpTZVD, `project/Main.dc.html`). Also left out of step 1: tokens and the last tool of a running run, "blocks N more" on a failed task, j/k/enter/a on the attention list.
+
 ## Ideas (not decided)
 
 - Live output via SSE instead of 1 s polling

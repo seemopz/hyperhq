@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "re
 import { api, ApiError, co, getLive, SESSION_ENDED, type Agent, type Task, type User } from "./api";
 import { ADMIN_GROUPS, ADMIN_SECTIONS, adminGroup, groupSections, href, useRoute, type AdminSection, type Route } from "./router";
 import { movePane, useHotkeyHandler, useHotkeyList, useHotkeys, type Hotkey } from "./hotkeys";
+import { Dashboard } from "./views/Dashboard";
 import { Inbox } from "./views/Inbox";
 import { Board } from "./views/Board";
 import { TaskView } from "./views/Task";
@@ -63,10 +64,10 @@ export function shellState(status: number): ShellState {
 
 type Block = { title: "work" | "team" | "company" | "admin"; items: { key: string; route: Route; text: string }[] };
 
-/// The nav blocks for a role. Keys 1-9 number the items in order (0 is the notifications); admins get the Admin block, whose System opens the audit log for admins who are not the Owner.
+/// The nav blocks for a role. The Dashboard has `d`; keys 1-9 number the other items in order (0 is the notifications); admins get the Admin block, whose System opens the audit log for admins who are not the Owner.
 export function navBlocks(role: string, owner: boolean): Block[] {
   const blocks: { title: Block["title"]; items: [Route, string][] }[] = [
-    { title: "work", items: [[{ view: "inbox" }, "Inbox"], [{ view: "board" }, "Board"], [{ view: "projects" }, "Projects"], [{ view: "docs" }, "Docs"], [{ view: "notes" }, "Notes"]] },
+    { title: "work", items: [[{ view: "dashboard" }, "Dashboard"], [{ view: "inbox" }, "Inbox"], [{ view: "board" }, "Board"], [{ view: "projects" }, "Projects"], [{ view: "docs" }, "Docs"], [{ view: "notes" }, "Notes"]] },
     { title: "team", items: [[{ view: "departments" }, "Departments"], [{ view: "agents" }, "Agents"], [{ view: "people" }, "People"]] },
     { title: "company", items: [[{ view: "mission" }, "Mission & goals"], [{ view: "costs" }, "Costs"]] },
   ];
@@ -77,7 +78,7 @@ export function navBlocks(role: string, owner: boolean): Block[] {
     });
   }
   let n = 0;
-  return blocks.map((b) => ({ title: b.title, items: b.items.map(([route, text]) => ({ key: ++n <= 9 ? String(n) : " ", route, text })) }));
+  return blocks.map((b) => ({ title: b.title, items: b.items.map(([route, text]) => ({ key: route.view === "dashboard" ? "d" : ++n <= 9 ? String(n) : " ", route, text })) }));
 }
 
 interface Usage { key: string | null; tokens: number; runs: number }
@@ -183,6 +184,7 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
       if (isOff(item.route.view)) return toast(`${item.text} is turned off in the company settings.`);
       go(item.route);
     } },
+    { key: "d", text: "dashboard", run: () => go({ view: "dashboard" }) },
     { key: "0", text: "notifications", run: () => go({ view: "me" }) },
     { key: "f", text: "search", run: focusSearch },
     { key: "q", text: "log out", run: () => setPopup("logout") },
@@ -298,6 +300,7 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
                 </Pane>
               ) : (
                 <>
+                  {route.view === "dashboard" && <Dashboard />}
                   {route.view === "inbox" && <Inbox />}
                   {route.view === "board" && <Board />}
                   {route.view === "task" && <TaskView key={route.id} id={route.id} />}

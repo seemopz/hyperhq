@@ -42,12 +42,12 @@ export function PageHeader(
 /// With `onSubmit` it is a form. `name` lets hotkeys bind to it (Hotkey.pane). Focus lights the frame (CSS :focus-within);
 /// tabIndex -1 makes a click on its text focus it, so the pane stays lit without a focusable child.
 export function Pane(
-  { title, h1, name, className, onSubmit, children }:
-  { title?: ReactNode; h1?: boolean; name?: string; className?: string; onSubmit?: (e: FormEvent) => unknown; children: ReactNode },
+  { title, h1, name, className, onSubmit, aside, children }:
+  { title?: ReactNode; h1?: boolean; name?: string; className?: string; onSubmit?: (e: FormEvent) => unknown; aside?: ReactNode; children: ReactNode },
 ) {
   const set = (
     <fieldset className={className ? `pane ${className}` : "pane"} data-pane={name} tabIndex={-1}>
-      {title != null && <legend>{h1 ? <h1>{title}</h1> : <h2>{title}</h2>}</legend>}
+      {title != null && <legend>{h1 ? <h1>{title}</h1> : <h2>{title}</h2>}{aside != null && <span className="legend-r">{aside}</span>}</legend>}
       {children}
     </fieldset>
   );
