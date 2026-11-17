@@ -985,7 +985,9 @@ Idempotent, run as root; never starts services or touches nftables. Creates grou
 user `hyperhq` (home `/var/lib/hyperhq`, locked), installs the binary to `/usr/local/bin/hyperhq`
 (`--binary`), swaps the whole web UI directory `/usr/local/share/hyperhq/web` (`--web`), creates
 `/var/lib/hyperhq` 0751, `companies/` 0755 root, `/etc/hyperhq` 0750 root:hyperhq-sock, writes the
-example config if missing (0640), installs the two units and the tmpfiles rule. With `--company`:
+example config if missing (0640), installs the two units, the tmpfiles rule and `ops/update.sh` as
+`/usr/local/sbin/hyperhq-update` (download a release package, verify it, `admin update`, then the
+web UI; ops/README.md, Updates). With `--company`:
 user `hq-<slug>`, added to `hyperhq-sock`, `hyperhq` added to group `hq-<slug>`, directory 0700.
 The front joins a new worker group only on restart.
 

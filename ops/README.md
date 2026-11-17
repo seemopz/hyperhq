@@ -161,12 +161,29 @@ The data of `scripts/try-local.sh` (`~/.hyperhq-local/data`, macOS or Linux) mov
 
 ## Updates
 
+Releases come from release-please: merging its release PR on GitHub creates the tag `vX.Y.Z`, and CI attaches `hyperhq-vX.Y.Z-x86_64-linux.tar.gz` (binary, built web UI, `ops/`) and `SHA256SUMS` to the release. Only x86_64 Linux is built. On the host:
+
+```bash
+sudo hyperhq-update            # the newest release
+sudo hyperhq-update v0.2.0     # a given one, also to go back to an older release
+```
+
+Going back works this way only while the newer version ran no migration: otherwise the older binary refuses the database and `admin update` puts the newer one back. Then run `admin rollback --restore <snapshot>` first (below) and `hyperhq-update <older tag>` afterwards, which reinstalls that release's web UI.
+
+`hyperhq-update` is `ops/update.sh`, installed by `install.sh`; on a host installed before it existed, run `sudo sh ops/update.sh` once from a checkout. It needs `curl` and `python3` (Debian 13 has both) and, because the repository is private, a GitHub token:
+
+1. On GitHub: Settings → Developer settings → Fine-grained tokens → new token, repository access only `seemopz/hyperhq`, permission **Contents: Read-only**, with an expiry you note down.
+2. On the host: `sudo install -m 0600 /dev/stdin /etc/hyperhq/github.token`, paste the token, Ctrl-D.
+
+What it does: downloads the package, checks it against `SHA256SUMS`, refreshes users, units and itself with `install.sh` (sandbox check included), runs `admin update` (below), and only when that succeeds installs the new web UI. If the package has the version already installed, the binary step is skipped, so running it again only reinstalls the UI and units. `sudo hyperhq-update --file <package>` installs a package already on the host (no token needed). A failed release build can be redone from GitHub: Actions → release-please → Run workflow, with the tag.
+
+Without a release (a build from a branch), the manual path still works:
+
 ```bash
 cargo build --release -p hyperhq
 sudo hyperhq --config /etc/hyperhq/hyperhq.toml admin update target/release/hyperhq
+sudo sh ops/install.sh --web web/dist    # after pnpm build; also refreshes the units
 ```
-
-Before the first update to a version with new unit files, run `sudo sh ops/install.sh --company <slug>` again: it refreshes the units (for example the stop timeout that the drain needs). A new web UI goes in with `sudo sh ops/install.sh --web web/dist` (after `pnpm build`); the front serves it at once.
 
 The update snapshots every database into `/var/lib/hyperhq/admin-snapshots/before-update-<time>/` (the last 5 updates are kept), keeps the running binary as `hyperhq.previous`, swaps in the new one, restarts the front and the worker, and waits up to 60 s for `/health`. If it does not turn healthy, the previous binary goes back by itself. The worker drains on restart: running runs get `drain_secs` (120 s) to finish.
 
