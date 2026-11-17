@@ -234,9 +234,13 @@ mod tests {
 
     #[test]
     fn existing_rows_are_backfilled() {
-        let c = open_memory(&COMPANY_MIGRATIONS[..COMPANY_MIGRATIONS.len() - 1]).unwrap();
+        let at = COMPANY_MIGRATIONS
+            .iter()
+            .position(|m| m.contains("CREATE VIRTUAL TABLE search"))
+            .unwrap();
+        let c = open_memory(&COMPANY_MIGRATIONS[..at]).unwrap();
         task(&c, "t1", None, "Quarterly report", "");
-        c.execute_batch(COMPANY_MIGRATIONS.last().unwrap()).unwrap();
+        c.execute_batch(COMPANY_MIGRATIONS[at]).unwrap();
         assert_eq!(ids(&all(&c, "quarter").tasks), ["t1"]);
         let pending: String = c
             .query_row("SELECT value FROM meta WHERE key='search_results_pending'", [], |r| {
@@ -284,6 +288,8 @@ mod tests {
         task(&c, "t1", None, "Fix a-b \"quoted\" NOT x:y", "");
         for q in [
             "foo\"bar",
+            "\u{93e}",
+            "\u{345}x",
             "a-b",
             "NOT",
             "x:y",

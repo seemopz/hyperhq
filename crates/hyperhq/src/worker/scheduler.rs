@@ -1058,17 +1058,23 @@ impl Scheduler {
         if outcome == Outcome::RateLimited {
             self.note_rate_limit(&report, &credential).await?;
         }
-        // The run may have written result files: their names go into the search index.
+        // The run may have written result files: their names go into the search index. Without a
+        // live folder (a run that never got one) the names indexed before stay.
         let results = self.layout().task_dir(task_id).join("results");
-        let names: Vec<String> = tokio::task::spawn_blocking(move || super::artifacts::list(&results))
-            .await?
-            .into_iter()
-            .map(|e| e.path)
-            .collect();
+        let names: Option<Vec<String>> = tokio::task::spawn_blocking(move || {
+            std::fs::symlink_metadata(&results)
+                .is_ok_and(|m| m.is_dir())
+                .then(|| super::artifacts::list(&results).into_iter().map(|e| e.path).collect())
+        })
+        .await?;
         let (run, policy, task_id) = (run.clone(), *policy, task_id.to_owned());
         self.db
             .call(move |c| {
-                super::search::index_results(c, &task_id, &names)?;
+                if let Some(names) = &names
+                    && let Err(e) = super::search::index_results(c, &task_id, names)
+                {
+                    tracing::warn!(task = %task_id, "indexing result files for search failed: {e:#}");
+                }
                 // A run that asked a person and then failed before the stop arrived is waiting,
                 // not failing: no retry loop, no failure count.
                 let asked: bool = c.query_row(
@@ -1876,6 +1882,11 @@ mod tests {
         std::fs::write(kept.join("later.csv"), "4").unwrap();
         f.s.index_existing_results().await.unwrap();
         assert!(found(&f.s, "later").await.is_empty());
+        // A cleaned-up task woken again gets its kept results back, and keeps their names.
+        f.s.enqueue(&a, &old, "mention").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        assert_eq!(found(&f.s, "old").await.len(), 1);
     }
 
     #[tokio::test]
