@@ -106,7 +106,7 @@ export function Spinner({ className }: { className?: string }) {
 }
 
 /// A popup in a modal <dialog>: Esc and Cancel call onClose, the focus goes back to where it came from.
-/// `drawer` slides it in from the left edge (the menu on narrow screens); a click beside it closes it.
+/// `drawer` slides it in from the left edge (the menu on narrow screens). A click beside any popup closes it.
 export function Modal({ title, onClose, narrow, drawer, children }: { title: ReactNode; onClose: () => void; narrow?: boolean; drawer?: boolean; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
   const id = useId();
@@ -119,9 +119,16 @@ export function Modal({ title, onClose, narrow, drawer, children }: { title: Rea
       opener?.focus?.();
     };
   }, []);
+  // A click on the backdrop closes, like Esc; only when it also started there, so selecting text out of a field never closes.
+  const downOutside = useRef(false);
+  const outside = (e: { target: EventTarget; clientX: number; clientY: number }) => {
+    const r = ref.current!.getBoundingClientRect();
+    return e.target === ref.current && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom);
+  };
   return createPortal(
     <dialog ref={ref} className={["modal", narrow && "narrow", drawer && "drawer"].filter(Boolean).join(" ")} aria-labelledby={id}
-      onCancel={(e) => { e.preventDefault(); onClose(); }} onClick={drawer ? (e) => { if (e.target === e.currentTarget) onClose(); } : undefined}>
+      onCancel={(e) => { e.preventDefault(); onClose(); }}
+      onMouseDown={(e) => { downOutside.current = outside(e); }} onClick={(e) => { if (downOutside.current && outside(e)) onClose(); }}>
       <fieldset className="pane">
         <legend><h2 id={id}>{title}</h2></legend>
         {children}
