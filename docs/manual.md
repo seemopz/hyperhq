@@ -193,6 +193,7 @@ Who may decide a card does not depend on this: anyone with write right on the ta
 | **Mail to …** | An agent wrote an e-mail draft. Agents can never send mail themselves. | Click **Send** or **Discard**. A failed send stays a draft and shows **Last attempt failed: …**. | Write right on the task's project; owner or admin for a personal agent. |
 | **Gate …: …** | An agent asked an external approval gate for something risky (see [Approval gates](#approval-gates)). | Click **Approve** or **Deny** if the gate allows it here. Otherwise the card says **Decided at the gate itself.** | Company admins. |
 | **… proposes a change to …** | An agent proposed a new `AGENT.md` for itself or one of its reports. | Click **Show AGENT.md** to read it. Click **Apply** (a new revision under your name) or **Reject**. | Company admins. |
+| **… proposes a new agent …** | An agent proposed a new agent with its `AGENT.md`. | Click **Show AGENT.md** to read it. Click **Create** (the agent starts in the proposer's department) or **Reject**. | Company admins. |
 
 Each card has **Task →** to open the task.
 
@@ -1023,7 +1024,7 @@ A `blocked` task only runs again after a person acts (comment, reopen, assignmen
 | `get_approval` | Read the state of its gate request, and the credential once approved. The credential is written to a file only this run can read. | Own requests on its task only. |
 | `read_knowledge` | Read documents: one page by id or title, search, or list all. | Also in chats. Not when documents are off. |
 | `write_knowledge` | Create or update a document, found by title the same way `read_knowledge` finds it (the project's page, else the company's). New pages belong to the task's project and are attached to the task. Updates need `base_revision`. | Only pages of its task's project or company-wide pages. Not for mentioned agents. |
-| `propose_agent_change` | Propose a new `AGENT.md` for itself or a direct report. | Applied directly only with `may_edit_agents`, for itself or a direct report, and when it gives nothing the agent lacks. Otherwise a person decides. |
+| `propose_agent_change` | Propose a new `AGENT.md` for itself or a direct report, or a new agent under a name no agent has. | A change is applied directly only with `may_edit_agents`, for itself or a direct report, and when it gives nothing the agent lacks. Otherwise a person decides. A new agent is always a person's decision (inbox: **New agent**, **Create**); it starts in the proposer's department and may not get a permission, secret, connector or limit the proposer lacks. |
 | `approve` | Internal: the CLI's permission prompts. Creates approval cards. | Not for agents to call. In chats it always denies. |
 
 In a chat, only `get_task`, `get_comments` and `read_knowledge` work.

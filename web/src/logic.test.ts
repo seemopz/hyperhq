@@ -224,6 +224,12 @@ suite("inbox entries", () => {
     expect([q.decide, review.yes, notice.no]).toEqual([undefined, "Let through", "Dismiss"]);
     expect([q.from, notice.from]).toEqual(["nova", null]);
   });
+  it("tells a proposed new agent from a change", () => {
+    const prop = (target: string | null, new_agent: string | null) => ({ id: "p", from: "lead", target, new_agent, agent_md: "", reason: "r", status: "pending" });
+    const [change, fresh] = toEntries({ ...none, proposals: [prop("scout", null), prop(null, "scribe")] }, call);
+    expect([change.label, change.yes, change.title]).toEqual(["Agent change", "Apply", "lead proposes a change to scout"]);
+    expect([fresh.label, fresh.yes, fresh.title]).toEqual(["New agent", "Create", "lead proposes a new agent scribe"]);
+  });
 });
 
 suite("nav", () => {
