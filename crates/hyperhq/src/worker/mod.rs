@@ -21,6 +21,7 @@ pub mod notify;
 pub mod ratelimit;
 pub mod routines;
 pub mod scheduler;
+pub mod search;
 pub mod secrets;
 pub mod skills;
 pub mod store;
@@ -120,6 +121,9 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
     );
     if let Some(v) = sched.vault().cloned() {
         sched.db().call(move |c| credentials::migrate_legacy(&v, c)).await?;
+    }
+    if let Err(e) = sched.index_existing_results().await {
+        tracing::warn!("indexing existing result files for search failed: {e:#}");
     }
     let recovered = sched.recover_on_start().await?;
     if recovered > 0 {

@@ -143,6 +143,9 @@ form.pane-form { display: contents; }
 .jlist li[aria-selected="true"] { background: var(--vio-bg); box-shadow: inset 2px 0 0 var(--vio); }
 .jlist .t { color: var(--fg); font-family: var(--sans); overflow-wrap: anywhere; }
 .jlist .muted { font-size: 11px; }
+.jlist .jgroup { display: block; min-height: 0; padding: 6px 8px 2px; cursor: default; color: var(--fg3); font-family: var(--mono); font-size: 11px; text-transform: uppercase; }
+.jlist .snip { color: var(--fg2); font-size: 12px; overflow-wrap: anywhere; }
+.jlist mark { background: var(--vio-bg); color: var(--vio); border-radius: var(--radius-xs); }
 @media (pointer: coarse) { .jump > .k { display: none; } .jlist li { min-height: 44px; justify-content: center; } }
 .fold > summary.navh:hover { color: var(--fg); }
 .navgrp .links { display: flex; flex-direction: column; gap: 1px; }

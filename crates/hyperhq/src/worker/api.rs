@@ -341,6 +341,7 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/tasks/{id}/comments", post(create_comment))
         .route("/tasks/{id}/release", post(release_task))
         .route("/tasks/{id}/handover", post(handover_task))
+        .route("/search", get(search))
         .route("/settings", get(get_settings))
         .route("/documents", get(list_documents).post(create_document))
         .route("/documents/{id}", get(get_document).put(update_document))
@@ -1445,6 +1446,21 @@ async fn list_tasks(State(st): S, actor: Actor, Query(q): Query<TaskQuery>) -> A
         let mut all = store::list_tasks(c, q.project_id.as_deref())?;
         all.retain(|t| visible(&actor, &Object::task(t)));
         Ok(Json(all))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+}
+
+/// Company-wide full-text search, hits grouped by kind; each hit asks `visible`.
+async fn search(State(st): S, actor: Actor, Query(q): Query<SearchQuery>) -> ApiResult<Json<super::search::Hits>> {
+    db(&st, move |c| {
+        see(&actor, &Object::Company)?;
+        Ok(Json(super::search::query(c, &q.q, |o| visible(&actor, o))?))
     })
     .await
 }
@@ -5267,6 +5283,7 @@ mod tests {
         ("/agents/{id}/memory/{file}", 404),
         ("/tasks", 404),
         ("/tasks/{id}", 404),
+        ("/search", 404),
         ("/settings", 404),
         ("/documents", 404),
         ("/documents/{id}", 404),
@@ -5738,6 +5755,43 @@ mod tests {
         call(&app, "PUT", "/settings/documents", json!({"value": "off"})).await;
         let (s, _) = call(&app, "PUT", &doc, json!({"body": "x", "base_revision": 2})).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn search_groups_hits_by_kind_for_members_only() {
+        let (app, _st, _d) = app();
+        member(&app, "m", "member").await;
+        let (_, t) = call(&app, "POST", "/tasks", json!({"title": "Renew the TLS certificate"})).await;
+        let tid = t["id"].as_str().unwrap();
+        call(
+            &app,
+            "POST",
+            &format!("/tasks/{tid}/comments"),
+            json!({"body": "certbot failed"}),
+        )
+        .await;
+        call(
+            &app,
+            "POST",
+            "/documents",
+            json!({"title": "Certificates", "body": "where they live"}),
+        )
+        .await;
+        let (s, h) = call_as(&app, Some(("m", false)), "GET", "/search?q=cert", json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(h["tasks"][0]["id"], tid);
+        assert_eq!(h["comments"][0]["task_id"], tid);
+        assert_eq!(h["comments"][0]["title"], "Renew the TLS certificate");
+        assert_eq!(h["documents"][0]["title"], "Certificates");
+        assert_eq!(h["results"], json!([]));
+        let (s, h) = call_as(&app, Some(("m", false)), "GET", "/search?q=%22%20NOT%20*", json!(null)).await;
+        assert_eq!((s, &h["tasks"]), (StatusCode::OK, &json!([])), "syntax is never a 500");
+        let (s, h) = call_as(&app, Some(("stranger", false)), "GET", "/search?q=cert", json!(null)).await;
+        assert_eq!(
+            s,
+            StatusCode::NOT_FOUND,
+            "a stranger finds nothing, not even empty groups: {h}"
+        );
     }
 
     #[tokio::test]
@@ -7270,6 +7324,7 @@ mod tests {
             ("GET", "/agents"),
             ("GET", "/service-keys"),
             ("GET", "/mission"),
+            ("GET", "/search?q=t"),
         ] {
             assert_eq!(
                 call_bearer(&app, &token, m, uri, json!(null)).await,
