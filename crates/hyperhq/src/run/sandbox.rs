@@ -44,6 +44,8 @@ pub(crate) const SYSTEM_RO: &[&str] = &[
     "/etc/group",
     "/etc/nsswitch.conf",
     "/etc/ca-certificates",
+    // Debian links tools like awk through here (/usr/bin/awk -> /etc/alternatives/awk -> mawk).
+    "/etc/alternatives",
     "/opt",
 ];
 
@@ -187,6 +189,10 @@ mod tests {
             }
         }
         assert!(ro.contains(&"/opt/claude/2.1.312".to_owned()));
+        assert!(
+            ro.contains(&"/etc/alternatives".to_owned()),
+            "Debian's awk links through it"
+        );
         assert!(args.contains(&"--unshare-all".into()) && args.contains(&"--die-with-parent".into()));
         assert!(
             !args.contains(&"--new-session".into()),

@@ -84,9 +84,11 @@ export function cronText(cron: string | null | undefined): string {
   return `${dow.split(",").map((d) => DAYS[+d % 7]).join(", ")} ${at}`;
 }
 
-/// The secrets a connector needs: "secret:NAME" values in its env or headers.
+/// The secrets a connector needs: "secret:NAME" or "Bearer secret:NAME" values in its env or headers.
+/// GITHUB_TOKEN also needs its merge-less twin: agents without may_merge get that one.
 export const connectorSecrets = (k: Connector) =>
-  Object.values({ ...k.env, ...k.headers }).filter((v) => typeof v === "string" && v.startsWith("secret:")).map((v) => v.slice(7));
+  Object.values({ ...k.env, ...k.headers }).filter((v) => typeof v === "string" && /^(Bearer )?secret:/.test(v))
+    .map((v) => v.replace(/^(Bearer )?secret:/, "")).flatMap((n) => (n === "GITHUB_TOKEN" ? [n, "GITHUB_TOKEN_NO_MERGE"] : [n]));
 
 /// Names of the secrets or connectors (`kind`) granted to one department or project.
 export const grantsOf = (grants: Grant[], scope: string, id: string, kind: string) =>
@@ -196,13 +198,17 @@ const bearer = (name: string, token: string): { headers: Record<string, string>;
 /// The ready-made kinds of connector for the New connector form; JSON stays available for everything else.
 export const PRESETS: Preset[] = [
   {
+    // The company's GITHUB_TOKEN pair, so the merge lock applies: agents without may_merge get the merge-less twin.
     id: "github", label: "GitHub", name: "github",
-    hint: "GitHub's hosted MCP server: issues, pull requests, code. Nothing to install.",
-    fields: [{ key: "token", label: "Personal access token", secret: true, placeholder: "github_pat_…", hint: "github.com → Settings → Developer settings → Personal access tokens. Give it only the repositories and rights agents need." }],
-    build: (name, v) => {
-      const b = bearer(name, v.token);
-      return { connector: { name, kind: "http", url: "https://api.githubcopilot.com/mcp/", headers: b.headers }, secrets: b.secrets };
-    },
+    hint: "GitHub's hosted MCP server: issues, pull requests, code. Nothing to install. Uses the secrets GITHUB_TOKEN and GITHUB_TOKEN_NO_MERGE.",
+    fields: [
+      { key: "nomerge", label: "Token without merge rights", secret: true, optional: true, placeholder: "github_pat_…", hint: "Saved as GITHUB_TOKEN_NO_MERGE. Every agent that may not merge gets this one, so it must not be able to merge. Empty keeps the saved one." },
+      { key: "merge", label: "Token that may merge", secret: true, optional: true, placeholder: "github_pat_…", hint: "Saved as GITHUB_TOKEN. Only agents with may_merge get it. github.com → Settings → Developer settings → Personal access tokens. Empty keeps the saved one." },
+    ],
+    build: (name, v) => ({
+      connector: { name, kind: "http", url: "https://api.githubcopilot.com/mcp/", headers: { Authorization: "Bearer secret:GITHUB_TOKEN" } },
+      secrets: Object.fromEntries([["GITHUB_TOKEN_NO_MERGE", v.nomerge.trim()], ["GITHUB_TOKEN", v.merge.trim()]].filter(([, t]) => t)),
+    }),
   },
   {
     id: "nextcloud", label: "Nextcloud", name: "nextcloud",

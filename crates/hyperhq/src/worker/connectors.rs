@@ -156,8 +156,11 @@ pub fn delete(c: &Connection, name: &str) -> anyhow::Result<bool> {
     Ok(c.execute("DELETE FROM connectors WHERE name=?1", [name])? > 0)
 }
 
+/// `secret:NAME` is the secret's value; `Bearer secret:NAME` puts `Bearer ` before it, so a header
+/// can use the same raw token as an env var, merge lock included.
 fn resolve(c: &Connection, vault: Option<&Vault>, value: &str, who: Who, may_merge: bool) -> anyhow::Result<String> {
-    match value.strip_prefix("secret:") {
+    let (scheme, rest) = value.strip_prefix("Bearer ").map_or(("", value), |r| ("Bearer ", r));
+    match rest.strip_prefix("secret:") {
         Some(name) => {
             anyhow::ensure!(
                 !super::secrets::worker_only(c, name)?,
@@ -165,9 +168,10 @@ fn resolve(c: &Connection, vault: Option<&Vault>, value: &str, who: Who, may_mer
             );
             let name = super::secrets::locked_name(name, may_merge);
             let vault = vault.context("this worker has no secret store")?;
-            vault
+            let secret = vault
                 .read(c, name, who)?
-                .with_context(|| format!("secret {name} does not exist"))
+                .with_context(|| format!("secret {name} does not exist"))?;
+            Ok(format!("{scheme}{secret}"))
         }
         None => Ok(value.to_owned()),
     }
@@ -306,5 +310,39 @@ mod tests {
         assert!(save(&c, &bad).is_err(), "relative command");
         bad.name = "hyperhq".into();
         assert!(validate(&bad).is_err());
+    }
+
+    #[test]
+    fn a_bearer_header_keeps_the_merge_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let vault = Vault::open(&dir.path().join("k")).unwrap();
+        vault.put(&c, "GITHUB_TOKEN", "merge", Who::SYSTEM).unwrap();
+        let gh = Connector {
+            name: "github".into(),
+            kind: Kind::Http,
+            command: None,
+            args: vec![],
+            env: BTreeMap::new(),
+            url: Some("https://api.githubcopilot.com/mcp/".into()),
+            headers: BTreeMap::from([
+                ("Authorization".into(), "Bearer secret:GITHUB_TOKEN".into()),
+                ("X-Plain".into(), "Bearer abc".into()),
+            ]),
+        };
+        save(&c, &gh).unwrap();
+        let names = vec!["github".to_owned()];
+        let header = |may_merge| {
+            let r = render(&c, Some(&vault), &names, Who::SYSTEM, may_merge).unwrap();
+            (r.servers.get("github").map(|s| s["headers"].clone()), r.problems)
+        };
+        let (h, problems) = header(false);
+        assert!(h.is_none(), "no twin: no connector rather than the merging token");
+        assert!(problems[0].contains("GITHUB_TOKEN_NO_MERGE"), "{problems:?}");
+        vault.put(&c, "GITHUB_TOKEN_NO_MERGE", "nomerge", Who::SYSTEM).unwrap();
+        assert_eq!(header(false).0.unwrap()["Authorization"], "Bearer nomerge");
+        let h = header(true).0.unwrap();
+        assert_eq!(h["Authorization"], "Bearer merge");
+        assert_eq!(h["X-Plain"], "Bearer abc");
     }
 }
