@@ -296,7 +296,7 @@ Add one by hand (anyone with write right in the parent's project; the control is
 3. Optionally open **waits for…** and select the open tasks it waits for (Ctrl/⌘-click for several).
 4. Click **Add**.
 
-The sub-task gets the parent's project, goal and department. An assigned agent starts at once unless the sub-task waits for something; a person gets a **task assigned** notice. Without an assignee, and from someone outside the parent's department, it waits in that department's inbox.
+The sub-task gets the parent's project and goal; a sub-task without a project stays in the parent's department. An assigned agent starts at once unless the sub-task waits for something; a person gets a **task assigned** notice.
 
 ### Hand a task over
 

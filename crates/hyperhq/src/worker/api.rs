@@ -1464,17 +1464,21 @@ pub(crate) async fn create_task_as(st: &WorkerState, actor: Actor, mut n: NewTas
     n.assignee_agent_id = n.assignee_agent_id.filter(|a| !a.is_empty());
     n.assignee_user_id = n.assignee_user_id.filter(|u| !u.is_empty());
     let (task, waiting, lead) = db(st, move |c| {
-        // A sub-task belongs to its parent's project, goal and department unless named otherwise,
-        // and creating one needs write access in the parent's project.
+        let named = n.department_id.is_some();
+        // A sub-task belongs to its parent's project and goal unless named otherwise, and creating
+        // one needs write access in the parent's project.
         if let Some(pid) = n.parent_task_id.clone() {
             let parent = store::get_task(c, &pid)?.ok_or_else(|| bad("unknown parent task"))?;
             check(c, &actor, Permission::WriteTasks, parent.project_id.as_deref())?;
             n.project_id = n.project_id.or(parent.project_id);
             n.goal_id = n.goal_id.or(parent.goal_id);
-            n.department_id = n.department_id.or(Some(parent.department_id));
+            // Without a project it stays in the parent's department, not the creator's.
+            if n.project_id.is_none() {
+                n.department_id = n.department_id.or(Some(parent.department_id));
+            }
         }
         // Naming a department sends the task there: without an assignee, and from someone outside
-        // it, it waits in that department's inbox (org model spec §4).
+        // it, it waits in that department's inbox (org model spec §4). An inherited one does not.
         let mut triage = false;
         match &n.department_id {
             Some(d) => {
@@ -1485,7 +1489,10 @@ pub(crate) async fn create_task_as(st: &WorkerState, actor: Actor, mut n: NewTas
                 {
                     n.project_id = None;
                 }
-                triage = n.assignee_agent_id.is_none() && n.assignee_user_id.is_none() && !belongs(c, &actor, d)?;
+                triage = named
+                    && n.assignee_agent_id.is_none()
+                    && n.assignee_user_id.is_none()
+                    && !belongs(c, &actor, d)?;
             }
             None => {
                 n.department_id = Some(departments::default_for_task(
@@ -6833,6 +6840,35 @@ mod tests {
         assert!(queued_for(&st, &parent).await.is_empty(), "Second is still open");
         call(&app, "PATCH", &format!("/tasks/{second}"), json!({"status": "done"})).await;
         assert_eq!(queued_for(&st, &parent).await, ["children_done"]);
+    }
+
+    #[tokio::test]
+    async fn a_subtask_without_project_stays_in_the_parents_department_off_its_inbox() {
+        let (app, _st, _d) = app();
+        member(&app, "w", "member").await;
+        let lead = agent_id(&app, "lead").await;
+        let (_, ops) = call(&app, "POST", "/departments", json!({"name": "ops"})).await;
+        let (_, parent) = call(
+            &app,
+            "POST",
+            "/tasks",
+            json!({"title": "P", "department_id": ops["id"], "assignee_agent_id": lead}),
+        )
+        .await;
+        let (s, sub) = call_as(
+            &app,
+            Some(("w", false)),
+            "POST",
+            "/tasks",
+            json!({"title": "S", "parent_task_id": parent["id"]}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{sub}");
+        assert_eq!(
+            sub["department_id"], ops["id"],
+            "the parent's department, not the creator's"
+        );
+        assert_eq!(sub["triage"], false, "an inherited department is no handover");
     }
 
     #[tokio::test]
