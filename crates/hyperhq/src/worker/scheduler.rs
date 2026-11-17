@@ -569,6 +569,52 @@ impl Scheduler {
     /// Runs that were `running` when the process died are closed as interrupted and queued again.
     /// The attempt number is kept: an interruption is not the agent's failure. A CLI that survived
     /// the worker (it runs in its own process group) is killed first, so an agent never has two runs.
+    /// Once after migration 029: indexes the result file names of every task, live or kept.
+    pub async fn index_existing_results(&self) -> anyhow::Result<()> {
+        let tasks = self
+            .db
+            .call(|c| {
+                let pending: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM meta WHERE key='search_results_pending')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if !pending {
+                    return Ok(None);
+                }
+                let ids: Vec<String> = c
+                    .prepare("SELECT id FROM tasks")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                let tasks = ids.iter().filter_map(|id| store::get_task(c, id).transpose());
+                Ok(Some(tasks.collect::<anyhow::Result<Vec<_>>>()?))
+            })
+            .await?;
+        let Some(tasks) = tasks else { return Ok(()) };
+        let layout = self.layout();
+        let names: Vec<(String, Vec<String>)> = tokio::task::spawn_blocking(move || {
+            tasks
+                .into_iter()
+                .map(|t| {
+                    let names = super::artifacts::list(&super::artifacts::results_dir(&layout, &t));
+                    (t.id, names.into_iter().map(|e| e.path).collect())
+                })
+                .collect()
+        })
+        .await?;
+        self.db
+            .call(move |c| {
+                let tx = c.transaction()?;
+                for (id, paths) in &names {
+                    super::search::index_results(&tx, id, paths)?;
+                }
+                tx.execute("DELETE FROM meta WHERE key='search_results_pending'", [])?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
     pub async fn recover_on_start(&self) -> anyhow::Result<usize> {
         // Secret files of runs that died with the last worker must not stay on disk.
         if let Ok(mut rd) = tokio::fs::read_dir(self.private_root()).await {
@@ -1012,9 +1058,17 @@ impl Scheduler {
         if outcome == Outcome::RateLimited {
             self.note_rate_limit(&report, &credential).await?;
         }
+        // The run may have written result files: their names go into the search index.
+        let results = self.layout().task_dir(task_id).join("results");
+        let names: Vec<String> = tokio::task::spawn_blocking(move || super::artifacts::list(&results))
+            .await?
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
         let (run, policy, task_id) = (run.clone(), *policy, task_id.to_owned());
         self.db
             .call(move |c| {
+                super::search::index_results(c, &task_id, &names)?;
                 // A run that asked a person and then failed before the stop arrived is waiting,
                 // not failing: no retry loop, no failure count.
                 let asked: bool = c.query_row(
@@ -1781,6 +1835,47 @@ mod tests {
                 .unwrap();
         assert!(ev.len() >= 3, "init, assistant, result stored");
         assert_eq!(ev[0].seq, 0);
+    }
+
+    #[tokio::test]
+    async fn result_file_names_are_indexed_for_search() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        f.s.layout().prepare(&t, None).await.unwrap();
+        std::fs::write(f.s.layout().task_dir(&t).join("results/quarterly_figures.csv"), "1,2").unwrap();
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let found = |s: &Arc<Scheduler>, q: &'static str| {
+            let s = s.clone();
+            async move {
+                s.db.call(move |c| Ok(super::super::search::query(c, q, |_| true)?))
+                    .await
+                    .unwrap()
+                    .results
+                    .into_iter()
+                    .map(|h| (h.task_id.unwrap(), h.id))
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(
+            found(&f.s, "quarterly").await,
+            [(t.clone(), "quarterly_figures.csv".to_owned())]
+        );
+
+        // Existing tasks once after the migration, also when only the kept copy is left.
+        let old = task(&f.s, &a).await;
+        let kept = f.s.layout().project_results("_none").join(&old);
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("old_figures.csv"), "3").unwrap();
+        f.s.index_existing_results().await.unwrap();
+        assert_eq!(found(&f.s, "old").await, [(old.clone(), "old_figures.csv".to_owned())]);
+        assert_eq!(found(&f.s, "quarterly").await.len(), 1, "the live folder still counts");
+        // Only while the migration's flag is set: the next start walks nothing.
+        std::fs::write(kept.join("later.csv"), "4").unwrap();
+        f.s.index_existing_results().await.unwrap();
+        assert!(found(&f.s, "later").await.is_empty());
     }
 
     #[tokio::test]
