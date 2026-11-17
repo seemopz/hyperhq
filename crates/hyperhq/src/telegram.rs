@@ -144,6 +144,10 @@ pub(crate) async fn link(st: &FrontState, code: &str, chat_id: i64) -> Result<St
         .ok_or("unknown or used link code")
 }
 
+#[cfg(not(test))]
+const WORKER_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const WORKER_TIMEOUT: Duration = Duration::from_millis(300);
 const NOT_LINKED: &str = "This chat is not linked. Connect Telegram under Notifications in HyperHQ.";
 const EXPIRED: &str = "This link has expired. Open HyperHQ and connect again.";
 /// Notification kinds that ask for a decision; a comment does not make it.
@@ -206,9 +210,13 @@ pub(crate) async fn handle(st: &FrontState, update: &serde_json::Value) -> Optio
     headers.push(("x-hyperhq-via", "telegram"));
     let body = json!({ "body": text }).to_string();
     let uri = format!("/tasks/{task}/comments");
-    let res = worker(st, &company)
-        .request(Method::POST, &uri, &headers, body.into())
-        .await;
+    // A worker that never answers must not freeze polling for everyone.
+    let res = tokio::time::timeout(
+        WORKER_TIMEOUT,
+        worker(st, &company).request(Method::POST, &uri, &headers, body.into()),
+    )
+    .await
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer within {WORKER_TIMEOUT:?}")));
     let res = match res {
         Ok(r) => r,
         Err(e) => {
@@ -291,9 +299,9 @@ fn poll_client() -> reqwest::Client {
 /// Long-polls Telegram for replies and answers them, until the process ends.
 pub async fn poll_loop(st: Arc<FrontState>) {
     let http = poll_client();
-    let (mut offset, mut backoff, mut warned) = (0i64, 5u64, false);
+    let (mut pos, mut backoff, mut warned) = ((String::new(), 0i64), 5u64, false);
     loop {
-        match poll_once(&st, &http, &mut offset).await {
+        match poll_once(&st, &http, &mut pos).await {
             Ok(false) => tokio::time::sleep(Duration::from_secs(30)).await,
             Ok(true) => (backoff, warned) = (5, false),
             Err(e) => {
@@ -312,10 +320,16 @@ pub async fn poll_loop(st: Arc<FrontState>) {
 }
 
 /// One `getUpdates` round: handles and answers each update. `Ok(false)`: no bot token.
-async fn poll_once(st: &FrontState, http: &reqwest::Client, offset: &mut i64) -> anyhow::Result<bool> {
+async fn poll_once(st: &FrontState, http: &reqwest::Client, pos: &mut (String, i64)) -> anyhow::Result<bool> {
     let Some((api, token)) = st.notifier.telegram() else {
         return Ok(false);
     };
+    // Update ids are per bot: another bot's pending updates may sit below the old offset.
+    let bot = crate::notify::bot_id(&token);
+    if pos.0 != bot {
+        *pos = (bot.to_owned(), 0);
+    }
+    let offset = &mut pos.1;
     // The URL carries the token: errors leave without it.
     let r = http
         .post(format!("{api}/bot{token}/getUpdates"))
@@ -635,6 +649,8 @@ mod tests {
             st.db
                 .call(move |c| {
                     c.execute("UPDATE user_channels SET config=?1", [cfg.to_string()])?;
+                    // One flag at a time.
+                    c.execute("UPDATE users SET disabled=0, directory_missing=0", [])?;
                     c.execute(&format!("UPDATE users SET {active} WHERE id=?1"), [a])?;
                     Ok(())
                 })
@@ -692,6 +708,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn another_bot_starts_at_offset_zero() {
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Default::default();
+        let c = calls.clone();
+        let api = Router::new().route(
+            "/{bot}/getUpdates",
+            post(
+                move |axum::extract::Path(bot): axum::extract::Path<String>, Json(b): Json<Value>| async move {
+                    c.lock().unwrap().push((bot, b));
+                    let mut u = upd("group", 42, Some("x"), None);
+                    u["update_id"] = 500.into();
+                    Json(json!({"ok": true, "result": [u]}))
+                },
+            ),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, api).await });
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with_telegram(dir.path(), format!("http://{addr}")).await;
+        let (http, mut pos) = (poll_client(), (String::new(), 0));
+        poll_once(&st, &http, &mut pos).await.unwrap();
+        assert_eq!(pos.1, 501);
+        st.notifier.reload(&crate::notify_settings::Stored {
+            telegram_token: Some("456:OTHER".into()),
+            ..Default::default()
+        });
+        poll_once(&st, &http, &mut pos).await.unwrap();
+        let calls = calls.lock().unwrap().clone();
+        assert_eq!(
+            (calls[1].0.as_str(), calls[1].1["offset"].as_i64()),
+            ("bot456:OTHER", Some(0))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hung_worker_does_not_freeze_the_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with_telegram(dir.path(), mock_api().await).await;
+        let app = Router::new().route(
+            "/tasks/{id}/comments",
+            post(|| async {
+                std::future::pending::<()>().await;
+            }),
+        );
+        std::fs::create_dir_all(&st.cfg.run_dir).unwrap();
+        let l = crate::uds::bind_exclusive(&st.cfg.worker_socket("one")).unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await });
+        seed(&st).await;
+        let r = handle(&st, &upd("private", 42, Some("hi"), Some(10))).await;
+        assert_eq!(r.as_deref(), Some("Could not post the comment. Try again later."));
+    }
+
+    #[tokio::test]
     async fn the_loop_answers_through_the_mock() {
         let calls: Arc<Mutex<Vec<(String, Value)>>> = Default::default();
         let (c1, c2) = (calls.clone(), calls.clone());
@@ -718,9 +787,9 @@ mod tests {
         let seen = mock_worker(&st, true);
         seed(&st).await;
 
-        let mut offset = 0;
-        assert!(poll_once(&st, &poll_client(), &mut offset).await.unwrap());
-        assert_eq!(offset, 8);
+        let mut pos = (String::new(), 0);
+        assert!(poll_once(&st, &poll_client(), &mut pos).await.unwrap());
+        assert_eq!(pos, ("123".to_string(), 8));
         assert_eq!(seen.lock().unwrap().len(), 1);
         let calls = calls.lock().unwrap().clone();
         assert_eq!(
