@@ -2210,18 +2210,39 @@ struct NewComment {
     body: String,
 }
 
+#[derive(serde::Serialize)]
+struct Posted {
+    #[serde(flatten)]
+    comment: store::Comment,
+    /// Whether this comment resolved an open question on the task.
+    answered: bool,
+}
+
 async fn create_comment(
     State(st): S,
     actor: Actor,
+    headers: axum::http::HeaderMap,
     Path(id): Path<String>,
     Json(n): Json<NewComment>,
-) -> ApiResult<(StatusCode, Json<store::Comment>)> {
-    comment_as(&st, actor, id, n.body)
-        .await
-        .map(|c| (StatusCode::CREATED, Json(c)))
+) -> ApiResult<(StatusCode, Json<Posted>)> {
+    // Only the front (which proved the front secret) may name the channel a person wrote from.
+    let via = (actor.kind == ActorKind::Human && headers.get("x-hyperhq-via").is_some_and(|v| v == "telegram"))
+        .then_some("telegram");
+    let (comment, answered) = comment_via(&st, actor, id, n.body, via).await?;
+    Ok((StatusCode::CREATED, Json(Posted { comment, answered })))
 }
 
 pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body: String) -> ApiResult<store::Comment> {
+    Ok(comment_via(st, actor, id, body, None).await?.0)
+}
+
+async fn comment_via(
+    st: &WorkerState,
+    actor: Actor,
+    id: String,
+    body: String,
+    via: Option<&'static str>,
+) -> ApiResult<(store::Comment, bool)> {
     if body.trim().is_empty() {
         return Err(bad("body is required"));
     }
@@ -2238,7 +2259,11 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
         };
         let tx = c.transaction()?;
         let comment = store::insert_comment(&tx, &id, kind, Some(&author), &body)?;
-        audit::record(&tx, actor.who(), "comment.create", &id, &json!({"comment": comment.id}))?;
+        let detail = match via {
+            Some(v) => json!({"comment": comment.id, "via": v}),
+            None => json!({"comment": comment.id}),
+        };
+        audit::record(&tx, actor.who(), "comment.create", &id, &detail)?;
         // A person's comment answers the agent's open questions on this task.
         let (mut asker, mut answered) = (None, false);
         if actor.kind == ActorKind::Human {
@@ -2263,7 +2288,7 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
     })
     .await?;
     if matches!(task.status.as_str(), "done" | "cancelled") {
-        return Ok(comment);
+        return Ok((comment, answered));
     }
     let asker = asker.filter(|(a, _)| task.assignee_agent_id.as_deref() != Some(a.as_str()));
     if let Some((a, trigger)) = &asker {
@@ -2325,7 +2350,7 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
             st.sched.enqueue(&a, &task.id, trigger).await?;
         }
     }
-    Ok(comment)
+    Ok((comment, answered))
 }
 
 // ---- runs, inbox, audit -------------------------------------------------------------------------
@@ -7508,6 +7533,81 @@ mod tests {
             want.sort();
             assert_eq!(runs, want, "{body}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_comment_says_it_answered_and_records_via() {
+        let (app, st, _d) = app();
+        let (_, task) = call(&app, "POST", "/tasks", json!({"title": "t"})).await;
+        let t = task["id"].as_str().unwrap().to_owned();
+        let t2 = t.clone();
+        st.sched
+            .db()
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO inbox(id,kind,task_id,message,created_ms,updated_ms) VALUES('q','question',?1,'?',0,0)",
+                    [&t2],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let uri = format!("/tasks/{t}/comments");
+        let post = |auth: (&'static str, String), via: &'static str| {
+            let req = Request::builder()
+                .method("POST")
+                .uri(&uri)
+                .header("content-type", "application/json")
+                .header("x-hyperhq-via", via)
+                .header(auth.0, auth.1);
+            let req = if auth.0 == "x-hyperhq-user-id" {
+                req.header("x-hyperhq-front", FRONT)
+                    .header("x-hyperhq-instance-admin", "1")
+            } else {
+                req
+            };
+            app.clone()
+                .oneshot(req.body(Body::from(json!({"body": "yes"}).to_string())).unwrap())
+        };
+        let last_via = || async {
+            let log = st.sched.db().call(|c| audit::before(c, i64::MAX, 20)).await.unwrap();
+            log.into_iter()
+                .find(|e| e.action == "comment.create")
+                .unwrap()
+                .detail
+                .get("via")
+                .cloned()
+        };
+        let human = || ("x-hyperhq-user-id", ADMIN.to_owned());
+        let body = |r: Response| async move {
+            let bytes = r.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+        let r = post(human(), "telegram").await.unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+        let v = body(r).await;
+        assert_eq!(v["answered"], true);
+        assert!(v["id"].is_string(), "{v}");
+        assert_eq!(last_via().await, Some(json!("telegram")));
+        let v = body(post(human(), "telegram").await.unwrap()).await;
+        assert_eq!(v["answered"], false);
+        // Any other value is ignored.
+        post(human(), "carrier-pigeon").await.unwrap();
+        assert_eq!(last_via().await, None);
+        // A service key cannot claim a channel.
+        let (_, k) = call(
+            &app,
+            "POST",
+            "/service-keys",
+            json!({"name": "k", "scopes": ["comments:write"]}),
+        )
+        .await;
+        let token = k["token"].as_str().unwrap();
+        let r = post(("authorization", format!("Bearer {token}")), "telegram")
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+        assert_eq!(last_via().await, None);
     }
 
     #[tokio::test]

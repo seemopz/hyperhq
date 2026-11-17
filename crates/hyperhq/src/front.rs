@@ -29,6 +29,7 @@ pub struct FrontState {
     pub secret: String,
     pub notifier: crate::notify::Notifier,
     pub system: crate::system::SystemState,
+    pub telegram: crate::telegram::Links,
 }
 
 impl FrontState {
@@ -42,6 +43,7 @@ impl FrontState {
             secret,
             notifier,
             system: Default::default(),
+            telegram: Default::default(),
         })
     }
 }
@@ -89,6 +91,7 @@ pub fn public_router(st: Arc<FrontState>) -> Router {
         .route("/hooks/{routine}", post(routine_hook))
         .merge(crate::notify::routes())
         .merge(crate::system::routes())
+        .merge(crate::telegram::routes())
         .route(
             "/api/{*rest}",
             any(|| async { error(StatusCode::NOT_FOUND, "not found") }),
@@ -166,7 +169,7 @@ pub(crate) async fn current_user(st: &FrontState, headers: &HeaderMap) -> Option
 }
 
 /// Who is calling: a logged-in person, or a company-scoped service key passed through to the worker.
-enum Caller {
+pub(crate) enum Caller {
     User(User),
     ServiceKey(String),
 }
@@ -229,7 +232,7 @@ async fn authenticate(
 
 /// Headers the worker trusts. Built from scratch, so nothing a client sends under these names
 /// reaches the worker.
-fn identity_headers(st: &FrontState, caller: &Caller) -> Vec<(&'static str, String)> {
+pub(crate) fn identity_headers(st: &FrontState, caller: &Caller) -> Vec<(&'static str, String)> {
     match caller {
         Caller::User(u) => vec![
             ("x-hyperhq-front", st.secret.clone()),
@@ -673,6 +676,7 @@ pub async fn serve(st: Arc<FrontState>, shutdown: impl Future<Output = ()> + Sen
         "instance",
     ));
     tokio::spawn(crate::system::check_loop(st.clone()));
+    tokio::spawn(crate::telegram::poll_loop(st.clone()));
     if st.cfg.ldap.is_some() {
         tokio::spawn(crate::directory::sync_loop(st.clone()));
     }
@@ -722,7 +726,7 @@ pub(crate) async fn system_request(
     worker(st, slug).request(method, uri, &headers, body).await
 }
 
-fn worker(st: &FrontState, slug: &str) -> Client {
+pub(crate) fn worker(st: &FrontState, slug: &str) -> Client {
     Client::new(st.cfg.worker_socket(slug))
 }
 
@@ -1008,7 +1012,7 @@ pub fn add_company(cfg: &Config, slug: &str) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
@@ -1096,14 +1100,29 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await });
     }
 
-    const PW: &str = "correct horse battery";
+    pub(crate) const PW: &str = "correct horse battery";
 
-    async fn state(dir: &std::path::Path) -> Arc<FrontState> {
+    pub(crate) async fn state(dir: &std::path::Path) -> Arc<FrontState> {
         let c = cfg(dir);
         add_user(&c, "ada", "ada@example.org", "Ada", PW, false).unwrap();
         add_company(&c, "one").unwrap();
         let db = open_instance(&c).unwrap();
         Arc::new(FrontState::new(c, db).unwrap())
+    }
+
+    /// Like [`state`], with a Telegram bot (id 123) whose API is the mock at `api`.
+    pub(crate) async fn state_with_telegram(dir: &std::path::Path, api: String) -> Arc<FrontState> {
+        let c = cfg(dir);
+        add_user(&c, "ada", "ada@example.org", "Ada", PW, false).unwrap();
+        add_company(&c, "one").unwrap();
+        let db = open_instance(&c).unwrap();
+        let mut st = FrontState::new(c, db).unwrap();
+        st.notifier.telegram_api = api;
+        st.notifier.reload(&crate::notify_settings::Stored {
+            telegram_token: Some("123:TOKEN".into()),
+            ..Default::default()
+        });
+        Arc::new(st)
     }
 
     /// An instance before `company-add`.
@@ -1302,6 +1321,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn telegram_sends_are_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Router::new().fallback(|| async { Json(json!({"ok": true, "result": {"message_id": 7}})) });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let st = state_with_telegram(dir.path(), format!("http://{addr}")).await;
+        let uid = st
+            .db
+            .call(|c| {
+                let uid: String = c.query_row("SELECT id FROM users WHERE username='ada'", [], |r| r.get(0))?;
+                c.execute(
+                    "INSERT INTO user_channels(user_id, kind, config) VALUES(?1, 'telegram', ?2)",
+                    rusqlite::params![uid, r#"{"kind":"telegram","chat_id":"42","verified":true}"#],
+                )?;
+                // Older than 30 days: pruned with the next insert.
+                c.execute(
+                    "INSERT INTO telegram_sent VALUES('123', '42', 1, 'one', NULL, 'question', ?1, 1)",
+                    [&uid],
+                )?;
+                Ok(uid)
+            })
+            .await
+            .unwrap();
+        let members = json!([{"user_id": uid}]);
+        let wapp = Router::new().route("/members", get(move || async move { Json(members) }));
+        std::fs::create_dir_all(&st.cfg.run_dir).unwrap();
+        let sock = tokio::net::UnixListener::bind(st.cfg.worker_socket("one")).unwrap();
+        tokio::spawn(async move { axum::serve(sock, wapp).await });
+        let body = json!({"items": [
+            {"id": "n1", "user_id": uid, "kind": "question", "task_id": "t1", "message": "Which disk?"}]})
+        .to_string();
+        assert_eq!(
+            send(internal(st.clone()), "POST", "/internal/companies/one/notify", &body).await,
+            (StatusCode::OK, json!({"retry": []}))
+        );
+        let rows: Vec<String> = st
+            .db
+            .call(|c| {
+                let mut q = c.prepare(
+                    "SELECT bot_id||'/'||chat_id||'/'||message_id||'/'||company||'/'||task_id||'/'||kind||'/'||user_id
+                     FROM telegram_sent",
+                )?;
+                Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            rows,
+            [format!("123/42/7/one/t1/question/{uid}")],
+            "the old row is pruned"
+        );
+    }
+
+    #[tokio::test]
+    async fn telegram_channel_cannot_be_set_by_hand() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with_telegram(dir.path(), "http://127.0.0.1:1".into()).await;
+        let by_hand =
+            json!({"channel": {"kind": "telegram", "chat_id": "999", "verified": true}, "enabled": false}).to_string();
+        let rows = |st: &Arc<FrontState>| {
+            let st = st.clone();
+            async move {
+                st.db
+                    .call(|c| {
+                        Ok(c.query_row(
+                            "SELECT config, enabled FROM user_channels WHERE kind='telegram'",
+                            [],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+                        )
+                        .ok())
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            authed(&st, "PUT", "/api/me/channels/telegram", &by_hand).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(rows(&st).await, None, "no row made");
+        let cfg = r#"{"kind":"telegram","chat_id":"42","verified":true}"#;
+        st.db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO user_channels(user_id, kind, config) SELECT id, 'telegram', ?1 FROM users",
+                    [cfg],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            authed(&st, "PUT", "/api/me/channels/telegram", &by_hand).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(rows(&st).await, Some((cfg.into(), false)), "only enabled changed");
+        assert_eq!(
+            authed(&st, "DELETE", "/api/me/channels/telegram", "").await.0,
+            StatusCode::NO_CONTENT
+        );
+        let audit: Vec<String> = st
+            .db
+            .call(|c| {
+                let mut q = c.prepare("SELECT action FROM instance_audit WHERE action='telegram.unlink'")?;
+                Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(audit, ["telegram.unlink"]);
+    }
+
+    #[tokio::test]
     async fn ldap_sign_in_syncs_membership_only_when_groups_are_mapped() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path()).await;
@@ -1383,7 +1515,7 @@ mod tests {
             .0
     }
 
-    async fn send_with(
+    pub(crate) async fn send_with(
         router: Router,
         method: &str,
         uri: &str,
@@ -1406,7 +1538,7 @@ mod tests {
     }
 
     /// Logs in as Ada and returns the cookie header value.
-    async fn session(st: &Arc<FrontState>) -> String {
+    pub(crate) async fn session(st: &Arc<FrontState>) -> String {
         let body = json!({"username": "ada", "password": PW}).to_string();
         let ((s, _), h) = send_with(
             public_router(st.clone()),

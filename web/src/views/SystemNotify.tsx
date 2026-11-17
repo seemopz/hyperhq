@@ -107,7 +107,7 @@ function Telegram({ t, done }: { t: Meta; done: () => unknown }) {
   const save = () => act.run(() => api("PUT", "/api/system/notify/telegram", { token }), () => { setToken(""); toast("Bot token saved."); return done(); });
   return (
     <Pane name="telegram" title="telegram bot" className="full" onSubmit={t.file ? undefined : save}>
-      <Status t={t} what="People get messages from this bot once they enter their chat id." />
+      <Status t={t} what="People get messages from this bot once they connect Telegram." />
       {!t.file && <>
         <Field label={t.set ? "Replace bot token" : "Bot token"} hint="From @BotFather. Stored encrypted, never shown again.">
           <input type="password" autoComplete="off" spellCheck={false} required value={token} onChange={(e) => setToken(e.target.value)} placeholder="123456789:AAE…" />

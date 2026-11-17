@@ -15,5 +15,6 @@ pub mod sdnotify;
 pub mod setup;
 pub mod stream;
 pub mod system;
+pub mod telegram;
 pub mod uds;
 pub mod worker;

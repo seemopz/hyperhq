@@ -1,0 +1,171 @@
+# Two-way Telegram
+
+Status: implemented (slice 1), designed 2026-11-17. Slice 1 is replying to notifications; later slices are listed
+at the end.
+
+## Why
+
+Telegram notifications are one-way today (`src/notify.rs`): a person reads "Agent asks: which
+disk?" on the phone and then has to open the UI to answer. People should be able to reply to the
+notification in Telegram and have that count as if they had typed it in the UI.
+
+## Goals (slice 1)
+
+- A person links their Telegram account to their HyperHQ account with a verified, one-time
+  deep link.
+- A Telegram **reply** to any notification that belongs to a task becomes a comment on that task,
+  written as that person. A comment from a person already answers the agent's open `ask_human`
+  question and wakes it (`api::comment_as`), so this covers answering questions.
+- Works on instances without a public URL (Tailscale-only).
+
+## Non-goals (slice 1)
+
+- Deciding approvals, plans, mails or gate requests from Telegram. A reply to such a notification
+  is posted as a comment, and the bot says plainly that it did not decide anything.
+- Free messages without a reply, chats with agents, group chats, several bots per instance.
+- Anti-goal: a Telegram message must never act as anyone other than the verified owner of that
+  Telegram account, and must never get more rights than that person has in the UI.
+
+## Approaches considered
+
+| Approach | Trade-off | Decision |
+|---|---|---|
+| **Front long-polls `getUpdates`** | One loop in the front, which already holds the token and people's channels. Needs no public URL. Only one process per bot token may poll. | **Picked** |
+| Webhook (`setWebhook`) | Telegram calls the instance; needs a public HTTPS URL, which Tailscale-only instances lack. | Rejected |
+| The company worker owns the bot | The token and `user_channels` live in the front's `instance.db`; the worker would need both. | Rejected |
+
+Linking a Telegram account, two options:
+
+| Option | Decision |
+|---|---|
+| **Deep-link button**: the UI opens `https://t.me/<bot>?start=<one-time code>`; the bot receives `/start <code>` and stores the chat as verified. Replaces typing the chat id. | **Picked** |
+| Keep the typed chat id, plus send a code to the bot once before replies are accepted. | Rejected: two steps for people. |
+
+Mapping a reply to its task: the front records every Telegram message it sends
+(`telegram_sent`). Parsing the task id out of the replied-to text was rejected because the link is
+only in the text when `public_url` is set.
+
+## Design
+
+### Linking
+
+1. `POST /api/me/channels/telegram/link` (logged in, `csrf_ok`) needs the bot to be set up. It
+   makes a random code (at least 128 bits, URL-safe, no longer than Telegram's 64-character
+   `start` limit). It keeps the code in memory in the front for 10 minutes, one per person (a new
+   one replaces the old), and answers `{url: "https://t.me/<bot_username>?start=<code>"}`. The bot
+   username comes from `getMe`, cached until the token changes.
+2. The bot receives `/start <code>` in a **private** chat. If the code is valid, it is used up and
+   the front:
+   - writes the person's `telegram` channel as `{"kind":"telegram","chat_id":"<chat.id>","verified":true}`,
+     enabled;
+   - removes the `telegram` channel of every other person with the same chat id (one Telegram
+     account belongs to one person; last link wins);
+   - writes `instance_audit` `telegram.link` (actor and target: the person; detail `{}`);
+   - answers in the chat: "Linked to <username>. Reply to a notification to comment on its task."
+   An unknown or expired code gets "This link has expired. Open HyperHQ and connect again."
+   `/start` without a code gets the same help text.
+3. `Channel::Telegram` gains `#[serde(default)] verified: bool`. Rows saved before this change
+   have `false` and keep receiving notifications. The UI tells those people to connect again
+   before replies work.
+4. `PUT /api/me/channels/telegram` no longer takes a chat id from the client. For telegram it
+   only switches `enabled` on an existing row and keeps the stored config, so nobody can set
+   `verified` or another person's chat id. `DELETE` stays as it is, plus `instance_audit`
+   `telegram.unlink`.
+
+### Sending
+
+`Notifier::send` for Telegram reads `result.message_id` from the `sendMessage` answer.
+`deliver` records `(bot_id, chat_id, message_id) → (company, task_id, kind, user_id, sent_ms)` in
+`telegram_sent` (instance migration `011_telegram_sent.sql`). `bot_id` is the token's part before
+`:`, because message ids start over when the token is changed to a different bot. Rows older than
+30 days are deleted on insert. (The snapshot loop opens the database read-only, so it can't do
+this.) Test messages (`/test`) call `send` directly and are not recorded; a reply to one gets
+"You can't reply to this message." Items without a task (system notices) are recorded too and
+get the same answer.
+
+### Receiving (the poll loop)
+
+A front background loop:
+
+- Reads the current token (`Notifier::now()`), so a token changed on the System page applies
+  without a restart. With no token it sleeps 30 s and tries again.
+- `getUpdates?offset=<next>&timeout=25&allowed_updates=["message"]`, with a per-request timeout
+  above 25 s; the shared client's 15 s timeout does not fit. On an error it logs without the URL
+  (it carries the token) and backs off 5 s → 60 s. `409 Conflict` (another poller or a webhook)
+  is logged once as a warning with that cause.
+- Keeps `offset` in memory. Telegram keeps unconfirmed updates for 24 h, so a restart picks up
+  where it left off. If the front crashes between handling an update and confirming it, that
+  update is handled again once. This is accepted for slice 1 (worst case: a duplicate comment).
+
+For each `message`:
+
+1. Ignore it unless `chat.type == "private"` and `from.id == chat.id`.
+2. `/start …` → linking, above.
+3. Find the person: the `user_channels` row of kind `telegram` with this `chat_id` and
+   `verified = true` (switched off or not: "off" stops notifications only), whose account is active (not disabled, not missing in the directory: the
+   same rule as for sessions). No such row → "This chat is not linked. Connect Telegram under
+   Notifications in HyperHQ."
+4. No `reply_to_message` → "Reply to a notification to comment on its task."
+5. Look up `telegram_sent` by `(chat.id, reply_to_message.message_id)`. Not found, sent to a
+   different person, or without a task → "You can't reply to this message."
+6. Empty text (a photo or sticker without a caption) → "Only text replies are posted."
+7. `POST /tasks/{task_id}/comments {"body": text}` to the company worker **as that person**:
+   `identity_headers(Caller::User(user))`, plus `x-hyperhq-via: telegram`. The worker checks rights
+   and writes the comment, the audit entry and the wake exactly as for the UI.
+8. The bot answers in the chat with a reply to the person's message:
+   - 201 → "Posted as a comment." A comment does what it does in the UI. It also answers every
+     open `ask_human` question on the task, which the user agreed to on purpose. When that
+     happened, the bot adds "This answered the agent's open question." The worker reports it in
+     the comment answer (`answered: true`). On a done or cancelled task the comment is saved and
+     nobody is woken, also as in the UI. When the original notification's kind asks for a
+     decision (`approval`, `plan`, `mail`, `delivery_review`, `agent_change`, `gate`), the bot adds "This
+     did not decide it; open HyperHQ to decide: <link>" (link when `public_url` is set).
+   - 403/404 → "You can't comment on this task."
+   - Any other answer → a short error, logged on the server.
+
+### Audit
+
+- Instance: `telegram.link`, `telegram.unlink`.
+- Company: the worker's existing `comment.create` entry. When the trusted front sends
+  `x-hyperhq-via: telegram`, its detail adds `"via": "telegram"`. The worker trusts this header
+  only on a request that carries a valid `x-hyperhq-front` secret. `proxy` builds headers from
+  scratch, so a browser can't send it.
+
+### Security summary
+
+- Spoofing: Telegram authenticates `from.id`; only private chats with a verified link count. The
+  link is proved by a code that only the logged-in person could get.
+- Replay: `update_id` and offset. At worst one duplicate after a crash.
+- Rights: unchanged. Every action goes through the worker as the person, and Telegram adds no
+  rights.
+- Which actions: only "comment on a task" in slice 1.
+- Known limit of slice 1: for directory (LDAP) people, company role and membership are re-synced
+  only at sign-in, and the Telegram path does not re-check. Someone removed from the company's
+  LDAP group can keep commenting from Telegram until their next sign-in (only with `[ldap]` group
+  mappings; comment-only).
+- Secrets: the token is never logged (`without_url`), never put in files by tests. Tests use a
+  mock Telegram API (`telegram_api` base URL, as in `notifier_for_tests`).
+
+### UI (`web/src/views/Notifications.tsx`)
+
+The Telegram pane drops the chat-id field. Its states:
+- Not linked: a **Connect Telegram** button opens the deep link in a new tab and polls
+  `/api/me/channels` until the channel appears.
+- Linked and verified: "Connected", plus the on/off toggle, **Test** and **Remove**.
+- Linked but unverified (old row): notifications still work; a note and **Connect again** for
+  replies.
+
+### Docs
+
+`docs/manual.md`: connecting Telegram, replying, the one-poller-per-token rule (no webhook may be
+set on the bot). `docs/architecture.md`: the new background loop, the `telegram_sent` table,
+`x-hyperhq-via`, §8.1.
+
+## Later slices (into `TODO.md`)
+
+1. Approvals over Telegram: inline buttons (Approve / Reject) with `callback_data` that names the
+   inbox item, decided through the existing `…/decide` routes as the person. This needs the
+   notification to carry the approval/plan/mail id, not only the task.
+2. Messages without a reply: answer the person's single open question, or ask which one.
+3. Chat with an agent from Telegram (`chat_send`), one chat per Telegram conversation.
+4. Persisting the poll offset, if duplicates after a crash show up in practice.
