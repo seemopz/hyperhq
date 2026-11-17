@@ -218,9 +218,9 @@ dialog.modal.drawer .navgroups { min-height: 0; flex: 1; }
 .empty .btn { margin-top: 6px; }
 .savebar { position: sticky; bottom: calc(var(--status-h, 32px) + 8px); z-index: 6; display: flex; gap: 10px; align-items: center; padding: 8px 12px; background: var(--raised); border: 1px solid var(--vio-line); border-radius: var(--radius); }
 .tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--line-soft); align-self: stretch; font-family: var(--mono); font-size: 13px; }
-.tabs button { padding: 8px 12px; color: var(--fg3); border-bottom: 2px solid transparent; margin-bottom: -1px; }
-.tabs button:hover { color: var(--fg); }
-.tabs button[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--vio); }
+.tabs button, .tabs a { padding: 8px 12px; color: var(--fg3); border-bottom: 2px solid transparent; margin-bottom: -1px; text-decoration: none; }
+.tabs button:hover, .tabs a:hover { color: var(--fg); }
+.tabs button[aria-selected="true"], .tabs a[aria-current="page"] { color: var(--fg); border-bottom-color: var(--vio); }
 .segmented { display: inline-flex; flex-wrap: wrap; align-self: flex-start; border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; font-family: var(--mono); font-size: 13px; }
 .segmented button { padding: 4px 12px; color: var(--fg2); }
 .segmented button[aria-checked="true"] { background: var(--vio); color: var(--on-vio); }
@@ -384,7 +384,7 @@ textarea.prompt { min-height: 16rem; font-family: var(--sans); font-size: 15px; 
   .pane.flush > legend { width: 100%; margin: 0; }
   .navgrp a, .navgrp .navbtn, .fold > summary.navh { min-height: 44px; }
   .btn.sm { min-height: 44px; }
-  .btn, .tabs button, .segmented button, .more > summary, .tmore > summary { min-height: 44px; }
+  .btn, .tabs button, .tabs a, .segmented button, .more > summary, .tmore > summary { min-height: 44px; }
   .btn, .segmented button { min-width: 44px; }
   .more > summary { display: flex; align-items: center; }
   input, textarea, select { font-size: 16px; min-height: 44px; }

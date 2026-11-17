@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createElement } from "react";
 import { ShellContext } from "./common";
 import type { Goal } from "../api";
-import { activeText, auditKind, isCredential, reorder, rowAt, type CredStatus, connectorSecrets, cronText, descendants, filterAudit, goalTree, grantsOf, missingSecrets, secretUsers, step, type AuditEntry } from "./company/model";
+import { activeText, auditKind, isCredential, reorder, rowAt, type CredStatus, connectorSecrets, cronText, descendants, filterAudit, goalTree, grantsOf, missingSecrets, PRESETS, secretUsers, step, type AuditEntry } from "./company/model";
 import { Goals } from "./company/Basics";
 import { NewLogin, Rename, Members } from "./company/Members";
 import { connectorTarget } from "./company/Connectors";
@@ -77,6 +77,24 @@ suite("connectors and secrets", () => {
     expect(connectorTarget(github)).toBe("/bin/gh stdio");
     expect(connectorTarget(docs)).toBe("https://mcp.example.org");
     expect(connectorTarget({ name: "x", kind: "stdio" })).toBe("");
+  });
+
+  const preset = (id: string) => PRESETS.find((p) => p.id === id)!;
+  it("builds connectors from presets, with tokens as secrets", () => {
+    const gh = preset("github").build("gh", { nomerge: " pat1 ", merge: "" });
+    expect(gh).toEqual({
+      connector: { name: "gh", kind: "http", url: "https://api.githubcopilot.com/mcp/", headers: { Authorization: "Bearer secret:GITHUB_TOKEN" } },
+      secrets: { GITHUB_TOKEN_NO_MERGE: "pat1" },
+    });
+    expect(connectorSecrets(gh.connector)).toEqual(["GITHUB_TOKEN", "GITHUB_TOKEN_NO_MERGE"]);
+    const nc = preset("nextcloud").build("nc", { host: "https://c.org", user: "bot", password: "pw", command: "/bin/uvx" });
+    expect(nc.connector.env).toEqual({ NEXTCLOUD_HOST: "https://c.org", NEXTCLOUD_USERNAME: "bot", NEXTCLOUD_PASSWORD: "secret:nc:password" });
+    expect(connectorSecrets(nc.connector)).toEqual(Object.keys(nc.secrets));
+  });
+  it("leaves out optional tokens", () => {
+    expect(preset("http").build("x", { url: "https://m.org", token: "" })).toEqual({ connector: { name: "x", kind: "http", url: "https://m.org", headers: {} }, secrets: {} });
+    expect(preset("stdio").build("p", { command: "/bin/p", args: " a  b ", var: "", token: "t" })).toEqual({ connector: { name: "p", kind: "stdio", command: "/bin/p", args: ["a", "b"], env: {} }, secrets: {} });
+    expect(preset("stdio").build("p", { command: "/bin/p", args: "", var: "KEY", token: "t" }).secrets).toEqual({ "p:token": "t" });
   });
 });
 

@@ -84,9 +84,11 @@ export function cronText(cron: string | null | undefined): string {
   return `${dow.split(",").map((d) => DAYS[+d % 7]).join(", ")} ${at}`;
 }
 
-/// The secrets a connector needs: "secret:NAME" values in its env or headers.
+/// The secrets a connector needs: "secret:NAME" or "Bearer secret:NAME" values in its env or headers.
+/// GITHUB_TOKEN also needs its merge-less twin: agents without may_merge get that one.
 export const connectorSecrets = (k: Connector) =>
-  Object.values({ ...k.env, ...k.headers }).filter((v) => typeof v === "string" && v.startsWith("secret:")).map((v) => v.slice(7));
+  Object.values({ ...k.env, ...k.headers }).filter((v) => typeof v === "string" && /^(Bearer )?secret:/.test(v))
+    .map((v) => v.replace(/^(Bearer )?secret:/, "")).flatMap((n) => (n === "GITHUB_TOKEN" ? [n, "GITHUB_TOKEN_NO_MERGE"] : [n]));
 
 /// Names of the secrets or connectors (`kind`) granted to one department or project.
 export const grantsOf = (grants: Grant[], scope: string, id: string, kind: string) =>
@@ -174,3 +176,84 @@ export function rowAt(edges: { top: number; bottom: number }[], y: number): numb
   const i = edges.findIndex((e) => y < (e.top + e.bottom) / 2);
   return i < 0 ? edges.length - 1 : i;
 }
+
+/// A field of a connector preset; `secret` values are stored as company secrets, never in the connector.
+export interface PresetField { key: string; label: string; hint?: string; placeholder?: string; value?: string; secret?: boolean; optional?: boolean }
+export interface Preset {
+  id: string;
+  label: string;
+  hint: string;
+  name: string;
+  fields: PresetField[];
+  /// The connector and the secrets to store for it; an empty optional field leaves its part out.
+  build: (name: string, v: Record<string, string>) => { connector: Connector; secrets: Record<string, string> };
+}
+
+const words = (s: string) => s.split(/\s+/).filter(Boolean);
+/// `Authorization: Bearer <token>` from the secret `<name>:token`; nothing without a token.
+const bearer = (name: string, token: string): { headers: Record<string, string>; secrets: Record<string, string> } => token.trim()
+  ? { headers: { Authorization: `secret:${name}:token` }, secrets: { [`${name}:token`]: `Bearer ${token.trim()}` } }
+  : { headers: {}, secrets: {} };
+
+/// The ready-made kinds of connector for the New connector form; JSON stays available for everything else.
+export const PRESETS: Preset[] = [
+  {
+    // The company's GITHUB_TOKEN pair, so the merge lock applies: agents without may_merge get the merge-less twin.
+    id: "github", label: "GitHub", name: "github",
+    hint: "GitHub's hosted MCP server: issues, pull requests, code. Nothing to install. Uses the secrets GITHUB_TOKEN and GITHUB_TOKEN_NO_MERGE.",
+    fields: [
+      { key: "nomerge", label: "Token without merge rights", secret: true, optional: true, placeholder: "github_pat_…", hint: "Saved as GITHUB_TOKEN_NO_MERGE. Every agent that may not merge gets this one, so it must not be able to merge. Empty keeps the saved one." },
+      { key: "merge", label: "Token that may merge", secret: true, optional: true, placeholder: "github_pat_…", hint: "Saved as GITHUB_TOKEN. Only agents with may_merge get it. github.com → Settings → Developer settings → Personal access tokens. Empty keeps the saved one." },
+    ],
+    build: (name, v) => ({
+      connector: { name, kind: "http", url: "https://api.githubcopilot.com/mcp/", headers: { Authorization: "Bearer secret:GITHUB_TOKEN" } },
+      secrets: Object.fromEntries([["GITHUB_TOKEN_NO_MERGE", v.nomerge.trim()], ["GITHUB_TOKEN", v.merge.trim()]].filter(([, t]) => t)),
+    }),
+  },
+  {
+    id: "nextcloud", label: "Nextcloud", name: "nextcloud",
+    hint: "Files, notes, calendar and contacts of one Nextcloud user (nextcloud-mcp-server). Needs uv on the server.",
+    fields: [
+      { key: "host", label: "Nextcloud URL", placeholder: "https://cloud.example.org" },
+      { key: "user", label: "User" },
+      { key: "password", label: "App password", secret: true, hint: "Nextcloud → Settings → Security → Devices & sessions → Create new app password." },
+      { key: "command", label: "Path of uvx on the server", value: "/usr/local/bin/uvx", hint: "An absolute path; `which uvx` on the server shows it." },
+    ],
+    build: (name, v) => ({
+      connector: {
+        name, kind: "stdio", command: v.command.trim(), args: ["nextcloud-mcp-server", "run", "--transport", "stdio"],
+        env: { NEXTCLOUD_HOST: v.host.trim(), NEXTCLOUD_USERNAME: v.user.trim(), NEXTCLOUD_PASSWORD: `secret:${name}:password` },
+      },
+      secrets: { [`${name}:password`]: v.password },
+    }),
+  },
+  {
+    id: "http", label: "Other server (URL)", name: "",
+    hint: "Any MCP server reachable over HTTP(S).",
+    fields: [
+      { key: "url", label: "URL", placeholder: "https://mcp.example.org/mcp" },
+      { key: "token", label: "Token", secret: true, optional: true, hint: "Sent as Authorization: Bearer <token>. Leave empty if the server needs none." },
+    ],
+    build: (name, v) => {
+      const b = bearer(name, v.token);
+      return { connector: { name, kind: "http", url: v.url.trim(), headers: b.headers }, secrets: b.secrets };
+    },
+  },
+  {
+    id: "stdio", label: "Program on the server", name: "",
+    hint: "An MCP server installed on this machine, started for each run.",
+    fields: [
+      { key: "command", label: "Program", placeholder: "/usr/local/bin/my-mcp-server", hint: "An absolute path." },
+      { key: "args", label: "Arguments", optional: true, placeholder: "stdio", hint: "Separated by spaces." },
+      { key: "var", label: "Token variable", optional: true, placeholder: "API_TOKEN", hint: "The environment variable the program reads its token from." },
+      { key: "token", label: "Token", secret: true, optional: true },
+    ],
+    build: (name, v) => {
+      const token = v.var.trim() && v.token;
+      return {
+        connector: { name, kind: "stdio", command: v.command.trim(), args: words(v.args), env: token ? { [v.var.trim()]: `secret:${name}:token` } : {} },
+        secrets: token ? { [`${name}:token`]: token } : {},
+      };
+    },
+  },
+];

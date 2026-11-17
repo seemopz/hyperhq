@@ -15,7 +15,7 @@ const GROUPS: [string, Switch[]][] = [
     ["board", "Board", "Off: the board leaves the nav; tasks stay reachable from the inbox and chats."],
   ]],
   ["personal agents", [
-    ["personal_agents", "People may create personal agents from approved templates", "Which templates: under Agent templates, switch “personal” on."],
+    ["personal_agents", "People may create personal agents from approved templates", "Which templates: on the Agents page, under template sources, switch “personal” on."],
   ]],
 ];
 

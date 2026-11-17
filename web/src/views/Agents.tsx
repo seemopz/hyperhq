@@ -5,6 +5,7 @@ import { usePoll } from "../poll";
 import { useHotkeys } from "../hotkeys";
 import { Avatar, Button, Empty, ErrorLine, hasDraft, Key, Leader, Modal, Pane, Spinner, useAction, useDraft, useToast, when, useShell } from "./common";
 import { AgentEditor, NAME, useJsonDraft, type Doc } from "./AgentEditor";
+import { TemplateSources } from "./company/Templates";
 import { newSeed } from "../bot";
 import "./Agents.css";
 
@@ -290,12 +291,14 @@ export function NewAgent({ department: preset, close, done }: { department?: str
 
 /// Agents from the company's template catalogue; personal ones only from templates approved for it.
 function Templates() {
-  const { data, error } = usePoll(() => co("GET", "/templates") as Promise<Template[]>, 0, []);
+  const { data, error, reload } = usePoll(() => co("GET", "/templates") as Promise<Template[]>, 0, []);
   const [open, setOpen] = useState<Template | null>(null);
+  const admin = useShell().role === "admin";
   return (
+    <>
     <Pane name="templates" title={`from a template${data ? ` ${data.length}` : ""}`}>
       <ErrorLine error={error} />
-      {data && data.length === 0 && <p className="muted">No templates yet. An admin adds template sources under Admin → Agent templates.</p>}
+      {data && data.length === 0 && <p className="muted">No templates yet. {admin ? "Add a template source below." : "An admin adds template sources on this page."}</p>}
       {data?.map((t) => (
         <div key={`${t.source_id}:${t.path}`} className="stack gap2 ag-line">
           <div className="row">
@@ -308,6 +311,8 @@ function Templates() {
       ))}
       {open && <FromTemplate t={open} close={() => setOpen(null)} />}
     </Pane>
+    {admin && <TemplateSources done={reload} />}
+    </>
   );
 }
 

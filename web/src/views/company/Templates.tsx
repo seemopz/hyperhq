@@ -2,14 +2,13 @@ import { useState } from "react";
 import { co, type Template } from "../../api";
 import { useHotkeys } from "../../hotkeys";
 import { usePoll } from "../../poll";
-import { href } from "../../router";
-import { Button, Empty, ErrorLine, Field, Modal, useAction, useToast, when } from "../common";
-import { FormActions, NotAllowed, SectionPane } from "./parts";
+import { Button, Empty, ErrorLine, Field, Modal, Pane, useAction, useToast, when } from "../common";
+import { FormActions } from "./parts";
 
 interface Source { id: string; name: string; url: string; commit: string; updated_ms: number }
 
-/// Template sources pinned to commits (spec §11): moving to a new commit shows the diff first.
-export function Templates({ done }: { done: () => unknown }) {
+/// Template sources pinned to commits (spec §11), a pane on the Agents page for admins: moving to a new commit shows the diff first.
+export function TemplateSources({ done }: { done: () => unknown }) {
   const call = co;
   const { data, error, reload } = usePoll(
     async () => {
@@ -23,16 +22,16 @@ export function Templates({ done }: { done: () => unknown }) {
   const [update, setUpdate] = useState<Source | null>(null);
   const act = useAction();
   const refresh = async () => { await reload(); await done(); };
-  useHotkeys(error === "not allowed" ? [] : [{ key: "n", text: "add source", status: true, run: () => setAdding(true) }]);
-  if (error === "not allowed") return <SectionPane title="agent templates"><NotAllowed what="Agent templates" /></SectionPane>;
+  useHotkeys(error === "not allowed" ? [] : [{ key: "S", text: "add template source", status: true, run: () => setAdding(true) }]);
+  if (error === "not allowed") return null;
   return (
-    <SectionPane title="agent templates" className="flush">
+    <Pane name="sources" title="template sources" className="co flush">
       <div className="tools">
-        <Button variant="primary" onClick={() => setAdding(true)}>[n] Add source</Button>
+        <Button variant="primary" onClick={() => setAdding(true)}>[S] Add source</Button>
         <span className="muted fill">Git repositories with AGENT.md templates, pinned to a commit.</span>
       </div>
       <ErrorLine error={error ?? act.error} />
-      {data && data.sources.length === 0 && <Empty title="No template sources yet." hint="Press n to add one." />}
+      {data && data.sources.length === 0 && <Empty title="No template sources yet." hint="Press S to add one." />}
       {data?.sources.map((s) => {
         const list = data.templates.filter((t) => t.source_id === s.id);
         return (
@@ -53,7 +52,6 @@ export function Templates({ done }: { done: () => unknown }) {
                   <input type="checkbox" checked={t.personal} disabled={act.busy} aria-label={`People may use ${t.name ?? t.path} for personal agents`}
                     onChange={(e) => act.run(() => call("PUT", `/templates/sources/${s.id}/personal`, { path: t.path, personal: e.target.checked }), refresh)} /> personal
                 </label>
-                <a className="btn sm" href={href({ view: "agents" })}>Create agent →</a>
               </div>
             ))}
           </div>
@@ -61,7 +59,7 @@ export function Templates({ done }: { done: () => unknown }) {
       })}
       {adding && <AddSource close={() => setAdding(false)} done={refresh} />}
       {update && <UpdateSource source={update} close={() => setUpdate(null)} done={refresh} />}
-    </SectionPane>
+    </Pane>
   );
 }
 

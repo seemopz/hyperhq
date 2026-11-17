@@ -594,7 +594,7 @@ name); with the fallback key the subscription stays first.
    (`<exe> mcp-stdio --socket <slug>.mcp.sock --token-file <private>/token`) plus the agent's
    connectors that the run's department or the task's project was granted, and the project's
    connectors (personal agents get only their own; `connectors::for_run`), with `secret:NAME`
-   values resolved: a granted connector carries its secrets, they need no grant of their own.
+   and `Bearer secret:NAME` values resolved: a granted connector carries its secrets, they need no grant of their own.
    Missing and ungranted connectors file a `connector_missing` inbox item.
 7. **Resume**: with `session: resume` in AGENT.md, the last successful session of this agent on this
    task is passed as `--resume` (`src/run/resume.rs:16`).
