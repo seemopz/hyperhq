@@ -119,11 +119,23 @@ pub(crate) async fn link(st: &FrontState, code: &str, chat_id: i64) -> Result<St
                 return Ok(None);
             };
             // One chat belongs to one person: the last link wins.
-            tx.execute(
-                "DELETE FROM user_channels WHERE kind='telegram' AND user_id<>?1
-                 AND json_extract(config, '$.chat_id')=?2",
-                params![user_id, chat],
-            )?;
+            let displaced = tx
+                .prepare(
+                    "SELECT user_id FROM user_channels WHERE kind='telegram' AND user_id<>?1
+                     AND json_extract(config, '$.chat_id')=?2",
+                )?
+                .query_map(params![user_id, chat], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for other in displaced {
+                tx.execute(
+                    "DELETE FROM user_channels WHERE kind='telegram' AND user_id=?1",
+                    [&other],
+                )?;
+                tx.execute(
+                    "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'telegram.unlink', ?3, '{}')",
+                    params![crate::db::now_ms(), format!("human:{user_id}"), other],
+                )?;
+            }
             tx.execute(
                 "INSERT INTO user_channels(user_id, kind, config, enabled) VALUES(?1, 'telegram', ?2, 1)
                  ON CONFLICT(user_id, kind) DO UPDATE SET config=excluded.config, enabled=1",
@@ -151,7 +163,7 @@ const WORKER_TIMEOUT: Duration = Duration::from_millis(300);
 const NOT_LINKED: &str = "This chat is not linked. Connect Telegram under Notifications in HyperHQ.";
 const EXPIRED: &str = "This link has expired. Open HyperHQ and connect again.";
 /// Notification kinds that ask for a decision; a comment does not make it.
-const DECISIONS: &[&str] = &["approval", "plan", "mail", "delivery_review", "agent_change"];
+const DECISIONS: &[&str] = &["approval", "plan", "mail", "delivery_review", "agent_change", "gate"];
 
 /// The reply text for one Telegram update, or `None` to stay silent (spec: "Receiving", 1-8).
 pub(crate) async fn handle(st: &FrontState, update: &serde_json::Value) -> Option<String> {
@@ -160,7 +172,9 @@ pub(crate) async fn handle(st: &FrontState, update: &serde_json::Value) -> Optio
     if m["chat"]["type"] != "private" || m["from"]["id"].as_i64() != Some(chat) {
         return None;
     }
-    let text = m["text"].as_str().unwrap_or("");
+    let text = m["text"].as_str().or(m["caption"].as_str()).unwrap_or("");
+    #[cfg(test)]
+    assert!(text != "panic-test", "test-only panic");
     if text
         .split_whitespace()
         .next()
@@ -278,15 +292,15 @@ async fn linked_person(st: &FrontState, chat: &str) -> Option<User> {
         })
 }
 
-/// Another poller or a webhook holds the bot.
+/// A standing refusal (409 another poller or webhook, 401/404 bad token): logged once, not every round.
 #[derive(Debug)]
-struct Conflict;
-impl std::fmt::Display for Conflict {
+struct Standing(String);
+impl std::fmt::Display for Standing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Telegram answered 409 Conflict: another poller or a webhook is using this bot")
+        f.write_str(&self.0)
     }
 }
-impl std::error::Error for Conflict {}
+impl std::error::Error for Standing {}
 
 fn poll_client() -> reqwest::Client {
     // Above the 25 s long-poll; the shared client's 15 s would cut it off.
@@ -300,12 +314,18 @@ fn poll_client() -> reqwest::Client {
 pub async fn poll_loop(st: Arc<FrontState>) {
     let http = poll_client();
     let (mut pos, mut backoff, mut warned) = ((String::new(), 0i64), 5u64, false);
+    let mut bot = String::new();
     loop {
-        match poll_once(&st, &http, &mut pos).await {
+        let round = poll_once(&st, &http, &mut pos).await;
+        if pos.0 != bot {
+            // A new token deserves a fresh warning.
+            (bot, warned) = (pos.0.clone(), false);
+        }
+        match round {
             Ok(false) => tokio::time::sleep(Duration::from_secs(30)).await,
             Ok(true) => (backoff, warned) = (5, false),
             Err(e) => {
-                if e.is::<Conflict>() {
+                if e.is::<Standing>() {
                     if !std::mem::replace(&mut warned, true) {
                         tracing::warn!("telegram polling: {e}");
                     }
@@ -320,7 +340,7 @@ pub async fn poll_loop(st: Arc<FrontState>) {
 }
 
 /// One `getUpdates` round: handles and answers each update. `Ok(false)`: no bot token.
-async fn poll_once(st: &FrontState, http: &reqwest::Client, pos: &mut (String, i64)) -> anyhow::Result<bool> {
+async fn poll_once(st: &Arc<FrontState>, http: &reqwest::Client, pos: &mut (String, i64)) -> anyhow::Result<bool> {
     let Some((api, token)) = st.notifier.telegram() else {
         return Ok(false);
     };
@@ -337,13 +357,35 @@ async fn poll_once(st: &FrontState, http: &reqwest::Client, pos: &mut (String, i
         .send()
         .await
         .map_err(|e| e.without_url())?;
-    if r.status() == StatusCode::CONFLICT {
-        return Err(Conflict.into());
+    match r.status() {
+        StatusCode::CONFLICT => {
+            return Err(Standing(
+                "Telegram answered 409 Conflict: another poller or a webhook is using this bot".into(),
+            )
+            .into());
+        }
+        s @ (StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND) => {
+            return Err(Standing(format!("Telegram answered {s}: the bot token is invalid or revoked")).into());
+        }
+        _ => {}
     }
     anyhow::ensure!(r.status().is_success(), "getUpdates answered {}", r.status());
     let v: serde_json::Value = r.json().await.map_err(|e| e.without_url())?;
     for u in v["result"].as_array().into_iter().flatten() {
-        if let Some(text) = handle(st, u).await {
+        // Advance before handling: an update that panics is skipped, not retried forever.
+        // A failed reply is not retried either, since that would post the comment twice.
+        if let Some(id) = u["update_id"].as_i64() {
+            *offset = (*offset).max(id + 1);
+        }
+        let reply = {
+            let (st, u) = (st.clone(), u.clone());
+            tokio::spawn(async move { handle(&st, &u).await }).await
+        };
+        let reply = reply.unwrap_or_else(|e| {
+            tracing::error!("telegram: handling an update panicked: {e}");
+            None
+        });
+        if let Some(text) = reply {
             let m = &u["message"];
             let sent = http
                 .post(format!("{api}/bot{token}/sendMessage"))
@@ -359,10 +401,6 @@ async fn poll_once(st: &FrontState, http: &reqwest::Client, pos: &mut (String, i
                 Ok(r) => tracing::warn!("telegram reply answered {}", r.status()),
                 Err(e) => tracing::warn!("telegram reply failed: {}", e.without_url()),
             }
-        }
-        // Advance even when the reply failed: a retry would post the comment twice.
-        if let Some(id) = u["update_id"].as_i64() {
-            *offset = (*offset).max(id + 1);
         }
     }
     Ok(true)
@@ -474,6 +512,19 @@ mod tests {
         let r = rows(&st).await;
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].0, bob);
+        let unlinks = st
+            .db
+            .call(|c| {
+                let mut s =
+                    c.prepare("SELECT actor, target, detail FROM instance_audit WHERE action='telegram.unlink'")?;
+                Ok(s.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(unlinks, vec![(format!("human:{bob}"), ada, "{}".to_string())]);
     }
 
     #[tokio::test]
@@ -569,12 +620,18 @@ mod tests {
                     (10, "question", a.as_str()),
                     (11, "approval", a.as_str()),
                     (12, "question", "other"),
+                    (15, "gate", a.as_str()),
                 ] {
                     c.execute(
                         "INSERT INTO telegram_sent VALUES('123', '42', ?1, 'one', 't1', ?2, ?3, 0)",
                         params![id, kind, uid],
                     )?;
                 }
+                // Recorded under another bot: must not be replyable.
+                c.execute(
+                    "INSERT INTO telegram_sent VALUES('999', '42', 16, 'one', 't1', 'question', ?1, 0)",
+                    [&a],
+                )?;
                 c.execute(
                     "INSERT INTO telegram_sent VALUES('123', '42', 13, 'one', NULL, 'system', ?1, 0)",
                     [&a],
@@ -625,6 +682,54 @@ mod tests {
         assert!(r.starts_with("Posted as a comment."), "{r}");
         assert!(r.contains("did not decide"), "{r}");
         assert_eq!(seen.lock().unwrap().len(), 1);
+        let r = handle(&st, &upd("private", 42, Some("ok"), Some(15))).await.unwrap();
+        assert!(r.contains("did not decide"), "{r}");
+    }
+
+    #[tokio::test]
+    async fn a_photo_caption_becomes_the_comment() {
+        let (_d, st, seen, _) = fixture(false).await;
+        let mut u = upd("private", 42, None, Some(10));
+        u["message"]["photo"] = json!([{"file_id": "x"}]);
+        u["message"]["caption"] = "sda1".into();
+        let r = handle(&st, &u).await.unwrap();
+        assert!(r.starts_with("Posted as a comment."), "{r}");
+        assert_eq!(seen.lock().unwrap()[0].2, json!({"body": "sda1"}));
+    }
+
+    #[tokio::test]
+    async fn a_panicking_update_is_skipped_and_polling_goes_on() {
+        let api = Router::new().route(
+            "/bot123:TOKEN/getUpdates",
+            post(|| async {
+                let mut u = upd("private", 42, Some("panic-test"), Some(10));
+                u["update_id"] = 20.into();
+                Json(json!({"ok": true, "result": [u]}))
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, api).await });
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with_telegram(dir.path(), format!("http://{addr}")).await;
+        seed(&st).await;
+        let mut pos = (String::new(), 0);
+        assert!(poll_once(&st, &poll_client(), &mut pos).await.unwrap());
+        assert_eq!(pos.1, 21, "the poisoned update is not fetched again");
+    }
+
+    #[tokio::test]
+    async fn a_revoked_token_is_a_standing_error() {
+        let api = Router::new().route("/bot123:TOKEN/getUpdates", post(|| async { StatusCode::UNAUTHORIZED }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, api).await });
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with_telegram(dir.path(), format!("http://{addr}")).await;
+        let e = poll_once(&st, &poll_client(), &mut (String::new(), 0))
+            .await
+            .unwrap_err();
+        assert!(e.is::<Standing>(), "{e:#}");
     }
 
     #[tokio::test]
@@ -665,7 +770,7 @@ mod tests {
     #[tokio::test]
     async fn a_reply_to_someone_elses_message_is_refused() {
         let (_d, st, seen, _) = fixture(false).await;
-        for id in [12, 13, 14] {
+        for id in [12, 13, 14, 16] {
             let r = handle(&st, &upd("private", 42, Some("hi"), Some(id))).await;
             assert_eq!(r.as_deref(), Some("You can't reply to this message."), "{id}");
         }
