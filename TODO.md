@@ -41,6 +41,7 @@
    - [ ] Tokens and the last tool of a running run on the dashboard: nothing keeps a live count yet; `/live` would have to read the run's stream events.
    - [ ] "blocks N more" on a failed task: no read returns a task's dependents (`task_deps` reverse); add a count to `/tasks` or the inbox.
    - [ ] Gate decisions and delivery reviews (`task.release`) are not on the timeline: neither records who decided.
+   - [ ] The design's open-question mark on a person's lane is missing: a question has no addressee (`inbox.user_id` is empty); the hatched bar on the agent's lane shows the wait.
 
 ## From the Paperclip comparison (2026-11-17)
 

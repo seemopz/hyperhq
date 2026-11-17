@@ -67,6 +67,7 @@
 .tl-seg.done, .tl-sw.done { background: var(--vio); }
 .tl-seg.run, .tl-sw.run { background: var(--sky); }
 .tl-seg.fail, .tl-sw.fail { background: var(--danger); }
+.tl-seg.stop, .tl-sw.stop { background: var(--line2); color: var(--fg); }
 .tl-seg.wait, .tl-sw.wait { background: repeating-linear-gradient(135deg, var(--warn-bg) 0 6px, transparent 6px 12px); border: 1px solid var(--warn); color: var(--warn); }
 .tl-mark { position: absolute; top: 7px; width: 12px; height: 12px; transform: translateX(-50%) rotate(45deg); background: var(--fg); border: 2px solid var(--panel); z-index: 2; }
 .tl-now { position: absolute; top: -4px; bottom: -4px; width: 0; border-left: 1px solid var(--sky); z-index: 1; pointer-events: none; }

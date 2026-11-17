@@ -5511,9 +5511,12 @@ mod tests {
                      INSERT INTO plans(id, task_id, agent_id, summary, steps, status, created_ms, decided_by, decided_ms) VALUES
                        ('pl1', '{t}', '{a}', 's', '[]', 'rejected', 0, 'm', 1700);
                      INSERT INTO comments(id, task_id, author_kind, author_id, body, created_ms) VALUES
-                       ('c1', '{t}', 'human', 'm', '30 days', 1799);
+                       ('c1', '{t}', 'human', 'm', '30 days', 1799),
+                       ('c2', '{o}', 'human', 'm', 'older', 300);
+                     -- q2's only comment is older than the question: nobody answered it.
                      INSERT INTO inbox(id, kind, task_id, run_id, message, created_ms, updated_ms, resolved_ms) VALUES
-                       ('q1', 'question', '{t}', 'r-ask', '?', 400, 400, 1800);"
+                       ('q1', 'question', '{t}', 'r-ask', '?', 400, 400, 1800),
+                       ('q2', 'question', '{o}', 'r-open', '?', 600, 600, 1900);"
                 ))?;
                 Ok(())
             })

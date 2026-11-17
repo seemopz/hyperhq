@@ -52,7 +52,8 @@ suite("timeline", () => {
     expect(bar(run("d"), now)).toEqual({ state: "done", end: at(17, 8) });
     expect(bar(run("r", { status: "running", ended_ms: null, outcome: null }), now)).toEqual({ state: "run", end: now });
     expect(bar(run("f", { outcome: "timeout_silence" }), now).state).toBe("fail");
-    expect(bar(run("s", { outcome: "stopped" }), now).state).toBe("fail");
+    expect(bar(run("s", { outcome: "stopped" }), now).state).toBe("stop");
+    expect(bar(run("i", { outcome: "interrupted" }), now).state).toBe("stop");
     expect(bar(run("w", { outcome: "waiting_human" }), now)).toEqual({ state: "wait", end: now });
     expect(bar(run("w", { outcome: "waiting_human", wait_end_ms: at(17, 9) }), now)).toEqual({ state: "wait", end: at(17, 9) });
   });

@@ -554,7 +554,7 @@ pub struct Decision {
 }
 
 /// Decisions by members between `from` and `to`, oldest first. An answer is the newest person's
-/// comment on the task when its question was resolved (the comment resolves it).
+/// comment on the task between the question and its resolution (the comment resolves it).
 pub fn timeline_decisions(c: &Connection, from: i64, to: i64) -> anyhow::Result<Vec<Decision>> {
     let mut st = c.prepare(
         "SELECT * FROM (
@@ -568,7 +568,7 @@ pub fn timeline_decisions(c: &Connection, from: i64, to: i64) -> anyhow::Result<
              WHERE decided_ms>=?1 AND decided_ms<?2
            UNION ALL SELECT
              (SELECT cm.author_id FROM comments cm WHERE cm.task_id=i.task_id AND cm.author_kind='human'
-                AND cm.created_ms<=i.resolved_ms ORDER BY cm.created_ms DESC LIMIT 1),
+                AND cm.created_ms BETWEEN i.created_ms AND i.resolved_ms ORDER BY cm.created_ms DESC LIMIT 1),
              i.resolved_ms, 'answer', NULL, i.task_id, NULL FROM inbox i
              WHERE i.kind='question' AND i.resolved_ms>=?1 AND i.resolved_ms<?2
          )

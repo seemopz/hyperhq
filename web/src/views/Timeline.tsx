@@ -66,11 +66,15 @@ export function place(start: number, end: number, from: number, to: number) {
   return { left: Math.min(((s - from) / (to - from)) * 100, 100 - width), width };
 }
 
+/// Ended neither well nor badly (the worker's retry streak skips them too): a stop, a restart, a limit.
+const NEUTRAL = ["stopped", "interrupted", "rate_limited", "credit_exhausted", "resume_failed"];
+
 /// A run's colour and where its bar ends: a run waiting for a person is one hatched bar until the answer (or now).
-export function bar(r: TlRun, now: number): { state: "done" | "run" | "wait" | "fail"; end: number } {
+export function bar(r: TlRun, now: number): { state: "done" | "run" | "wait" | "fail" | "stop"; end: number } {
   if (r.status === "running") return { state: "run", end: now };
   if (r.outcome === "waiting_human") return { state: "wait", end: r.wait_end_ms ?? now };
-  return { state: r.outcome === "success" ? "done" : "fail", end: r.ended_ms ?? r.started_ms };
+  const state = r.outcome === "success" ? "done" : NEUTRAL.includes(r.outcome ?? "") ? "stop" : "fail";
+  return { state, end: r.ended_ms ?? r.started_ms };
 }
 
 /// One lane per agent and per person, agents first; runs of an agent not in the list (deleted) get a lane of their own.
@@ -89,7 +93,7 @@ const VERBS: Record<string, [string, string]> = {
 };
 export const decisionText = (d: TlDecision) => (d.kind === "answer" ? "answered a question" : VERBS[d.kind]?.[d.ok ? 0 : 1] ?? d.kind);
 
-const STATE_TEXT = { done: "done", run: "running", wait: "waiting for a person", fail: "failed" };
+const STATE_TEXT = { done: "done", run: "running", wait: "waiting for a person", fail: "failed", stop: "ended" };
 
 /// Runs as bars per agent, people's decisions as marks, a now line; clicking a bar opens the run's protocol.
 export function Timeline({ agents, people, title }: { agents: { id: string; name: string }[]; people: { id: string; name: string }[]; title: (task: string) => string | undefined }) {
@@ -113,7 +117,7 @@ export function Timeline({ agents, people, title }: { agents: { id: string; name
     if (!at) return null;
     const name = r.task_id ? title(r.task_id) ?? "a task" : r.kind === "chat" ? (r.chat_id ? "chat" : "a chat") : "a run";
     const text = `${name}${state === "fail" ? " ✕" : state === "wait" && r.wait_end_ms === null ? " · waits" : ""}`;
-    const label = `${lane.name}: ${name} · ${STATE_TEXT[state]} · ${time(r.started_ms)}–${state === "run" || (state === "wait" && r.wait_end_ms === null) ? "now" : time(end)}`;
+    const label = `${lane.name}: ${name} · ${state === "fail" || state === "stop" ? (r.outcome ?? STATE_TEXT[state]).replace(/_/g, " ") : STATE_TEXT[state]} · ${time(r.started_ms)}–${state === "run" || (state === "wait" && r.wait_end_ms === null) ? "now" : time(end)}`;
     const url = r.task_id && r.run_id ? href({ view: "task", id: r.task_id, run: r.run_id }) : r.chat_id ? href({ view: "chat", id: r.chat_id }) : null;
     const props = { className: `tl-seg ${state}${at.width < 3 ? " thin" : ""}`, style: { left: `${at.left}%`, width: `${at.width}%` }, title: label, "aria-label": label };
     return url ? <a key={r.run_id ?? i} href={url} {...props}>{text}</a> : <span key={i} role="img" {...props}>{text}</span>;
@@ -161,6 +165,7 @@ export function Timeline({ agents, people, title }: { agents: { id: string; name
         <span><span className="tl-sw run" />running</span>
         <span><span className="tl-sw wait" />waiting for a person</span>
         <span><span className="tl-sw fail" />failed</span>
+        <span><span className="tl-sw stop" />stopped, interrupted</span>
         <span>◆ decision by a person</span>
         <span className="dim">click a bar → run protocol</span>
       </div>
