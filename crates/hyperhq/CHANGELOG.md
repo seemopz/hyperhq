@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/seemopz/hyperhq/compare/v0.1.0...v0.2.0) (2026-11-17)
+
+
+### Features
+
+* **telegram:** reply to notifications to comment on tasks ([#91](https://github.com/seemopz/hyperhq/issues/91)) ([76d5538](https://github.com/seemopz/hyperhq/commit/76d55387638eba53f0b2f356fb977d50d87b9a86))
+
 ## 0.1.0 (2026-11-17)
 
 
