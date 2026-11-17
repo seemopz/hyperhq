@@ -34,8 +34,8 @@ jobs:
   # Also runs on main: tests the merged state and fills the cache PRs restore from.
   rust:
     needs: changes
-    # always(): on main the changes job is skipped, and a skipped need would skip this job too.
-    if: always() && (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true')
+    # !cancelled(): on main the changes job is skipped, and a skipped need would skip this job too.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
