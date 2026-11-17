@@ -37,6 +37,17 @@
    - A toast sits on the same spot as Hypi and covers its buttons for its 6 s.
    - Progress is per browser (`localStorage`); move it to a per-member column if the tour showing again on a new device annoys people.
 
+## From the Paperclip comparison (2026-11-17)
+
+- [ ] **Company-wide full-text search** over tasks, comments, documents and results (SQLite FTS5), reachable from the nav search (`f`, ⌘K), which today matches sections, agents and task titles only. ~1–2 days.
+- [ ] **Chat with agents over Telegram (later Slack/Discord)**: reply to a notification to answer a question or decide an approval, or start a chat. Today Telegram only notifies. ~2–3 days.
+- [ ] **Dashboard**: one page with what runs now, what waits or hangs, what finished today and the budget state, plus a timeline of runs and status changes. Overlaps the ideas "Agent wall" and "Morning standup". ~2 days.
+- [ ] **Create a sub-task by hand** in the task view (today only agents create them via `create_subtask`).
+- [ ] *Low priority (dropped for now, 2026-11-17):* **Per-tool connector permissions**: each connector tool is allowed, ask first or off. Covers the `github` toolset point above (`delete_repository`). ~1–2 days. Brainstormed so far:
+  - Tool names: a curated list for the `github` preset plus names learned from runs (the CLI's `init` event, else `tool_use` calls; check whether `init` lists deferred MCP tools).
+  - Tools without an entry behave as today (no rule, auto mode decides).
+  - Leaning towards rules in the run's `settings.json` (`mcp__<connector>__<tool>` in `deny`/`ask`/`allow`, next to `agents::permission_rules`); "ask first" then reuses the approval card. Alternatives weighed: GitHub's `X-MCP-Tools` header (GitHub only, no "ask"), an own MCP proxy (weeks).
+
 ## Ideas (not decided)
 
 - Live output via SSE instead of 1 s polling
