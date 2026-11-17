@@ -239,16 +239,25 @@ pub(crate) fn read_secret(path: &std::path::Path) -> anyhow::Result<String> {
         .to_owned())
 }
 
-/// A STARTTLS relay; `login` is (username, password).
+/// Port 465 (SMTPS) expects TLS from the first byte; any other port upgrades with STARTTLS.
+fn implicit_tls(port: u16) -> bool {
+    port == 465
+}
+
+/// A TLS relay (implicit on port 465, STARTTLS otherwise); `login` is (username, password).
 pub(crate) fn smtp_transport(
     host: &str,
     port: u16,
     login: Option<(String, String)>,
     from: &str,
 ) -> anyhow::Result<Smtp> {
-    let mut b = lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::starttls_relay(host)?
-        .port(port)
-        .timeout(Some(Duration::from_secs(20)));
+    type T = lettre::AsyncSmtpTransport<lettre::Tokio1Executor>;
+    let b = if implicit_tls(port) {
+        T::relay(host)?
+    } else {
+        T::starttls_relay(host)?
+    };
+    let mut b = b.port(port).timeout(Some(Duration::from_secs(20)));
     if let Some((user, pw)) = login {
         b = b.credentials(lettre::transport::smtp::authentication::Credentials::new(user, pw));
     }
@@ -786,6 +795,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn port_465_uses_implicit_tls_others_starttls() {
+        assert!(implicit_tls(465));
+        assert!(!implicit_tls(587));
+        assert!(!implicit_tls(25));
+    }
+
+    #[test]
     fn long_texts_are_cut_to_fit_each_channel() {
         assert_eq!(cut("short", 10), "short");
         let long = "ä".repeat(2000);
@@ -888,7 +904,7 @@ mod tests {
         let (url, server) = crate::worker::mail::tests::fake_smtp().await;
         let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
         let n = notifier_for_tests("http://127.0.0.1:1".into());
-        // The fake server speaks plain SMTP; real instances use STARTTLS (`smtp_transport`).
+        // The fake server speaks plain SMTP; real instances use TLS (`smtp_transport`).
         *n.live.write().unwrap() = Arc::new(Transports {
             smtp: Some((
                 lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::builder_dangerous("127.0.0.1")

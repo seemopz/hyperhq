@@ -134,13 +134,13 @@ fn add_message(c: &Connection, chat: &str, role: &str, author: Option<&str>, bod
     Ok(())
 }
 
-/// The first message of a fresh process: the latest history (newest kept first, within the
-/// briefing cap) and the new message.
-fn history_briefing(history: &[Message]) -> String {
+/// The first message of a fresh process: who the agent is (`me`), the latest history (newest
+/// kept first, within the briefing cap) and the new message.
+fn history_briefing(me: &str, history: &[Message]) -> String {
     let Some((new, before)) = history.split_last() else {
-        return String::new();
+        return me.to_string();
     };
-    let mut budget = crate::run::briefing::BRIEFING_CAP.saturating_sub(new.body.len());
+    let mut budget = crate::run::briefing::BRIEFING_CAP.saturating_sub(me.len() + new.body.len());
     let mut lines: Vec<String> = Vec::new();
     for m in before.iter().rev().take(HISTORY) {
         let line = format!("{}: {}\n", m.role, m.body);
@@ -151,10 +151,14 @@ fn history_briefing(history: &[Message]) -> String {
         lines.push(line);
     }
     if lines.is_empty() {
-        return new.body.clone();
+        return format!("{me}{}", new.body);
     }
     lines.reverse();
-    format!("Conversation so far:\n{}\nNew message:\n{}", lines.concat(), new.body)
+    format!(
+        "{me}Conversation so far:\n{}\nNew message:\n{}",
+        lines.concat(),
+        new.body
+    )
 }
 
 fn user_line(text: &str) -> Vec<u8> {
@@ -300,23 +304,29 @@ impl Scheduler {
 
     async fn start_chat(self: &Arc<Self>, chat: &Chat) -> anyhow::Result<ChatSession> {
         let (cid, aid) = (chat.id.clone(), chat.agent_id.clone());
-        let (agent, history, run_id) = self
+        let (agent, history, run_id, me) = self
             .db()
             .call(move |c| {
                 let agent = store::get_agent(c, &aid)?.ok_or_else(|| anyhow::anyhow!("agent gone"))?;
                 let history = messages(c, &cid)?;
+                let dept: String = c.query_row(
+                    "SELECT name FROM departments WHERE id=?1",
+                    [&agent.department_id],
+                    |r| r.get(0),
+                )?;
+                let me = crate::run::briefing::identity(&agent.name, agent.title.as_deref(), &dept);
                 let run_id = new_id();
                 c.execute(
                     "INSERT INTO runs(id, agent_id, task_id, kind, trigger, status, attempt, not_before_ms, started_ms, created_ms, chat_id, department_id)
                      VALUES(?1, ?2, NULL, 'chat', 'chat', 'running', 1, 0, ?3, ?3, ?4, ?5)",
                     params![run_id, aid, now_ms(), cid, agent.department_id],
                 )?;
-                Ok((agent, history, run_id))
+                Ok((agent, history, run_id, me))
             })
             .await?;
         // The first line carries the history (spec §6.8: the next message after a close starts a
         // fresh run with the chat history as its briefing).
-        let first = history_briefing(&history);
+        let first = history_briefing(&me, &history);
 
         let dir = self.layout().company_dir.join("chats").join(&chat.id);
         // Everything that can fail between the run row and the process: any failure finishes the
@@ -539,10 +549,12 @@ mod tests {
     fn history_briefing_keeps_the_newest_within_the_cap() {
         let mut h = vec![msg("user", &"x".repeat(40_000)), msg("agent", "recent answer")];
         h.push(msg("user", "new question"));
-        let b = history_briefing(&h);
+        let me = crate::run::briefing::identity("dev", Some("Engineer"), "General");
+        let b = history_briefing(&me, &h);
         assert!(b.len() <= crate::run::briefing::BRIEFING_CAP, "{}", b.len());
+        assert!(b.starts_with("You are @dev (Engineer, department General).\n\nConversation so far:\n"));
         assert!(b.contains("agent: recent answer"));
         assert!(b.ends_with("New message:\nnew question"));
-        assert_eq!(history_briefing(&[msg("user", "only")]), "only");
+        assert_eq!(history_briefing(&me, &[msg("user", "only")]), format!("{me}only"));
     }
 }

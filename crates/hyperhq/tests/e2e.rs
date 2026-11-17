@@ -155,6 +155,20 @@ async fn user_stop_interrupts_with_sigint() {
         (run["outcome"].clone(), run["exit_code"].clone()),
         (json!("stopped"), json!(0))
     );
+    // The task waits for the person instead of sitting in progress with nothing running.
+    let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+    assert_eq!(view["task"]["status"], "blocked", "{view}");
+    let system: Vec<_> = view["comments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["author_kind"] == "system")
+        .collect();
+    assert_eq!(system.len(), 1, "{view}");
+    assert!(
+        system[0]["body"].as_str().unwrap().starts_with("Run stopped by "),
+        "{view}"
+    );
 }
 
 #[tokio::test]
@@ -178,6 +192,8 @@ async fn unassigning_a_task_stops_its_running_agent() {
         .await;
     let run = s.wait_run_outcome(&t).await;
     assert_eq!(run["outcome"], "stopped");
+    let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+    assert_ne!(view["task"]["status"], "blocked", "{view}");
 }
 
 /// Real CLI smoke test: `cargo test -p hyperhq --test e2e -- --ignored smoke`.
@@ -321,6 +337,303 @@ async fn a_status_the_agent_set_stays() {
     assert_eq!(s.api("GET", "/inbox", Value::Null).await, json!([]));
 }
 
+/// A document attached to a task reaches its agent: `get_task` lists it, `read_knowledge` reads it.
+#[tokio::test]
+async fn agent_finds_and_reads_an_attached_document() {
+    let s = Stack::start("").await;
+    let doc = s
+        .api(
+            "POST",
+            "/documents",
+            json!({"title": "Vault", "body": "VAULT-CODE-4711"}),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let a = s.agent("reader", "fake:attachments", Value::Null).await;
+    // Attach before assigning, so the run cannot start before the document is there.
+    let t = s.task(None).await;
+    s.api("POST", &format!("/tasks/{t}/documents"), json!({"document_id": doc}))
+        .await;
+    s.api("PATCH", &format!("/tasks/{t}"), json!({"assignee_agent_id": a}))
+        .await;
+    let run = s.wait_run_outcome(&t).await;
+    let events = s
+        .api(
+            "GET",
+            &format!("/runs/{}/events", run["id"].as_str().unwrap()),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(run["outcome"], "success", "{run}");
+    let result_of = |tool: &str| {
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["event"].as_str())
+            .find(|l| l.contains("\"tool_result\"") && l.contains(&format!("toolu_fake_{tool}")))
+            .unwrap_or_else(|| panic!("no {tool} result in {events}"))
+            .to_owned()
+    };
+    assert!(
+        result_of("get_task").contains(&doc),
+        "get_task lists the attached document"
+    );
+    assert!(
+        result_of("read_knowledge").contains("VAULT-CODE-4711"),
+        "read_knowledge returns its text"
+    );
+}
+
+/// A file the agent writes into `results/` is listed and downloads byte-exact under a sandbox
+/// policy; nothing outside `results/` can be fetched through the route.
+#[tokio::test]
+async fn result_files_are_listed_and_served_only_from_results() {
+    let s = Stack::start("").await;
+    let a = s.agent("writer", "fake:attachments", Value::Null).await;
+    let t = s.task(Some(&a)).await;
+    assert_eq!(s.wait_run_outcome(&t).await["outcome"], "success");
+    let list = s.api("GET", &format!("/tasks/{t}/artifacts"), Value::Null).await;
+    let content = "The code is 4711.\nGrüße\n";
+    let entry = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"] == "answer.txt")
+        .unwrap_or_else(|| panic!("answer.txt not listed: {list}"));
+    assert_eq!(entry["bytes"], content.len());
+    let me = &s;
+    let get = |path: String| async move { me.raw_bytes("GET", &path, Value::Null, Some(&me.cookie)).await };
+    let base = format!("/api/company/tasks/{t}/artifacts");
+    let (status, headers, body) = get(format!("{base}/answer.txt")).await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(&body[..], content.as_bytes());
+    assert_eq!(headers["content-type"], "text/plain; charset=utf-8");
+    assert!(headers["content-disposition"].to_str().unwrap().starts_with("inline"));
+    assert!(
+        headers["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .starts_with("sandbox")
+    );
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+
+    let dir = s.task_dir(&t);
+    std::fs::write(dir.join("secret.txt"), "SECRET").unwrap();
+    std::os::unix::fs::symlink(dir.join("secret.txt"), dir.join("results/link.txt")).unwrap();
+    for bad in ["../secret.txt", "..%2Fsecret.txt", "link.txt", "%2Fetc%2Fpasswd"] {
+        let (status, _, body) = get(format!("{base}/{bad}")).await.unwrap();
+        assert_eq!(status, 404, "{bad}");
+        assert!(!String::from_utf8_lossy(&body).contains("SECRET"), "{bad}");
+    }
+    let list = s.api("GET", &format!("/tasks/{t}/artifacts"), Value::Null).await;
+    assert!(
+        list.as_array().unwrap().iter().all(|e| e["path"] != "link.txt"),
+        "{list}"
+    );
+}
+
+/// A task in the inbox of a department an agent leads; that lead is woken to triage it.
+async fn inbox_task(s: &Stack, lead_model: &str) -> String {
+    let lead = s.agent("lead", lead_model, Value::Null).await;
+    s.api("PATCH", "/departments/general", json!({"lead_agent_id": lead}))
+        .await;
+    let t = s
+        .api(
+            "POST",
+            "/tasks",
+            json!({"title": "Inbox task", "department_id": "general"}),
+        )
+        .await;
+    t["id"].as_str().unwrap().to_owned()
+}
+
+/// The lead's `triage` call reassigns the task without stopping the lead's own run.
+#[tokio::test]
+async fn a_lead_triages_without_stopping_its_own_run() {
+    let s = Stack::start("").await;
+    let helper = s.agent("helper", "fake:success", Value::Null).await;
+    let t = inbox_task(&s, "fake:triage").await;
+    let (me, tr) = (&s, &t);
+    let run = wait_for("the lead's run ends", || async move {
+        me.runs(tr)
+            .await
+            .into_iter()
+            .find(|r| r["trigger"] == "triage" && r["status"] == "finished")
+    })
+    .await;
+    assert_eq!(run["outcome"], "success", "{run}");
+    let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+    assert_eq!(
+        (&view["task"]["assignee_agent_id"], &view["task"]["triage"]),
+        (&json!(helper), &json!(false))
+    );
+}
+
+/// A lead that gave the task to nobody leaves it open and in the inbox, and a person hears of it.
+#[tokio::test]
+async fn an_untriaged_task_reaches_a_person() {
+    let s = Stack::start("").await;
+    let t = inbox_task(&s, "fake:success").await;
+    assert_eq!(s.wait_run_outcome(&t).await["outcome"], "success");
+    let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+    assert_eq!(
+        (&view["task"]["status"], &view["task"]["triage"]),
+        (&json!("open"), &json!(true))
+    );
+    let inbox = s.api("GET", "/inbox", Value::Null).await;
+    assert_eq!(
+        (&inbox[0]["kind"], &inbox[0]["task_id"]),
+        (&json!("handover"), &json!(t)),
+        "{inbox}"
+    );
+}
+
+/// A lead that asks a person instead: a person also gets the hand-over card, and an answer wakes
+/// the lead (no assignee yet) to triage again, on the task its question blocked.
+#[tokio::test]
+async fn a_lead_asking_a_person_is_woken_by_the_answer() {
+    let s = Stack::start("").await;
+    let helper = s.agent("helper", "fake:success", Value::Null).await;
+    let t = inbox_task(&s, "fake:ask_then_finish").await;
+    let run = s.wait_run_outcome(&t).await;
+    assert_eq!(run["outcome"], "waiting_human");
+    let inbox = s.api("GET", "/inbox", Value::Null).await;
+    let kinds: Vec<&str> = inbox
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["kind"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"question") && kinds.contains(&"handover"), "{inbox}");
+    let lead = run["agent_id"].as_str().unwrap();
+    s.api(
+        "PUT",
+        &format!("/agents/{lead}/agent.md"),
+        json!({"agent_md": "---\nname: lead\nmodel: fake:triage\n---\nx"}),
+    )
+    .await;
+    s.api(
+        "POST",
+        &format!("/tasks/{t}/comments"),
+        json!({"body": "Give it to helper."}),
+    )
+    .await;
+    let (me, tr) = (&s, &t);
+    let run = wait_for("the lead's second triage run ends", || async move {
+        me.runs(tr)
+            .await
+            .into_iter()
+            .find(|r| r["trigger"] == "triage" && r["outcome"] == "success")
+    })
+    .await;
+    assert_eq!(run["agent_id"], lead);
+    let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+    assert_eq!(view["task"]["assignee_agent_id"], helper);
+}
+
+/// A reviewer that asks a person blocks the task; the answer wakes the reviewer (not the
+/// assignee) to finish its review on the blocked task. Without a verdict a person decides; with
+/// one, a person is told only when the gate says so.
+#[tokio::test]
+async fn a_reviewer_asking_a_person_is_woken_by_the_answer() {
+    let cases = [
+        ("agent:reviewer", "fake:set_done", "done", None),
+        (
+            "agent:reviewer",
+            "fake:success",
+            "in_review",
+            Some("@reviewer finished its review without a verdict"),
+        ),
+        (
+            "agent:reviewer+human",
+            "fake:set_done",
+            "in_review",
+            Some("reviewer approved"),
+        ),
+    ];
+    for (gate, model, status, review) in cases {
+        let s = Stack::start("").await;
+        let reviewer = s.agent("reviewer", "fake:ask_then_finish", Value::Null).await;
+        s.api("PUT", "/settings/review_gate", json!({"value": gate})).await;
+        let worker = s.agent("worker", "fake:set_done", Value::Null).await;
+        let t = s.task(Some(&worker)).await;
+        let (me, tr) = (&s, &t);
+        wait_for("the reviewer asks", || async move {
+            me.runs(tr)
+                .await
+                .into_iter()
+                .find(|r| r["trigger"] == "review" && r["outcome"] == "waiting_human")
+        })
+        .await;
+        let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+        assert_eq!(view["task"]["status"], "blocked");
+        s.api(
+            "PUT",
+            &format!("/agents/{reviewer}/agent.md"),
+            json!({"agent_md": format!("---\nname: reviewer\nmodel: {model}\n---\nx")}),
+        )
+        .await;
+        s.api("POST", &format!("/tasks/{t}/comments"), json!({"body": "Use sdb."}))
+            .await;
+        wait_for("the reviewer finishes its review", || async move {
+            me.runs(tr)
+                .await
+                .into_iter()
+                .find(|r| r["trigger"] == "review" && r["outcome"] == "success")
+        })
+        .await;
+        let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+        assert_eq!(view["task"]["status"], status, "{gate} {model}");
+        let worker_runs = s.runs(&t).await.into_iter().filter(|r| r["agent_id"] == worker).count();
+        assert_eq!(worker_runs, 1, "the answer was not for the assignee");
+        let inbox = s.api("GET", "/inbox", Value::Null).await;
+        let reviews: Vec<&str> = inbox
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["kind"] == "review")
+            .map(|i| i["message"].as_str().unwrap())
+            .collect();
+        match review {
+            None => assert!(reviews.is_empty(), "{inbox}"),
+            Some(w) => assert!(reviews.len() == 1 && reviews[0].starts_with(w), "{inbox}"),
+        }
+    }
+}
+
+/// A person reassigning a task does not cut off an agent answering a mention on it.
+#[tokio::test]
+async fn reassigning_keeps_a_mentioned_agents_answer() {
+    let s = Stack::start("").await;
+    s.agent("expert", "fake:tool_call_long", Value::Null).await;
+    let helper = s.agent("helper", "fake:success", Value::Null).await;
+    let t = s.task(None).await;
+    s.api(
+        "POST",
+        &format!("/tasks/{t}/comments"),
+        json!({"body": "@expert any idea?"}),
+    )
+    .await;
+    let (me, tr) = (&s, &t);
+    wait_for("the mention run starts", || async move {
+        me.runs(tr).await.into_iter().find(|r| r["status"] == "running")
+    })
+    .await;
+    s.api("PATCH", &format!("/tasks/{t}"), json!({"assignee_agent_id": helper}))
+        .await;
+    let run = wait_for("the mention run ends", || async move {
+        me.runs(tr)
+            .await
+            .into_iter()
+            .find(|r| r["trigger"] == "mention" && r["status"] == "finished")
+    })
+    .await;
+    assert_eq!(run["outcome"], "success", "{run}");
+}
+
 /// Spec §6.9: a question ends the run (no slot held); the answer wakes a fresh run.
 #[tokio::test]
 async fn question_ends_run_and_answer_wakes_agent() {
@@ -411,11 +724,19 @@ async fn routine_webhook_through_front() {
                 .header("x-hyperhq-token", tok)
                 .body(http_body_util::Full::new(hyper::body::Bytes::new()))
                 .unwrap();
-            sender.send_request(req).await.unwrap().status().as_u16()
+            let resp = sender.send_request(req).await.unwrap();
+            let retry = resp
+                .headers()
+                .get("retry-after")
+                .map(|v| v.to_str().unwrap().parse::<u64>().unwrap());
+            (resp.status().as_u16(), retry)
         }
     };
-    assert_eq!(call("wrong".into()).await, 401);
-    assert_eq!(call(token).await, 200);
+    assert_eq!(call("wrong".into()).await.0, 401);
+    assert_eq!(call(token.clone()).await, (200, None));
+    let (status, retry) = call(token).await;
+    assert_eq!(status, 429, "fired a moment ago");
+    assert!(retry.is_some_and(|s| (1..=60).contains(&s)), "Retry-After {retry:?}");
     let tasks = s.api("GET", "/tasks", Value::Null).await;
     let t = tasks[0]["id"].as_str().unwrap().to_owned();
     assert_eq!(s.wait_run_outcome(&t).await["outcome"], "success");

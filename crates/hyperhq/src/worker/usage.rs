@@ -65,6 +65,16 @@ pub struct Limit {
     pub monthly_tokens: i64,
 }
 
+/// The project and department that pay for a run of `agent` on `task`. A chat has no task: no
+/// project, and its agent's department pays. Work on a task is paid by the task's department,
+/// which asked for it.
+fn payers(c: &Connection, agent: &str, task: Option<&str>) -> anyhow::Result<(Option<String>, Option<String>)> {
+    Ok(match task.map(|t| store::get_task(c, t)).transpose()?.flatten() {
+        Some(t) => (t.project_id, Some(t.department_id)),
+        None => (None, store::get_agent(c, agent)?.map(|a| a.department_id)),
+    })
+}
+
 /// The budgets that apply to a run of `agent` on `task`.
 pub fn limits_for(c: &Connection, agent: &str, task: Option<&str>) -> anyhow::Result<Vec<Limit>> {
     let mut out = Vec::new();
@@ -77,12 +87,7 @@ pub fn limits_for(c: &Connection, agent: &str, task: Option<&str>) -> anyhow::Re
             monthly_tokens: t as i64,
         });
     }
-    // A chat has no task: no project budget, and its agent's department pays. Work on a task is
-    // paid by the task's department, which asked for it.
-    let (project, department) = match task.map(|t| store::get_task(c, t)).transpose()?.flatten() {
-        Some(t) => (t.project_id, Some(t.department_id)),
-        None => (None, store::get_agent(c, agent)?.map(|a| a.department_id)),
-    };
+    let (project, department) = payers(c, agent, task)?;
     let budget = |scope: &str, id: &str| -> anyhow::Result<Option<i64>> {
         Ok(c.query_row(
             "SELECT monthly_tokens FROM budgets WHERE scope=?1 AND scope_id=?2",
@@ -172,6 +177,24 @@ pub fn exhausted(c: &Connection, agent: &str, task: Option<&str>, now: i64) -> a
             return Ok(Some(why));
         }
     }
+    // No budget stops this run (raised, removed, a new month): notices about the budgets it
+    // falls under are out of date. Deleted, dismissed ones too, so a second exhaustion is filed
+    // again (`notify_once` looks at every row).
+    let (project, department) = payers(c, agent, task)?;
+    let scopes = [
+        ("agent", Some(agent.to_owned())),
+        ("project", project),
+        ("department", department),
+        ("company", Some("company".to_owned())),
+    ];
+    for (scope, id) in scopes {
+        if let Some(id) = id {
+            c.execute(
+                "DELETE FROM inbox WHERE substr(kind, 1, length(?1))=?1",
+                [format!("budget_exhausted:{scope}:{id}:")],
+            )?;
+        }
+    }
     Ok(None)
 }
 
@@ -195,7 +218,8 @@ pub fn warn_if_close(c: &Connection, agent: &str, task: Option<&str>, now: i64) 
     Ok(())
 }
 
-/// Totals for a month: company, per agent, per project, per department, per model; plus the budgets.
+/// Totals for a month: company, per agent, per project, per department, per model, per credential;
+/// plus the budgets.
 pub fn report(c: &Connection, y: i64, m: i64) -> anyhow::Result<Value> {
     let (from, to) = month_range(y, m);
     let group = |sql: &str| -> anyhow::Result<Vec<Value>> {
@@ -224,8 +248,18 @@ pub fn report(c: &Connection, y: i64, m: i64) -> anyhow::Result<Value> {
         "SELECT r.department_id, d.name, {sum} FROM runs r LEFT JOIN departments d ON d.id=r.department_id
          WHERE {window} GROUP BY r.department_id ORDER BY 3 DESC"
     ))?;
+    // Runs that ended before the CLI named a model (an auth failure, say) form a NULL row, so models add up to the total.
     let models = group(&format!(
-        "SELECT r.model, r.model, {sum} FROM runs r WHERE {window} AND r.model IS NOT NULL GROUP BY r.model ORDER BY 3 DESC"
+        "SELECT r.model, r.model, {sum} FROM runs r WHERE {window} GROUP BY r.model ORDER BY 3 DESC"
+    ))?;
+    // Labels only, never values. The CLI's own login is a subscription without a row; runs
+    // without a credential (dev, fake) or with a removed one share the NULL row.
+    let credentials = group(&format!(
+        "SELECT CASE WHEN r.credential='login' THEN 'login' ELSE cr.id END,
+                CASE WHEN r.credential='login' THEN 'the CLI''s own login (subscription)'
+                     ELSE cr.label || CASE cr.kind WHEN 'api_key' THEN ' (API key)' ELSE ' (subscription)' END END,
+                {sum}
+         FROM runs r LEFT JOIN credentials cr ON cr.id=r.credential WHERE {window} GROUP BY 1 ORDER BY 3 DESC"
     ))?;
     let mut budgets = Vec::new();
     let mut q = c.prepare(
@@ -267,6 +301,7 @@ pub fn report(c: &Connection, y: i64, m: i64) -> anyhow::Result<Value> {
         "projects": projects,
         "departments": departments,
         "models": models,
+        "credentials": credentials,
         "budgets": budgets,
     }))
 }
@@ -344,10 +379,56 @@ mod tests {
             [],
         )
         .unwrap();
+        // A run that failed before the CLI named a model still counts under the models.
+        run_with_tokens(&c, &a, &t, 0, now);
+        c.execute("UPDATE runs SET model=NULL WHERE tokens=0", []).unwrap();
         let r = report(&c, 2026, 10).unwrap();
         assert_eq!(r["total"]["tokens"], 1050);
+        let models = r["models"].as_array().unwrap();
+        assert_eq!(
+            models.iter().map(|m| m["runs"].as_i64().unwrap()).sum::<i64>(),
+            r["total"]["runs"].as_i64().unwrap()
+        );
+        assert!(models.iter().any(|m| m["key"].is_null()), "{models:?}");
         assert_eq!(r["agents"][0]["name"], "a");
         assert_eq!(r["budgets"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn usage_by_credential_adds_up_to_the_total() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        c.execute_batch(
+            "INSERT INTO credentials(id, department_id, kind, label, position, created_ms)
+             VALUES('k1', NULL, 'api_key', 'API key 1', 0, 1), ('s1', NULL, 'subscription', 'Subscription', 1, 1);",
+        )
+        .unwrap();
+        let cfg = store::AgentConfig::default();
+        let a = store::insert_agent(&c, "a", "m", "low", "p", &cfg).unwrap().id;
+        let t = store::insert_simple_task(&c, "t", "", Some(&a)).unwrap().id;
+        let now = month_range(2026, 11).0 + 1000;
+        for (tokens, cred) in [
+            (100, Some("k1")),
+            (200, Some("s1")),
+            (300, Some("login")),
+            (40, None),
+            (5, Some("gone")),
+        ] {
+            run_with_tokens(&c, &a, &t, tokens, now);
+            c.execute("UPDATE runs SET credential=?1 WHERE tokens=?2", params![cred, tokens])
+                .unwrap();
+        }
+        let r = report(&c, 2026, 11).unwrap();
+        let rows = r["credentials"].as_array().unwrap();
+        let row = |key: Value| rows.iter().find(|x| x["key"] == key).unwrap();
+        assert_eq!(row(json!("k1"))["name"], "API key 1 (API key)");
+        assert_eq!(row(json!("s1"))["name"], "Subscription (subscription)");
+        assert_eq!(row(json!("login"))["tokens"], 300);
+        assert_eq!(row(Value::Null)["tokens"], 45, "none and removed share one row");
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            rows.iter().map(|x| x["tokens"].as_i64().unwrap()).sum::<i64>(),
+            r["total"]["tokens"].as_i64().unwrap()
+        );
     }
 
     #[test]
