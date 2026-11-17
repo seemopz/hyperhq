@@ -30,7 +30,6 @@
 6. [ ] **Open points from the 2026-11-16 live test** (fixed items are in PRs #52–#83; state in `docs/HANDOFF.md`):
    - The `github` connector exposes every default toolset (incl. `delete_repository`); consider `--toolsets` in presets.
    - A passing auth error marks a valid credential refused until someone clicks "Use again" or replaces it (#78); consider retrying a refused credential after a while.
-   - An open browser tab keeps running the old web bundle after a deploy until it is reloaded; consider a "new version, reload" hint.
 
 5. [ ] **Onboarding guide (Hypi) leftovers** (branch `feat/onboarding-guide`, review minors):
    - Two tabs: no `storage` listener, so a second tab shows Hypi's old state until it reloads (writes already read before they write).

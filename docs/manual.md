@@ -85,6 +85,8 @@ Single pages: `#/tasks/<id>`, `#/docs/<id>`, `#/notes/<id>`, `#/team/departments
 
 If the Board or Docs are switched off, their links disappear. Until the Owner has set up the company, the page says so and only your notifications work.
 
+After the server is updated, the status line at the bottom shows **reload · new version available**. Send or save what you are writing, then click it to load the new version. The page does not reload by itself.
+
 ### Dashboard
 
 **Dashboard** (`d`) shows the company at a glance and refreshes every 10 seconds. It shows only what you may see elsewhere.

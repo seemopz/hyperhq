@@ -6,12 +6,12 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createElement } from "react";
 import { Markdown } from "./markdown";
 import { describe } from "./events";
-import { annotate, type Agent, type DocComment, type Project, type Task } from "./api";
+import { annotate, newVersion, type Agent, type DocComment, type Project, type Task } from "./api";
 import { findKey, keyList, keyText } from "./hotkeys";
 import { draftTitle, landsIn } from "./views/NewTask";
 import { Pane } from "./views/common";
 import { fyi, toEntries } from "./views/Inbox";
-import { jumpGroups, jumpHits, liveText, navBlocks, shellState, snippetParts, type JumpItem } from "./App";
+import { jumpGroups, jumpHits, liveText, navBlocks, ReloadHint, shellState, snippetParts, type JumpItem } from "./App";
 
 suite("router", () => {
   it("round-trips every route", () => {
@@ -273,6 +273,15 @@ suite("status line", () => {
     const usage = { agents: [], total: [{ key: null, tokens: 2_500_000, runs: 9 }], budgets: [] };
     expect(liveText(5, 2, usage)).toBe("● 2 running · 5 agents · 2.5M tokens this month");
     expect(liveText(5, 0, null)).toBe("○ idle · 5 agents · 0.0M tokens this month");
+  });
+  it("offers a reload once the server answers with another version than the first", () => {
+    expect(newVersion(null)).toBe(false);
+    expect(newVersion("0.2.0")).toBe(false);
+    expect(newVersion(null)).toBe(false);
+    expect(newVersion("0.2.0")).toBe(false);
+    expect(newVersion("0.3.0")).toBe(true);
+    expect(newVersion("0.3.0")).toBe(false);
+    expect(renderToStaticMarkup(createElement(ReloadHint))).toContain("new version available");
   });
 });
 
