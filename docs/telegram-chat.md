@@ -1,6 +1,6 @@
 # Two-way Telegram
 
-Status: agreed design (2026-11-17). Slice 1 is replying to notifications; later slices are listed
+Status: implemented (slice 1), designed 2026-11-17. Slice 1 is replying to notifications; later slices are listed
 at the end.
 
 ## Why

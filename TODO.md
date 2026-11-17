@@ -43,6 +43,19 @@
 
 - [x] **Company-wide full-text search** over tasks, comments, documents and results (SQLite FTS5), reachable from the nav search (`f`, ⌘K), which today matches sections, agents and task titles only. ~1–2 days.
 - [ ] **Chat with agents over Telegram (later Slack/Discord)**: reply to a notification to answer a question or decide an approval, or start a chat. Today Telegram only notifies. ~2–3 days.
+  - [x] Replying to a notification posts a comment as the person, which also answers an open question (slice 1, `docs/telegram-chat.md`)
+  - [ ] Approvals over Telegram: inline buttons (Approve / Reject) decided through the `…/decide` routes; the notification must carry the approval/plan/mail id
+  - [ ] Messages without a reply: answer the person's single open question, or ask which one
+  - [ ] Chat with an agent from Telegram (`chat_send`), one chat per Telegram conversation
+  - [ ] Persist the poll offset, if duplicates after a crash show up in practice
+  - [ ] Telegram slice 1 leftovers:
+    - A `getUpdates` 2xx answer without a `result` array makes the loop spin without sleeping
+    - DB errors in `handle` give misleading "can't reply" / "not linked" texts
+    - Every `link()` error shows "expired"
+    - A panic inside `handle` ends `poll_loop` for good
+    - A link code is spent even when `getMe` or the link fails
+    - A worker timeout can still post the comment late while the person is told it failed
+    - The linking UI's polling and `window.open` have no unit tests
 - [x] **Dashboard** (step 1; the timeline is item 6 above): one page with what runs now, what waits or hangs, what finished today and the budget state, plus a timeline of runs and status changes. Overlaps the ideas "Agent wall" and "Morning standup". ~2 days.
 - [x] **Create a sub-task by hand** in the task view (today only agents create them via `create_subtask`).
 - [ ] *Low priority (dropped for now, 2026-11-17):* **Per-tool connector permissions**: each connector tool is allowed, ask first or off. Covers the `github` toolset point above (`delete_repository`). ~1–2 days. Brainstormed so far:

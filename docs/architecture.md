@@ -114,6 +114,7 @@ uid, or `hq-<slug>` for company `<slug>` only.
 | Task/chat folder cleanup, protocol pruning | worker | 1 h | `src/worker/mod.rs:136` |
 | Company DB snapshot | worker | 6 h | `src/db/mod.rs:150` |
 | Instance DB snapshot | front | 6 h | `src/front.rs:674` |
+| Telegram poll (`getUpdates` long poll, replies → task comments, §8.1) | front | continuous (25 s long poll; 5 → 60 s backoff on errors; 30 s sleep without a token) | `src/telegram.rs` |
 | Claude CLI version check (`cli_latest`, a notice per new version) | front | 24 h | `src/system.rs` |
 
 ---
@@ -198,6 +199,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `instance_audit` | 002 | Append-only (triggers abort UPDATE/DELETE) log of instance actions. |
 | `cli_versions` | 003 | Installed CLI versions: `candidate` / `active` / `previous` / `failed`. |
 | `user_channels` | 004 | Each person's notification channels, one JSON config per kind. |
+| `telegram_sent` | 011 | Every Telegram message sent: `(bot_id, chat_id, message_id)` → company, task, kind, person. Maps a reply to its task; rows older than 30 days are deleted on insert. |
 | `system_notices` | 007 | System inbox: one row per subject (`key`, e.g. `cli_update:<v>`), open until dismissed, installed or superseded. |
 
 ### Company database (`companies/<slug>/company.db`, owned by its worker)
@@ -267,6 +269,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/auth.rs` | Argon2 passwords, session tokens (only hashes stored), login throttle, directory users. |
 | `src/ldap.rs` | LDAP (LLDAP) sign-in: service bind, search, user bind; group → role mapping. |
 | `src/notify.rs` | Notification channels (webhook, Telegram, e-mail, Web Push), per-person channel API, SSRF-safe resolver, delivery endpoint for workers. |
+| `src/telegram.rs` | Two-way Telegram: link code endpoint `POST /api/me/channels/telegram/link`, `/start <code>` linking, the `getUpdates` poll loop, replies to notifications posted as task comments through the worker. |
 | `src/notify_settings.rs` | The instance's transports (public URL, bot token, SMTP) set on the System page, sealed in `instance.db`. |
 | `src/cli.rs` | Pinned CLI versions: install into `data_dir/cli/<v>`, probe, activate, roll back, per-company pin; latest-version check; probe token. |
 | `src/setup.rs` | `hyperhq setup`, the first-run wizard (root): asks everything, prepares and checks (OS user, sandbox, CLI probe), then writes through `admin …` children run as each file's owner (`runuser`); the company-side admin commands. |
@@ -872,7 +875,9 @@ identity `system:<who>` with instance-admin rights.
   (`src/worker/audit.rs:22`) **inside the same transaction** as the change; actor kinds `human`,
   `agent`, `service_key`, `system`. Read with `GET /audit`.
 - Instance: `instance_audit` for user creation, password changes, CLI activation/rollback
-  (`src/front.rs`, `src/cli.rs`).
+  (`src/front.rs`, `src/cli.rs`), `telegram.link` and `telegram.unlink`. A comment posted from
+  Telegram is the worker's normal `comment.create` with `"via": "telegram"` in its detail; the
+  worker accepts the `x-hyperhq-via` header only together with a valid front secret.
 
 ---
 
@@ -900,6 +905,20 @@ worker: mark sent / back off 10 s·2^n up to 1 h; give up after 20 attempts (inb
   `email` (instance SMTP), `push` (Web Push with the instance VAPID key `vapid.key`; a 404/410
   subscription is switched off). Webhook and push targets resolve through `PublicOnly`
   (`src/notify.rs:165`), which refuses private, loopback, link-local and Tailscale CGNAT addresses.
+- Telegram is two-way (`src/telegram.rs`, design in `docs/telegram-chat.md`). `Channel::Telegram`
+  carries `chat_id` and `verified`; the UI links with a one-time code (10 min, in memory) in a
+  `t.me/<bot>?start=<code>` deep link, and `PUT` only toggles `enabled`. `deliver` records each
+  sent message (`Notifier::send` returns its `message_id`) in `telegram_sent`. A reply travels:
+
+  ```
+  front poll_loop: getUpdates (private chats only) ──▶ verified channel → active person
+       reply_to_message ──▶ telegram_sent → (company, task) of that person
+       ──▶ POST /tasks/<id>/comments as that person, x-hyperhq-via: telegram ──▶ bot answers in the chat
+  ```
+
+  The worker answers `answered` when the comment resolved an open `ask_human`. Replies decide
+  nothing. Old rows without `verified` still get notifications. One bot token, one poller: a
+  webhook or second poller makes Telegram answer 409 (logged once).
 - People manage channels at `/api/me/channels…` and test them with `…/test`; `public_url` builds
   links to tasks.
 - The transports (`public_url`, bot token, SMTP) come from `[notify]` or, part by part where the
@@ -1164,7 +1183,8 @@ built UI on `http://localhost:8470` (`dev@example.org` / `development password`,
 1. Add a variant to `notify::Channel` (`src/notify.rs:55`) with its fields, and cases in `kind()`
    and `validate()`; route any URL through `check_webhook_url` and the `PublicOnly` client.
 2. Implement sending in `Notifier::send` (`src/notify.rs:299`); return the `Gone` error for a
-   target that will never work again.
+   target that will never work again. `send` returns `Option<i64>`, the channel's message id
+   (only Telegram has one); `deliver` records it for replies.
 3. Instance secrets go into a file referenced from `NotifyConfig`, never into the TOML itself.
 4. UI: extend `Kind` and the form in `web/src/views/Notifications.tsx`.
 
