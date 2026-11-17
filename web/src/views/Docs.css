@@ -1,17 +1,17 @@
 /* Docs list: aligned columns like ls -l on wide screens, one meta line under the title on phones. */
 .docsearch { flex: 0 1 260px; min-width: 0; }
 .doclist a.item, .doclist .dochead { display: grid; grid-template-columns: minmax(0, 1fr) 16ch 7ch 16ch; gap: 2px 16px; align-items: baseline; }
-.doclist .dochead { padding: 6px 12px 4px; color: var(--fg3); border-bottom: 1px solid var(--line); }
+.doclist .dochead { padding: 8px 16px 6px; color: var(--fg3); border-bottom: 1px solid var(--line); font-family: var(--mono); font-size: 12px; }
 .doclist .docmeta { display: contents; }
-.doclist .docmeta > span { color: var(--fg3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.doclist .docmeta > span { color: var(--fg3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: var(--mono); font-size: 12px; }
 /* Project filter: pressed button filled. */
-.docseg { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--line2); }
-.docseg button { padding: 3px 10px; color: var(--fg2); }
+.docseg { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; font-family: var(--mono); font-size: 13px; }
+.docseg button { padding: 4px 12px; color: var(--fg2); }
 .docseg button[aria-pressed="true"] { background: var(--vio); color: var(--on-vio); }
 .docseg button[aria-pressed="true"] .muted { color: inherit; }
 
 /* Doc page: the prose pane reads at 68ch; Markdown in Inter, code and headings in mono. */
-.docback { color: var(--fg3); text-decoration: none; }
+.docback { color: var(--fg3); text-decoration: none; font-family: var(--mono); font-size: 12px; }
 .docback:hover { color: var(--fg); }
 .doc-text { max-width: 68ch; font-family: var(--sans); font-size: 15px; line-height: 1.6; overflow-wrap: anywhere; }
 .doc-text .markdown { display: flex; flex-direction: column; gap: 10px; }
@@ -19,27 +19,27 @@
 .doc-text :is(ul, ol) { margin: 0; padding-left: 22px; }
 .doc-text code { font-family: var(--mono); font-size: .9em; background: var(--sunk); padding: 1px 4px; }
 .doc-text blockquote { margin: 0; padding: 2px 12px; border-left: 2px solid var(--line2); color: var(--fg2); }
-.doc-text hr { border: none; border-top: 1px dashed var(--line); width: 100%; }
+.doc-text hr { border: none; border-top: 1px solid var(--line-soft); width: 100%; }
 /* Code blocks keep their columns and scroll sideways (aligned tables in plain text). */
-.doc-text .markdown pre, .docpane pre.code, .docsrc { margin: 0; padding: 8px 10px; background: var(--sunk); border: 1px solid var(--line); white-space: pre; overflow-x: auto; overflow-wrap: normal; font-family: var(--mono); font-size: 13px; }
+.doc-text .markdown pre, .docpane pre.code, .docsrc { margin: 0; padding: 8px 10px; background: var(--sunk); border: 1px solid var(--line-soft); border-radius: var(--radius-sm); white-space: pre; overflow-x: auto; overflow-wrap: normal; font-family: var(--mono); font-size: 13px; }
 .doc-text .markdown pre code { background: none; padding: 0; font-size: inherit; }
 .doc-ed { field-sizing: content; min-height: 18em; font-family: var(--mono); }
-.doc-theirs { padding: 10px 12px; border: 1px solid var(--warn); }
+.doc-theirs { padding: 10px 12px; border: 1px solid var(--warn); border-radius: var(--radius-sm); }
 .doctask { text-decoration: none; overflow-wrap: anywhere; }
 .doctask:hover { text-decoration: underline; }
 
 /* Comments: quote, text, author line; resolved ones fold away. */
 .doccomments blockquote, .docquote blockquote { margin: 0; padding: 6px 10px; background: var(--sunk); border: 1px solid var(--line); font-family: var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
-.doccmt { gap: 6px; padding-bottom: 10px; border-bottom: 1px dashed var(--line); }
+.doccmt { gap: 6px; padding-bottom: 10px; border-bottom: 1px solid var(--line-soft); }
 .doccmt .row { gap: 6px 10px; }
 .docquote { align-items: flex-start; }
 .docquote blockquote { flex: 1; min-width: 0; }
 .doccomments > .more > .doccmt { opacity: .7; padding-top: 10px; }
 .docrevs { display: flex; flex-direction: column; }
-.docrevs > * { padding-block: 8px; border-top: 1px dashed var(--line); }
+.docrevs > * { padding-block: 8px; border-top: 1px solid var(--line-soft); }
 
 /* The Comment button at a selection (phones: docked above the status line, clear of the system menu). */
-.selpop { position: fixed; z-index: 15; display: flex; align-items: center; max-width: min(440px, calc(100vw - 32px)); background: var(--panel); border: 1px solid var(--vio); padding: 6px; }
+.selpop { position: fixed; z-index: 15; display: flex; align-items: center; max-width: min(440px, calc(100vw - 32px)); background: var(--raised); border: 1px solid var(--vio); border-radius: var(--radius); padding: 6px; }
 .selpop .btn { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .selpop .warn { padding: 2px 6px; }
 .selpop.dock { left: var(--gutter); right: var(--gutter-r); bottom: calc(var(--status-h, 32px) + 8px); max-width: none; }

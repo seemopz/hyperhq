@@ -1,9 +1,9 @@
 /* Terminal login: one sunk tty pane in the middle, lines appear one by one, the prompt is the form.
    The only place besides the spinner that animates; reduced motion (styles.css) shows the final state at once. */
-.tlogin { flex: 1; display: grid; justify-items: center; align-content: center; gap: 10px; padding: 40px var(--gutter-r) 40px var(--gutter); }
-.tlogin .term { width: min(780px, 100%); min-height: min(560px, 80vh); padding: 10px 18px 14px; background: var(--sunk); transition: opacity .25s ease, transform .25s ease; }
-/* The legend sits 8px inside the frame corner like on every pane (18px padding instead of 12px). */
-.tlogin .term > legend { margin-left: -10px; }
+.tlogin { flex: 1; display: grid; font-family: var(--mono); font-size: 13px; justify-items: center; align-content: center; gap: 10px; padding: 40px var(--gutter-r) 40px var(--gutter); }
+.tlogin .term { width: min(780px, 100%); min-height: min(560px, 80vh); padding: 0 18px 14px; gap: 10px; background: var(--sunk); transition: opacity .25s ease, transform .25s ease; }
+/* The pane header spans the wider padding (18px instead of 16px). */
+.tlogin .term > legend { width: calc(100% + 36px); margin-inline: -18px; padding-inline: 18px; }
 .tlogin .term.leaving { opacity: 0; transform: scale(.985); }
 .tout { flex: 1; display: flex; flex-direction: column; overflow-x: auto; }
 .tl { white-space: pre-wrap; min-height: 1.55em; animation: tl-in .16s ease-out; }
@@ -30,7 +30,7 @@
 
 /* Session ended: a popup over the page, which stays as it is. The app's overlay behind it already dims the page. */
 dialog.relogin::backdrop { background: none; }
-dialog.relogin > .pane { padding: 6px 16px 14px; }
+dialog.relogin > .pane { font-family: var(--mono); font-size: 13px; }
 .rlgrid { display: grid; grid-template-columns: max-content 1fr; gap: 8px 1ch; align-items: center; }
 .rlgrid > label { color: var(--fg); }
 
@@ -38,7 +38,7 @@ dialog.relogin > .pane { padding: 6px 16px 14px; }
   .tl.logo { font-size: 6px; }
   .tlogin { align-content: start; padding-block: 16px; }
   .tlogin .term { min-height: 70vh; padding-inline: 12px; }
-  .tlogin .term > legend { margin-left: -4px; }
+  .tlogin .term > legend { width: calc(100% + 24px); margin-inline: -12px; padding-inline: 12px; }
   .tline { align-items: center; }
   .rlgrid { grid-template-columns: 1fr; gap: 4px; }
   .rlgrid > input + label { margin-top: 6px; }

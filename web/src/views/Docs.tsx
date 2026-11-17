@@ -4,7 +4,7 @@ import { useHotkeys } from "../hotkeys";
 import { Markdown } from "../markdown";
 import { href } from "../router";
 import { usePoll } from "../poll";
-import { Avatar, Button, Empty, ErrorLine, Modal, Pane, useAction, useDraft, usePhone, useToast, when } from "./common";
+import { Avatar, Button, Empty, ErrorLine, Key, Modal, Pane, useAction, useDraft, usePhone, useToast, when } from "./common";
 import "./Docs.css";
 
 export const pages = (n: number) => `${n} ${n === 1 ? "page" : "pages"}`;
@@ -178,7 +178,7 @@ interface DocDetail {
 
 type Who = (kind: string, id: string | null) => string;
 const MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
-const SAVE_KEY = MAC ? "⌘S" : "ctrl+S";
+const SAVE_KEY = MAC ? "⌘S" : "⌃S";
 const NOT_ONE = "Select text inside one paragraph or list item to comment on it.";
 
 /// One page: rendered Markdown, editing in the pane with conflict detection, passage comments, revisions, linked tasks.
@@ -241,7 +241,7 @@ export function DocView({ id }: { id: string }) {
       <Pane name="doc" h1 title="doc" className="grow">
         <ErrorLine error={error} />
         {!error && <p className="muted">Loading…</p>}
-        <a className="docback" href={back}>esc ← docs</a>
+        <a className="docback" href={back}><Key k="esc" /> ← docs</a>
       </Pane>
     );
   }
@@ -259,7 +259,7 @@ export function DocView({ id }: { id: string }) {
       <Pane name="doc" h1 title={<>{d.title} <span className="muted">· {ownerName} · rev {d.revision} · {when(d.updated_ms)}</span></>} className="grow docpane">
         <div className="tools">
           {!editing && <Button onClick={startEdit}>[e] Edit</Button>}
-          <a className="docback" href={back}>esc ← docs</a>
+          <a className="docback" href={back}><Key k="esc" /> ← docs</a>
           {!editing && phone && (
             <button type="button" className="doclink" onClick={() => document.querySelector<HTMLElement>("[data-pane='comments']")?.scrollIntoView()}>
               {open.length ? `${open.length} comment${open.length === 1 ? "" : "s"}` : "comments"} ↓

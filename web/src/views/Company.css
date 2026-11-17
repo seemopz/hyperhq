@@ -1,9 +1,9 @@
-/* Company sections, Connectors and Secrets: one pane per page, rows split by dashed lines, the cursor row tinted. */
+/* Company sections, Connectors and Secrets: one pane per page, rows split by soft lines, the cursor row tinted. */
 .co .co-sub { color: var(--fg3); }
-.co-line { padding: 8px 12px; border-bottom: 1px dashed var(--line); min-width: 0; }
+.co-line { padding: 10px 16px; border-bottom: 1px solid var(--line-soft); min-width: 0; }
 .co-line:last-child { border-bottom: none; }
 .pane:not(.flush) > .co-line { padding-inline: 0; }
-.co-sub-line { padding: 6px 0 2px; border-top: 1px dashed var(--line); }
+.co-sub-line { padding: 6px 0 2px; border-top: 1px solid var(--line-soft); }
 .co-row:focus { outline: none; }
 .co-row[aria-current="true"] { background: var(--vio-bg); box-shadow: inset 2px 0 var(--vio); }
 .co-row:focus-visible { outline: 2px solid var(--sky); outline-offset: -2px; }
@@ -13,14 +13,14 @@
 .co-meta .chip { margin-left: 6px; }
 .co-small { font-size: 14px; }
 .co-block { display: block; }
-.co-tree { white-space: pre; }
+.co-tree { white-space: pre; font-family: var(--mono); }
 .co .mini > select { min-width: 0; }
 .co .field > select { align-self: flex-start; }
 .co-grow { flex: 1 1 16ch; min-width: 0; }
 .co-search { flex: 0 1 260px; min-width: 0; }
 .co-list { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 4px; }
 .co-sethint { padding-left: 24px; }
-.co-rights { margin-top: 14px; padding-top: 10px; border-top: 1px dashed var(--line); }
+.co-rights { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line-soft); }
 .co-diff { max-height: 50dvh; overflow: auto; }
 .co-seg button[aria-pressed="true"], .co-seg button[aria-pressed="true"] .muted { background: var(--vio); color: var(--on-vio); }
 .co .co-audit > summary { color: var(--fg); overflow-wrap: anywhere; }

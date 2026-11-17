@@ -4,7 +4,7 @@ import { href } from "../router";
 import { usePoll } from "../poll";
 import { useHotkeys } from "../hotkeys";
 import { inMine } from "../board";
-import { Avatar, Button, Empty, ErrorLine, Pane, useAction, useDraft, usePhone, useShell, useToast, when } from "./common";
+import { Avatar, Button, Empty, ErrorLine, Key, Pane, useAction, useDraft, usePhone, useShell, useToast, when } from "./common";
 
 interface Approval { id: string; task_id: string; agent: string; tool_name: string; input: Record<string, unknown>; status: string; created_ms: number }
 interface PlanStep { title: string; description: string; assignee_agent_id: string | null; assignee_user_id: string | null; after: number[] }
@@ -100,7 +100,7 @@ export const fyi = (e: Entry) => !e.yes && !["question", "handover", "auth_failu
 export const triageEntries = (tasks: Task[]): Entry[] =>
   tasks.filter((t) => t.triage && !["done", "cancelled"].includes(t.status)).map((t) => ({
     id: `triage:${t.id}`, kind: "handover", label: "Department inbox", from: null, ms: t.updated_ms, task: t.id, title: t.title,
-    note: "Handed to the department: open the task (enter) and give it an assignee.",
+    note: "Handed to the department: open the task (↵) and give it an assignee.",
   }));
 
 const kindColor = (e: Entry) =>
@@ -317,7 +317,7 @@ export function Inbox() {
         reason={reason} setReason={setReason} decide={(yes) => decide(cur, yes)} back={phone ? () => setOpen(false) : undefined} />
     </Pane>
   ) : !phone && data ? (
-    <Pane name="detail" title="detail" className="grow"><Empty title="Nothing is waiting." hint="Questions, approvals and failing runs show up here." /></Pane>
+    <Pane name="detail" title="detail" className="grow ibx-detail"><Empty title="Nothing is waiting." hint="Questions, approvals and failing runs show up here." /></Pane>
   ) : null;
   return (
     <>
@@ -377,7 +377,7 @@ function Detail(
         {e.reason && e.yes && (
           <label>Reason (optional)
             <input value={reason} onChange={(ev) => setReason(ev.target.value)} autoComplete="off" />
-            <span className="hint">enter = {e.yes}</span>
+            <span className="hint"><Key k="enter" /> = {e.yes}</span>
           </label>
         )}
         <div className="row wrap">

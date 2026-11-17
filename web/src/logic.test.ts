@@ -7,11 +7,11 @@ import { createElement } from "react";
 import { Markdown } from "./markdown";
 import { describe } from "./events";
 import { annotate, type Agent, type DocComment, type Project, type Task } from "./api";
-import { findKey, keyList } from "./hotkeys";
+import { findKey, keyList, keyText } from "./hotkeys";
 import { draftTitle, landsIn } from "./views/NewTask";
 import { Pane } from "./views/common";
 import { fyi, toEntries } from "./views/Inbox";
-import { liveText, navBlocks, shellState } from "./App";
+import { jumpHits, liveText, navBlocks, shellState, type JumpItem } from "./App";
 
 suite("router", () => {
   it("round-trips every route", () => {
@@ -155,6 +155,14 @@ suite("hotkeys", () => {
     expect(keyList("esc")).toEqual(["Escape"]);
     expect(keyList("/")).toEqual(["/"]);
   });
+  it("shows key names as symbols", () => {
+    expect(keyText("enter")).toBe("↵");
+    expect(keyText("shift+enter")).toBe("⇧↵");
+    expect(keyText("ctrl+enter")).toBe("⌃↵");
+    expect(keyText("esc")).toBe("⎋");
+    expect(keyText("[/]")).toBe("[ ]");
+    expect(keyText("j/k")).toBe("j/k");
+  });
   it("lets page keys win and binds pane keys to their pane", () => {
     const page = [{ key: "a", text: "allow", run, pane: "detail" }, { key: "n", text: "new", run }];
     const global = [{ key: "n", text: "global new", run }, { key: "a", text: "global a", run }];
@@ -255,5 +263,19 @@ suite("status line", () => {
     const usage = { agents: [], total: [{ key: null, tokens: 2_500_000, runs: 9 }], budgets: [] };
     expect(liveText(5, 2, usage)).toBe("● 2 running · 5 agents · 2.5M tokens this month");
     expect(liveText(5, 0, null)).toBe("○ idle · 5 agents · 0.0M tokens this month");
+  });
+});
+
+suite("search", () => {
+  const items: JumpItem[] = [
+    { text: "Board", hint: "section", route: { view: "board" } },
+    { text: "nova", hint: "agent", route: { view: "agent", id: "a1" } },
+    { text: "Set up nightly backups", hint: "task", route: { view: "task", id: "t1" } },
+  ];
+  it("needs every word, ignores case and keeps the order of sections, agents, tasks", () => {
+    expect(jumpHits(items, " ")).toEqual([]);
+    expect(jumpHits(items, "BACK night").map((i) => i.text)).toEqual(["Set up nightly backups"]);
+    expect(jumpHits(items, "o").map((i) => i.hint)).toEqual(["section", "agent"]);
+    expect(jumpHits(Array(12).fill(items[0]), "board")).toHaveLength(8);
   });
 });

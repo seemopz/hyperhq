@@ -7,7 +7,7 @@ import { href } from "../router";
 import { usePoll } from "../poll";
 import { Markdown } from "../markdown";
 import { splitLabels, STATUSES } from "./Board";
-import { Avatar, Button, Empty, ErrorLine, Leader, Pane, Spinner, useAction, useDraft, usePhone, when } from "./common";
+import { Avatar, Button, Empty, ErrorLine, Key, Leader, Pane, Spinner, useAction, useDraft, usePhone, when } from "./common";
 import { Release } from "./Inbox";
 import { tokens } from "./Agents";
 import "./Task.css";
@@ -118,8 +118,8 @@ export function Composer(
       </label>
       <ErrorLine error={act.error} />
       <div className="row wrap">
-        <Button variant="primary" type="submit" disabled={act.busy || !value.trim()}><span className="kbd">[enter] </span>send</Button>
-        <span className="muted kbd">shift+enter new line</span>
+        <Button variant="primary" type="submit" disabled={act.busy || !value.trim()}><span className="kbd">[<Key k="enter" />] </span>send</Button>
+        <span className="muted kbd"><Key k="shift+enter" /> new line</span>
       </div>
     </form>
   );
@@ -223,7 +223,7 @@ export function TaskView({ id }: { id: string }) {
         <span className="muted">updated {when(task.updated_ms)}</span>
         <span className="row push">
           {!edit && <Button data-edit onClick={startEdit}>[e] Edit</Button>}
-          <a className="back" href={back.href}>esc ← {back.label}</a>
+          <a className="back" href={back.href}><Key k="esc" /> ← {back.label}</a>
         </span>
       </div>
       {edit ? (
