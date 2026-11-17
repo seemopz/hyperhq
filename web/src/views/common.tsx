@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, useSyncExternalStore, type ButtonHTMLAttributes, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { useHotkeys } from "../hotkeys";
+import { keyText, useHotkeys } from "../hotkeys";
 import type { Agent } from "../api";
 import { paint, type BotState } from "../bot";
 
@@ -25,7 +25,7 @@ export function PageHeader(
   useHotkeys(back ? [{ key: "esc", text: back.label, run: () => (location.hash = back.href), status: true }] : []);
   return (
     <header className="page-head">
-      {back && <a className="back" href={back.href}>esc ← {back.label}</a>}
+      {back && <a className="back" href={back.href}><Key k="esc" /> ← {back.label}</a>}
       <div className="page-head-row">
         {leading}
         <div className="page-head-text">
@@ -361,3 +361,7 @@ function BotAvatar({ seed, role, state, size }: { seed: string; role: string | n
   }, [seed, role, state, px]);
   return <canvas key={n} ref={ref} className="avatar agent bot" width={n} height={n} style={{ width: px, height: px }} aria-hidden="true" />;
 }
+
+/// A key label with symbols (↵ ⎋ ⇧); screen readers get the key's name.
+export const Key = ({ k }: { k: string }) =>
+  keyText(k) === k ? <>{k}</> : <><span aria-hidden="true">{keyText(k)}</span><span className="sr">{k}</span></>;

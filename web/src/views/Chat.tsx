@@ -2,7 +2,7 @@ import { co, type Agent, type Member } from "../api";
 import { useHotkeys } from "../hotkeys";
 import { href } from "../router";
 import { usePoll } from "../poll";
-import { Avatar, Button, Empty, ErrorLine, Leader, Pane, useAction, useDraft, when } from "./common";
+import { Avatar, Button, Empty, ErrorLine, Key, Leader, Pane, useAction, useDraft, when } from "./common";
 import { Composer, Fold, Thread, type Msg } from "./Task";
 
 interface ChatMsg { id: string; role: string; author_id: string | null; body: string; created_ms: number }
@@ -81,7 +81,7 @@ export function ChatView({ id }: { id: string }) {
         )}
         {live && <Button disabled={act.busy} onClick={() => act.run(() => call("POST", `/chats/${id}/close`), reload)}>End chat</Button>}
         <Button disabled={act.busy} onClick={() => act.run(async () => go(await call("POST", "/chats", { agent_id: chat.agent_id })))}>New chat</Button>
-        <a className="back" href={back}>esc ← agents</a>
+        <a className="back" href={back}><Key k="esc" /> ← agents</a>
       </span>
     </header>
   );

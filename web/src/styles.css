@@ -133,6 +133,17 @@ form.pane-form { display: contents; }
 .fold > summary.navh::-webkit-details-marker { display: none; }
 .fold > summary.navh::after { content: "▸"; order: -1; }
 .fold[open] > summary.navh::after { content: "▾"; }
+/* Search at the top of the nav: hits open inline under the field (the column is too narrow for a popover). */
+.jump { position: relative; display: flex; flex-direction: column; gap: 4px; }
+.jump input[type="search"] { padding-right: 30px; font-family: var(--mono); font-size: 13px; }
+.jump > .k { position: absolute; right: 8px; top: 7px; pointer-events: none; min-width: 18px; padding: 0 4px; text-align: center; border: 1px solid var(--line); border-radius: var(--radius-xs); color: var(--fg3); font-size: 11px; line-height: 16px; }
+.jump:focus-within > .k { display: none; }
+.jlist { margin: 0; padding: 4px; list-style: none; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sm); }
+.jlist li { display: flex; flex-direction: column; padding: 5px 8px; border-radius: var(--radius-xs); cursor: pointer; }
+.jlist li[aria-selected="true"] { background: var(--vio-bg); box-shadow: inset 2px 0 0 var(--vio); }
+.jlist .t { color: var(--fg); font-family: var(--sans); overflow-wrap: anywhere; }
+.jlist .muted { font-size: 11px; }
+@media (pointer: coarse) { .jump > .k { display: none; } .jlist li { min-height: 44px; justify-content: center; } }
 .fold > summary.navh:hover { color: var(--fg); }
 .navgrp .links { display: flex; flex-direction: column; gap: 1px; }
 .navgrp a, .navgrp .navbtn { display: flex; align-items: center; gap: 8px; padding: 5px 10px; border-radius: var(--radius-sm); text-decoration: none; color: var(--fg2); text-align: left; }

@@ -17,6 +17,8 @@ clutter around it.
 | On the task and chat pages the details column wraps under the full-height thread below ~990px. | From 721px the side column has a fixed width (260–340px) and the thread takes the rest; below 1024px the nav column folds into a drawer (☰ in the shell bar, key `g`). | The task page never hides its details pane at medium widths. Inbox list and detail follow the same rule. |
 | Phones: the nav is three rows of side-scrolling links above every page. | Phones: the same drawer as on medium widths; the page starts right under the shell bar. | More room for content; one nav pattern below 1024px. |
 | Status line keys as solid violet blocks. | Outlined keycaps. | Lighter; the violet stays for the accent and the selection. |
+| Key names spelled out (`enter`, `esc`, `shift+enter`). | Symbols: ↵ ⎋ ⇥ ␣ ⇧ ⌃ (`keyText`, screen readers still get the name). | Shorter and quicker to recognise. |
+| No search. | A search field at the top of the nav (`f`, ⌘K or Ctrl+K) jumps to a section, an agent or a task; on narrow screens it opens the drawer. | One way to reach anything without knowing where it lives. |
 
 Tokens: `--panel`, `--raised`, `--sunk` for three surface levels, `--line` / `--line-soft` / `--line2` for edges,
 `--vio-line` for the focus edge, `--radius` / `--radius-sm`. The old `--frame` tokens are gone.

@@ -1,7 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, ApiError, co, getLive, SESSION_ENDED, type Agent, type User } from "./api";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { api, ApiError, co, getLive, SESSION_ENDED, type Agent, type Task, type User } from "./api";
 import { ADMIN_SECTIONS, href, useRoute, type Route } from "./router";
-import { keyText, movePane, useHotkeyHandler, useHotkeyList, useHotkeys, type Hotkey } from "./hotkeys";
+import { movePane, useHotkeyHandler, useHotkeyList, useHotkeys, type Hotkey } from "./hotkeys";
 import { Inbox } from "./views/Inbox";
 import { Board } from "./views/Board";
 import { TaskView } from "./views/Task";
@@ -16,7 +16,7 @@ import { Notifications, PasswordForm } from "./views/Notifications";
 import { openNotices, System } from "./views/System";
 import { NewTask } from "./views/NewTask";
 import { Login } from "./views/Login";
-import { Avatar, Button, Modal, NARROW, Pane, ShellContext, Spinner, ToastHost, useMedia, useToast } from "./views/common";
+import { Avatar, Button, Key, Modal, NARROW, Pane, ShellContext, Spinner, ToastHost, useMedia, useToast } from "./views/common";
 import { NotAllowed, SectionPane } from "./views/company/parts";
 import { usePoll } from "./poll";
 
@@ -155,6 +155,23 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
   };
   const go = (r: Route) => (location.hash = href(r));
   const blocks = navBlocks(role ?? "member", user.instance_admin);
+  // The search sits in the nav; on narrow screens that is the drawer, so open it first.
+  const searchRef = useRef<HTMLInputElement>(null);
+  const focusSearch = () => {
+    if (narrow) setPopup("menu");
+    setTimeout(() => searchRef.current?.focus());
+  };
+  // Cmd+K / Ctrl+K as in other work apps; the hotkey handler leaves modified keys alone.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        focusSearch();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  });
   useHotkeyHandler();
   useHotkeys([
     { key: "1-9", text: "go to a section", run: (k) => {
@@ -164,6 +181,7 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
       go(item.route);
     } },
     { key: "0", text: "notifications", run: () => go({ view: "me" }) },
+    { key: "f", text: "search", run: focusSearch },
     { key: "q", text: "log out", run: () => setPopup("logout") },
     ...(narrow ? [{ key: "g", text: "menu", run: () => setPopup("menu"), status: true }] : []),
     { key: "[/]", text: "pane", run: (k) => movePane(k === "]" ? 1 : -1), status: true },
@@ -199,6 +217,8 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
   const onAdmin = route.view === "admin";
   const nav = (
     <div className="navgroups">
+      {ready && <Jump inputRef={searchRef} agents={agents} onPick={popup === "menu" ? close : undefined}
+        sections={blocks.flatMap((b) => b.items).filter((i) => !isOff(i.route.view))} />}
       {ready && blocks.map((b) => {
         const links = (
           <nav className="links" aria-label={b.title}>
@@ -390,7 +410,7 @@ function StatusLine({ ref, live, onHelp }: { ref: React.Ref<HTMLElement>; live: 
       {shown.map((k) => k.key === "?" ? (
         <button key="?" type="button" className="key" onClick={onHelp} aria-keyshortcuts="?"><b>?</b><span>{k.text}</span></button>
       ) : (
-        <span key={k.key} className="key"><b>{keyText(k.key)}</b><span>{k.text}</span></span>
+        <span key={k.key} className="key"><b><Key k={k.key} /></b><span>{k.text}</span></span>
       ))}
       <span className="live">{live}</span>
     </footer>
@@ -405,16 +425,85 @@ const NOT_YET = [
 
 function Help({ close }: { close: () => void }) {
   const keys = useHotkeyList();
-  const rows = (list: Pick<Hotkey, "key" | "text">[]) => list.map((k) => <tr key={k.key}><td>{keyText(k.key)}</td><td>{k.text}</td></tr>);
+  const rows = (list: Pick<Hotkey, "key" | "text">[]) => list.map((k) => <tr key={k.key}><td><Key k={k.key} /></td><td>{k.text}</td></tr>);
   return (
     <Modal title="keys" onClose={close} narrow>
       <div className="stack help">
         {keys.page.length > 0 && <><h3>On this page</h3><table><tbody>{rows(keys.page)}</tbody></table></>}
         <h3>Everywhere</h3>
-        <table><tbody>{rows([...keys.global, { key: "tab", text: "next control" }, { key: "enter", text: "activate the focused control" }, { key: "esc", text: "leave a field, close this help" }])}</tbody></table>
+        <table><tbody>{rows([...keys.global, { key: "⌘K", text: "search (also Ctrl+K)" }, { key: "tab", text: "next control" }, { key: "enter", text: "activate the focused control" }, { key: "esc", text: "leave a field, close this help" }])}</tbody></table>
         <details className="more"><summary>Not yet available</summary><ul className="steps">{NOT_YET.map((t) => <li key={t} className="muted">{t}</li>)}</ul></details>
         <div><Button variant="primary" onClick={close} autoFocus>Close</Button></div>
       </div>
     </Modal>
+  );
+}
+
+export interface JumpItem { text: string; hint: string; route: Route }
+
+/// The search hits: every word must appear in the text, sections and agents before tasks, at most 8.
+export function jumpHits(items: JumpItem[], query: string): JumpItem[] {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return [];
+  return items.filter((i) => words.every((w) => i.text.toLowerCase().includes(w))).slice(0, 8);
+}
+
+/// The search at the top of the nav: jumps to a section, an agent or a task. Tasks load when the field gets the focus.
+// shortcut: searches titles on the client; a server search is worth it once a company has thousands of tasks.
+function Jump({ inputRef, sections, agents, onPick }: {
+  inputRef: RefObject<HTMLInputElement | null>; sections: { text: string; route: Route }[]; agents: Agent[]; onPick?: () => void;
+}) {
+  const [q, setQ] = useState("");
+  const [at, setAt] = useState(0);
+  const [open, setOpen] = useState(false);
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const load = () => {
+    setOpen(true);
+    (co("GET", "/tasks") as Promise<Task[]>).then(setTasks, () => undefined);
+  };
+  const items: JumpItem[] = [
+    ...sections.map((s) => ({ text: s.text, hint: "section", route: s.route })),
+    ...agents.map((a): JumpItem => ({ text: a.name, hint: "agent", route: { view: "agent", id: a.id } })),
+    ...tasks.map((t): JumpItem => ({ text: t.title, hint: `task · ${t.status.replace(/_/g, " ")}`, route: { view: "task", id: t.id } })),
+  ];
+  const hits = jumpHits(items, q);
+  const pick = (i: JumpItem | undefined) => {
+    if (!i) return;
+    location.hash = href(i.route);
+    setQ("");
+    inputRef.current?.blur();
+    onPick?.();
+  };
+  const shown = open && q.trim() !== "";
+  return (
+    <div className="jump">
+      <input ref={inputRef} type="search" role="combobox" aria-label="Search sections, agents and tasks" placeholder="search" autoComplete="off" spellCheck={false}
+        aria-expanded={shown} aria-controls="jump-list" aria-activedescendant={shown && hits[at] ? `jump-${at}` : undefined}
+        value={q} onFocus={load} onBlur={() => setOpen(false)}
+        onChange={(e) => { setQ(e.target.value); setAt(0); setOpen(true); }}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            setAt((n) => Math.max(0, Math.min(hits.length - 1, n + (e.key === "ArrowDown" ? 1 : -1))));
+          } else if (e.key === "Enter") {
+            e.preventDefault();
+            pick(hits[at]);
+          } else if (e.key === "Escape" && q) {
+            e.stopPropagation();
+            setQ("");
+          }
+        }} />
+      <kbd className="k" aria-hidden="true">f</kbd>
+      {shown && (
+        <ul className="jlist" id="jump-list" role="listbox" aria-label="Results">
+          {hits.length === 0 ? <li className="muted" role="option" aria-disabled="true" aria-selected="false">nothing found</li> : hits.map((h, i) => (
+            // mousedown, not click: the field's blur would close the list first.
+            <li key={href(h.route)} id={`jump-${i}`} role="option" aria-selected={i === at} onMouseDown={(e) => { e.preventDefault(); pick(h); }} onMouseEnter={() => setAt(i)}>
+              <span className="t">{h.text}</span><span className="muted">{h.hint}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }
