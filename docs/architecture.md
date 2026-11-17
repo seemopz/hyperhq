@@ -432,7 +432,7 @@ Example: `PATCH /api/company/tasks/<id>`.
 Routine webhooks (`POST /hooks/{routine}`, `src/front.rs:98`) skip the session: the front
 forwards only `x-hyperhq-token` to the worker's `/internal/routines/{id}/webhook`, which compares
 its hash with `routines.webhook_hash`, requires `enabled = 1`, and refuses a second firing within
-60 s (`src/worker/api.rs:3263`). Every failure looks like 401 to the caller.
+60 s with 429 (`src/worker/api.rs`). Every other failure looks like 401 to the caller.
 
 ### 5.3 An agent's tool call (MCP)
 
@@ -768,7 +768,8 @@ API, and `speaks_for`/the member filter keep it from other companies on `front.s
 
 Soft rules (CLI permission rules from AGENT.md flags, `src/worker/agents.rs:392`): `may_push`,
 `may_push_protected`, `may_delete_data`, `may_restart_servers`, `may_send_mail` become
-`deny`/`ask` entries in the run's `settings.json`. They depend on the CLI honouring them.
+`deny`/`ask` entries in the run's `settings.json`. They depend on the CLI honouring them. The same
+file allows `mcp__hyperhq__*`, so auto mode's classifier never decides on HyperHQ's own tools.
 
 ### 7.4 Secrets vault (`src/worker/secrets.rs`)
 

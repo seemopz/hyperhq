@@ -64,6 +64,8 @@ pub enum ApiError {
     BadRequest(String),
     /// The change was based on stale data (409).
     Conflict(String),
+    /// Asked again too soon (429), with the seconds until it is accepted (`Retry-After`).
+    TooManyRequests(String, u64),
     Internal(anyhow::Error),
 }
 
@@ -87,6 +89,10 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(m) => (StatusCode::NOT_FOUND, m),
             ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
             ApiError::Conflict(m) => (StatusCode::CONFLICT, m),
+            ApiError::TooManyRequests(m, secs) => {
+                let retry = [(axum::http::header::RETRY_AFTER, secs.to_string())];
+                return (StatusCode::TOO_MANY_REQUESTS, retry, Json(json!({ "error": m }))).into_response();
+            }
             ApiError::Internal(e) => {
                 tracing::error!("request failed: {e:#}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_owned())
@@ -1954,7 +1960,7 @@ pub(crate) async fn update_task_as(
     {
         return Err(bad(format!("status must be one of {}", STATUSES.join(", "))));
     }
-    // An agent that closes a task from its run keeps that run: it still writes its final answer.
+    // An agent that closes or reassigns a task from its run keeps that run: it still writes its final answer.
     let closer = (actor.kind == ActorKind::Agent).then(|| actor.id.clone());
     let (before, after, wakes, waiting) = db(st, move |c| {
         let before = task_or_404(c, &id)?;
@@ -2137,16 +2143,22 @@ pub(crate) async fn update_task_as(
         Ok((before, after, wakes, waiting))
     })
     .await?;
-    // Any change of assignee (to an agent, a person or nobody) stops whoever worked on it before.
+    // Any change of assignee (to an agent, a person or nobody) stops whoever worked on it before,
+    // but not the agent that made the change (a lead triaging), nor an answer or a review.
     let reassigned =
         after.assignee_agent_id != before.assignee_agent_id || after.assignee_user_id != before.assignee_user_id;
     if reassigned {
+        let keep = [after.assignee_agent_id.as_deref(), closer.as_deref()];
         st.sched
-            .stop_task_runs(&after.id, after.assignee_agent_id.as_deref())
+            .stop_task_runs(&after.id, |a, trigger| {
+                keep.contains(&Some(a)) || matches!(trigger, "mention" | "agent_mention" | "mention_retry" | "review")
+            })
             .await;
     }
     if matches!(after.status.as_str(), "done" | "cancelled") && after.status != before.status {
-        st.sched.stop_task_runs(&after.id, closer.as_deref()).await;
+        st.sched
+            .stop_task_runs(&after.id, |a, _| Some(a) == closer.as_deref())
+            .await;
     }
     let reopened = after.status == "open" && before.status != "open";
     if let Some(a) = after
@@ -2186,7 +2198,7 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
         return Err(bad("body is required"));
     }
     let mentioner = actor.clone();
-    let (task, comment) = db(st, move |c| {
+    let (task, comment, asker, answered) = db(st, move |c| {
         let task = task_or_404(c, &id)?;
         check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
         // The author is whoever is calling; clients cannot claim to be someone else.
@@ -2200,34 +2212,42 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
         let comment = store::insert_comment(&tx, &id, kind, Some(&author), &body)?;
         audit::record(&tx, actor.who(), "comment.create", &id, &json!({"comment": comment.id}))?;
         // A person's comment answers the agent's open questions on this task.
+        let (mut asker, mut answered) = (None, false);
         if actor.kind == ActorKind::Human {
-            tx.execute(
+            // A lead that asked while triaging, or a reviewer while reviewing, is not the assignee,
+            // so the answer must wake it itself, with the trigger it asked under.
+            asker = tx
+                .query_row(
+                    "SELECT r.agent_id, r.trigger FROM inbox i JOIN runs r ON r.id=i.run_id
+                     WHERE i.task_id=?1 AND i.kind='question' AND i.resolved_ms IS NULL
+                       AND r.trigger IN ('triage', 'review')",
+                    [&id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            answered = tx.execute(
                 "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='question' AND resolved_ms IS NULL",
                 params![id, now_ms()],
-            )?;
+            )? > 0;
         }
         tx.commit()?;
-        Ok((task, comment))
+        Ok((task, comment, asker, answered))
     })
     .await?;
     if matches!(task.status.as_str(), "done" | "cancelled") {
         return Ok(comment);
     }
-    let wrote = |agent: &str| comment.author_kind == "agent" && comment.author_id.as_deref() == Some(agent);
-    // A new comment wakes the assignee, unless the assignee wrote it (spec §6.2).
-    if let Some(a) = task.assignee_agent_id.as_deref().filter(|a| !wrote(a)) {
-        // An agent's comment is not a person's answer: it must not wake a task waiting for one.
-        let trigger = if comment.author_kind == "human" {
-            "comment"
-        } else {
-            "agent_comment"
-        };
+    let asker = asker.filter(|(a, _)| task.assignee_agent_id.as_deref() != Some(a.as_str()));
+    if let Some((a, trigger)) = &asker {
         st.sched.enqueue(a, &task.id, trigger).await?;
     }
-    // @mentions wake the agents they name on this task.
+    let wrote = |agent: &str| comment.author_kind == "agent" && comment.author_id.as_deref() == Some(agent);
+    // @mentions name the agents on this task that the comment is meant for.
     let names = domain::mentions(&comment.body);
-    if !names.is_empty() {
-        let mentioned = db(st, move |c| {
+    let mentioned = if names.is_empty() {
+        Vec::new()
+    } else {
+        db(st, move |c| {
             let mut ids = Vec::new();
             for n in names {
                 // Someone else's personal agent cannot be pulled in by naming it.
@@ -2241,16 +2261,40 @@ pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body:
             }
             Ok(ids)
         })
-        .await?;
-        for a in mentioned {
-            if !wrote(&a) && task.assignee_agent_id.as_deref() != Some(a.as_str()) {
-                let trigger = if comment.author_kind == "human" {
-                    "mention"
-                } else {
-                    "agent_mention"
-                };
-                st.sched.enqueue(&a, &task.id, trigger).await?;
-            }
+        .await?
+    };
+    // A person who answered no question and named only other agents is not talking to the
+    // assignee; the mentioned agent's reply wakes it instead. Nor is one answering the reviewer,
+    // which sends the task back with `open` if it needs more work.
+    let reviewer_asked = asker.as_ref().is_some_and(|(_, t)| t == "review");
+    let addressed_others = |a: &str| {
+        comment.author_kind == "human"
+            && !mentioned.iter().any(|m| m == a)
+            && (reviewer_asked || (!answered && !mentioned.is_empty()))
+    };
+    // A new comment wakes the assignee, unless the assignee wrote it (spec §6.2).
+    if let Some(a) = task
+        .assignee_agent_id
+        .as_deref()
+        .filter(|a| !wrote(a) && !addressed_others(a))
+    {
+        // An agent's comment is not a person's answer: it must not wake a task waiting for one.
+        let trigger = if comment.author_kind == "human" {
+            "comment"
+        } else {
+            "agent_comment"
+        };
+        st.sched.enqueue(a, &task.id, trigger).await?;
+    }
+    // @mentions wake the agents they name on this task.
+    for a in mentioned {
+        if !wrote(&a) && task.assignee_agent_id.as_deref() != Some(a.as_str()) {
+            let trigger = if comment.author_kind == "human" {
+                "mention"
+            } else {
+                "agent_mention"
+            };
+            st.sched.enqueue(&a, &task.id, trigger).await?;
         }
     }
     Ok(comment)
@@ -2378,11 +2422,11 @@ async fn run_events(
 
 async fn stop_run(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
     let rid = id.clone();
-    let who = (actor.kind, actor.id.clone());
-    db(&st, move |c| {
+    let (run, actor) = db(&st, move |c| {
         let (run, project) = run_project(c, &rid)?;
         check(c, &actor, Permission::WriteTasks, project.as_deref())?;
-        may_use_agent(c, &actor, &run.agent_id)
+        may_use_agent(c, &actor, &run.agent_id)?;
+        Ok((run, actor))
     })
     .await?;
     if !st.sched.stop_run(&id, StopReason::User).await {
@@ -2390,11 +2434,25 @@ async fn stop_run(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResu
     }
     // Recorded only once the stop was actually sent.
     db(&st, move |c| {
-        let w = audit::Who {
-            kind: who.0.as_str(),
-            id: &who.1,
-        };
-        audit::record(c, w, "run.stop", &id, &json!({}))?;
+        let tx = c.transaction()?;
+        audit::record(&tx, actor.who(), "run.stop", &id, &json!({}))?;
+        // A person stopping the assignee's run blocks the task for them, as a failed run does;
+        // otherwise it would sit in progress with nothing running.
+        if actor.kind == ActorKind::Human
+            && let Some(tid) = &run.task_id
+            && let Some(task) = store::get_task(&tx, tid)?
+            && task.assignee_agent_id.as_deref() == Some(run.agent_id.as_str())
+            && !matches!(task.status.as_str(), "done" | "cancelled" | "blocked")
+        {
+            let agent: String = tx.query_row("SELECT name FROM agents WHERE id=?1", [&run.agent_id], |r| r.get(0))?;
+            store::set_task_status(&tx, actor.who(), tid, "blocked")?;
+            let note = format!(
+                "Run stopped by {}. Set the task back to open (or comment) to let @{agent} continue.",
+                actor.name
+            );
+            store::insert_comment(&tx, tid, "system", Some(&actor.id), &note)?;
+        }
+        tx.commit()?;
         Ok(StatusCode::ACCEPTED)
     })
     .await
@@ -4012,8 +4070,10 @@ async fn fire_and_wake(
             return Err(bad("this routine is disabled"));
         }
         // A leaked token or a sender stuck in a retry loop cannot create a flood of tasks.
-        if how == "webhook" && r.last_fired_ms.is_some_and(|t| now_ms() - t < WEBHOOK_MIN_INTERVAL_MS) {
-            return Err(ApiError::BadRequest("fired less than a minute ago".into()));
+        let wait_ms = r.last_fired_ms.map_or(0, |t| t + WEBHOOK_MIN_INTERVAL_MS - now_ms());
+        if how == "webhook" && wait_ms > 0 {
+            let secs = (wait_ms as u64).div_ceil(1000);
+            return Err(ApiError::TooManyRequests("fired less than a minute ago".into(), secs));
         }
         let tx = c.transaction()?;
         let f = routines::fire(&tx, &r, how)?;
@@ -7142,36 +7202,48 @@ mod tests {
         )
         .await;
         let t = task["id"].as_str().unwrap().to_owned();
-        st.sched
-            .db()
-            .call(|c| Ok(c.execute("UPDATE runs SET status='finished'", [])?))
-            .await
-            .unwrap();
-        call(
-            &app,
-            "POST",
-            &format!("/tasks/{t}/comments"),
-            json!({"body": "@helper and @Helper, look; `@owner` is code"}),
-        )
-        .await;
-        let runs = st
-            .sched
-            .db()
-            .call(move |c| {
-                Ok(store::runs_for_task(c, &t)?
-                    .into_iter()
-                    .filter(|r| r.status == "queued")
-                    .map(|r| (r.agent_id, r.trigger))
-                    .collect::<Vec<_>>())
-            })
-            .await
-            .unwrap();
-        assert!(runs.contains(&(helper.clone(), "mention".into())));
-        assert_eq!(runs.iter().filter(|(a, _)| *a == helper).count(), 1);
-        assert!(
-            runs.contains(&(owner, "comment".into())),
-            "the assignee wakes on the comment itself"
-        );
+        let (o, h) = ((owner, "comment".to_owned()), (helper, "mention".to_owned()));
+        // (comment, answers an open question, runs it queues)
+        let cases = [
+            ("@helper and @Helper, look; `@owner` is code", false, vec![h.clone()]),
+            ("@helper and @owner, look", false, vec![o.clone(), h.clone()]),
+            ("plain", false, vec![o.clone()]),
+            ("Use sdb; @helper fyi", true, vec![o.clone(), h.clone()]),
+        ];
+        for (body, question, mut want) in cases {
+            let t2 = t.clone();
+            st.sched
+                .db()
+                .call(move |c| {
+                    c.execute("UPDATE runs SET status='finished'", [])?;
+                    if question {
+                        c.execute(
+                            "INSERT INTO inbox(id,kind,task_id,message,created_ms,updated_ms) VALUES('q','question',?1,'?',0,0)",
+                            [&t2],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            call(&app, "POST", &format!("/tasks/{t}/comments"), json!({"body": body})).await;
+            let t2 = t.clone();
+            let mut runs = st
+                .sched
+                .db()
+                .call(move |c| {
+                    Ok(store::runs_for_task(c, &t2)?
+                        .into_iter()
+                        .filter(|r| r.status == "queued")
+                        .map(|r| (r.agent_id, r.trigger))
+                        .collect::<Vec<_>>())
+                })
+                .await
+                .unwrap();
+            runs.sort();
+            want.sort();
+            assert_eq!(runs, want, "{body}");
+        }
     }
 
     #[tokio::test]
@@ -7557,7 +7629,7 @@ mod tests {
         let resp = hook(&token).await.unwrap();
         assert_eq!(
             resp.status(),
-            StatusCode::BAD_REQUEST,
+            StatusCode::TOO_MANY_REQUESTS,
             "fired by hand a moment ago: too soon"
         );
         st.sched

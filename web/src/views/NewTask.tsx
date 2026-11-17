@@ -3,7 +3,7 @@ import { co, type Agent, type Department, type Goal, type Member, type Project, 
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { splitLabels } from "./Board";
-import { Button, ErrorLine, Modal, useAction, useDraft, useToast } from "./common";
+import { Button, ErrorLine, Key, Modal, useAction, useDraft, useToast } from "./common";
 
 /// A provisional title from the description's first line; the assignee's briefing asks it to set a real one (`set_title`).
 export function draftTitle(description: string): string {
@@ -146,7 +146,7 @@ export function NewTask({ project: initial, close }: { project?: string; close: 
         <div className="row wrap">
           <Button variant="primary" type="submit" disabled={act.busy || !description.trim()}>Create</Button>
           <Button onClick={close}>Cancel</Button>
-          <span className="hint push">ctrl+enter creates</span>
+          <span className="hint push"><Key k="ctrl+enter" /> creates</span>
         </div>
       </form>
     </Modal>

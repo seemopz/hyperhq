@@ -7,7 +7,7 @@ import { href } from "../router";
 import { usePoll } from "../poll";
 import { Markdown } from "../markdown";
 import { splitLabels, STATUSES } from "./Board";
-import { Avatar, Button, Empty, ErrorLine, Leader, Pane, Spinner, useAction, useDraft, usePhone, when } from "./common";
+import { Avatar, Button, Empty, ErrorLine, Key, Leader, Pane, Spinner, useAction, useDraft, usePhone, when } from "./common";
 import { Release } from "./Inbox";
 import { tokens } from "./Agents";
 import "./Task.css";
@@ -118,8 +118,8 @@ export function Composer(
       </label>
       <ErrorLine error={act.error} />
       <div className="row wrap">
-        <Button variant="primary" type="submit" disabled={act.busy || !value.trim()}><span className="kbd">[enter] </span>send</Button>
-        <span className="muted kbd">shift+enter new line</span>
+        <Button variant="primary" type="submit" disabled={act.busy || !value.trim()}><span className="kbd">[<Key k="enter" />] </span>send</Button>
+        <span className="muted kbd"><Key k="shift+enter" /> new line</span>
       </div>
     </form>
   );
@@ -201,6 +201,8 @@ export function TaskView({ id }: { id: string }) {
   const agent = agents.find((a) => a.id === task.assignee_agent_id);
   const assignee = agent ? `@${agent.name}` : task.assignee_user_id ? people.get(task.assignee_user_id) ?? "a person" : null;
   const live = runs.find((r) => r.status === "running");
+  // The server wakes nobody on a comment to a finished task.
+  const closed = task.status === "done" || task.status === "cancelled";
   const liveName = live && `@${names.get(live.agent_id) ?? "agent"}`;
   const list = numbered(runs);
   const liveN = live && list.find((x) => x.run === live)?.n;
@@ -221,7 +223,7 @@ export function TaskView({ id }: { id: string }) {
         <span className="muted">updated {when(task.updated_ms)}</span>
         <span className="row push">
           {!edit && <Button data-edit onClick={startEdit}>[e] Edit</Button>}
-          <a className="back" href={back.href}>esc ← {back.label}</a>
+          <a className="back" href={back.href}><Key k="esc" /> ← {back.label}</a>
         </span>
       </div>
       {edit ? (
@@ -251,8 +253,9 @@ export function TaskView({ id }: { id: string }) {
       <Pane name="chat" title={`thread ${comments.length}`} className="flush grow chatpane taskpane">
         {head}
         <Thread msgs={msgs} typing={liveName && `${liveName} is working on it…`}
-          empty={<p className="muted">No comments yet. Write one below; @name wakes that agent.</p>} />
-        <Composer value={comment} onChange={setComment} placeholder="Write a comment; @name wakes that agent" to={agent && `@${agent.name}`}
+          empty={<p className="muted">No comments yet.{!closed && " Write one below; @name wakes that agent."}</p>} />
+        <Composer value={comment} onChange={setComment} to={closed ? null : agent && `@${agent.name}`}
+          placeholder={closed ? `This task is ${task.status}: comments wake nobody. Reopen it to wake its agent.` : "Write a comment; @name wakes that agent"}
           send={(body) => call("POST", `/tasks/${id}/comments`, { body })} onSent={reload} />
       </Pane>
       <div className="col side taskside" role="region" aria-label="Task details">

@@ -56,8 +56,9 @@ pub struct Response {
     pub body: Bytes,
 }
 
-/// Worker response headers the front forwards besides the content type: how a file is shown.
-pub const PASSED_HEADERS: &[&str] = &["content-disposition", "content-security-policy"];
+/// Worker response headers the front forwards besides the content type: how a file is shown, and
+/// when a 429 may be retried.
+pub const PASSED_HEADERS: &[&str] = &["content-disposition", "content-security-policy", "retry-after"];
 
 impl Response {
     pub fn json<T: serde::de::DeserializeOwned>(&self) -> anyhow::Result<T> {

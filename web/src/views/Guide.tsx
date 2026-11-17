@@ -17,7 +17,9 @@ const DONE = {
 function glow(id: string) {
   let tries = 0;
   const find = () => {
-    const el = document.querySelector<HTMLElement>(`[data-guide="${id}"]`);
+    // On narrow screens the nav sits in a drawer: point at the menu button instead.
+    const el = document.querySelector<HTMLElement>(`[data-guide="${id}"]`)
+      ?? (id.startsWith("nav-") ? document.querySelector<HTMLElement>('[data-guide="menu"]') : null);
     if (!el) {
       if (++tries < 20) setTimeout(find, 200);
       return;
