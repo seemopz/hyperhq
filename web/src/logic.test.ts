@@ -11,7 +11,7 @@ import { findKey, keyList, keyText } from "./hotkeys";
 import { draftTitle, landsIn } from "./views/NewTask";
 import { Pane } from "./views/common";
 import { fyi, toEntries } from "./views/Inbox";
-import { jumpHits, liveText, navBlocks, shellState, type JumpItem } from "./App";
+import { jumpGroups, jumpHits, liveText, navBlocks, shellState, snippetParts, type JumpItem } from "./App";
 
 suite("router", () => {
   it("round-trips every route", () => {
@@ -287,5 +287,31 @@ suite("search", () => {
     expect(jumpHits(items, "BACK night").map((i) => i.text)).toEqual(["Set up nightly backups"]);
     expect(jumpHits(items, "o").map((i) => i.hint)).toEqual(["section", "agent"]);
     expect(jumpHits(Array(12).fill(items[0]), "board")).toHaveLength(8);
+  });
+  it("groups the server's hits by kind after the title hits, without repeating a task", () => {
+    const hit = (id: string, title: string, extra: object = {}) => ({ id, task_id: null, title, status: null, snippet: "", ...extra });
+    const groups = jumpGroups(jumpHits(items, "backups"), {
+      tasks: [hit("t1", "Set up nightly backups", { task_id: "t1", status: "open" }), hit("t2", "Restore drill", { task_id: "t2", status: "in_review", snippet: "test the \u0002backups\u0003" })],
+      comments: [hit("c1", "Restore drill", { task_id: "t2", status: "in_review", snippet: "\u0002backups\u0003 failed" }), hit("c2", "Restore drill", { task_id: "t2" })],
+      documents: [hit("d1", "Runbook", { snippet: "nightly \u0002backups\u0003" })],
+      results: [hit("backups.log", "Restore drill", { task_id: "t2" })],
+    });
+    expect(groups.map((g) => [g.label, g.items.map((i) => [i.text, i.hint, href(i.route)])])).toEqual([
+      ["", [["Set up nightly backups", "task", "#/tasks/t1"]]],
+      ["tasks", [["Restore drill", "task · in review", "#/tasks/t2"]]],
+      ["comments", [["Restore drill", "comment on a task · in review", "#/tasks/t2"], ["Restore drill", "comment on a task", "#/tasks/t2"]]],
+      ["documents", [["Runbook", "document", "#/docs/d1"]]],
+      ["result files", [["backups.log", "result of Restore drill", "#/tasks/t2"]]],
+    ]);
+    // Rows of one list need distinct keys, also two comments on one task.
+    const keys = groups.flatMap((g) => g.items.map((i) => i.key ?? href(i.route)));
+    expect(new Set(keys).size).toBe(keys.length);
+    // Before the server answers, and when it finds nothing, only the title hits show.
+    expect(jumpGroups([], undefined)).toEqual([]);
+    expect(jumpGroups(jumpHits(items, "nova"), { tasks: [], comments: [], documents: [], results: [] }).map((g) => g.label)).toEqual([""]);
+  });
+  it("splits a snippet at its match marks", () => {
+    expect(snippetParts("test the \u0002backups\u0003 and \u0002back\u0003")).toEqual(["test the ", "backups", " and ", "back", ""]);
+    expect(snippetParts("no match")).toEqual(["no match"]);
   });
 });

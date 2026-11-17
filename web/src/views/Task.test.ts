@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { Run } from "../api";
-import { backTo, Composer, grouped, numbered, queuedNote, Thread, type Msg } from "./Task";
+import type { Agent, Member, Run, Task } from "../api";
+import { AddSubtask, backTo, Composer, grouped, numbered, queuedNote, subtaskBody, Thread, type Msg } from "./Task";
 import { when } from "./common";
 
 const msg = (id: string, who: string, ms: number, extra: Partial<Msg> = {}): Msg => ({ id, who, agent: false, me: false, ms, body: id, ...extra });
@@ -56,5 +56,31 @@ describe("task page", () => {
     expect(html).toContain("@coder");
     expect(html).toContain("⇧↵</span><span class=\"sr\">shift+enter</span> new line");
     expect(html).toMatch(/<button[^>]*disabled/);
+  });
+
+  it("builds a sub-task body for an agent, a person or nobody, leaving project and goal to the server", () => {
+    expect(subtaskBody("p", " Check disks ", "a:ag1", ["t1"])).toEqual({
+      title: "Check disks", parent_task_id: "p", assignee_agent_id: "ag1", assignee_user_id: undefined, depends_on: ["t1"],
+    });
+    expect(subtaskBody("p", "x", "u:sim", [])).toMatchObject({ assignee_agent_id: undefined, assignee_user_id: "sim" });
+    expect(subtaskBody("p", "x", "", [])).toMatchObject({ assignee_agent_id: undefined, assignee_user_id: undefined });
+  });
+
+  it("offers agents, people and open tasks other than the parent, and needs a title", () => {
+    const task = (id: string, status: string) => ({ id, title: `T-${id}`, status }) as Task;
+    const html = renderToStaticMarkup(createElement(AddSubtask, {
+      parent: "p",
+      agents: [{ id: "ag1", name: "coder" } as Agent],
+      members: [{ user_id: "sim", name: "Simon" } as Member],
+      tasks: [task("p", "open"), task("o", "in_progress"), task("d", "done")],
+      done: () => undefined,
+    }));
+    expect(html).toContain('aria-label="Sub-task title"');
+    expect(html).toContain('value="a:ag1">coder');
+    expect(html).toContain('value="u:sim">Simon');
+    expect(html).toContain("T-o");
+    expect(html).not.toContain("T-p");
+    expect(html).not.toContain("T-d");
+    expect(html).toMatch(/<button[^>]*disabled[^>]*>Add/);
   });
 });

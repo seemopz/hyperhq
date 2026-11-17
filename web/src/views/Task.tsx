@@ -18,6 +18,7 @@ interface TaskDetail {
   depends_on: string[];
   children: string[];
   documents: DocSummary[];
+  may_write: boolean;
 }
 
 // Where the last hash change came from: esc on a task goes back to the inbox when it was opened there.
@@ -317,7 +318,8 @@ export function TaskView({ id }: { id: string }) {
             <Labels labels={task.labels} busy={act.busy} save={(labels) => update({ labels })} />
           </Fold>
         </Pane>
-        <Links task={task} dependsOn={data.depends_on} subtasks={data.children} docs={data.documents} tasks={data.tasks} done={reload} />
+        <Links task={task} dependsOn={data.depends_on} subtasks={data.children} docs={data.documents} tasks={data.tasks} done={reload}
+          add={data.may_write && !closed && <AddSubtask parent={task.id} agents={agents} members={data.members} tasks={data.tasks} done={reload} />} />
         <Results id={id} />
         <Pane name="runs" title={<>runs {runs.length}{live && <> · <Spinner className="sky" /> #{liveN} live</>}</>}>
           {runs.length === 0 ? <Empty title="No runs yet." hint="Runs start when an agent works on the task." /> : (
@@ -393,8 +395,8 @@ function localInput(ms: number | null): string {
 
 /// Parent, sub-tasks, what the task waits for and its documents, each editable in place.
 function Links(
-  { task, dependsOn, subtasks, docs, tasks, done }:
-  { task: Task; dependsOn: string[]; subtasks: string[]; docs: DocSummary[]; tasks: Task[]; done: () => void },
+  { task, dependsOn, subtasks, docs, tasks, done, add }:
+  { task: Task; dependsOn: string[]; subtasks: string[]; docs: DocSummary[]; tasks: Task[]; done: () => void; add?: ReactNode },
 ) {
   const call = co;
   const act = useAction();
@@ -409,7 +411,9 @@ function Links(
     <Pane name="links" title="links">
       <Fold summary={`${dependsOn.length} waits · ${docs.length} documents`} className="stack">
         {task.parent_task_id && <div className="row"><span className="muted">part of</span>{link(task.parent_task_id)}</div>}
-        {subtasks.length > 0 && <div className="stack gap2"><span className="muted">sub-tasks</span>{subtasks.map((c) => <div key={c} className="row">{link(c)}</div>)}</div>}
+        {(subtasks.length > 0 || add) && (
+          <div className="stack gap2"><span className="muted">sub-tasks</span>{subtasks.map((c) => <div key={c} className="row">{link(c)}</div>)}{add}</div>
+        )}
         <div className="stack gap4">
           <h3 className="muted">waits for</h3>
           {dependsOn.map((d) => (
@@ -450,6 +454,61 @@ function Links(
         <ErrorLine error={act.error} />
       </Fold>
     </Pane>
+  );
+}
+
+/// The `POST /tasks` body of a sub-task ("a:<id>" assignee is an agent, "u:<id>" a person);
+/// the server gives it the parent's project, goal and department.
+export function subtaskBody(parent: string, title: string, assignee: string, dependsOn: string[]) {
+  const id = assignee.slice(2);
+  return {
+    title: title.trim(),
+    parent_task_id: parent,
+    assignee_agent_id: assignee.startsWith("a:") ? id : undefined,
+    assignee_user_id: assignee.startsWith("u:") ? id : undefined,
+    depends_on: dependsOn,
+  };
+}
+
+/// Adds a sub-task by hand: title, assignee and, folded, the open tasks it waits for.
+export function AddSubtask(
+  { parent, agents, members, tasks, done }: { parent: string; agents: Agent[]; members: Member[]; tasks: Task[]; done: () => void },
+) {
+  const act = useAction();
+  const [title, setTitle] = useState("");
+  const [assignee, setAssignee] = useState("");
+  const [deps, setDeps] = useState<string[]>([]);
+  const open = tasks.filter((t) => t.id !== parent && !["done", "cancelled"].includes(t.status));
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    act.run(() => co("POST", "/tasks", subtaskBody(parent, title, assignee, deps)), () => {
+      setTitle("");
+      setDeps([]);
+      done();
+    });
+  };
+  return (
+    <form className="stack gap4" aria-label="New sub-task" onSubmit={submit}>
+      <div className="row wrap">
+        <input className="fill" aria-label="Sub-task title" placeholder="add a sub-task…" value={title} onChange={(e) => setTitle(e.target.value)} autoComplete="off" />
+        <select aria-label="Sub-task assignee" value={assignee} onChange={(e) => setAssignee(e.target.value)}>
+          <option value="">nobody</option>
+          <optgroup label="Agents">{agents.map((a) => <option key={a.id} value={`a:${a.id}`}>{a.name}</option>)}</optgroup>
+          <optgroup label="People">{members.map((m) => <option key={m.user_id} value={`u:${m.user_id}`}>{m.name}</option>)}</optgroup>
+        </select>
+        <Button type="submit" disabled={act.busy || !title.trim()}>Add</Button>
+      </div>
+      {open.length > 0 && (
+        <details>
+          <summary className="muted">waits for{deps.length ? ` ${deps.length}` : ""}…</summary>
+          <select multiple size={Math.min(open.length, 5)} aria-label="Sub-task waits for" value={deps}
+            onChange={(e) => setDeps(Array.from(e.target.selectedOptions, (o) => o.value))}>
+            {open.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}
+          </select>
+        </details>
+      )}
+      <ErrorLine error={act.error} />
+    </form>
   );
 }
 

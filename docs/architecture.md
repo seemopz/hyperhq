@@ -240,6 +240,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `skills`, `skill_files` | 023 | Company skill library (text files per skill). |
 | (indexes) | 026 | Board and reminder indexes on `tasks`. |
 | `notes`, `note_shares` | 027 | A person's private notes (Markdown `body`, `author_id`, `task_id` once turned into a task) and with whom each is shared: `(note_id, kind, target_id)` with kind `department`/`project`/`user`. No MCP tool reads them. |
+| `search` | 029 | FTS5 full-text index (`unicode61`, accents removed) over task titles and descriptions, comments, documents and result file names: `(kind, id, task_id, title, body)`. Triggers on `tasks`, `comments` and `documents` keep it in sync; result names are written by the worker when a run ends (`search::index_results` in `Scheduler::finish`) and once for existing tasks at the first start after the migration (meta `search_results_pending`, `Scheduler::index_existing_results`). Self-contained rather than external content, because `VACUUM INTO` may renumber the implicit rowids of the TEXT-keyed base tables. |
 
 ---
 
@@ -316,6 +317,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/worker/audit.rs` | Append-only audit log: `Who`, `record`, paging. |
 | `src/worker/notes.rs` | Private notes: storage, and for which reader a note is shared (the `shared` input of `visible`). |
 | `src/worker/documents.rs` | Documents with revisions (optimistic `base_revision`), passage comments, attachments, search. |
+| `src/worker/search.rs` | Company-wide full-text search: the user's words as a quoted prefix query, hits per kind with snippets, each hit filtered through `visible` before it counts; result names into the index. |
 | `src/worker/artifacts.rs` | Result files: list, open without following links (`O_NOFOLLOW` per component), content types. |
 
 ### Other crates and tests
@@ -334,7 +336,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | File | Responsibility |
 |---|---|
 | `main.tsx` | Mounts `<App/>`. |
-| `App.tsx` | Session check (`/auth/me`), login form, re-login overlay on `SESSION_ENDED`, the shell (`navBlocks`: work, team, company and, for admins, admin; keys 1-9) and view selection by route. |
+| `App.tsx` | Session check (`/auth/me`), login form, re-login overlay on `SESSION_ENDED`, the shell (`navBlocks`: work, team, company and, for admins, admin; keys 1-9), the nav search (`Jump`: title hits on the client, `GET /search` hits grouped by `jumpGroups`) and view selection by route. |
 | `api.ts` | `api()` fetch wrapper (always JSON, raises `ApiError`, fires `SESSION_ENDED` on 401), `apiText()`, `co(method, path)` for company calls (`/api/company/…`), shared types. |
 | `router.ts` | Hash routes without a company: `#/dashboard`, `#/inbox`, `#/tasks/<id>`, `#/notes/<id>`, `#/team/agents`, `#/team/people`, `#/company/mission|costs`, `#/admin/<section>` (`ADMIN_SECTIONS`) and `#/me`: `parse`, `href`, `useRoute`. |
 | `poll.ts` | `usePoll`: load now and every N ms while the tab is visible; only the newest answer wins. |
@@ -840,7 +842,7 @@ Every GET handler of the people API calls `api::see` (or `seen_task`, `seen_docu
 `seen_chat`), and lists are filtered row by row; a "no" is a 404, also for a person who is not in
 the company (only `GET /me` answers 403, which the UI shows as "not a member"). The agents' MCP
 read tools use the same helpers, and the Nextcloud mirror asks `visible` for the tasks and
-documents it exports. Admin pages (audit log, secrets, service keys, gates, Nextcloud settings) are
+documents it exports. The full-text search (`GET /search`, `search::query`) asks `visible` for every hit, as a `Task` (tasks, comments, result files) or `Document`, before the per-kind limit, so a hidden hit is neither shown nor counted. Admin pages (audit log, secrets, service keys, gates, Nextcloud settings) are
 a right, `ManageCompany`, and answer 403. Two tests pin this: `authz::tests::visible_table` (every
 actor kind against every object kind) and `api::tests::every_read_route_asks_visible` (every GET
 route of `api::router`; a route missing from its table fails it). Not routed yet: the briefing (it
