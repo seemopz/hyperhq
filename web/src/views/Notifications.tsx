@@ -16,6 +16,7 @@ export interface Channel {
   chat_id?: string;
   address?: string;
   endpoint?: string;
+  verified?: boolean;
 }
 
 interface Input {
@@ -30,11 +31,7 @@ interface Input {
   hint?: string;
 }
 
-const FIELDS: Record<Chan, Input[]> = {
-  telegram: [{
-    key: "chat_id", label: "Chat id", inputMode: "numeric", pattern: "-?[0-9]+",
-    hint: "Your numeric Telegram chat id. Message the company's HyperHQ bot once so it may write to you; @userinfobot tells you your id.",
-  }],
+const FIELDS: Record<Exclude<Chan, "telegram">, Input[]> = {
   email: [{ key: "address", label: "Address", type: "email", autoComplete: "email", placeholder: "you@example.org" }],
   webhook: [
     { key: "url", label: "URL", type: "url", pattern: "https://.+", placeholder: "https://", hint: "https only, on a public host." },
@@ -43,7 +40,7 @@ const FIELDS: Record<Chan, Input[]> = {
 };
 
 export const TITLES: Record<Kind, string> = { push: "Push", telegram: "Telegram", email: "E-mail", webhook: "Webhook" };
-const TODO: Record<Chan, string> = { telegram: "Enter your chat id.", email: "Enter your address.", webhook: "Save a URL and a signing secret." };
+const TODO: Record<Exclude<Chan, "telegram">, string> = { email: "Enter your address.", webhook: "Save a URL and a signing secret." };
 
 /// What a channel's legend and the summary say about it.
 export function channelState(c: Channel | undefined): [string, string] {
@@ -58,7 +55,7 @@ export function Notifications() {
     [],
   );
   const toast = useToast();
-  const [editing, setEditing] = useState<Chan | null>(null);
+  const [editing, setEditing] = useState<Exclude<Chan, "telegram"> | null>(null);
   const chans = (data?.available ?? []).filter((k): k is Chan => k !== "push");
   const find = (k: Kind) => data?.channels.find((c) => c.kind === k);
   const devices = data?.channels.filter((c) => c.kind === "push") ?? [];
@@ -66,7 +63,8 @@ export function Notifications() {
     key: "e", text: "edit channel", status: true,
     run: () => {
       const p = document.activeElement?.closest<HTMLElement>("[data-pane]")?.dataset.pane as Chan | undefined;
-      if (p && chans.includes(p)) setEditing(p);
+      if (p === "telegram") toast("Telegram is linked from its pane, there is nothing to edit.");
+      else if (p && chans.includes(p)) setEditing(p);
       else toast("Go to a channel with [ or ], then press e.");
     },
   }] : []);
@@ -88,7 +86,7 @@ export function Notifications() {
         {data && !data.available.length && <p className="muted">No channel is set up on this instance yet: the Owner sets them up on the System page.</p>}
       </Pane>
       {data?.available.includes("push") && <PushPane devices={devices} done={reload} />}
-      {chans.map((k) => <ChannelPane key={k} kind={k} current={find(k)} edit={() => setEditing(k)} done={reload} />)}
+      {chans.map((k) => <ChannelPane key={k} kind={k} current={find(k)} edit={() => k !== "telegram" && setEditing(k)} done={reload} />)}
       {editing && <ChannelForm kind={editing} current={find(editing)} close={() => setEditing(null)} done={reload} />}
     </>
   );
@@ -100,8 +98,12 @@ export function ChannelPane({ kind, current, edit, done }: { kind: Chan; current
   const title = TITLES[kind];
   const { busy, error, test, remove } = useChannelActions(done);
   const act = useAction();
+  const link = useTelegramLink(done, !!current?.verified);
   const toggle = (on: boolean) =>
-    act.run(() => api("PUT", `/api/me/channels/${kind}`, { channel: { ...current, enabled: undefined, id: undefined }, enabled: on }), done);
+    act.run(() => api("PUT", `/api/me/channels/${kind}`, {
+      channel: kind === "telegram" ? { kind, chat_id: current?.chat_id } : { ...current, enabled: undefined, id: undefined },
+      enabled: on,
+    }), done);
   return (
     <Pane name={kind} title={<>{title.toLowerCase()} · <span className={cls}>{st}</span></>} className="half npane">
       {current ? (
@@ -113,16 +115,24 @@ export function ChannelPane({ kind, current, edit, done }: { kind: Chan; current
           </label>
           {kind === "webhook" && <span className="hint" id="nwh-switch">The signing secret is write-only, so the webhook is switched in Edit.</span>}
           <div className="stack gap2">
-            {FIELDS[kind].map((f) => (
+            {kind === "telegram" ? <Leader label="Chat id">{current.chat_id}</Leader> : FIELDS[kind].map((f) => (
               <Leader key={f.key} label={f.label}>{f.key === "secret" ? <span className="muted">saved and hidden</span> : current[f.key]}</Leader>
             ))}
           </div>
+          {kind === "telegram" && !current.verified && <p className="muted">Replies need a fresh link.</p>}
           <div className="row wrap">
-            <Button disabled={busy} onClick={edit}>[e] Edit</Button>
+            {kind !== "telegram" && <Button disabled={busy} onClick={edit}>[e] Edit</Button>}
+            {kind === "telegram" && !current.verified && <Button variant="primary" disabled={link.busy} onClick={link.connect}>Connect again</Button>}
             <Button disabled={busy} onClick={() => test(kind, title)}>Send test</Button>
             <Button variant="danger" disabled={busy} onClick={() => remove(kind, title)}>Remove</Button>
           </div>
-          <ErrorLine error={error ?? act.error} />
+          <ErrorLine error={error ?? act.error ?? link.error} />
+        </>
+      ) : kind === "telegram" ? (
+        <>
+          <p className="muted">Not connected yet.</p>
+          <div><Button variant="primary" disabled={link.busy} onClick={link.connect}>Connect Telegram</Button></div>
+          <ErrorLine error={link.error} />
         </>
       ) : (
         <>
@@ -132,6 +142,27 @@ export function ChannelPane({ kind, current, edit, done }: { kind: Chan; current
       )}
     </Pane>
   );
+}
+
+/// Opens the Telegram deep link, then reloads every 3 s (at most 10 min, the link's lifetime) until the link is verified.
+function useTelegramLink(done: () => unknown, verified: boolean) {
+  const act = useAction();
+  const [waiting, setWaiting] = useState(false);
+  useEffect(() => {
+    if (!waiting || verified) return;
+    const tick = setInterval(() => void done(), 3000);
+    const stop = setTimeout(() => setWaiting(false), 10 * 60 * 1000);
+    return () => { clearInterval(tick); clearTimeout(stop); };
+  }, [waiting, verified, done]);
+  return {
+    busy: act.busy,
+    error: act.error,
+    connect: () => act.run(async () => {
+      const { url } = await api<{ url: string }>("POST", "/api/me/channels/telegram/link");
+      window.open(url, "_blank", "noopener");
+      setWaiting(true);
+    }),
+  };
 }
 
 /// Send test and Remove for a channel or a push device; the toast says what happened.
@@ -204,7 +235,7 @@ function PushPane({ devices, done }: { devices: Channel[]; done: () => unknown }
 }
 
 /// Set up or change a channel in a popup. New channels are on once saved.
-function ChannelForm({ kind, current, close, done }: { kind: Chan; current?: Channel; close: () => void; done: () => void }) {
+function ChannelForm({ kind, current, close, done }: { kind: Exclude<Chan, "telegram">; current?: Channel; close: () => void; done: () => void }) {
   const [values, setValues] = useState<Record<string, string>>(() =>
     Object.fromEntries(FIELDS[kind].map((f) => [f.key, f.key === "secret" ? "" : current?.[f.key] ?? ""])));
   const [on, setOn] = useState(current?.enabled ?? true);
