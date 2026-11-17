@@ -85,6 +85,17 @@ Single pages: `#/tasks/<id>`, `#/docs/<id>`, `#/notes/<id>`, `#/team/departments
 
 If the Board or Docs are switched off, their links disappear. Until the Owner has set up the company, the page says so and only your notifications work.
 
+### Search
+
+The search field at the top of the left column (`f`, or ⌘K / Ctrl+K) finds:
+
+- **sections, agents and tasks** by title, as you type (any part of a word);
+- below them, grouped: **tasks** (title and description), **comments**, **documents** (title and text) and **result files** (file names), from a company-wide full-text index.
+
+The full-text groups match whole words from their start: `cert` finds "certificate", but `tificate` does not. Every word you type must appear; case and accents are ignored. Each group shows at most 5 hits, best first, with the matching passage. A comment or result file opens its task. `↑`/`↓` move through all groups, `enter` opens the hit, `esc` clears the field.
+
+You only find what you may read: someone who is not in the company finds nothing (see [Roles and rights](#roles-and-rights)). Notes, chats and inbox items are not searched.
+
 ---
 
 ## 2. Signing in
