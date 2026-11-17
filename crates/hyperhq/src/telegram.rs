@@ -108,6 +108,17 @@ pub(crate) async fn link(st: &FrontState, code: &str, chat_id: i64) -> Result<St
     st.db
         .call(move |c| {
             let tx = c.transaction()?;
+            // A code outlives the session sweep of a disabling: check the person again.
+            let active = tx
+                .query_row(
+                    "SELECT 1 FROM users WHERE id=?1 AND disabled=0 AND directory_missing=0",
+                    [&user_id],
+                    |_| Ok(()),
+                )
+                .is_ok();
+            if !active {
+                return Ok(false);
+            }
             // One chat belongs to one person: the last link wins.
             tx.execute(
                 "DELETE FROM user_channels WHERE kind='telegram' AND user_id<>?1
@@ -124,14 +135,15 @@ pub(crate) async fn link(st: &FrontState, code: &str, chat_id: i64) -> Result<St
                 params![crate::db::now_ms(), format!("human:{user_id}"), user_id],
             )?;
             tx.commit()?;
-            Ok(())
+            Ok(true)
         })
         .await
         .map_err(|e| {
             tracing::error!("telegram link: {e:#}");
             "internal error"
-        })?;
-    Ok(bot)
+        })?
+        .then_some(bot)
+        .ok_or("unknown or used link code")
 }
 
 #[cfg(test)]
@@ -259,5 +271,38 @@ mod tests {
             send_with(crate::front::public_router(st.clone()), "POST", path, "", &h).await;
         }
         assert_eq!(st.telegram.codes.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_disabled_person_cannot_finish_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with_telegram(dir.path(), mock_api().await).await;
+        let ada = user_id(&st, "ada").await;
+        for col in ["disabled", "directory_missing"] {
+            let exp = crate::db::now_ms() + 60_000;
+            st.telegram.codes.lock().unwrap().insert("c".into(), (ada.clone(), exp));
+            st.db
+                .call(move |c| Ok(c.execute(&format!("UPDATE users SET {col}=1"), [])?))
+                .await
+                .unwrap();
+            assert!(link(&st, "c", 42).await.is_err(), "{col}");
+            st.db
+                .call(move |c| Ok(c.execute(&format!("UPDATE users SET {col}=0"), [])?))
+                .await
+                .unwrap();
+        }
+        assert!(rows(&st).await.is_empty());
+        let audit: i64 = st
+            .db
+            .call(|c| {
+                Ok(c.query_row(
+                    "SELECT count(*) FROM instance_audit WHERE action='telegram.link'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(audit, 0);
     }
 }
