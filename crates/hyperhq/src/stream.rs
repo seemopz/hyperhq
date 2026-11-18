@@ -204,9 +204,80 @@ fn salvage(head: &[u8]) -> StreamEvent {
     StreamEvent::Unknown
 }
 
+/// What a run has done so far, from its stream: budget tokens and the last tool call.
+#[derive(Debug, Default, Clone)]
+pub struct Progress {
+    /// Budget tokens per message id: one message streams as several events, so the largest counts.
+    per_message: std::collections::HashMap<String, i64>,
+    pub tokens: i64,
+    /// "Bash(df -h)": the newest tool call, its input cut short.
+    pub tool: Option<String>,
+}
+
+impl Progress {
+    pub fn see(&mut self, line: &[u8], ev: &StreamEvent) {
+        let StreamEvent::Assistant { tool_uses, usage, .. } = ev else {
+            return;
+        };
+        if let Some((id, n)) = usage {
+            let e = self.per_message.entry(id.clone()).or_insert(0);
+            *e = (*e).max(*n);
+            self.tokens = self.per_message.values().sum();
+        }
+        if !tool_uses.is_empty() {
+            self.tool = last_tool(line).or(self.tool.take());
+        }
+    }
+}
+
+/// The last tool_use block of an assistant line, read like the run protocol does (`web/src/events.ts`).
+fn last_tool(line: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(line).ok()?;
+    let b = v
+        .pointer("/message/content")?
+        .as_array()?
+        .iter()
+        .rfind(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))?;
+    let name = b.get("name").and_then(Value::as_str)?;
+    let input = ["command", "file_path", "description"]
+        .iter()
+        .find_map(|k| b.pointer(&format!("/input/{k}")).and_then(Value::as_str))
+        .map(|s| s.lines().next().unwrap_or("").trim());
+    Some(match input {
+        Some(i) if !i.is_empty() => {
+            let cut: String = i.chars().take(60).collect();
+            format!("{name}({cut}{})", if cut.len() < i.len() { "…" } else { "" })
+        }
+        _ => name.to_owned(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_counts_each_message_once_and_keeps_the_last_tool() {
+        let mut p = Progress::default();
+        let lines = [
+            r#"{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":3,"output_tokens":1,"cache_read_input_tokens":500}}}"#,
+            r#"{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":3,"output_tokens":7},"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"df -h\nmore"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#,
+            r#"{"type":"assistant","message":{"id":"m2","usage":{"input_tokens":5,"output_tokens":5,"cache_creation_input_tokens":10},"content":[{"type":"text","text":"hi"}]}}"#,
+        ];
+        for l in lines {
+            p.see(l.as_bytes(), &parse_line(l.as_bytes()));
+        }
+        // m1 at its largest (10) plus m2 (20); cache reads do not count.
+        assert_eq!(p.tokens, 30);
+        assert_eq!(p.tool.as_deref(), Some("Bash(df -h)"));
+        let long = format!(
+            r#"{{"type":"assistant","message":{{"id":"m3","content":[{{"type":"tool_use","id":"t2","name":"Read","input":{{"file_path":"{}"}}}},{{"type":"tool_use","id":"t3","name":"TodoWrite","input":{{}}}}]}}}}"#,
+            "x".repeat(80)
+        );
+        p.see(long.as_bytes(), &parse_line(long.as_bytes()));
+        assert_eq!(p.tool.as_deref(), Some("TodoWrite"));
+    }
 
     fn events(fixture: &str) -> Vec<StreamEvent> {
         fixture.lines().map(|l| parse_line(l.as_bytes())).collect()

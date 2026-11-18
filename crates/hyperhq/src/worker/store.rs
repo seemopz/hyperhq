@@ -361,6 +361,17 @@ pub fn list_tasks(c: &Connection, project_id: Option<&str>) -> anyhow::Result<Ve
     Ok(st.query_map([project_id], task_row)?.collect::<Result<_, _>>()?)
 }
 
+/// Unfinished tasks that wait on another task, each with the id it waits on.
+pub fn open_dependents(c: &Connection) -> anyhow::Result<Vec<(String, Task)>> {
+    let mut st = c.prepare(&format!(
+        "SELECT {TASK_COLS},depends_on FROM tasks JOIN task_deps ON task_deps.task_id=tasks.id
+         WHERE status NOT IN ('done', 'cancelled')"
+    ))?;
+    Ok(st
+        .query_map([], |r| Ok((r.get(17)?, task_row(r)?)))?
+        .collect::<Result<_, _>>()?)
+}
+
 /// Sets a task's status and records the change in the audit log.
 pub fn set_task_status(c: &Connection, who: Who, id: &str, status: &str) -> anyhow::Result<()> {
     let old: Option<String> = c
@@ -538,14 +549,15 @@ pub fn timeline_runs(c: &Connection, from: i64, to: i64) -> anyhow::Result<Vec<T
     Ok(out)
 }
 
-/// A person's decision on the timeline: an approval, a plan, a mail, an agent change or an answer.
+/// A person's decision on the timeline: an approval, a plan, a mail, an agent change, an answer, a
+/// gate request or a delivery review.
 #[derive(Debug, Serialize)]
 pub struct Decision {
     pub user_id: String,
     pub ts_ms: i64,
-    /// approval, plan, mail, proposal or answer.
+    /// approval, plan, mail, proposal, answer, gate or review.
     pub kind: String,
-    /// Allowed, approved, sent or applied; None for an answer.
+    /// Allowed, approved, sent, applied or passed on; None for an answer.
     pub ok: Option<bool>,
     pub task_id: Option<String>,
     /// The agent it was about; an agent change without a task is seen as that agent.
@@ -571,6 +583,15 @@ pub fn timeline_decisions(c: &Connection, from: i64, to: i64) -> anyhow::Result<
                 AND cm.created_ms BETWEEN i.created_ms AND i.resolved_ms ORDER BY cm.created_ms DESC LIMIT 1),
              i.resolved_ms, 'answer', NULL, i.task_id, NULL FROM inbox i
              WHERE i.kind='question' AND i.resolved_ms>=?1 AND i.resolved_ms<?2
+           -- Gate and delivery-review decisions keep their decider in the audit log only. A gate
+           -- request decided at the gate itself has none, so it is not here.
+           -- shortcut: audit has no index on ts_ms, so these scan it; add one if the timeline gets slow.
+           UNION ALL SELECT a.actor_id, a.ts_ms, 'gate', json_extract(a.detail, '$.approve'), g.task_id, g.agent_id
+             FROM audit a JOIN gate_requests g ON g.id=a.target
+             WHERE a.action='gate.decide' AND a.actor_kind='human' AND a.ts_ms>=?1 AND a.ts_ms<?2
+           UNION ALL SELECT a.actor_id, a.ts_ms, 'review', json_extract(a.detail, '$.approve'), a.target, NULL
+             FROM audit a
+             WHERE a.action='task.release' AND a.actor_kind='human' AND a.ts_ms>=?1 AND a.ts_ms<?2
          )
          WHERE user_id IN (SELECT user_id FROM members)
          ORDER BY ts_ms",

@@ -12,7 +12,7 @@ export interface TlRun {
   wait_end_ms: number | null; run_id: string | null; task_id: string | null; chat_id: string | null;
 }
 /// A person's decision: allowed or denied tool, approved or rejected plan, sent or discarded mail, agent change, answer.
-export interface TlDecision { user_id: string; ts_ms: number; kind: "approval" | "plan" | "mail" | "proposal" | "answer"; ok: boolean | null; task_id: string | null }
+export interface TlDecision { user_id: string; ts_ms: number; kind: "approval" | "plan" | "mail" | "proposal" | "answer" | "gate" | "review"; ok: boolean | null; task_id: string | null }
 export type Range = "today" | "7d" | "30d";
 export interface Lane { id: string; name: string; agent: boolean; runs: TlRun[]; marks: TlDecision[] }
 
@@ -90,6 +90,7 @@ export function lanes(agents: { id: string; name: string }[], people: { id: stri
 const VERBS: Record<string, [string, string]> = {
   approval: ["allowed a tool", "denied a tool"], plan: ["approved a plan", "rejected a plan"],
   mail: ["sent a mail", "discarded a mail"], proposal: ["applied an agent change", "rejected an agent change"],
+  gate: ["allowed a gate request", "refused a gate request"], review: ["passed on a delivery", "held back a delivery"],
 };
 export const decisionText = (d: TlDecision) => (d.kind === "answer" ? "answered a question" : VERBS[d.kind]?.[d.ok ? 0 : 1] ?? d.kind);
 

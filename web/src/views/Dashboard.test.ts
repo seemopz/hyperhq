@@ -1,6 +1,6 @@
 import { describe as suite, expect, it } from "vitest";
-import type { Task } from "../api";
-import { ago, overview } from "./Dashboard";
+import type { LiveRun, Task } from "../api";
+import { ago, overview, progress } from "./Dashboard";
 import type { Entry } from "./Inbox";
 
 const now = new Date(2026, 10, 17, 10, 15).getTime();
@@ -50,6 +50,22 @@ suite("dashboard", () => {
       ["budget 82 %", "department ops", null],
     ]);
     expect(o.rows.find((r) => r.chip === "run failed")?.tone).toBe("danger");
+  });
+
+  it("says what failed tasks hold up, each waiting task once", () => {
+    const tasks = new Map([
+      { ...task("f1", "blocked"), blocks: ["w1", "w2"] }, { ...task("f2", "blocked"), blocks: ["w2"] }, { ...task("ok", "open"), blocks: ["w3"] },
+    ].map((t) => [t.id, t]));
+    const entries = [entry("e1", "run_failed", "f1", now - min), entry("e2", "run_timeout", "f2", now - 2 * min), entry("e3", "question", "ok", now)];
+    const o = overview({ entries, tasks, own: ["ops"], budgets: [] }, now);
+    expect([...o.blocked].sort()).toEqual(["w1", "w2"]);
+    expect(o.rows.map((r) => r.sub)).toEqual(["scout · question e3", "scout · run_failed e1 · blocks 2 more tasks", "scout · run_timeout e2 · blocks 1 more task"]);
+  });
+
+  it("shows a running run's tokens and last tool when the reader may see them", () => {
+    const run = (tokens: number | null, tool: string | null): LiveRun => ({ agent_id: "a", kind: "task", started_ms: 0, run_id: "r", task_id: "t", tokens, tool });
+    expect([progress(run(31_000, "Bash(df -h)")), progress(run(0, null)), progress(run(null, null))])
+      .toEqual(["31.0k tokens · last: Bash(df -h)", "0 tokens", ""]);
   });
 
   it("counts every department for someone in none", () => {

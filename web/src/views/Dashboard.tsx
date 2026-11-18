@@ -23,6 +23,13 @@ export function ago(ms: number, now: number): string {
   return `${Math.floor(m / 1440)} d`;
 }
 
+/// "31.0k tokens · last: Bash(df -h)": what a running run has done so far.
+export const progress = (r: LiveRun) =>
+  [r.tokens !== null ? `${tok(r.tokens)} tokens` : "", r.tool ? `last: ${r.tool}` : ""].filter(Boolean).join(" · ");
+
+/// "blocks 2 more tasks", or nothing.
+const blocksText = (n: number) => (n ? `blocks ${n} more task${n === 1 ? "" : "s"}` : "");
+
 /// Failed or failing runs and refused credentials: the inbox shows them, the dashboard counts them apart.
 export const isFailed = (e: Entry) => /^(run_|auth_failure$|credential_exhausted$)/.test(e.kind);
 
@@ -53,6 +60,8 @@ export function overview(d: { entries: Entry[]; tasks: Map<string, Task>; own: s
   // shortcut: a task's last change stands in for when it was done, so editing a done task counts it today again; a done timestamp on tasks would fix it.
   const done = tasks.filter((t) => t.status === "done" && t.updated_ms >= midnight.getTime()).sort((a, b) => b.updated_ms - a.updated_ms);
   const hot = d.budgets.filter((b) => percent(b.used, b.monthly_tokens) >= 80);
+  // What the failed tasks hold up, each waiting task once.
+  const blocked = new Set(failing.flatMap((e) => (e.task && d.tasks.get(e.task)?.blocks) || []));
 
   const taskUrl = (id: string) => href({ view: "task", id });
   const entryRow = (e: Entry): Row => {
@@ -63,10 +72,12 @@ export function overview(d: { entries: Entry[]; tasks: Map<string, Task>; own: s
       : e.kind === "handover" ? { text: "assign", href: url }
       : e.decide ? { text: "review", href: href({ view: "inbox" }) }
       : undefined;
+    // The sender once: inbox texts often start with it ("scout asks: …").
+    const sub = !task ? e.from ?? "" : e.from && !e.title.startsWith(e.from) ? `${e.from} · ${e.title}` : e.title;
+    const blocks = isFailed(e) ? blocksText(task?.blocks?.length ?? 0) : "";
     return {
       id: e.id, tone: isFailed(e) ? "danger" : e.kind === "question" || e.kind === "handover" ? "warn" : "vio", chip: e.label,
-      // The sender once: inbox texts often start with it ("scout asks: …").
-      title: task?.title ?? e.title, href: url, sub: !task ? e.from ?? "" : e.from && !e.title.startsWith(e.from) ? `${e.from} · ${e.title}` : e.title, ms: e.ms || null, action,
+      title: task?.title ?? e.title, href: url, sub: [sub, blocks].filter(Boolean).join(" · "), ms: e.ms || null, action,
     };
   };
   const rows: Row[] = [
@@ -80,7 +91,7 @@ export function overview(d: { entries: Entry[]; tasks: Map<string, Task>; own: s
       sub: `${tok(b.used)} of ${tok(b.monthly_tokens)} tokens · runs stop at 100 %`, ms: null,
     });
   }
-  return { waiting, failing, stuck, done, rows };
+  return { waiting, failing, stuck, done, rows, blocked };
 }
 
 export const budgetName = (b: Budget) => (b.scope === "company" ? "company" : `${b.scope} ${b.name ?? b.id.slice(-6)}`);
@@ -165,7 +176,7 @@ export function Dashboard() {
         <span className="chip sky"><Spinner /> running</span>
         <div className="d-what">
           {url ? <a href={url}>{title}</a> : <span>{r.kind === "chat" ? "a chat" : "a run"}</span>}
-          <span className="d-sub">{agentName(r.agent_id)}{r.started_ms ? ` · since ${when(r.started_ms)}` : ""}</span>
+          <span className="d-sub">{[agentName(r.agent_id), r.started_ms ? `since ${when(r.started_ms)}` : "", progress(r)].filter(Boolean).join(" · ")}</span>
         </div>
         {r.started_ms && <span className="d-when">{ago(r.started_ms, now)}</span>}
         {url && <a className="btn sm" href={url}>watch</a>}
@@ -204,7 +215,9 @@ export function Dashboard() {
             `+${queue.length} queued${live.length ? ` · ${[...busy].map(agentName).join(", ")} busy` : ""}`, live.length ? "sky" : "")}
           {tile(href({ view: "inbox" }), "◷ waiting for people", o.waiting.length, o.waiting.length && oldest < Infinity ? `oldest ${ago(oldest, now)}` : "nothing waits", o.waiting.length ? "warn" : "")}
           {tile(href({ view: "board" }), "✕ failed or stuck", o.failing.length + o.stuck.length,
-            `${o.failing.length} failed run${o.failing.length === 1 ? "" : "s"} · ${o.stuck.length} blocked`, o.failing.length + o.stuck.length ? "danger" : "")}
+            // What they hold up first: the tile cuts the line short.
+            [blocksText(o.blocked.size), `${o.failing.length} failed run${o.failing.length === 1 ? "" : "s"}`, `${o.stuck.length} blocked`].filter(Boolean).join(" · "),
+            o.failing.length + o.stuck.length ? "danger" : "")}
           {tile(href({ view: "board" }), <span className="ok">✓ done today</span>, o.done.length, o.done.map((t) => t.title).join(" · ") || "nothing yet")}
           {tile(href({ view: "costs" }), "tokens this month",
             company && company.monthly_tokens > 0 ? `${percent(company.used, company.monthly_tokens)} %` : tok(total.tokens),

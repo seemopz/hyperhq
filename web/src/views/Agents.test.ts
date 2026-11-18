@@ -46,7 +46,7 @@ suite("org chart", () => {
   it("renders the rows: cursor, paused, task in progress, live status", () => {
     const tasks = [{ id: "t1", title: "Fix login", status: "in_progress", assignee_agent_id: "id-ceo", updated_ms: 1 } as Task];
     const report = { agents: [], budgets: [{ scope: "agent", id: "id-ceo", monthly_tokens: 1000, used: 850 }] };
-    const live = [{ agent_id: "id-ceo", kind: "task" as const, started_ms: 1, run_id: "r1", task_id: "t1" }];
+    const live = [{ agent_id: "id-ceo", kind: "task" as const, started_ms: 1, run_id: "r1", task_id: "t1", tokens: null, tool: null }];
     const html = renderToStaticMarkup(createElement(OrgRows, {
       agents: [agent("ceo"), agent("coder", "ceo", { paused: true }), agent("qa")], tasks, report, live, cursor: "id-coder",
     }));
