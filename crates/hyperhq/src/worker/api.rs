@@ -2466,8 +2466,8 @@ async fn live_runs(State(st): S, actor: Actor) -> ApiResult<Json<Vec<serde_json:
                 "started_ms": r.started_ms,
                 "run_id": seen.then_some(&r.id),
                 "task_id": if seen { r.task_id.as_deref() } else { None },
-                "tokens": p.as_ref().map(|p| p.tokens),
-                "tool": p.and_then(|p| p.tool),
+                "tokens": p.as_ref().map(|p| p.0),
+                "tool": p.and_then(|p| p.1),
             }));
         }
         Ok(Json(out))

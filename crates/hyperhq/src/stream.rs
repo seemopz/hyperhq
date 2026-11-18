@@ -279,6 +279,16 @@ mod tests {
         assert_eq!(p.tool.as_deref(), Some("TodoWrite"));
     }
 
+    #[test]
+    fn progress_reads_the_real_cli_stream() {
+        let mut p = Progress::default();
+        for l in include_str!("../../fake-claude/fixtures/real/tool_call.jsonl").lines() {
+            p.see(l.as_bytes(), &parse_line(l.as_bytes()));
+        }
+        assert!(p.tokens > 0, "{}", p.tokens);
+        assert_eq!(p.tool.as_deref(), Some("Bash(echo hi)"));
+    }
+
     fn events(fixture: &str) -> Vec<StreamEvent> {
         fixture.lines().map(|l| parse_line(l.as_bytes())).collect()
     }

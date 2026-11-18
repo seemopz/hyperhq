@@ -1286,13 +1286,10 @@ impl Scheduler {
         self.progress.lock().unwrap_or_else(|p| p.into_inner()).remove(run_id);
     }
 
-    /// What a running run has done so far; None before its first event.
-    pub fn progress(&self, run_id: &str) -> Option<Progress> {
-        self.progress
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(run_id)
-            .cloned()
+    /// A running run's tokens so far and last tool; None before its first event.
+    pub fn progress(&self, run_id: &str) -> Option<(i64, Option<String>)> {
+        let map = self.progress.lock().unwrap_or_else(|p| p.into_inner());
+        map.get(run_id).map(|p| (p.tokens, p.tool.clone()))
     }
 
     pub async fn stop_run(&self, run_id: &str, why: StopReason) -> bool {
