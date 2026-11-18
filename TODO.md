@@ -24,7 +24,7 @@
    Still open (also listed in the ? help under "Not yet available"):
    - Run logs only by 1 s polling, no streaming.
    - Avatars for people (agents have pixel bots, `web/src/bot.ts`); agent avatars show blocked once a live source has it (`status` prop of `Avatar`).
-3. [ ] **Claude login via web terminal.** xterm.js in the browser, PTY on the server, one `CLAUDE_CONFIG_DIR` per person. Depends on 1. ~2–3 days.
+3. [x] ~~**Claude login via web terminal.**~~ Dropped 2026-11-18, superseded by 1: a `claude setup-token` token pasted into Admin → Claude access does the job. A Paperclip-style CLI login on the server would not reach sandboxed runs (each gets a fresh `CLAUDE_CONFIG_DIR`), and copying its OAuth login into parallel runs breaks when one refreshes the token.
 4. [ ] **Remote worker** (variant A): whole worker on another host, sockets forwarded over SSH, one forward user per company. First check whether Tailscale SSH forwards Unix sockets. ~1 day without code, 2–3 days native (TCP + per-company token).
 5. [x] **Pick a design.** 2026-11-17: the tty rework (#54) is merged, with key symbols and the nav search taken over from the fresh design; #59 is closed.
 6. [ ] **Open points from the 2026-11-16 live test** (fixed items are in PRs #52–#83; state in `docs/HANDOFF.md`):
