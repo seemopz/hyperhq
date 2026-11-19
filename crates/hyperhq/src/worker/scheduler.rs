@@ -9,6 +9,8 @@ use std::time::Duration;
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
+use anyhow::Context;
+
 use super::audit::Who;
 use super::domain;
 use super::ratelimit::{DEFAULT_PAUSE_MS, MAX_PAUSE_MS, MIN_PAUSE_MS};
@@ -356,6 +358,43 @@ impl Scheduler {
                 tracing::warn!(run = %run_id, ?missing, "agent lists secrets that do not exist or are not granted");
             }
         }
+        // Remote hosts this run picked (`hosts`): an ssh config with their keys in the private dir.
+        let picked = self.hosts.picked(run_id);
+        if !picked.is_empty() {
+            let vault = self.vault().cloned().context("remote hosts need the secrets vault")?;
+            let (aid, wanted) = (agent_id.to_owned(), picked.clone());
+            let entries = self
+                .db
+                .call(move |c| {
+                    let who = Who {
+                        kind: "agent",
+                        id: &aid,
+                    };
+                    wanted
+                        .iter()
+                        .map(|(label, host)| {
+                            let h =
+                                super::hosts::get(c, host)?.with_context(|| format!("remote host {host} is gone"))?;
+                            let key = vault
+                                .read(c, &super::hosts::key_secret(host), who)?
+                                .with_context(|| format!("the key of remote host {host} is missing"))?;
+                            Ok((label.clone(), h, key))
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()
+                })
+                .await?;
+            let cfg = super::hosts::write_ssh_dir(&private.join("ssh"), &entries)?;
+            let ssh = format!("ssh -F {}", cfg.display());
+            env.retain(|(k, _)| !matches!(k.as_str(), "HYPERHQ_SSH_CONFIG" | "GIT_SSH_COMMAND" | "RSYNC_RSH"));
+            env.push(("HYPERHQ_SSH_CONFIG".into(), cfg.display().to_string()));
+            env.push(("GIT_SSH_COMMAND".into(), ssh.clone()));
+            env.push(("RSYNC_RSH".into(), ssh));
+            let aliases: Vec<&str> = picked.iter().map(|(l, _)| l.as_str()).collect();
+            prompt_note.push_str(&format!(
+                "\n\nRemote hosts: {}. Use them with ssh -F \"$HYPERHQ_SSH_CONFIG\" <alias> (scp -F likewise; git and rsync already use it). Work there only through these commands.",
+                aliases.join(", ")
+            ));
+        }
         // In the sandbox the CLI gets a fresh config dir and home of its own (spike recipe): no
         // user settings, hooks or plugins, and nothing shared between runs.
         if self.cfg.sandbox.is_some() {
@@ -673,9 +712,27 @@ impl Scheduler {
             return Ok(0);
         }
         let now = now_ms();
-        let (queued, running) = self
+        let (queued, running, hosts, wants) = self
             .db
-            .call(move |c| Ok((store::queued_runs(c, now)?, store::running_runs(c)?)))
+            .call(move |c| {
+                let queued = store::queued_runs(c, now)?;
+                // Remote hosts (`hosts`): the labels each waiting agent asks for.
+                let mut wants: HashMap<String, Vec<String>> = HashMap::new();
+                for r in &queued {
+                    if !wants.contains_key(&r.agent_id) {
+                        let labels = super::agents::doc_of(c, &r.agent_id)?
+                            .map(|d| d.front.hosts)
+                            .unwrap_or_default();
+                        wants.insert(r.agent_id.clone(), labels);
+                    }
+                }
+                let hosts = if wants.values().any(|l| !l.is_empty()) {
+                    super::hosts::list(c)?
+                } else {
+                    Vec::new()
+                };
+                Ok((queued, store::running_runs(c)?, hosts, wants))
+            })
             .await?;
         let mut per_agent: HashMap<String, u32> = HashMap::new();
         let mut per_kind: HashMap<String, u32> = HashMap::new();
@@ -695,6 +752,12 @@ impl Scheduler {
             };
             if (run.kind != "chat" && per_agent.get(&run.agent_id).copied().unwrap_or(0) >= self.cfg.limits.per_agent)
                 || per_kind.get(&run.kind).copied().unwrap_or(0) >= pool
+            {
+                continue;
+            }
+            // An agent tied to remote hosts waits until one per label is reachable and has room.
+            if let Some(labels) = wants.get(&run.agent_id).filter(|l| !l.is_empty())
+                && self.hosts.claim(&run.id, &hosts, labels).is_none()
             {
                 continue;
             }
@@ -723,6 +786,7 @@ impl Scheduler {
                 })
                 .await?;
             if !claimed {
+                self.hosts.release(&run.id);
                 continue;
             }
             if run.kind != "chat" {
@@ -788,7 +852,7 @@ impl Scheduler {
     /// A run that could not even start (agent gone, folder not writable, CLI missing) is a crash
     /// like any other: the retry policy applies and a human hears about it.
     async fn fail_setup(&self, run: &Run, msg: String) -> anyhow::Result<()> {
-        let _ = tokio::fs::remove_dir_all(self.run_private_dir(&run.id)).await;
+        self.drop_private(&run.id).await;
         let Some(task_id) = run.task_id.clone() else {
             return Ok(());
         };
@@ -1042,7 +1106,7 @@ impl Scheduler {
         .await;
         drop(ev_tx);
         let _ = writer.await;
-        let _ = tokio::fs::remove_dir_all(&private).await;
+        self.drop_private(&run.id).await;
         let report = report?;
 
         let outcome = decide(&report);
@@ -1061,6 +1125,7 @@ impl Scheduler {
         report: RunReport,
         credential: String,
     ) -> anyhow::Result<()> {
+        let host_lost = report.stop == Some(StopReason::HostLost);
         if outcome == Outcome::RateLimited {
             self.note_rate_limit(&report, &credential).await?;
         }
@@ -1224,7 +1289,10 @@ impl Scheduler {
                         store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(&run.trigger, "credential_switch"), run.attempt, now_ms())?;
                     }
                     Outcome::Interrupted => {
-                        store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(&run.trigger, "resume_after_shutdown"), run.attempt, now_ms())?;
+                        store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(
+                                &run.trigger,
+                                if host_lost { "resume_after_host_lost" } else { "resume_after_shutdown" },
+                            ), run.attempt, now_ms())?;
                     }
                     // The tool that asked the person already blocked the task and filed the inbox item.
                     Outcome::Stopped | Outcome::WaitingHuman => {}
@@ -1279,6 +1347,30 @@ impl Scheduler {
 
     pub fn hosts_board(&self) -> &super::hosts::Board {
         &self.hosts
+    }
+
+    /// Removes a finished run's private directory and frees the remote hosts it held.
+    pub(super) async fn drop_private(&self, run_id: &str) {
+        let _ = tokio::fs::remove_dir_all(self.run_private_dir(run_id)).await;
+        self.hosts.release(run_id);
+    }
+
+    /// The host labels an agent asks for and, if any, the company's hosts.
+    pub(super) async fn host_wants(&self, agent_id: &str) -> anyhow::Result<(Vec<String>, Vec<super::hosts::Host>)> {
+        let aid = agent_id.to_owned();
+        self.db
+            .call(move |c| {
+                let labels = super::agents::doc_of(c, &aid)?
+                    .map(|d| d.front.hosts)
+                    .unwrap_or_default();
+                let hosts = if labels.is_empty() {
+                    Vec::new()
+                } else {
+                    super::hosts::list(c)?
+                };
+                Ok((labels, hosts))
+            })
+            .await
     }
 
     /// Stops the task runs and chats that use `host` (it failed two probes in a row): they are
@@ -3182,5 +3274,177 @@ mod tests {
             .map(|d| d.count())
             .unwrap_or(0);
         assert_eq!(left, 0, "the probe's key files are gone");
+    }
+
+    /// An agent that works on hosts labelled `xcode`.
+    async fn host_agent(s: &Scheduler, name: &str, model: &str) -> String {
+        let md = format!("---\nname: {name}\nmodel: {model}\nhosts: [xcode]\n---\njob");
+        s.db.call(move |c| {
+            let doc = crate::worker::agents::parse(&md).map_err(|e| anyhow::anyhow!(e))?;
+            Ok(crate::worker::agents::save(c, None, &doc, Who::SYSTEM)
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?
+                .id)
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn host_run_waits_until_host_reachable() {
+        let f = fixture(Limits::default());
+        save_hosts(&f.s, vec![remote("mac", &["xcode"])]).await;
+        let a = host_agent(&f.s, "ios", "fake:success").await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 0, "no probe answered yet");
+        assert_eq!(runs(&f.s, &t).await[0].status, "queued");
+        f.s.hosts_board().record("mac", true, None, now_ms());
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        wait_idle(&f.s).await;
+        assert_eq!(runs(&f.s, &t).await[0].outcome.as_deref(), Some("success"));
+        assert_eq!(f.s.hosts_board().in_use("mac"), 0, "released with the run");
+    }
+
+    #[tokio::test]
+    async fn host_max_runs_holds_second_run() {
+        let f = fixture(Limits::default());
+        save_hosts(&f.s, vec![remote("mac", &["xcode"])]).await;
+        f.s.hosts_board().record("mac", true, None, now_ms());
+        let (a, b) = (
+            host_agent(&f.s, "ios", "fake:success").await,
+            host_agent(&f.s, "mac-app", "fake:success").await,
+        );
+        let (ta, tb) = (task(&f.s, &a).await, task(&f.s, &b).await);
+        f.s.enqueue(&a, &ta, "assignment").await.unwrap();
+        f.s.enqueue(&b, &tb, "assignment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1, "max_runs 1");
+        wait_idle(&f.s).await;
+        assert_eq!(f.s.tick().await.unwrap(), 1, "the slot is free again");
+        wait_idle(&f.s).await;
+    }
+
+    #[tokio::test]
+    async fn paused_host_is_not_picked() {
+        let f = fixture(Limits::default());
+        save_hosts(
+            &f.s,
+            vec![crate::worker::hosts::Host {
+                paused: true,
+                ..remote("mac", &["xcode"])
+            }],
+        )
+        .await;
+        f.s.hosts_board().record("mac", true, None, now_ms());
+        let a = host_agent(&f.s, "ios", "fake:success").await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn host_lost_requeues_without_attempt() {
+        let f = fixture(Limits::default());
+        let (ssh, _) = fake_ssh(f._dir.path());
+        save_hosts(&f.s, vec![remote("mac", &["xcode"])]).await;
+        f.s.hosts_board().record("mac", true, None, now_ms());
+        let a = host_agent(&f.s, "ios", "fake:sigint_graceful").await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The fake ssh answers only for `ok-host`: one failed probe is no loss yet.
+        crate::worker::hosts::probe_round(&f.s, &ssh).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(f.s.running_count().await, 1, "one failed probe keeps the run");
+        crate::worker::hosts::probe_round(&f.s, &ssh).await.unwrap();
+        wait_idle(&f.s).await;
+        let rs = runs(&f.s, &t).await;
+        assert_eq!(rs[0].outcome.as_deref(), Some("interrupted"));
+        assert_eq!(
+            (rs[1].status.as_str(), rs[1].trigger.as_str(), rs[1].attempt),
+            ("queued", "resume_after_host_lost", 1)
+        );
+        assert_eq!(f.s.tick().await.unwrap(), 0, "it waits for the host");
+    }
+
+    #[tokio::test]
+    async fn run_gets_ssh_config_and_env() {
+        let f = fixture(Limits::default());
+        save_hosts(&f.s, vec![remote("mac", &["xcode"])]).await;
+        f.s.hosts_board().record("mac", true, None, now_ms());
+        let a = host_agent(&f.s, "ios", "fake:success").await;
+        let hosts = vec![remote("mac", &["xcode"])];
+        assert!(f.s.hosts_board().claim("r-x", &hosts, &["xcode".to_string()]).is_some());
+        let setup = f.s.process_setup("r-x", &a).await.unwrap();
+        let cfg = setup
+            .env
+            .iter()
+            .find(|(k, _)| k == "HYPERHQ_SSH_CONFIG")
+            .map(|(_, v)| std::path::PathBuf::from(v))
+            .expect("HYPERHQ_SSH_CONFIG");
+        assert!(cfg.starts_with(&setup.private));
+        assert!(std::fs::read_to_string(&cfg).unwrap().contains("Host xcode\n"));
+        let git = setup.env.iter().find(|(k, _)| k == "GIT_SSH_COMMAND").unwrap();
+        assert_eq!(git.1, format!("ssh -F {}", cfg.display()));
+        assert!(
+            setup.prompt_note.contains("Remote hosts: xcode"),
+            "{}",
+            setup.prompt_note
+        );
+        f.s.drop_private("r-x").await;
+        assert!(!setup.private.exists());
+        assert_eq!(f.s.hosts_board().in_use("mac"), 0);
+    }
+
+    #[tokio::test]
+    async fn delete_host_while_running_keeps_run() {
+        let f = fixture(Limits::default());
+        save_hosts(&f.s, vec![remote("mac", &["xcode"])]).await;
+        f.s.hosts_board().record("mac", true, None, now_ms());
+        let a = host_agent(&f.s, "ios", "fake:success").await;
+        let hosts = vec![remote("mac", &["xcode"])];
+        let want = ["xcode".to_string()];
+        assert!(f.s.hosts_board().claim("r1", &hosts, &want).is_some());
+        let setup = f.s.process_setup("r1", &a).await.unwrap();
+        f.s.db
+            .call(|c| crate::worker::hosts::delete(c, "mac", Who::SYSTEM))
+            .await
+            .unwrap();
+        f.s.hosts_board().forget("mac");
+        assert!(
+            setup.private.join("ssh").join("key-mac").exists(),
+            "the run keeps what it got"
+        );
+        f.s.drop_private("r1").await;
+        assert_eq!(f.s.hosts_board().in_use("mac"), 0);
+        // A run whose picked host is gone meanwhile fails its setup instead of starting without it.
+        assert!(
+            f.s.hosts_board().claim("r2", &hosts, &want).is_none(),
+            "health forgotten"
+        );
+        f.s.hosts_board().record("mac", true, None, now_ms());
+        assert!(f.s.hosts_board().claim("r2", &hosts, &want).is_some());
+        assert!(f.s.process_setup("r2", &a).await.is_err());
+        f.s.drop_private("r2").await;
+    }
+
+    #[tokio::test]
+    async fn chat_refused_while_host_down() {
+        let f = fixture(Limits::default());
+        save_hosts(&f.s, vec![remote("mac", &["xcode"])]).await;
+        let a = host_agent(&f.s, "ios", "fake:success").await;
+        let chat =
+            f.s.db
+                .call(move |c| crate::worker::chat::create(c, &a, "u1"))
+                .await
+                .unwrap();
+        let refused = f.s.chat_send(&chat.id, "u1", "hello").await;
+        assert!(
+            matches!(&refused, Err(crate::worker::chat::ChatError::Refused(m)) if m.contains("host xcode")),
+            "{refused:?}"
+        );
+        f.s.hosts_board().record("mac", true, None, now_ms());
+        f.s.chat_send(&chat.id, "u1", "hello").await.unwrap();
+        assert_eq!(f.s.hosts_board().in_use("mac"), 1, "the live chat holds the host");
     }
 }

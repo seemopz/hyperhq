@@ -247,6 +247,30 @@ impl Scheduler {
                 }));
             }
         }
+        // An agent tied to remote hosts chats only while one per label is usable (`hosts`).
+        if !self.chat_is_live(chat_id).await {
+            let cid = chat_id.to_owned();
+            let agent: Option<String> = self
+                .db()
+                .call(move |c| {
+                    Ok(rusqlite::OptionalExtension::optional(c.query_row(
+                        "SELECT agent_id FROM chats WHERE id=?1",
+                        [&cid],
+                        |r| r.get(0),
+                    ))?)
+                })
+                .await?;
+            if let Some(agent) = agent {
+                let (labels, hosts) = self.host_wants(&agent).await?;
+                let missing = self.hosts_board().missing(&hosts, &labels);
+                if !missing.is_empty() {
+                    return Err(ChatError::Refused(format!(
+                        "host {} is offline, paused or busy; try again later",
+                        missing.join(", ")
+                    )));
+                }
+            }
+        }
         // Held from the count to the start: two chats starting at once must not both see a free slot.
         let mut sessions = self.chats.lock().await;
         let cid = chat_id.to_owned();
@@ -342,6 +366,10 @@ impl Scheduler {
         // Everything that can fail between the run row and the process: any failure finishes the
         // run, so it never holds a chat slot as "running".
         let prepared = async {
+            let (labels, hosts) = self.host_wants(&agent.id).await?;
+            if !labels.is_empty() && self.hosts_board().claim(&run_id, &hosts, &labels).is_none() {
+                anyhow::bail!("no remote host for {} is usable right now", labels.join(", "));
+            }
             tokio::fs::create_dir_all(&dir).await?;
             let setup = self.process_setup(&run_id, &agent.id).await?;
             let prompt_file = setup.private.join("prompt.md");
@@ -370,7 +398,7 @@ impl Scheduler {
                         store::finish_run(c, &rid, &f)
                     })
                     .await;
-                let _ = tokio::fs::remove_dir_all(self.run_private_dir(&run_id)).await;
+                self.drop_private(&run_id).await;
                 return Err(e);
             }
         };
@@ -446,7 +474,7 @@ impl Scheduler {
                     chats.remove(&cid);
                 }
             }
-            let _ = tokio::fs::remove_dir_all(this.run_private_dir(&rid)).await;
+            this.drop_private(&rid).await;
             let report = report.unwrap_or_else(|e| RunReport {
                 stderr_tail: format!("{e:#}"),
                 ..Default::default()
