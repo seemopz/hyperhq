@@ -9,6 +9,22 @@ export interface Secret { name: string; updated_ms: number; updated_by: string }
 export interface Key { id: string; name: string; scopes: string[]; created_ms: number; last_used_ms: number | null; revoked_ms: number | null }
 export interface Gate { name: string; url: string; token_secret: string }
 /// Admins get the whole connector; others only name and kind.
+/// A remote host (`GET /hosts`); address and keys only for admins.
+export interface Host {
+  name: string;
+  labels: string[];
+  paused: boolean;
+  max_runs: number;
+  status: "pending" | "unknown" | "ok" | "down";
+  checked_ms: number | null;
+  last_ok_ms: number | null;
+  error: string | null;
+  in_use: number;
+  target?: string | null;
+  port?: number;
+  host_keys?: string[];
+  public_key?: string | null;
+}
 export interface Connector { name: string; kind: string; command?: string | null; args?: string[]; env?: Record<string, string>; url?: string | null; headers?: Record<string, string> }
 /// A secret or connector (`kind`) a department or project (`scope`) may use.
 export interface Grant { scope: string; scope_id: string; kind: string; name: string }
