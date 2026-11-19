@@ -126,7 +126,7 @@ Health lives in memory only (lost on restart, first probe within seconds): per h
   deletes its key secret.
 - `pick(labels, health, in_use) -> Option<Vec<(label, host)>>`: for every requested label a
   reachable, not paused host with that label and `in_use < max_runs`; least busy first, then by
-  name.
+  name. An "ok" older than 90 s (three probe rounds) does not count.
 
 ### Agents
 
@@ -164,7 +164,8 @@ the task then waits.
   `PUT /hosts/{name}` (`?create=true` → 409 on an existing name), `DELETE /hosts/{name}`;
   `ManageCompany` for writes; audited as `host.set` / `host.delete`.
 - `POST /hosts/{name}/key`: makes a pending host (if missing) and a fresh key pair (replacing an
-  older one; the Mac then needs the script again), returns the public key. The private key is
+  older one; the host's keys are cleared, so it is pending until the script ran again), returns
+  the public key. With `?create=true` ("Add Mac") a taken name answers 409. The private key is
   never returned by any route.
 - `GET /queue` and `GET /tasks/{id}/runs`: new field `waiting_for_hosts` (labels without a
   usable host right now) on queued runs.

@@ -1009,13 +1009,18 @@ server. Table `hosts` (`030_hosts.sql`, name + JSON config: `target`, `port`, `p
 `host_keys`, `labels`, `max_runs`, `paused`); the private key is the vault secret
 `HOST_KEY_<NAME>`, made by `POST /hosts/{name}/key` with the host's `ssh-keygen` and never
 returned. A host without `target`/`host_keys` is pending (waits for `ops/mac-host-setup.sh`'s
-line) and is neither probed nor picked.
+line) and is neither probed nor picked. "Add Mac" calls the key route with `?create=true` (409
+on a taken name); a new key for an existing host clears its host keys, so it is pending until the
+script ran again.
 
 - **Health**: `probe_loop` runs `ssh -F <cfg> <name> true` for every set-up host each 30 s
   (15 s timeout), reading keys as `Who::SYSTEM` (not audited) into a `probe-*` dir under the
-  run-private root. Health lives only in memory (`Board`).
+  run-private root. Health lives only in memory (`Board`). A host whose key cannot be read
+  counts as failed; the others are still probed. An "ok" older than 90 s does not count
+  (stuck probes must not keep runs starting).
 - **Gate**: `tick` and `start_chat` call `Board::claim` for agents with `hosts:`; `chat_send`
-  refuses a new chat while a label has no usable host.
+  refuses a new chat while a label has no usable host. The pick is released when the run leaves
+  `running` (task runs, in `start`) or its private dir is removed (`drop_private`, chats).
 - **Run setup**: `process_setup` writes `<private>/ssh/{config,known_hosts,key-<host>}` (one
   `Host <label>` block each, `StrictHostKeyChecking yes`, `BatchMode yes`, `HostKeyAlias`),
   sets `HYPERHQ_SSH_CONFIG`, `GIT_SSH_COMMAND`, `RSYNC_RSH` and names the aliases in the prompt.

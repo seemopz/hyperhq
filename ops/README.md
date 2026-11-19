@@ -20,7 +20,7 @@ Who can reach what: the front reaches the worker through the worker's own group 
 
 Build on Linux for the target's architecture (the binary of a Mac does not run there), e.g. on `vm-devbox`: rustup (the toolchain in `rust-toolchain.toml`), `build-essential` (a C compiler builds the TLS library), Node with pnpm for the UI. TLS uses rustls; OpenSSL is not needed.
 
-Host packages: `bubblewrap`, `git` (2.28 or newer; Debian 13 has 2.47), `nodejs` 22 or newer with `npm` (the default `cli_installer` runs `npm install`; the `claude` CLI needs Node 22, Debian 13 ships 20), `sqlite3` for inspection.
+Host packages: `bubblewrap`, `git` (2.28 or newer; Debian 13 has 2.47), `openssh-client` (`ssh` and `ssh-keygen`, for remote hosts), `nodejs` 22 or newer with `npm` (the default `cli_installer` runs `npm install`; the `claude` CLI needs Node 22, Debian 13 ships 20), `sqlite3` for inspection.
 
 Node 22 from NodeSource (the Debian `npm` package goes away with it; `nodejs` brings its own):
 

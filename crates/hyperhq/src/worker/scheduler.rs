@@ -842,6 +842,8 @@ impl Scheduler {
                 }
             }
             this.running.lock().await.remove(&id);
+            // Every way a task run ends passes here, also those before its private dir exists.
+            this.hosts.release(&id);
             this.poke();
         });
         let (id, agent_id, task_id, trigger) = entry_ids;
@@ -3451,6 +3453,25 @@ mod tests {
             .unwrap();
         assert!(f.s.tick().await.is_err());
         assert_eq!(f.s.hosts_board().in_use("mac"), 0, "the pick is not leaked");
+    }
+
+    #[tokio::test]
+    async fn run_ending_before_start_releases_host() {
+        let f = fixture(Limits::default());
+        save_hosts(&f.s, vec![remote("mac", &["xcode"])]).await;
+        f.s.hosts_board().record("mac", true, None, now_ms());
+        let a = host_agent(&f.s, "ios", "fake:success").await;
+        let (t, first) = (task(&f.s, &a).await, task(&f.s, &a).await);
+        // An open dependency: the run ends in `execute` before any process or private dir.
+        let (t2, f2) = (t.clone(), first.clone());
+        f.s.db
+            .call(move |c| crate::worker::domain::add_dependency(c, &t2, &f2))
+            .await
+            .unwrap();
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        wait_idle(&f.s).await;
+        assert_eq!(f.s.hosts_board().in_use("mac"), 0, "the pick ends with the run");
     }
 
     #[tokio::test]
