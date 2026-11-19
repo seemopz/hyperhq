@@ -295,7 +295,7 @@ pub fn write_ssh_dir(dir: &Path, entries: &[(String, Host, String)]) -> anyhow::
 /// again whatever happens). Returns (private, public).
 pub async fn generate_key(keygen: &Path, tmp: &Path, comment: &str) -> anyhow::Result<(String, String)> {
     use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new().mode(0o700).create(tmp)?;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(tmp)?;
     let made = async {
         let key = tmp.join("key");
         let out = tokio::process::Command::new(keygen)
