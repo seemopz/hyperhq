@@ -22,8 +22,9 @@ agent to it, and the agent is only active while the Mac is reachable and only wo
   last error.
 - A host that goes away mid-run (lid closed, Wi-Fi lost) pauses the run instead of failing it:
   after two failed probes in a row (60–90 s) HyperHQ stops the run and requeues it without
-  counting an attempt; once the host is back the task resumes its session. A live chat on that
-  host ends with a note in the chat saying why.
+  counting an attempt; once the host is back the task goes on (as after a restart: the briefing
+  tells the agent it was cut off). A live chat on that host ends; the next message is refused
+  with the reason until the host is back.
 - Setting up a Mac is one command and one paste: "Add Mac" in HyperHQ makes the key pair on the
   server and shows a command with the public key; the owner runs it on the Mac with `sudo`; the
   script prepares everything and prints one line without secrets, which the owner pastes back.
@@ -90,9 +91,8 @@ tailscale/tailscale `ssh/tailssh`, PR #12081).
 ### Data
 
 Migration `030_hosts.sql`: table `hosts` like `connectors` (`name TEXT PRIMARY KEY`, `config`
-JSON). Config: `target` (`user@host`), `port` (default 22), `key_secret` (name of the company
-secret holding the private key), `public_key` (its public half, to show the setup command
-again), `host_keys` (public host key lines, the host field of pasted
+JSON). Config: `target` (`user@host`), `port` (default 22), `public_key` (the public half of
+the host's key, to show the setup command again), `host_keys` (public host key lines, the host field of pasted
 `ssh-keyscan` output stripped), `labels` (list), `max_runs` (≥ 1, default 1), `paused` (bool,
 default false; probes go on while paused, so the page still shows reachability). Names and labels:
 `[a-z0-9-]`, ≤ 32 chars. A host's name counts as one of its labels, so `hosts: [mac]` works
@@ -119,9 +119,11 @@ Health lives in memory only (lost on restart, first probe within seconds): per h
   the gate polls and the Nextcloud mirror) into a temporary 0700 dir under
   `companies/<slug>/` that is removed after each round. A host turning reachable pokes the
   scheduler. The ssh binary is a parameter so tests use a fake.
-- A secret named as some host's `key_secret` counts as `worker_only` (`secrets::worker_only`):
-  it never reaches a run as a plain secret file through `secrets:` or a grant, only as the host
-  key file of a run that picked that host.
+- The private key is always the secret `HOST_KEY_<NAME>` (name upper-cased), made by
+  `generate_key`; there is no picking another secret. Every `HOST_KEY_*` secret counts as
+  `worker_only` (`secrets::worker_only`): it never reaches a run as a plain secret file through
+  `secrets:` or a grant, only as the key file of a run that picked that host. Deleting a host
+  deletes its key secret.
 - `pick(labels, health, in_use) -> Option<Vec<(label, host)>>`: for every requested label a
   reachable, not paused host with that label and `in_use < max_runs`; least busy first, then by
   name.
@@ -142,10 +144,11 @@ the task then waits.
   so memory is enough.
 - Host lost mid-run: the probe loop counts consecutive failures per host; at the second one it
   stops every run in the map that uses this host with a new `StopReason::HostLost`
-  (`run/outcome.rs`). For task runs it is handled like `Shutdown`: requeued, no attempt counted,
-  the session kept for resume (`session_to_resume`); the requeued run then waits in `tick` like
-  any other until the host is reachable again. Pausing a host does not stop running runs. A chat
-  stopped this way ends with a system note ("host xcode went away").
+  (`run/outcome.rs`), which `decide` maps to `Outcome::Interrupted` like `Shutdown`: requeued, no
+  attempt counted, trigger `resume_after_host_lost` (briefing note shared with
+  `resume_after_shutdown`, worded for both); the requeued run then waits in `tick` like any other
+  until the host is reachable again. Pausing a host does not stop running runs. A chat stopped
+  this way just ends (outcome `interrupted`).
 - `chat_send` (`chat.rs`): the same pick; `None` → `ChatError::Refused("host xcode is offline or
   busy")`.
 - `process_setup`: with picked hosts, `write_ssh_dir(<private>/ssh, …)` (key read through the
@@ -163,16 +166,17 @@ the task then waits.
 - `POST /hosts/{name}/key`: makes a pending host (if missing) and a fresh key pair (replacing an
   older one; the Mac then needs the script again), returns the public key. The private key is
   never returned by any route.
-- `GET /queue`: new field `waiting_for_hosts` (labels without a usable host right now) per run.
+- `GET /queue` and `GET /tasks/{id}/runs`: new field `waiting_for_hosts` (labels without a
+  usable host right now) on queued runs.
 - Web: `web/src/views/company/Hosts.tsx`, copied from `Connectors.tsx`, in the Integrations
   group of `ADMIN_SECTIONS`: list with status dot, last contact, error; form with name, address,
-  port, key secret (pick from secrets), host key (textarea), labels, runs at once; a pause
+  port, host key (textarea), labels, runs at once; a pause
   switch in each list row (a `PUT` with `paused` flipped, audited like any change).
   "Add Mac": asks for a name and labels (default `xcode`), calls `POST /hosts/{name}/key`, shows
   the command `sudo sh ops/mac-host-setup.sh --name <name> --key '<public key>'` with a copy
   button and a field to paste the script's line; pasting fills `target`, `port` and `host_keys`
   in the form (parsed in the browser), saving is the normal `PUT`.
-  `Task.tsx` `queuedNote`: "waiting for host xcode" when the queue says so.
+  `Task.tsx` `queuedNote`: "waiting for host xcode" when the run says so.
 
 ### Ops and docs
 
@@ -189,12 +193,10 @@ the task then waits.
   `--remove` deletes the user and its home and says that Remote Login was left as it is.
   Screen Recording / Accessibility cannot be granted by a script (macOS privacy settings) and
   stay manual.
-- `ops/README.md`, new section "A Mac as remote host": Remote Login only for a dedicated
-  non-admin user, key pair made on the server and stored as company secret, `authorized_keys` on
-  the Mac, host key via `ssh-keyscan`, Xcode + command line tools for that user, auto-login (the
-  Simulator and `screencapture` need a GUI session), Screen Recording / Accessibility only if the
-  agent needs screenshots or clicks, "wake for network access", nftables egress for
-  `hq-<slug>` to the Mac's port 22.
+- `ops/README.md`, new section "A Mac as remote host": "Add Mac" → command → paste, what the
+  script changes and `--remove`, `--from`, Screen Recording / Accessibility by hand only if the
+  agent needs screenshots of the whole screen or clicks, the open GUI-session question (spike),
+  nftables egress for `hq-<slug>` to the Mac's port 22.
 - `docs/architecture.md`: module map, scheduler limits (§6.2), security (§7: the agent has every
   right of the Mac user; the key reaches only runs of agents with the label), integrations (§8).
 - `docs/manual.md`: the `hosts:` field and what "waiting for host" means.
@@ -206,7 +208,7 @@ the task then waits.
 Unit tests: host validation, ssh config rendering, `pick` (labels, health, `max_runs`), AGENT.md
 `hosts` parsing and `grants_beyond`; scheduler: a run waits while its host is unreachable,
 starts once it is reachable, respects `max_runs`, skips paused hosts; a running run whose host
-fails two probes is requeued without an attempt counted and keeps its session, one failed probe
+fails two probes is requeued without an attempt counted, one failed probe
 does nothing; probe with a fake `ssh`; key generation stores the private key only in the vault
 and returns only the public one; a pending host is never probed or picked; the setup script
 passes `sh -n` (and `shellcheck` if installed); the web import parses the script's line; API CRUD + audit +
