@@ -370,7 +370,7 @@ Task folders are removed 14 days after `done` or `cancelled` (instance setting).
 | `success` | The run finished. Its report goes into the thread. | Nothing, if the agent set a status. If the task is still `in_progress`, it goes to `in_review` with a **review** notice (see below). |
 | `waiting_human` | The agent asked a person. | It is woken by the answer. |
 | `stopped` | Someone stopped it. | Nothing. |
-| `interrupted` | The worker restarted. | Queued again; does not count as a failure. |
+| `interrupted` | The worker restarted, or the remote host the run worked on stopped answering. | Queued again; does not count as a failure. A run waiting for a remote host shows "waiting for host …". |
 | `rate_limited` | The credential the run used hit its rate limit. | Queued again at once on the next free credential, else after the reset (see [Claude access](#claude-access)). |
 | `credit_exhausted` | The API key's credit is used up (`Credit balance is too low`). | Queued again at once on the next credential, with a **credential exhausted** notice. Does not count as a failure. |
 | `auth_failure` | The credential was refused. | Queued again at once on the next free credential, with an **auth failure** notice. With none left: task `blocked`. |
@@ -440,6 +440,7 @@ Report what you changed and why.
 | `connectors` | no | Names from the company's connectors | MCP servers the agent's runs get. |
 | `skills` | no | Names from the company's skills | Skills each run gets a copy of. |
 | `secrets` | no | Secret names | Secrets the runs receive (see [Secrets](#secrets)). |
+| `hosts` | no | Remote host labels (`a-z`, `0-9`, `-`) | The agent works on these machines over SSH (e.g. `[xcode]` for a Mac). Its runs start only while a host with each label is reachable, not paused and has room; the run gets `ssh -F "$HYPERHQ_SSH_CONFIG" <label>`. Admins set hosts up under Admin → Remote hosts. |
 | `permissions` | no | `may_*: true/false`, default all `false` | See [Rights](#rights-may_). |
 | `limits.silence_timeout_min` | no | minutes, default `10`, `0` = off | A run with no output this long is stopped. |
 | `limits.max_run_min` | no | minutes, default `60`, `0` = off | Longest run. |

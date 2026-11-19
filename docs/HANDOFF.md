@@ -20,6 +20,10 @@ Briefing notes for decisions, restarts, answers and comment wakes. Inbox notices
 - **CI** (#81): pull requests that only touch `web/`, `docs/` or Markdown skip the Rust job.
 - **#83**: the Claude access intro mentions refused credentials.
 
+## Remote hosts (branch `feat/remote-hosts`, 2026-11-19)
+
+Agents tied to SSH hosts by label, first a Mac with Xcode (`docs/superpowers/specs/2026-11-19-remote-hosts-design.md`, ops/README.md "A Mac as remote host"). Built and tested locally with a fake `ssh`; never run against a real Mac. Next: on a Mac, with your go, run `ops/mac-host-setup.sh`, check that the Simulator boots over SSH while you are logged in yourself, and try Screen Sharing into the agent user's session. The remote runner (agent CLI on the Mac) is TODO item 7.
+
 ## Waiting for you
 
 - **Check delivery** of the test mail and the e-mail notification test to the address in `MAIL_TEST_TO`.

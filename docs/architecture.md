@@ -99,7 +99,7 @@ uid, or `hq-<slug>` for company `<slug>` only.
 | Public UI/API | TCP `front.listen`, default `127.0.0.1:8470` (`src/config.rs:77`) | Loopback only; published with `sudo tailscale serve --bg --https=443 http://127.0.0.1:8470`. A busy port is an error, never another port (`src/front.rs:666`). |
 | Front ↔ worker | HTTP/1.1 over UDS (`src/uds.rs`, hyper client, one connection per request) | Front forwards `content-type`, `content-disposition`, `content-security-policy` back (`src/uds.rs:44`). |
 | Outbound from front | `reqwest`/`lettre`/`ldap3` | Web Push, webhooks, Telegram, SMTP for notifications; LDAP. |
-| Outbound from worker | `reqwest`/`lettre`/`git` | Approval gates, Nextcloud, agent mail (SMTP), `git clone/fetch` for projects and templates. |
+| Outbound from worker | `reqwest`/`lettre`/`git`/`ssh` | Approval gates, Nextcloud, agent mail (SMTP), `git clone/fetch` for projects and templates, `ssh <host> true` probes of remote hosts (§8.9). |
 | Inside runs | the CLI talks to Anthropic; bwrap shares the network (`--share-net`) | Egress filtering is nftables per `hq-<slug>` user (`ops/README.md`), not HyperHQ. |
 
 ### Background loops
@@ -110,6 +110,7 @@ uid, or `hq-<slug>` for company `<slug>` only.
 | CLI/front-key refresh | worker | 60 s (1 s while the front is down) | `src/worker/mod.rs:196` |
 | Notification outbox drain | worker | 5 s | `src/worker/notify.rs:97` |
 | Approval-gate polling + credential housekeeping | worker | 10 s | `src/worker/gates.rs:409` |
+| Remote host probes (`ssh <host> true`, §8.9) | worker | 30 s, and at once after a host is saved | `src/worker/hosts.rs` (`probe_loop`) |
 | Nextcloud mirror | worker | 60 s | `src/worker/nextcloud.rs:856` |
 | Task/chat folder cleanup, protocol pruning | worker | 1 h | `src/worker/mod.rs:136` |
 | Company DB snapshot | worker | 6 h | `src/db/mod.rs:150` |
@@ -296,7 +297,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 |---|---|
 | `src/worker/departments.rs` | Departments: CRUD, members, merge, the default department of new things (`default_for`), the lead of a task's department, the `reports_to` rule. |
 | `src/worker/mod.rs` | Worker start-up: open DB, bind sockets, build the scheduler (env allow-list, secrets, MCP, sandbox), recover, spawn loops, serve, drain on stop. |
-| `src/worker/api.rs` | The company HTTP API (103 route paths), the `Actor` extractor, `check()`, service-key scopes, task/comment/wake helpers used by MCP too. |
+| `src/worker/api.rs` | The company HTTP API (106 route paths), the `Actor` extractor, `check()`, service-key scopes, task/comment/wake helpers used by MCP too. |
 | `src/worker/authz.rs` | `Role`, `ProjectRight`, `Permission`, `Actor::can` (rights); `Object`, `visible` (who sees what). |
 | `src/worker/scheduler.rs` | The run queue: tick, limits, start/execute/finish, process setup (secrets, settings, skills), MCP config, sandbox plan, recovery, shutdown/drain, cleanup. Every successful tick pings systemd's watchdog (`src/sdnotify.rs`; `WatchdogSec=60` in the worker unit). |
 | `src/worker/chat.rs` | Live chats: one CLI with open stdin per chat, chat pool, idle close, chat → task. |
@@ -307,6 +308,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/worker/agents.rs` | AGENT.md parse/validate/render, revisions, permission flags → CLI permission rules, `grants_beyond`. |
 | `src/worker/secrets.rs` | The vault (XChaCha20-Poly1305), hard-lock names, per-run materialisation. |
 | `src/worker/connectors.rs` | Connector library; which connectors a run gets; render into `mcp.json` with `secret:` values resolved. |
+| `src/worker/hosts.rs` | Remote hosts (§8.9): table and validation, the in-memory `Board` (health, which run holds which host, `claim`/`release`), the run's ssh files, key generation, the probe loop. |
 | `src/worker/skills.rs` | Skill library; copy an agent's skills into the run's private dir. |
 | `src/worker/grants.rs` | Grants of secrets and connectors to departments and projects; `for_run` gives what one run may receive. |
 | `src/worker/gates.rs` | External approval gates (`docs/approval-gate-interface.md`): submit, poll, decide, store credentials. |
@@ -518,6 +520,10 @@ gets only `get_task`, `get_comments`, `read_knowledge`, `approve` (`CHAT_TOOLS`,
    `per_agent` (default 1) counts only task runs, so an open chat never blocks task work;
    `global_tasks` (default 4; the example config sets 2) caps running task runs; `chat_pool`
    (default 2) caps chats (enforced in `chat_send`, `src/worker/chat.rs:240`).
+   **Remote hosts** (§8.9): a run of an agent with `hosts:` needs, per label, a reachable, not
+   paused, set-up host with fewer than `max_runs` runs on it; `Board::claim` records the pick
+   (released when the run's private dir is removed, `drop_private`). Otherwise the run stays
+   queued; the API shows the labels as `waiting_for_hosts`.
 5. **Budgets**: `usage::exhausted` (`src/worker/usage.rs`) checks the agent's AGENT.md budget,
    the task's project budget, the budget of the task's department (a chat: the agent's) and the
    company budget for the current month; a used-up budget leaves the run queued and files one
@@ -754,6 +760,10 @@ refuses while stopping, for a paused agent or an exhausted agent/company budget,
 | Its run's private dir (token, its own secret files) | `<slug>.sock` (people API), `front.sock`, `instance.db`, `front.secret` |
 | `<slug>.mcp.sock` with its run token | Worker-only secrets (`MAIL_SMTP_URL`, `MAIL_FROM`, `NEXTCLOUD_MIRROR_PASSWORD`, Claude credentials by name, gate tokens) |
 | The network (filtered by nftables outside HyperHQ) | The merge-capable `GITHUB_TOKEN` without `may_merge` |
+| The remote hosts it picked, over `ssh -F $HYPERHQ_SSH_CONFIG` (key in its private dir, deleted after the run) | Other hosts' keys (`HOST_KEY_*` are worker-only); a host's key outside a run that picked it |
+
+On a remote host the agent has every right of the host's agent user (`hyperhq-agent` on a Mac,
+no admin rights, `authorized_keys` with `restrict`): the bubblewrap sandbox does not reach there.
 
 Without the sandbox (`sandbox = "off"`, allowed only with `dev = true`) an agent runs as `hq-<slug>` with full access to that
 user's files and sockets; the front secret and service-key checks still keep it out of the people
@@ -991,6 +1001,31 @@ Claude Code skills (a `SKILL.md` and text files) stored in `skills`/`skill_files
 under `skills:`; each run gets a fresh copy under `<private>/skills/.claude/skills/<name>/` and the
 CLI flag `--add-dir`. `admin skills-import` reads folders and uploads them through the worker
 (`src/ops.rs:310`).
+
+### 8.9 Remote hosts (`src/worker/hosts.rs`, design `docs/superpowers/specs/2026-11-19-remote-hosts-design.md`)
+
+Machines agents work on over SSH, first a Mac with Xcode; the agent itself still runs on the
+server. Table `hosts` (`030_hosts.sql`, name + JSON config: `target`, `port`, `public_key`,
+`host_keys`, `labels`, `max_runs`, `paused`); the private key is the vault secret
+`HOST_KEY_<NAME>`, made by `POST /hosts/{name}/key` with the host's `ssh-keygen` and never
+returned. A host without `target`/`host_keys` is pending (waits for `ops/mac-host-setup.sh`'s
+line) and is neither probed nor picked.
+
+- **Health**: `probe_loop` runs `ssh -F <cfg> <name> true` for every set-up host each 30 s
+  (15 s timeout), reading keys as `Who::SYSTEM` (not audited) into a `probe-*` dir under the
+  run-private root. Health lives only in memory (`Board`).
+- **Gate**: `tick` and `start_chat` call `Board::claim` for agents with `hosts:`; `chat_send`
+  refuses a new chat while a label has no usable host.
+- **Run setup**: `process_setup` writes `<private>/ssh/{config,known_hosts,key-<host>}` (one
+  `Host <label>` block each, `StrictHostKeyChecking yes`, `BatchMode yes`, `HostKeyAlias`),
+  sets `HYPERHQ_SSH_CONFIG`, `GIT_SSH_COMMAND`, `RSYNC_RSH` and names the aliases in the prompt.
+  `-F` is needed: OpenSSH reads `~/.ssh` from the passwd home, not `$HOME`.
+- **Loss**: the second failed probe in a row stops every run on the host with
+  `StopReason::HostLost` → `Outcome::Interrupted`, requeued without an attempt counted (trigger
+  `resume_after_host_lost`); it waits in the queue until the host is back. Pausing a host never
+  stops running runs.
+- **Rights**: `hosts:` in AGENT.md is checked by `grants_beyond` like `secrets:`; department
+  grants do not cover hosts.
 
 ---
 

@@ -90,6 +90,17 @@ A stored secret or connector reaches no agent run by itself. An admin grants it 
 
 Each department can also get a monthly token budget (Costs → "Set a budget") and a limit on concurrent runs (the department's page → Edit → "Runs at once"), so one department cannot use every run slot of `[limits] global_tasks`.
 
+### A Mac as remote host
+
+Agents can work on another machine over SSH, e.g. a Mac to build and test iOS apps with Xcode; the agent itself keeps running on the server. An agent that lists a host label in its AGENT.md (`hosts: [xcode]`) starts only while a host with that label is reachable, not paused and has room (`max_runs`, default 1); otherwise its task waits ("waiting for host xcode"). If the host stops answering mid-run (lid closed, Wi-Fi gone), the run is stopped after two failed checks (60–90 s) and queued again without counting as a failure.
+
+1. In HyperHQ: Admin → Integrations → **Remote hosts** → **Add Mac**: a name (`mac`) and labels (`xcode`). The server makes a key pair; the private key goes into the vault as `HOST_KEY_<NAME>` and is never shown.
+2. On the Mac, in a HyperHQ checkout, run the command HyperHQ shows: `sudo sh ops/mac-host-setup.sh --name mac --key 'ssh-ed25519 …'`. It creates the user `hyperhq-agent` (no admin rights, hidden from the login window), lets only that key log in (`restrict,pty`: no tunnels), turns on Remote Login (on recent macOS this needs Full Disk Access for the terminal, else turn it on in System Settings → General → Sharing and run the script again), adds the user to Remote Login's allowed users if that list is limited, and prepares Xcode if it is installed (license, `DevToolsSecurity`, group `_developer`). Add `--from <server IP>` to accept the key only from the server.
+3. Paste the last line the script printed into HyperHQ. From then on the host is checked every 30 s; the page shows reachable/unreachable, the last error and how many runs use it. **Pause** keeps new runs off the Mac while you need it; running ones go on.
+4. The server must reach the Mac's port 22: Tailscale on both (the script prefers the Mac's Tailscale name) and, if the server filters per user with nftables, an egress rule for `hq-<slug>` to that port.
+
+Not automated: Screen Recording and Accessibility (macOS privacy settings) for the agent user, only needed for screenshots of the whole screen or clicks; Simulator screenshots via `xcrun simctl io booted screenshot` need neither. Whether the Simulator starts over SSH for a user without a graphical session (while you work on the Mac) is still to be tried; if not, keep `hyperhq-agent` logged in with fast user switching. `sudo sh ops/mac-host-setup.sh --remove` deletes the user and its home again (Remote Login stays as it is); removing the host in HyperHQ deletes its key.
+
 ### GitHub tokens (hard lock)
 
 Store two fine-grained tokens as company secrets: `GITHUB_TOKEN` (may merge) and `GITHUB_TOKEN_NO_MERGE`. Agents without `may_merge: true` that list `GITHUB_TOKEN` (as a secret or through a connector's `secret:GITHUB_TOKEN`) receive the merge-less one under the same name; if it is missing they get none. The swap only applies to the name `GITHUB_TOKEN`: a connector that refers to any other secret name hands its token to every agent.
