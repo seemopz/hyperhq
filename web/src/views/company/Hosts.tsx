@@ -111,7 +111,8 @@ function AddMac({ from, close, done }: { from: Host | null; close: () => void; d
   const list = labels.split(",").map((l) => l.trim()).filter(Boolean);
   const makeKey = () =>
     act.run(async () => {
-      const r = (await co("POST", `/hosts/${encodeURIComponent(name.trim())}/key`, { labels: list })) as { public_key: string };
+      // A new Mac never takes over a host of the same name; "Finish setup" re-keys its own.
+      const r = (await co("POST", `/hosts/${encodeURIComponent(name.trim())}/key${from ? "" : "?create=true"}`, { labels: list })) as { public_key: string };
       setPublicKey(r.public_key);
     }, done);
   const finish = () =>

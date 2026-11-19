@@ -334,24 +334,27 @@ pub async fn probe_round(sched: &Arc<Scheduler>, ssh: &Path) -> anyhow::Result<(
     let vault = sched.vault().cloned().context("no secrets vault")?;
     let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
     // HyperHQ's own reads, every 30 s: not audited (like gate polls); a run's read is.
+    // One unreadable key must not stop the probes of the others.
     let keys = sched
         .db()
         .call(move |c| {
-            names
+            Ok(names
                 .iter()
-                .map(|n| vault.read(c, &key_secret(n), Who::SYSTEM))
-                .collect::<anyhow::Result<Vec<_>>>()
+                .map(|n| match vault.read(c, &key_secret(n), Who::SYSTEM) {
+                    Ok(Some(k)) => Ok(k),
+                    Ok(None) => Err("its key secret is missing".to_owned()),
+                    Err(e) => Err(format!("its key secret cannot be read: {e:#}")),
+                })
+                .collect::<Vec<_>>())
         })
         .await?;
     let now = now_ms();
     let mut entries = Vec::new();
     for (h, key) in hosts.into_iter().zip(keys) {
         match key {
-            Some(k) => entries.push((h.name.clone(), h, k)),
-            None => {
-                sched
-                    .hosts_board()
-                    .record(&h.name, false, Some("its key secret is missing".into()), now);
+            Ok(k) => entries.push((h.name.clone(), h, k)),
+            Err(why) => {
+                sched.hosts_board().record(&h.name, false, Some(why), now);
             }
         }
     }
@@ -370,10 +373,13 @@ pub async fn probe_round(sched: &Arc<Scheduler>, ssh: &Path) -> anyhow::Result<(
             }
             set.join_all().await
         }
-        Err(_) => Vec::new(),
+        // Without the files no host can be checked: they all count as failed, not as still fine.
+        Err(e) => entries
+            .iter()
+            .map(|(name, ..)| (name.clone(), Err(format!("the probe's ssh files: {e:#}"))))
+            .collect(),
     };
     let _ = tokio::fs::remove_dir_all(&dir).await;
-    cfg?;
     for (name, result) in results {
         let (ok, error) = match result {
             Ok(()) => (true, None),
@@ -388,7 +394,7 @@ pub async fn probe_round(sched: &Arc<Scheduler>, ssh: &Path) -> anyhow::Result<(
             Change::None => {}
         }
     }
-    Ok(())
+    cfg.map(|_| ())
 }
 
 /// Probes every 30 s and whenever a host was saved; logs failures at most every 10 minutes.
@@ -430,6 +436,9 @@ async fn probe(ssh: &Path, cfg: &Path, name: &str) -> Result<(), String> {
     }
 }
 
+/// An "ok" older than three probe rounds no longer counts: the probes themselves are stuck.
+const STALE_MS: i64 = 90_000;
+
 fn count(g: &BoardInner, host: &str) -> u32 {
     g.picks.values().filter(|p| p.iter().any(|(_, h)| h == host)).count() as u32
 }
@@ -451,7 +460,11 @@ fn choose(g: &BoardInner, hosts: &[Host], labels: &[String]) -> Result<Vec<(Stri
         let best = hosts
             .iter()
             .filter(|h| h.has_label(l) && !h.pending() && !h.paused)
-            .filter(|h| g.health.get(&h.name).is_some_and(|x| x.ok == Some(true)))
+            .filter(|h| {
+                g.health
+                    .get(&h.name)
+                    .is_some_and(|x| x.ok == Some(true) && x.checked_ms.is_some_and(|t| t >= now_ms() - STALE_MS))
+            })
             .map(|h| (count(g, &h.name), h))
             .filter(|(n, h)| *n < h.max_runs)
             .min_by(|(a, x), (b, y)| a.cmp(b).then(x.name.cmp(&y.name)));
@@ -562,7 +575,17 @@ mod tests {
     }
 
     fn up(b: &Board, h: &str) {
-        b.record(h, true, None, 1);
+        b.record(h, true, None, now_ms());
+    }
+
+    #[test]
+    fn stale_health_is_not_usable() {
+        let b = Board::default();
+        let hosts = vec![host("mac", &["xcode"])];
+        // Probes stopped answering (a stuck round): an old "ok" must not start runs.
+        b.record("mac", true, None, now_ms() - 10 * 60_000);
+        assert_eq!(b.claim("r1", &hosts, &labels(&["xcode"])), None);
+        assert_eq!(b.missing(&hosts, &labels(&["xcode"])), labels(&["xcode"]));
     }
 
     fn labels(l: &[&str]) -> Vec<String> {

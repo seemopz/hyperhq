@@ -3787,12 +3787,22 @@ async fn host_key(
     State(st): S,
     actor: Actor,
     Path(name): Path<String>,
+    Query(q): Query<CreateQuery>,
     Json(b): Json<HostKeyBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let (a, n) = (actor.clone(), name.clone());
     let host = db(&st, move |c| {
         check(c, &a, Permission::ManageCompany, None)?;
-        let h = hosts::get(c, &n)?.unwrap_or(Host {
+        let old = hosts::get(c, &n)?;
+        if q.create && old.is_some() {
+            return Err(ApiError::Conflict(format!("a host named {n} exists")));
+        }
+        // A new key: the Mac knows only the old one until the script runs again, so wait for it.
+        let old = old.map(|h| Host {
+            host_keys: Vec::new(),
+            ..h
+        });
+        let h = old.unwrap_or(Host {
             name: n.clone(),
             target: None,
             port: 22,
@@ -6502,6 +6512,29 @@ mod tests {
             (list[0]["status"].as_str(), &list[0]["public_key"]),
             (Some("unknown"), &v["public_key"])
         );
+    }
+
+    #[tokio::test]
+    async fn add_mac_never_rekeys_an_existing_host() {
+        if !std::path::Path::new("/usr/bin/ssh-keygen").exists() {
+            eprintln!("skipped: no ssh-keygen");
+            return;
+        }
+        let (app, _st, _d) = app();
+        let mac = json!({"name": "mac", "target": "agent@mac.ts.net", "host_keys": ["ssh-ed25519 AAAAC3"]});
+        assert_eq!(
+            call(&app, "PUT", "/hosts/mac?create=true", mac).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let (s, _) = call(&app, "POST", "/hosts/mac/key?create=true", json!({"labels": []})).await;
+        assert_eq!(s, StatusCode::CONFLICT, "a second Mac under a taken name is refused");
+        let (_, list) = call(&app, "GET", "/hosts", json!(null)).await;
+        assert_eq!(list[0]["status"], "unknown", "the working host is untouched");
+        // An explicit new key: the Mac must run the script again, so the host waits for setup.
+        let (s, _) = call(&app, "POST", "/hosts/mac/key", json!({"labels": []})).await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, list) = call(&app, "GET", "/hosts", json!(null)).await;
+        assert_eq!(list[0]["status"], "pending");
     }
 
     #[tokio::test]

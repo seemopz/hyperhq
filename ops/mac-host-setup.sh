@@ -42,6 +42,15 @@ case "$user" in
     "" | *[!a-z0-9_-]*) die "--user: use a-z, 0-9, _ and -" ;;
 esac
 
+# Only an account this script made is changed or deleted: never a person's own (--user typo).
+fullname="HyperHQ agents"
+ours() {
+    dscl . -read "/Users/$user" RealName 2>/dev/null | grep -q "$fullname"
+}
+if id "$user" >/dev/null 2>&1 && ! ours; then
+    die "$user exists and is not an account this script made (full name \"$fullname\"); pick another --user"
+fi
+
 if [ "$remove" -eq 1 ]; then
     if id "$user" >/dev/null 2>&1; then
         dseditgroup -o edit -d "$user" -t user _developer 2>/dev/null || true
@@ -76,8 +85,9 @@ if id "$user" >/dev/null 2>&1; then
     say "user $user exists"
 else
     pw=$(openssl rand -base64 24)
-    sysadminctl -addUser "$user" -fullName "HyperHQ agents" -password "$pw" >&2 || die "could not create $user"
+    sysadminctl -addUser "$user" -fullName "$fullname" -password "$pw" >&2 || die "could not create $user"
     unset pw
+    id "$user" >/dev/null 2>&1 || die "could not create $user (see the messages above)"
     say "created user $user"
 fi
 dscl . -create "/Users/$user" IsHidden 1
@@ -115,7 +125,8 @@ case "$dev" in
     *.app/*)
         xcodebuild -license accept >/dev/null 2>&1 || say "could not accept the Xcode license (run: sudo xcodebuild -license)"
         DevToolsSecurity -enable >/dev/null 2>&1 || true
-        dseditgroup -o edit -a "$user" -t user _developer
+        dseditgroup -o checkmember -m "$user" _developer >/dev/null 2>&1 \
+            || dseditgroup -o edit -a "$user" -t user _developer
         say "Xcode prepared for $user"
         ;;
     *) say "no Xcode found (xcode-select -p: ${dev:-none}); install it later and run this again" ;;

@@ -784,7 +784,15 @@ impl Scheduler {
                     }
                     store::mark_running(c, &id)
                 })
-                .await?;
+                .await;
+            // A failed claim must not keep the host it picked (it would count against max_runs).
+            let claimed = match claimed {
+                Ok(c) => c,
+                Err(e) => {
+                    self.hosts.release(&run.id);
+                    return Err(e);
+                }
+            };
             if !claimed {
                 self.hosts.release(&run.id);
                 continue;
@@ -3426,6 +3434,40 @@ mod tests {
         assert!(f.s.hosts_board().claim("r2", &hosts, &want).is_some());
         assert!(f.s.process_setup("r2", &a).await.is_err());
         f.s.drop_private("r2").await;
+    }
+
+    #[tokio::test]
+    async fn failed_claim_releases_host() {
+        let f = fixture(Limits::default());
+        save_hosts(&f.s, vec![remote("mac", &["xcode"])]).await;
+        f.s.hosts_board().record("mac", true, None, now_ms());
+        let a = host_agent(&f.s, "ios", "fake:success").await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        // The claim's database step fails (here: a broken departments table, in life SQLITE_BUSY).
+        f.s.db
+            .call(|c| Ok(c.execute_batch("ALTER TABLE departments RENAME COLUMN run_limit TO gone")?))
+            .await
+            .unwrap();
+        assert!(f.s.tick().await.is_err());
+        assert_eq!(f.s.hosts_board().in_use("mac"), 0, "the pick is not leaked");
+    }
+
+    #[tokio::test]
+    async fn bad_key_does_not_stop_other_probes() {
+        let f = fixture(Limits::default());
+        let (ssh, _) = fake_ssh(f._dir.path());
+        save_hosts(&f.s, vec![remote("ok-host", &[]), remote("bad", &[])]).await;
+        // A damaged ciphertext: the vault refuses to open it.
+        f.s.db
+            .call(|c| Ok(c.execute("UPDATE secrets SET ciphertext=x'00' WHERE name='HOST_KEY_BAD'", [])?))
+            .await
+            .unwrap();
+        crate::worker::hosts::probe_round(&f.s, &ssh).await.unwrap();
+        assert_eq!(f.s.hosts_board().health("ok-host").ok, Some(true));
+        let bad = f.s.hosts_board().health("bad");
+        assert_eq!(bad.ok, Some(false));
+        assert!(bad.error.unwrap().contains("key"));
     }
 
     #[tokio::test]
