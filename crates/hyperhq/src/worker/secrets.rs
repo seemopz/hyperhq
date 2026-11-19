@@ -164,10 +164,11 @@ pub const WORKER_ONLY_SECRETS: &[&str] = &[
 ];
 
 /// Whether no run may receive `name` by listing it: the fixed worker-only secrets, the Claude
-/// credentials (the worker hands a run exactly one, see `credentials`) and every gate's token (an
-/// agent holding it could approve its own requests at the gate).
+/// credentials (the worker hands a run exactly one, see `credentials`), every gate's token (an
+/// agent holding it could approve its own requests at the gate) and remote hosts' keys.
 pub fn worker_only(c: &Connection, name: &str) -> anyhow::Result<bool> {
-    if WORKER_ONLY_SECRETS.contains(&name) || super::credentials::is_credential(name) {
+    // A remote host's private key reaches only runs that picked that host (`hosts`).
+    if WORKER_ONLY_SECRETS.contains(&name) || super::credentials::is_credential(name) || name.starts_with("HOST_KEY_") {
         return Ok(true);
     }
     Ok(c.query_row(
@@ -231,6 +232,13 @@ pub fn materialize(
 mod tests {
     use super::*;
     use crate::db::{COMPANY_MIGRATIONS, open_memory};
+
+    #[test]
+    fn host_keys_are_worker_only() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        assert!(worker_only(&c, "HOST_KEY_MAC").unwrap());
+        assert!(!worker_only(&c, "HOSTKEY").unwrap());
+    }
 
     #[test]
     fn secret_roundtrip_and_tamper_detected() {
