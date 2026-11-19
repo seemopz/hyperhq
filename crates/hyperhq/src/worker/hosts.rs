@@ -5,12 +5,16 @@
 //! `HOST_KEY_<NAME>`, made on the server and never shown.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::audit::Who;
+use super::scheduler::Scheduler;
 use crate::db::now_ms;
 
 fn default_port() -> u16 {
@@ -241,6 +245,191 @@ impl Board {
     }
 }
 
+/// Writes a run's (or a probe's) ssh files into `dir` (0700): `config` with one block per alias,
+/// `known_hosts` with the pinned host keys, `key-<host>` (0600). `entries`: (alias, host, private
+/// key). Returns the config's path. The agent calls `ssh -F <config> <alias>`: OpenSSH finds
+/// `~/.ssh` through the passwd home, not `$HOME`.
+pub fn write_ssh_dir(dir: &Path, entries: &[(String, Host, String)]) -> anyhow::Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let write = |name: &str, text: &str| -> anyhow::Result<PathBuf> {
+        let path = dir.join(name);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)?
+            .write_all(text.as_bytes())?;
+        Ok(path)
+    };
+    let (mut config, mut known, mut keyed) = (String::new(), String::new(), Vec::<&str>::new());
+    let known_hosts = dir.join("known_hosts");
+    for (alias, h, key) in entries {
+        let target = h.target.as_deref().context("host is not set up yet")?;
+        let (user, addr) = target.split_once('@').context("the address is user@host")?;
+        let key_file = dir.join(format!("key-{}", h.name));
+        if !keyed.contains(&h.name.as_str()) {
+            keyed.push(&h.name);
+            write(&format!("key-{}", h.name), &format!("{}\n", key.trim_end()))?;
+            for k in &h.host_keys {
+                known.push_str(&format!("{} {k}\n", h.name));
+            }
+        }
+        config.push_str(&format!(
+            "Host {alias}\n  HostName {addr}\n  User {user}\n  Port {}\n  IdentityFile {}\n  IdentitiesOnly yes\n  \
+             HostKeyAlias {}\n  UserKnownHostsFile {}\n  StrictHostKeyChecking yes\n  BatchMode yes\n  \
+             ConnectTimeout 10\n  ServerAliveInterval 15\n\n",
+            h.port,
+            key_file.display(),
+            h.name,
+            known_hosts.display()
+        ));
+    }
+    write("known_hosts", &known)?;
+    write("config", &config)
+}
+
+/// A fresh ed25519 key pair from the host's `ssh-keygen`, made in `tmp` (created 0700, removed
+/// again whatever happens). Returns (private, public).
+pub async fn generate_key(keygen: &Path, tmp: &Path, comment: &str) -> anyhow::Result<(String, String)> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(tmp)?;
+    let made = async {
+        let key = tmp.join("key");
+        let out = tokio::process::Command::new(keygen)
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", comment, "-f"])
+            .arg(&key)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await
+            .with_context(|| format!("running {}", keygen.display()))?;
+        ensure!(
+            out.status.success(),
+            "ssh-keygen failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        let private = tokio::fs::read_to_string(&key).await?;
+        let public = tokio::fs::read_to_string(key.with_extension("pub")).await?;
+        anyhow::Ok((private, public.trim().to_owned()))
+    }
+    .await;
+    let _ = tokio::fs::remove_dir_all(tmp).await;
+    made
+}
+
+/// Probes every set-up host once: `ssh -F <cfg> <name> true`, all at once, 15 s each.
+pub async fn probe_round(sched: &Arc<Scheduler>, ssh: &Path) -> anyhow::Result<()> {
+    let hosts: Vec<Host> = sched
+        .db()
+        .call(|c| list(c))
+        .await?
+        .into_iter()
+        .filter(|h| !h.pending())
+        .collect();
+    if hosts.is_empty() {
+        return Ok(());
+    }
+    let vault = sched.vault().cloned().context("no secrets vault")?;
+    let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
+    // HyperHQ's own reads, every 30 s: not audited (like gate polls); a run's read is.
+    let keys = sched
+        .db()
+        .call(move |c| {
+            names
+                .iter()
+                .map(|n| vault.read(c, &key_secret(n), Who::SYSTEM))
+                .collect::<anyhow::Result<Vec<_>>>()
+        })
+        .await?;
+    let now = now_ms();
+    let mut entries = Vec::new();
+    for (h, key) in hosts.into_iter().zip(keys) {
+        match key {
+            Some(k) => entries.push((h.name.clone(), h, k)),
+            None => {
+                sched
+                    .hosts_board()
+                    .record(&h.name, false, Some("its key secret is missing".into()), now);
+            }
+        }
+    }
+    // Under the run-private root, which the worker empties at start should a round be cut off.
+    let dir = sched.run_private_dir(&format!("probe-{}", crate::db::new_id()));
+    let cfg = write_ssh_dir(&dir, &entries);
+    let results = match &cfg {
+        Ok(cfg) => {
+            let mut set = tokio::task::JoinSet::new();
+            for (name, ..) in &entries {
+                let (ssh, cfg, name) = (ssh.to_owned(), cfg.clone(), name.clone());
+                set.spawn(async move {
+                    let r = probe(&ssh, &cfg, &name).await;
+                    (name, r)
+                });
+            }
+            set.join_all().await
+        }
+        Err(_) => Vec::new(),
+    };
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    cfg?;
+    for (name, result) in results {
+        let (ok, error) = match result {
+            Ok(()) => (true, None),
+            Err(e) => (false, Some(e)),
+        };
+        match sched.hosts_board().record(&name, ok, error, now_ms()) {
+            Change::Lost => {
+                let n = sched.stop_host_runs(&name).await;
+                tracing::warn!(host = %name, runs = n, "remote host lost; its runs wait for it");
+            }
+            Change::Back => sched.poke(),
+            Change::None => {}
+        }
+    }
+    Ok(())
+}
+
+/// Probes every 30 s and whenever a host was saved; logs failures at most every 10 minutes.
+pub async fn probe_loop(sched: Arc<Scheduler>) {
+    let ssh = Path::new("ssh");
+    let mut last_log: Option<tokio::time::Instant> = None;
+    loop {
+        if let Err(e) = probe_round(&sched, ssh).await
+            && last_log.is_none_or(|t| t.elapsed() > Duration::from_secs(600))
+        {
+            tracing::warn!("remote host probe: {e:#}");
+            last_log = Some(tokio::time::Instant::now());
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+            _ = sched.hosts_changed.notified() => {}
+        }
+    }
+}
+
+/// One `ssh <name> true`; the error is the last line ssh printed (≤ 200 characters).
+async fn probe(ssh: &Path, cfg: &Path, name: &str) -> Result<(), String> {
+    let run = tokio::process::Command::new(ssh)
+        .arg("-F")
+        .arg(cfg)
+        .args([name, "true"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(Duration::from_secs(15), run).await {
+        Err(_) => Err("no answer within 15 s".into()),
+        Ok(Err(e)) => Err(format!("ssh did not start: {e}")),
+        Ok(Ok(out)) if out.status.success() => Ok(()),
+        Ok(Ok(out)) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let line = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("ssh failed");
+            Err(line.trim().chars().take(200).collect())
+        }
+    }
+}
+
 fn count(g: &BoardInner, host: &str) -> u32 {
     g.picks.values().filter(|p| p.iter().any(|(_, h)| h == host)).count() as u32
 }
@@ -465,5 +654,60 @@ mod tests {
         assert_eq!((h.ok, h.checked_ms), (Some(false), Some(7)));
         b.forget("mac");
         assert_eq!(b.health("mac"), Health::default());
+    }
+
+    #[test]
+    fn ssh_config_has_pinned_key_and_batch_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("ssh");
+        let mac = Host {
+            target: Some("agent@mac.ts.net".into()),
+            port: 2222,
+            ..host("mac", &["xcode"])
+        };
+        let cfg = write_ssh_dir(&dir, &[("xcode".into(), mac, "PRIVATE".into())]).unwrap();
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        for want in [
+            "Host xcode\n",
+            "HostName mac.ts.net",
+            "User agent",
+            "Port 2222",
+            "HostKeyAlias mac",
+            "IdentitiesOnly yes",
+            "StrictHostKeyChecking yes",
+            "BatchMode yes",
+            "ConnectTimeout 10",
+            "ServerAliveInterval 15",
+        ] {
+            assert!(text.contains(want), "{want:?} missing in\n{text}");
+        }
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&dir.join("key-mac")), 0o600);
+        assert_eq!(std::fs::read_to_string(dir.join("key-mac")).unwrap(), "PRIVATE\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("known_hosts")).unwrap(),
+            "mac ssh-ed25519 AAAAC3Nza\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn generate_key_returns_pair_and_cleans_up() {
+        let keygen = Path::new("/usr/bin/ssh-keygen");
+        if !keygen.exists() {
+            eprintln!("skipped: no ssh-keygen");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (private, public) = generate_key(keygen, &tmp.path().join("kg"), "hyperhq-test-mac")
+            .await
+            .unwrap();
+        assert!(
+            public.starts_with("ssh-ed25519 ") && public.ends_with("hyperhq-test-mac"),
+            "{public}"
+        );
+        assert!(private.contains("OPENSSH PRIVATE KEY"));
+        assert!(!tmp.path().join("kg").exists());
     }
 }

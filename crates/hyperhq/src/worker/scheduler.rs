@@ -107,6 +107,10 @@ pub struct Scheduler {
     tick_lock: Mutex<()>,
     shutting_down: AtomicBool,
     last_tick_ms: AtomicI64,
+    /// Remote hosts' health and which run uses which host (`hosts`).
+    hosts: super::hosts::Board,
+    /// Fired when a host was saved: the probe loop checks at once.
+    pub hosts_changed: Notify,
 }
 
 impl Scheduler {
@@ -121,6 +125,8 @@ impl Scheduler {
             tick_lock: Mutex::new(()),
             shutting_down: AtomicBool::new(false),
             last_tick_ms: AtomicI64::new(0),
+            hosts: super::hosts::Board::default(),
+            hosts_changed: Notify::new(),
         })
     }
 
@@ -1269,6 +1275,31 @@ impl Scheduler {
                 Ok(())
             })
             .await
+    }
+
+    pub fn hosts_board(&self) -> &super::hosts::Board {
+        &self.hosts
+    }
+
+    /// Stops the task runs and chats that use `host` (it failed two probes in a row): they are
+    /// requeued without an attempt counted (`StopReason::HostLost`).
+    pub async fn stop_host_runs(&self, host: &str) -> usize {
+        let runs = self.hosts.runs_on(host);
+        let (running, chats) = (self.running.lock().await, self.chats.lock().await);
+        let mut n = 0;
+        for id in &runs {
+            let stop = running
+                .get(id)
+                .map(|r| r.stop.send(Some(StopReason::HostLost)).is_ok())
+                .or_else(|| {
+                    chats
+                        .values()
+                        .find(|c| c.is_run(id))
+                        .map(|c| c.stop(StopReason::HostLost))
+                });
+            n += usize::from(stop == Some(true));
+        }
+        n
     }
 
     pub async fn stop_run(&self, run_id: &str, why: StopReason) -> bool {
@@ -3061,5 +3092,95 @@ mod tests {
             items.iter().all(|i| i.kind == "review"),
             "a resume failure is not a run failure"
         );
+    }
+
+    fn remote(name: &str, labels: &[&str]) -> crate::worker::hosts::Host {
+        crate::worker::hosts::Host {
+            name: name.into(),
+            target: Some(format!("agent@{name}.ts.net")),
+            port: 22,
+            public_key: None,
+            host_keys: vec!["ssh-ed25519 AAAAC3Nza".into()],
+            labels: labels.iter().map(|s| s.to_string()).collect(),
+            max_runs: 1,
+            paused: false,
+        }
+    }
+
+    /// Saves hosts with a key each (pending hosts without one).
+    async fn save_hosts(s: &Scheduler, hosts: Vec<crate::worker::hosts::Host>) {
+        let vault = s.vault().unwrap().clone();
+        s.db.call(move |c| {
+            for h in &hosts {
+                crate::worker::hosts::save(c, h)?;
+                if !h.pending() {
+                    vault.put(c, &crate::worker::hosts::key_secret(&h.name), "KEY", Who::SYSTEM)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// An `ssh` that answers for `ok-host` only and logs its arguments.
+    fn fake_ssh(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let (ssh, log) = (dir.join("fake-ssh"), dir.join("ssh.log"));
+        std::fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> {}\ncase \"$3\" in ok-host) exit 0;; *) echo 'Connection refused' >&2; exit 255;; esac\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (ssh, log)
+    }
+
+    #[tokio::test]
+    async fn probe_round_records_and_skips_pending() {
+        let f = fixture(Limits::default());
+        let (ssh, log) = fake_ssh(f._dir.path());
+        save_hosts(
+            &f.s,
+            vec![
+                remote("ok-host", &[]),
+                remote("down", &[]),
+                crate::worker::hosts::Host {
+                    target: None,
+                    ..remote("waiting", &[])
+                },
+            ],
+        )
+        .await;
+        crate::worker::hosts::probe_round(&f.s, &ssh).await.unwrap();
+        let b = f.s.hosts_board();
+        assert_eq!(b.health("ok-host").ok, Some(true));
+        let down = b.health("down");
+        assert_eq!(
+            (down.ok, down.error.as_deref()),
+            (Some(false), Some("Connection refused"))
+        );
+        let log = std::fs::read_to_string(log).unwrap();
+        assert_eq!(log.lines().count(), 2, "{log}");
+        assert!(!log.contains("waiting"));
+        let reads: i64 =
+            f.s.db
+                .call(|c| {
+                    Ok(
+                        c.query_row("SELECT COUNT(*) FROM audit WHERE action='secret.read'", [], |r| {
+                            r.get(0)
+                        })?,
+                    )
+                })
+                .await
+                .unwrap();
+        assert_eq!(reads, 0, "probes are not audited");
+        let left = std::fs::read_dir(f._dir.path().join("run-secrets"))
+            .map(|d| d.count())
+            .unwrap_or(0);
+        assert_eq!(left, 0, "the probe's key files are gone");
     }
 }

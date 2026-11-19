@@ -30,6 +30,16 @@ pub struct ChatSession {
     stop: Arc<watch::Sender<Option<StopReason>>>,
 }
 
+impl ChatSession {
+    pub(super) fn is_run(&self, run_id: &str) -> bool {
+        self.run_id == run_id
+    }
+
+    pub(super) fn stop(&self, why: StopReason) -> bool {
+        self.stop.send(Some(why)).is_ok()
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Chat {
     pub id: String,
