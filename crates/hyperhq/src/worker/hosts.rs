@@ -4,6 +4,8 @@
 //! label is reachable, not paused and has a free slot. The private key is the company secret
 //! `HOST_KEY_<NAME>`, made on the server and never shown.
 
+use std::collections::HashMap;
+
 use anyhow::{Context, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -131,6 +133,147 @@ pub fn delete(c: &Connection, name: &str, who: Who) -> anyhow::Result<bool> {
     Ok(c.execute("DELETE FROM hosts WHERE name=?1", [name])? > 0)
 }
 
+/// What the last probes of a host found; kept in memory only.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Health {
+    /// `None` until the first probe answered.
+    pub ok: Option<bool>,
+    pub checked_ms: Option<i64>,
+    pub last_ok_ms: Option<i64>,
+    pub error: Option<String>,
+}
+
+/// What a probe result changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    None,
+    /// The second failed probe in a row: runs on the host are paused.
+    Lost,
+    /// Reachable again (or for the first time): waiting runs may start.
+    Back,
+}
+
+#[derive(Default)]
+struct BoardInner {
+    health: HashMap<String, Health>,
+    failures: HashMap<String, u32>,
+    /// run id → (label, host) per label the run asked for.
+    picks: HashMap<String, Vec<(String, String)>>,
+}
+
+/// Host health and which run uses which host, shared by the probe loop, the scheduler and the API.
+#[derive(Default)]
+pub struct Board {
+    inner: std::sync::Mutex<BoardInner>,
+}
+
+impl Board {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BoardInner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn record(&self, host: &str, ok: bool, error: Option<String>, now: i64) -> Change {
+        let mut g = self.lock();
+        let h = g.health.entry(host.to_owned()).or_default();
+        let was_ok = h.ok == Some(true);
+        h.ok = Some(ok);
+        h.checked_ms = Some(now);
+        if ok {
+            h.last_ok_ms = Some(now);
+            h.error = None;
+            g.failures.remove(host);
+            return if was_ok { Change::None } else { Change::Back };
+        }
+        h.error = error;
+        let n = g.failures.entry(host.to_owned()).or_default();
+        *n += 1;
+        if *n == 2 { Change::Lost } else { Change::None }
+    }
+
+    pub fn health(&self, host: &str) -> Health {
+        self.lock().health.get(host).cloned().unwrap_or_default()
+    }
+
+    /// How many runs use the host now.
+    pub fn in_use(&self, host: &str) -> u32 {
+        count(&self.lock(), host)
+    }
+
+    /// Picks a usable host for every label and records it for `run_id`; `None` if one is missing.
+    pub fn claim(&self, run_id: &str, hosts: &[Host], labels: &[String]) -> Option<Vec<(String, String)>> {
+        let mut g = self.lock();
+        let got = choose(&g, hosts, labels).ok()?;
+        g.picks.insert(run_id.to_owned(), got.clone());
+        Some(got)
+    }
+
+    /// The labels `claim` could not serve right now.
+    pub fn missing(&self, hosts: &[Host], labels: &[String]) -> Vec<String> {
+        choose(&self.lock(), hosts, labels).err().unwrap_or_default()
+    }
+
+    pub fn picked(&self, run_id: &str) -> Vec<(String, String)> {
+        self.lock().picks.get(run_id).cloned().unwrap_or_default()
+    }
+
+    pub fn release(&self, run_id: &str) {
+        self.lock().picks.remove(run_id);
+    }
+
+    /// The runs using `host`.
+    pub fn runs_on(&self, host: &str) -> Vec<String> {
+        let g = self.lock();
+        let mut runs: Vec<String> = g
+            .picks
+            .iter()
+            .filter(|(_, p)| p.iter().any(|(_, h)| h == host))
+            .map(|(r, _)| r.clone())
+            .collect();
+        runs.sort();
+        runs
+    }
+
+    /// Drops a deleted host's health; its runs keep their picks until they end.
+    pub fn forget(&self, host: &str) {
+        let mut g = self.lock();
+        g.health.remove(host);
+        g.failures.remove(host);
+    }
+}
+
+fn count(g: &BoardInner, host: &str) -> u32 {
+    g.picks.values().filter(|p| p.iter().any(|(_, h)| h == host)).count() as u32
+}
+
+/// For every label a reachable, not paused, set-up host with room (least busy first, then by
+/// name); a host already chosen for this run serves its other labels without counting twice.
+/// `Err` lists the labels nothing can serve now.
+fn choose(g: &BoardInner, hosts: &[Host], labels: &[String]) -> Result<Vec<(String, String)>, Vec<String>> {
+    let mut got: Vec<(String, String)> = Vec::new();
+    let mut missing = Vec::new();
+    for l in labels {
+        if let Some((_, h)) = got
+            .iter()
+            .find(|(_, h)| hosts.iter().any(|x| &x.name == h && x.has_label(l)))
+        {
+            got.push((l.clone(), h.clone()));
+            continue;
+        }
+        let best = hosts
+            .iter()
+            .filter(|h| h.has_label(l) && !h.pending() && !h.paused)
+            .filter(|h| g.health.get(&h.name).is_some_and(|x| x.ok == Some(true)))
+            .map(|h| (count(g, &h.name), h))
+            .filter(|(n, h)| *n < h.max_runs)
+            .min_by(|(a, x), (b, y)| a.cmp(b).then(x.name.cmp(&y.name)));
+        match best {
+            Some((_, h)) => got.push((l.clone(), h.name.clone())),
+            None => missing.push(l.clone()),
+        }
+    }
+    if missing.is_empty() { Ok(got) } else { Err(missing) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +370,100 @@ mod tests {
         assert_eq!(get(&c, "mac").unwrap(), None);
         assert_eq!(vault.read(&c, "HOST_KEY_MAC", Who::SYSTEM).unwrap(), None);
         assert_eq!(key_secret("mac-mini"), "HOST_KEY_MAC-MINI");
+    }
+
+    fn up(b: &Board, h: &str) {
+        b.record(h, true, None, 1);
+    }
+
+    fn labels(l: &[&str]) -> Vec<String> {
+        l.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn pick(name: &str) -> Vec<(String, String)> {
+        vec![("xcode".into(), name.into())]
+    }
+
+    #[test]
+    fn claim_needs_reachable_unpaused_host_with_room() {
+        let b = Board::default();
+        let hosts = vec![host("mac", &["xcode"])];
+        let want = labels(&["xcode"]);
+        assert_eq!(b.claim("r1", &hosts, &want), None, "unknown health");
+        up(&b, "mac");
+        assert_eq!(b.claim("r1", &hosts, &want), Some(pick("mac")));
+        assert_eq!(b.picked("r1"), pick("mac"));
+        assert_eq!(b.claim("r2", &hosts, &want), None, "max_runs 1");
+        b.release("r1");
+        assert_eq!(b.in_use("mac"), 0);
+        assert_eq!(b.claim("r2", &hosts, &want), Some(pick("mac")));
+        b.release("r2");
+        let paused = vec![Host {
+            paused: true,
+            ..host("mac", &["xcode"])
+        }];
+        assert_eq!(b.claim("r3", &paused, &want), None, "paused");
+        let pending = vec![Host {
+            target: None,
+            ..host("mac", &["xcode"])
+        }];
+        assert_eq!(b.claim("r3", &pending, &want), None, "pending");
+        assert!(b.picked("r3").is_empty());
+    }
+
+    #[test]
+    fn claim_prefers_least_busy() {
+        let b = Board::default();
+        let hosts = vec![
+            Host {
+                max_runs: 2,
+                ..host("a", &["xcode"])
+            },
+            Host {
+                max_runs: 2,
+                ..host("b", &["xcode"])
+            },
+        ];
+        up(&b, "a");
+        up(&b, "b");
+        assert_eq!(b.claim("r1", &hosts, &labels(&["xcode"])), Some(pick("a")));
+        assert_eq!(b.claim("r2", &hosts, &labels(&["xcode"])), Some(pick("b")));
+        assert_eq!(b.runs_on("a"), vec!["r1".to_string()]);
+    }
+
+    #[test]
+    fn two_labels_on_one_host_count_once() {
+        let b = Board::default();
+        let hosts = vec![host("mac", &["xcode", "ios"])];
+        up(&b, "mac");
+        let got = b.claim("r1", &hosts, &labels(&["xcode", "ios"])).unwrap();
+        assert_eq!(got, vec![("xcode".into(), "mac".into()), ("ios".into(), "mac".into())]);
+        assert_eq!(b.in_use("mac"), 1);
+    }
+
+    #[test]
+    fn missing_names_unserved_labels() {
+        let b = Board::default();
+        let hosts = vec![host("mac", &["xcode"])];
+        up(&b, "mac");
+        assert_eq!(b.missing(&hosts, &labels(&["xcode", "gpu"])), labels(&["gpu"]));
+    }
+
+    #[test]
+    fn lost_on_second_failure_only() {
+        let b = Board::default();
+        assert_eq!(b.record("mac", false, Some("refused".into()), 1), Change::None);
+        assert_eq!(b.record("mac", false, None, 2), Change::Lost);
+        assert_eq!(b.record("mac", false, None, 3), Change::None);
+        assert_eq!(b.record("mac", true, None, 4), Change::Back);
+        assert_eq!(b.health("mac").last_ok_ms, Some(4));
+        assert_eq!(b.record("mac", false, None, 5), Change::None);
+        // One failure is no loss, but the host still counts as back (waiting runs may go).
+        assert_eq!(b.record("mac", true, None, 6), Change::Back);
+        assert_eq!(b.record("mac", false, None, 7), Change::None);
+        let h = b.health("mac");
+        assert_eq!((h.ok, h.checked_ms), (Some(false), Some(7)));
+        b.forget("mac");
+        assert_eq!(b.health("mac"), Health::default());
     }
 }
