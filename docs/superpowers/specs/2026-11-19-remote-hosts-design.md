@@ -24,6 +24,10 @@ agent to it, and the agent is only active while the Mac is reachable and only wo
   after two failed probes in a row (60–90 s) HyperHQ stops the run and requeues it without
   counting an attempt; once the host is back the task resumes its session. A live chat on that
   host ends with a note in the chat saying why.
+- Setting up a Mac is one command and one paste: "Add Mac" in HyperHQ makes the key pair on the
+  server and shows a command with the public key; the owner runs it on the Mac with `sudo`; the
+  script prepares everything and prints one line without secrets, which the owner pastes back.
+  The private key never leaves the server.
 - A pause switch per host: while the owner needs the Mac (presentation, battery), no new run or
   chat picks it; running ones go on. Tasks wait as for an unreachable host.
 
@@ -54,7 +58,14 @@ agent to it, and the agent is only active while the Mac is reachable and only wo
 - Rights come from the AGENT.md field (guarded like `secrets:`), not from department grants.
 - A dedicated non-admin macOS user is the recommended setup. Whether the Simulator boots over
   SSH for a user without a GUI session while the owner works on the Mac is open; a 10-minute
-  spike on the owner's MacBook (with the owner's go) settles the guide, not the code.
+  spike on the owner's MacBook (with the owner's go) settles the guide, not the code. The same
+  spike tries watching the agent live: Screen Sharing into the agent user's own virtual session
+  through an SSH tunnel to `localhost`; if it works, it goes into the guide. Until then the
+  agent shows its work as screenshots / short clips (`simctl io … screenshot|recordVideo`).
+- `--from <server IP>` is optional and only named in the guide: the worker does not know its
+  Tailscale address reliably.
+- `authorized_keys` uses `restrict,pty`: no port or socket forwarding. A later remote runner
+  needs forwarding and changes this.
 - A task that fails because the Mac sleeps; it must wait.
 
 ## Approaches considered
@@ -65,7 +76,8 @@ agent to it, and the agent is only active while the Mac is reachable and only wo
 2. **Remote runner: the agent's CLI runs on the Mac.** Best for coding on the Mac (native
    Read/Edit), but needs HyperHQ, the CLI and a sandbox on macOS; 4–6 days. Deferred.
 3. **Agent stays on the server, works on the host over SSH, HyperHQ gates on host health (chosen,
-   "2+").** About 2 days with labels, per-host limit, pause switch and pause-on-loss; the host list and the health check are the base the remote runner
+   "2+").** About 2.5 days with labels, per-host limit, pause switch, pause-on-loss and the Mac
+   setup script; the host list and the health check are the base the remote runner
    reuses. Trade-off: the agent edits files on the Mac only through shell commands; builds and
    tests run there via `rsync` + `ssh … xcodebuild`.
 
@@ -79,7 +91,8 @@ tailscale/tailscale `ssh/tailssh`, PR #12081).
 
 Migration `030_hosts.sql`: table `hosts` like `connectors` (`name TEXT PRIMARY KEY`, `config`
 JSON). Config: `target` (`user@host`), `port` (default 22), `key_secret` (name of the company
-secret holding the private key), `host_keys` (public host key lines, the host field of pasted
+secret holding the private key), `public_key` (its public half, to show the setup command
+again), `host_keys` (public host key lines, the host field of pasted
 `ssh-keyscan` output stripped), `labels` (list), `max_runs` (≥ 1, default 1), `paused` (bool,
 default false; probes go on while paused, so the page still shows reachability). Names and labels:
 `[a-z0-9-]`, ≤ 32 chars. A host's name counts as one of its labels, so `hosts: [mac]` works
@@ -90,7 +103,13 @@ Health lives in memory only (lost on restart, first probe within seconds): per h
 
 ### Module `src/worker/hosts.rs`
 
-- CRUD like `connectors.rs` (`validate`, `save`, `get`, `list`, `delete`).
+- CRUD like `connectors.rs` (`validate`, `save`, `get`, `list`, `delete`). A host without
+  `target` or `host_keys` is *pending* (made by "Add Mac", script not run yet): never probed,
+  never picked, shown as "waiting for setup".
+- `generate_key(name)`: `ssh-keygen -t ed25519 -N '' -C hyperhq-<slug>-<name>` into a temporary
+  0700 dir, the private key straight into the vault as secret `HOST_KEY_<NAME>` (audited
+  `secret.write` by the admin), the public key into the host's config, the dir removed. Uses the
+  host's `ssh-keygen` (package `openssh-client`, already needed for `ssh`); no new crate.
 - `write_ssh_dir(dir, hosts)`: writes `config`, `known_hosts` and `key-<name>` (0600, dir 0700).
   One `Host` block per alias: `HostName`, `User`, `Port`, `IdentityFile`, `IdentitiesOnly yes`,
   `HostKeyAlias <name>`, `UserKnownHostsFile`, `StrictHostKeyChecking yes`, `BatchMode yes`,
@@ -141,15 +160,35 @@ the task then waits.
 - `GET /hosts` (members: name, labels, status, `in_use`; admins also the config),
   `PUT /hosts/{name}` (`?create=true` → 409 on an existing name), `DELETE /hosts/{name}`;
   `ManageCompany` for writes; audited as `host.set` / `host.delete`.
+- `POST /hosts/{name}/key`: makes a pending host (if missing) and a fresh key pair (replacing an
+  older one; the Mac then needs the script again), returns the public key. The private key is
+  never returned by any route.
 - `GET /queue`: new field `waiting_for_hosts` (labels without a usable host right now) per run.
 - Web: `web/src/views/company/Hosts.tsx`, copied from `Connectors.tsx`, in the Integrations
   group of `ADMIN_SECTIONS`: list with status dot, last contact, error; form with name, address,
   port, key secret (pick from secrets), host key (textarea), labels, runs at once; a pause
   switch in each list row (a `PUT` with `paused` flipped, audited like any change).
+  "Add Mac": asks for a name and labels (default `xcode`), calls `POST /hosts/{name}/key`, shows
+  the command `sudo sh ops/mac-host-setup.sh --name <name> --key '<public key>'` with a copy
+  button and a field to paste the script's line; pasting fills `target`, `port` and `host_keys`
+  in the form (parsed in the browser), saving is the normal `PUT`.
   `Task.tsx` `queuedNote`: "waiting for host xcode" when the queue says so.
 
 ### Ops and docs
 
+- `ops/mac-host-setup.sh` (POSIX `sh`, run with `sudo` from the owner's account on the Mac,
+  idempotent): checks macOS and root; creates `hyperhq-agent` with `sysadminctl` (not admin,
+  random password nobody needs, hidden from the login window); writes its `authorized_keys` with
+  the given key, prefixed `restrict,pty` (no forwarding; agents need a shell, not tunnels) and
+  `from="<ip>"` when `--from <server IP>` is given; turns on Remote Login and, if Remote Login is
+  limited to listed users (`com.apple.access_ssh`), adds the agent user without changing who
+  else may log in; if Xcode is installed: `xcodebuild -license accept`, `DevToolsSecurity
+  -enable`, the user into `_developer`; address = the Tailscale DNS name if Tailscale runs, else
+  `<LocalHostName>.local`; host key from `/etc/ssh/ssh_host_ed25519_key.pub`. Prints one JSON
+  line `{"hyperhq_host":1,"name":…,"target":…,"port":22,"host_keys":[…]}`.
+  `--remove` deletes the user and its home and says that Remote Login was left as it is.
+  Screen Recording / Accessibility cannot be granted by a script (macOS privacy settings) and
+  stay manual.
 - `ops/README.md`, new section "A Mac as remote host": Remote Login only for a dedicated
   non-admin user, key pair made on the server and stored as company secret, `authorized_keys` on
   the Mac, host key via `ssh-keyscan`, Xcode + command line tools for that user, auto-login (the
@@ -168,7 +207,9 @@ Unit tests: host validation, ssh config rendering, `pick` (labels, health, `max_
 `hosts` parsing and `grants_beyond`; scheduler: a run waits while its host is unreachable,
 starts once it is reachable, respects `max_runs`, skips paused hosts; a running run whose host
 fails two probes is requeued without an attempt counted and keeps its session, one failed probe
-does nothing; probe with a fake `ssh`; API CRUD + audit +
+does nothing; probe with a fake `ssh`; key generation stores the private key only in the vault
+and returns only the public one; a pending host is never probed or picked; the setup script
+passes `sh -n` (and `shellcheck` if installed); the web import parses the script's line; API CRUD + audit +
 member view; chat refusal. `pnpm test` for the web part.
 
 Not tested here: a real Mac over SSH (needs the owner's go to enable Remote Login on a Mac or a
