@@ -322,7 +322,7 @@ export function PasswordForm() {
         <input type="password" autoComplete="new-password" minLength={12} value={next} onChange={(e) => setNext(e.target.value)} required />
       </label>
       <ErrorLine error={act.error} />
-      {saved && <p className="hint">Changed. Your other sessions were logged out and Telegram was disconnected; connect it again under Notifications.</p>}
+      {saved && <p className="hint">Changed. Your other sessions were logged out, and a connected Telegram chat was disconnected.</p>}
       <div><Button variant="primary" type="submit" disabled={act.busy}>Change password</Button></div>
     </form>
   );

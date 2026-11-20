@@ -1244,6 +1244,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unlinks, [format!("human:{ada}")]);
+
+        // The Owner resetting Ada's password unlinks her too.
+        seed_link(&st, &ada).await;
+        crate::front::add_user(&st.cfg, "root", "root@example.org", "Root", PW, true).unwrap();
+        let login = json!({"username": "root", "password": PW}).to_string();
+        let (_, h) = send_with(
+            crate::front::public_router(st.clone()),
+            "POST",
+            "/auth/login",
+            &login,
+            &[("content-type", "application/json")],
+        )
+        .await;
+        let cookie = h
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let body = json!({"password": "a third horse battery"}).to_string();
+        let ((s, v), _) = send_with(
+            crate::front::public_router(st.clone()),
+            "PATCH",
+            &format!("/api/users/{ada}"),
+            &body,
+            &[("content-type", "application/json"), ("cookie", &cookie)],
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+        assert!(rows(&st).await.is_empty(), "the reset unlinked Telegram");
+    }
+
+    async fn seed_link(st: &FrontState, user: &str) {
+        let u = user.to_owned();
+        st.db
+            .call(move |c| {
+                Ok(c.execute(
+                    "INSERT INTO user_channels(user_id, kind, config, enabled) VALUES(?1, 'telegram', '{\"kind\":\"telegram\",\"chat_id\":\"42\",\"verified\":true}', 1)",
+                    [u],
+                )?)
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
