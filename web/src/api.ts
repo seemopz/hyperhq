@@ -19,6 +19,7 @@ export async function api<T>(method: string, path: string, body?: unknown, keepa
     credentials: "same-origin",
     keepalive,
   });
+  if (newVersion(res.headers.get("x-hyperhq-version"))) window.dispatchEvent(new Event(NEW_VERSION));
   const text = await res.text();
   let data: unknown = null;
   try {
@@ -37,6 +38,23 @@ export async function api<T>(method: string, path: string, body?: unknown, keepa
 }
 
 export const SESSION_ENDED = "hyperhq:session-ended";
+
+/// The server was updated while this tab runs the bundle it loaded before: the app offers a reload.
+export const NEW_VERSION = "hyperhq:new-version";
+let firstVersion: string | null = null;
+let announced = false;
+
+/// True once, for the first answer whose `x-hyperhq-version` differs from the first one this tab saw.
+/// A missing header (an error before the proxy, an older server) never counts.
+/// shortcut: a tab loaded between `hyperhq-update`'s binary swap and its web swap (seconds) keeps the
+/// old bundle unflagged; compare against a build-time version if that ever matters.
+export function newVersion(v: string | null): boolean {
+  if (!v) return false;
+  firstVersion ??= v;
+  if (v === firstVersion || announced) return false;
+  announced = true;
+  return true;
+}
 
 /// A text file, never parsed as JSON. A failed load throws, so an error page never ends up in an
 /// editor where saving would write it back over the file.
@@ -150,6 +168,8 @@ export interface Run {
   /// Set when the run ends.
   tokens: number | null;
   cost_usd: number | null;
+  /// A queued run's remote host labels that have no usable host right now.
+  waiting_for_hosts?: string[];
 }
 
 /// A running run (`/live`). Run and task are null when the reader may not see them (someone else's chat).

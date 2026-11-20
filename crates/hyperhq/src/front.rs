@@ -874,6 +874,10 @@ async fn proxy(State(st): S, Path(rest): Path<String>, req: Request) -> Response
             // Agent-made files come through here: the browser must never guess a scriptable type.
             resp.headers_mut()
                 .insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+            // An open tab compares it with the first one it saw and offers a reload after an update.
+            // Only here, behind the login: /health and the login page name no version.
+            resp.headers_mut()
+                .insert("x-hyperhq-version", HeaderValue::from_static(env!("CARGO_PKG_VERSION")));
             resp
         }
         Err(e) => {
@@ -2318,6 +2322,22 @@ pub(crate) mod tests {
         fake_worker(st.cfg.worker_socket("one"), true);
         let (s, v) = authed(&st, "GET", "/api/company/tasks/t1", "").await;
         assert_eq!((s, v), (StatusCode::OK, json!({"id": "t1"})));
+        let cookie = session(&st).await;
+        let (_, h) = send_with(
+            public_router(st.clone()),
+            "GET",
+            "/api/company/tasks/t1",
+            "",
+            &[("cookie", &cookie)],
+        )
+        .await;
+        assert_eq!(
+            h.get("x-hyperhq-version").unwrap(),
+            env!("CARGO_PKG_VERSION"),
+            "the web UI's reload hint reads it"
+        );
+        let (_, h) = send_with(public_router(st.clone()), "GET", "/health", "", &[]).await;
+        assert!(h.get("x-hyperhq-version").is_none(), "no version before the login");
         let (s, v) = authed(&st, "GET", "/api/company/tasks/Bericht%20Q3%3F%C3%BC.md", "").await;
         assert_eq!(
             (s, v),

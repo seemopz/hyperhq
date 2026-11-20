@@ -48,7 +48,10 @@ const failed = (r: Run) => r.status === "finished" && r.outcome !== "success";
 const runState = (r: Run) => (r.status === "finished" ? (r.outcome ?? "finished") : r.status).replace(/_/g, " ");
 /// What a queued run waits for: its backoff, or, once due, whatever holds it (a run limit, a pause, a used-up budget).
 export const queuedNote = (r: Run, now: number) =>
-  r.status !== "queued" ? null : r.not_before_ms > now ? `retry at ${when(r.not_before_ms)}` : "waiting to start";
+  r.status !== "queued" ? null
+    : r.not_before_ms > now ? `retry at ${when(r.not_before_ms)}`
+    : r.waiting_for_hosts?.length ? `waiting for host ${r.waiting_for_hosts.join(", ")}`
+    : "waiting to start";
 const runTone = (r: Run) => (r.status === "running" ? "sky" : failed(r) ? "warn" : "muted");
 const PRIO: Record<string, [string, string]> = { urgent: ["!!", "warn"], high: ["!", "vio"], low: ["↓", "muted"] };
 const TONE: Record<string, string> = { in_progress: "vio", in_review: "vio", blocked: "warn", done: "ok" };

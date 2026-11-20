@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { api, ApiError, co, getLive, SESSION_ENDED, type Agent, type SearchHits, type Task, type User } from "./api";
+import { api, ApiError, co, getLive, NEW_VERSION, SESSION_ENDED, type Agent, type SearchHits, type Task, type User } from "./api";
 import { ADMIN_GROUPS, ADMIN_SECTIONS, adminGroup, groupSections, href, useRoute, type AdminSection, type Route } from "./router";
 import { movePane, useHotkeyHandler, useHotkeyList, useHotkeys, type Hotkey } from "./hotkeys";
 import { Dashboard } from "./views/Dashboard";
@@ -7,7 +7,7 @@ import { Inbox } from "./views/Inbox";
 import { Board } from "./views/Board";
 import { TaskView } from "./views/Task";
 import { Agents, AgentView } from "./views/Agents";
-import { ClaudeAccess, CompanyView, ConnectorsView, SecretsView, type CompanySection } from "./views/Company";
+import { ClaudeAccess, CompanyView, ConnectorsView, HostsView, SecretsView, type CompanySection } from "./views/Company";
 import { Costs } from "./views/Costs";
 import { Departments, DepartmentView } from "./views/Departments";
 import { ChatView } from "./views/Chat";
@@ -114,6 +114,13 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
       .catch((e) => setStatus(shellState(e instanceof ApiError ? e.status : 0)));
   }, [attempt]);
   const ready = status === "ready" && role !== null;
+  // No auto-reload: it would lose unsent drafts.
+  const [updated, setUpdated] = useState(false);
+  useEffect(() => {
+    const on = () => setUpdated(true);
+    window.addEventListener(NEW_VERSION, on);
+    return () => window.removeEventListener(NEW_VERSION, on);
+  }, []);
   // A new page starts at its top with the focus on its content (not on the first render: the page has nothing to announce yet).
   const mainRef = useRef<HTMLElement>(null);
   const first = useRef(true);
@@ -320,6 +327,7 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
                   {route.view === "admin" && (role !== "admin" || route.section === "system"
                     ? <SectionPane title="admin"><NotAllowed what={route.section === "system" ? "System" : "Admin"} owner={route.section === "system"} /></SectionPane>
                     : route.section === "connectors" ? <ConnectorsView />
+                    : route.section === "hosts" ? <HostsView />
                     : route.section === "secrets" ? <SecretsView />
                     : route.section === "claude" ? <ClaudeAccess />
                     : <CompanyView section={route.section as CompanySection} />)}
@@ -327,7 +335,7 @@ function Shell({ user, onUser, onLogout }: { user: User; onUser: (u: User) => vo
               )}
           </main>
         </div>
-        <StatusLine ref={statusRef} live={ready ? liveText(agents.length, live.length, usage) : ""} onHelp={() => setPopup("help")} />
+        <StatusLine ref={statusRef} live={ready ? liveText(agents.length, live.length, usage) : ""} onHelp={() => setPopup("help")} updated={updated} />
       </div>
       {ready && <Guide user={user} role={role} route={route} />}
       {popup === "help" && <Help close={close} onGuide={() => { resetGuide(user.id); close(); }} />}
@@ -428,7 +436,7 @@ function TeamBar({ agents, runs, working }: { agents: Agent[]; runs: Map<string 
   );
 }
 
-function StatusLine({ ref, live, onHelp }: { ref: React.Ref<HTMLElement>; live: string; onHelp: () => void }) {
+function StatusLine({ ref, live, onHelp, updated }: { ref: React.Ref<HTMLElement>; live: string; onHelp: () => void; updated: boolean }) {
   const keys = useHotkeyList();
   const shown = [...keys.page, ...keys.global].filter((k) => k.status);
   return (
@@ -439,7 +447,15 @@ function StatusLine({ ref, live, onHelp }: { ref: React.Ref<HTMLElement>; live: 
         <span key={k.key} className="key"><b><Key k={k.key} /></b><span>{k.text}</span></span>
       ))}
       <span className="live">{live}</span>
+      {updated && <ReloadHint />}
     </footer>
+  );
+}
+
+/// The server runs a newer version than this tab's bundle.
+export function ReloadHint() {
+  return (
+    <button type="button" className="key reload" onClick={() => location.reload()}><b>reload</b><span>new version available</span></button>
   );
 }
 

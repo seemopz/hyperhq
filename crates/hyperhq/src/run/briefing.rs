@@ -61,8 +61,8 @@ pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
              Unless an approved plan is under way, set the status to done with the set_status tool when the work \
              is finished.\n",
         ),
-        ("resume_after_shutdown", _) => Some(
-            "# Your part\n\nYour previous run on this task was cut off by a restart. Before redoing work, check \
+        ("resume_after_shutdown" | "resume_after_host_lost", _) => Some(
+            "# Your part\n\nYour previous run on this task was cut off (a restart, or a remote host that went away). Before redoing work, check \
              the thread, your task folder and earlier results for what it already did. Do not repeat steps with \
              outside effects that already happened (comments, issues, mails, changes elsewhere). Then go on, and \
              set the status to done with the set_status tool when you are finished; while an approved plan's \
@@ -201,9 +201,11 @@ mod tests {
         );
         let resume = trigger_note("resume_after_shutdown", "in_progress").unwrap();
         assert!(
-            resume.contains("cut off by a restart") && resume.contains("Do not repeat"),
+            resume.contains("cut off (a restart") && resume.contains("Do not repeat"),
             "{resume}"
         );
+        let lost = trigger_note("resume_after_host_lost", "in_progress").unwrap();
+        assert!(lost.contains("remote host that went away"), "{lost}");
         assert!(
             resume.contains("set_status"),
             "a resumed run still finishes the task: {resume}"

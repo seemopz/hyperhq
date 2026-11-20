@@ -24,13 +24,17 @@
    Still open (also listed in the ? help under "Not yet available"):
    - Run logs only by 1 s polling, no streaming.
    - Avatars for people (agents have pixel bots, `web/src/bot.ts`); agent avatars show blocked once a live source has it (`status` prop of `Avatar`).
-3. [ ] **Claude login via web terminal.** xterm.js in the browser, PTY on the server, one `CLAUDE_CONFIG_DIR` per person. Depends on 1. ~2–3 days.
-4. [ ] **Remote worker** (variant A): whole worker on another host, sockets forwarded over SSH, one forward user per company. First check whether Tailscale SSH forwards Unix sockets. ~1 day without code, 2–3 days native (TCP + per-company token).
+3. [x] ~~**Claude login via web terminal.**~~ Dropped 2026-11-18, superseded by 1: a `claude setup-token` token pasted into Admin → Claude access does the job. A Paperclip-style CLI login on the server would not reach sandboxed runs (each gets a fresh `CLAUDE_CONFIG_DIR`), and copying its OAuth login into parallel runs breaks when one refreshes the token.
+4. [x] **Remote hosts** (replaces "remote worker, variant A", decided 2026-11-19): agents tied to SSH hosts by label (first a Mac with Xcode), probed every 30 s, runs wait for a usable host and pause when it goes away, Mac set up with `ops/mac-host-setup.sh` (design `docs/superpowers/specs/2026-11-19-remote-hosts-design.md`). Tailscale SSH was ruled out: it forwards Unix sockets only under the login user's home, `/tmp` or `/run/user/<uid>`. Still open:
+   - Try it on a real Mac: the setup script, whether the Simulator boots over SSH for a user without a graphical session, and watching the agent live (Screen Sharing into its own session through an SSH tunnel).
+   - The dashboard's queue reason does not show "waiting for host" yet (`waiting_for_hosts` in `GET /queue`).
+   - A task is not bound to one host: with two hosts sharing a label, a retry may land on the other one.
+   - Never run on the server: `ssh -F …` inside bubblewrap on Debian, and the probe under the worker unit's hardening (needs the test VM).
+   - Review minors (2026-11-19): a host save starts a probe round at once, so the two failures that count as "lost" can be milliseconds apart; members see the probe error, which usually names the address; a chat that loses the host race between `chat_send` and `start_chat` answers 500 instead of a refusal; a gate's `token_secret` may name `HOST_KEY_*` and the secrets page lets an admin overwrite one without a warning; a `data_dir` with spaces breaks the run's ssh config (paths unquoted); port 0 is accepted; `POST /hosts/{name}/key` reads and writes in two transactions.
 5. [x] **Pick a design.** 2026-11-17: the tty rework (#54) is merged, with key symbols and the nav search taken over from the fresh design; #59 is closed.
 6. [ ] **Open points from the 2026-11-16 live test** (fixed items are in PRs #52–#83; state in `docs/HANDOFF.md`):
    - The `github` connector exposes every default toolset (incl. `delete_repository`); consider `--toolsets` in presets.
    - A passing auth error marks a valid credential refused until someone clicks "Use again" or replaces it (#78); consider retrying a refused credential after a while.
-   - An open browser tab keeps running the old web bundle after a deploy until it is reloaded; consider a "new version, reload" hint.
 
 5. [ ] **Onboarding guide (Hypi) leftovers** (branch `feat/onboarding-guide`, review minors):
    - Two tabs: no `storage` listener, so a second tab shows Hypi's old state until it reloads (writes already read before they write).
@@ -42,6 +46,7 @@
    - [x] "blocks N more" on a failed task (`blocks` in `GET /tasks`).
    - [x] Gate decisions and delivery reviews on the timeline, read from the audit log (`gate.decide`, `task.release`). Gate requests decided at the gate itself have no decider and stay off.
    - [ ] The design's open-question mark on a person's lane is missing: a question has no addressee (`inbox.user_id` is empty); the hatched bar on the agent's lane shows the wait.
+7. [ ] **Remote runner on macOS**: the agent's CLI runs on the Mac itself (native Read/Edit there), on top of the remote hosts. First: how to sandbox a run on macOS (no bubblewrap). ~4–6 days.
 
 ## From the Paperclip comparison (2026-11-17)
 

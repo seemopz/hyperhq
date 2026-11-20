@@ -38,6 +38,11 @@ describe("task page", () => {
     expect(queuedNote(run("running", 2000), 1000)).toBeNull();
   });
 
+  it("says which remote host a due run waits for", () => {
+    const run = { status: "queued", not_before_ms: 0, waiting_for_hosts: ["xcode"] } as Run;
+    expect(queuedNote(run, 1)).toBe("waiting for host xcode");
+  });
+
   it("renders bubbles, events and the typing line as text", () => {
     const html = renderToStaticMarkup(createElement(Thread, {
       msgs: [msg("<b>hi</b>", "@coder", 1, { agent: true }), msg("x", "you", 2, { me: true }), msg("picked up", "system", 3, { event: true })],
