@@ -135,6 +135,10 @@ pub struct Message {
     pub text: String,
     pub task_id: Option<String>,
     pub link: Option<String>,
+    /// The approval, plan or mail to decide; Telegram offers buttons for it. Not part of the
+    /// signed webhook body, which stays as it was.
+    #[serde(skip)]
+    pub ref_id: Option<String>,
 }
 
 fn b64(s: &str) -> anyhow::Result<Vec<u8>> {
@@ -418,15 +422,20 @@ impl Notifier {
                     .map_err(|e| e.without_url())?;
                 anyhow::ensure!(r.status().is_success(), "webhook answered {}", r.status());
             }
-            Channel::Telegram { chat_id, .. } => {
+            Channel::Telegram { chat_id, verified } => {
                 let token = t
                     .telegram_token
                     .as_deref()
                     .context("Telegram is not set up on this instance")?;
+                let mut body = json!({"chat_id": chat_id, "text": text, "link_preview_options": {"is_disabled": true}});
+                // Only a verified link can press them: the press is mapped back to its person.
+                if *verified && let Some(k) = crate::telegram::keyboard(m) {
+                    body["reply_markup"] = k;
+                }
                 let r = self
                     .http
                     .post(format!("{}/bot{token}/sendMessage", self.telegram_api))
-                    .json(&json!({"chat_id": chat_id, "text": text, "link_preview_options": {"is_disabled": true}}))
+                    .json(&body)
                     .send()
                     .await
                     // The URL carries the bot token (and webhook URLs may carry secrets).
@@ -693,6 +702,7 @@ async fn test_channel(State(st): S, headers: HeaderMap, Path(kind): Path<String>
         text: "Test message: this channel works.".into(),
         task_id: None,
         link: st.notifier.public_url(),
+        ref_id: None,
     };
     match st.notifier.send(&ch, &m).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
@@ -708,6 +718,8 @@ struct Outgoing {
     kind: String,
     task_id: Option<String>,
     message: String,
+    #[serde(default)]
+    ref_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -757,6 +769,7 @@ async fn notify(
     for o in b.items {
         let m = Message {
             link: st.notifier.link(o.task_id.as_deref()),
+            ref_id: o.ref_id,
             company: slug.clone(),
             kind: o.kind,
             text: o.message,
@@ -819,9 +832,9 @@ async fn record_sent(st: &FrontState, bot: String, chat: String, id: i64, user_i
         .call(move |c| {
             c.execute("DELETE FROM telegram_sent WHERE sent_ms < ?1", [now - 30 * 86_400_000])?;
             c.execute(
-                "INSERT OR REPLACE INTO telegram_sent(bot_id, chat_id, message_id, company, task_id, kind, user_id, sent_ms)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![bot, chat, id, m.company, m.task_id, m.kind, uid, now],
+                "INSERT OR REPLACE INTO telegram_sent(bot_id, chat_id, message_id, company, task_id, kind, user_id, sent_ms, ref_id)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![bot, chat, id, m.company, m.task_id, m.kind, uid, now, m.ref_id],
             )?;
             Ok(())
         })
@@ -942,6 +955,7 @@ mod tests {
             text: "heimdall asks: which disk?".into(),
             task_id: Some("t1".into()),
             link: n.link(Some("t1")),
+            ref_id: None,
         };
         let secret = "0123456789abcdef";
         n.send(
@@ -1008,6 +1022,7 @@ mod tests {
             text: format!("heimdall asks: Which disk? {}", "x".repeat(300)),
             task_id: Some("t1".into()),
             link: Some("https://hq.example.org".into()),
+            ref_id: None,
         };
         n.send(
             &Channel::Email {
@@ -1066,6 +1081,7 @@ mod tests {
             text: "Which disk?".into(),
             task_id: None,
             link: None,
+            ref_id: None,
         };
         n.send(&ch, &m).await.unwrap();
         let h = rx.recv().await.unwrap();

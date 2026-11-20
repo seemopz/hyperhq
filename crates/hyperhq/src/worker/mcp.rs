@@ -703,12 +703,18 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                     .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
                 let note = format!("Mail draft to {}: {}", m.to.join(", "), m.subject);
                 store::insert_comment(&tx, &c2.task_id, "agent", Some(&c2.agent_id), &note)?;
-                store::upsert_inbox(
+                store::upsert_inbox_ref(
                     &tx,
                     "mail",
                     Some(&c2.task_id),
                     Some(&c2.run_id),
-                    &format!("{} wants to send a mail: {}", c2.agent_name, m.subject),
+                    Some(&m.id),
+                    &format!(
+                        "{} wants to send a mail to {}: {}",
+                        c2.agent_name,
+                        m.to.join(", "),
+                        m.subject
+                    ),
                 )?;
                 audit::record(&tx, c2.actor().who(), "mail.draft", &m.id, &json!({"to": m.to}))?;
                 tx.commit()?;
@@ -847,11 +853,12 @@ async fn propose_plan(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiR
             &format!("Plan for approval: {summary}\n\n{}", list.join("\n")),
         )?;
         store::set_task_status(&tx, c2.actor().who(), &c2.task_id, "blocked")?;
-        store::upsert_inbox(
+        store::upsert_inbox_ref(
             &tx,
             "plan",
             Some(&c2.task_id),
             Some(&c2.run_id),
+            Some(&id),
             &format!("{} proposes a plan of {} steps: {summary}", c2.agent_name, steps.len()),
         )?;
         audit::record(&tx, c2.actor().who(), "plan.propose", &id, &json!({"task": c2.task_id, "steps": steps.len()}))?;
@@ -1067,11 +1074,12 @@ async fn approve(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult
         }
         if row.is_none() {
             let tx = c.transaction()?;
+            let aid = crate::db::new_id();
             tx.execute(
                 "INSERT INTO approvals(id, task_id, agent_id, run_id, key, tool_name, input, status, created_ms)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
                 params![
-                    crate::db::new_id(),
+                    aid,
                     c2.task_id,
                     c2.agent_id,
                     c2.run_id,
@@ -1082,11 +1090,12 @@ async fn approve(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult
                 ],
             )?;
             let summary: String = i.to_string().chars().take(300).collect();
-            store::upsert_inbox(
+            store::upsert_inbox_ref(
                 &tx,
                 "approval",
                 Some(&c2.task_id),
                 Some(&c2.run_id),
+                Some(&aid),
                 &format!("{} wants to use {t}: {summary}", c2.agent_name),
             )?;
             store::set_task_status(&tx, c2.actor().who(), &c2.task_id, "blocked")?;
@@ -1732,6 +1741,18 @@ mod tests {
     #[tokio::test]
     async fn approval_flow_is_idempotent() {
         let fx = fx().await;
+        // Someone to notify.
+        fx.st
+            .sched
+            .db()
+            .call(|c| {
+                Ok(c.execute(
+                    "INSERT OR IGNORE INTO members(user_id, name, role, created_ms) VALUES('adm', 'Adm', 'admin', 0)",
+                    [],
+                )?)
+            })
+            .await
+            .unwrap();
         let req = json!({"tool_name": "Bash", "input": {"command": "systemctl restart jellyfin"}});
         let (_, v) = call(&fx, &fx.token, "approve", req.clone()).await;
         let answer: Value = serde_json::from_str(&text(&v)).unwrap();
@@ -1741,6 +1762,21 @@ mod tests {
         let (_, list) = human(&fx, "GET", "/approvals", Value::Null).await;
         assert_eq!(list.as_array().unwrap().len(), 1, "the same request is filed once");
         let id = list[0]["id"].as_str().unwrap().to_owned();
+        // The notification names the approval, so Telegram can offer buttons for it.
+        let refs: Vec<Option<String>> = fx
+            .st
+            .sched
+            .db()
+            .call(|c| {
+                let mut q = c.prepare("SELECT ref_id FROM notifications WHERE kind='approval'")?;
+                Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+            })
+            .await
+            .unwrap();
+        assert!(
+            !refs.is_empty() && refs.iter().all(|r| r.as_deref() == Some(id.as_str())),
+            "{refs:?}"
+        );
         let run = fx.run.clone();
         fx.st
             .sched

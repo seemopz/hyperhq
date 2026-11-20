@@ -1369,7 +1369,7 @@ pub(crate) mod tests {
                 )?;
                 // Older than 30 days: pruned with the next insert.
                 c.execute(
-                    "INSERT INTO telegram_sent VALUES('123', '42', 1, 'one', NULL, 'question', ?1, 1)",
+                    "INSERT INTO telegram_sent VALUES('123', '42', 1, 'one', NULL, 'question', ?1, 1, NULL)",
                     [&uid],
                 )?;
                 Ok(uid)

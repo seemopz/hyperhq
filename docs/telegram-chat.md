@@ -1,7 +1,7 @@
 # Two-way Telegram
 
-Status: implemented (slice 1), designed 2026-11-17. Slice 1 is replying to notifications; later slices are listed
-at the end.
+Status: implemented (slices 1 and 2), designed 2026-11-17. Slice 1 is replying to notifications,
+slice 2 deciding approvals, plans and mail drafts with buttons; later slices are listed at the end.
 
 ## Why
 
@@ -21,7 +21,8 @@ notification in Telegram and have that count as if they had typed it in the UI.
 ## Non-goals (slice 1)
 
 - Deciding approvals, plans, mails or gate requests from Telegram. A reply to such a notification
-  is posted as a comment, and the bot says plainly that it did not decide anything.
+  is posted as a comment, and the bot says plainly that it did not decide anything. (Slice 2 adds
+  buttons for approvals, plans and mails, below.)
 - Free messages without a reply, chats with agents, group chats, several bots per instance.
 - Anti-goal: a Telegram message must never act as anyone other than the verified owner of that
   Telegram account, and must never get more rights than that person has in the UI.
@@ -176,11 +177,34 @@ The Telegram pane drops the chat-id field. Its states:
 set on the bot). `docs/architecture.md`: the new background loop, the `telegram_sent` table,
 `x-hyperhq-via`, §8.1.
 
+## Slice 2: deciding with buttons
+
+- The worker's notification names what it is about: `notifications.ref_id` (company migration
+  `032_notification_ref.sql`) holds the approval, plan or mail id, set by `store::upsert_inbox_ref`
+  where the agent files it (`mcp.rs`). The hour's repeat window is per item, so a second approval
+  on the same task is sent too. A day-old escalation to the admins names the oldest open one.
+- The front sends a notification of kind `approval`, `plan` or `mail` that has an id with two
+  inline buttons (Allow/Deny, Approve/Reject, Send/Discard, as in the inbox), only to a verified
+  chat. `callback_data` is just `y` or `n`; the id goes into `telegram_sent.ref_id` (instance
+  migration `012_telegram_sent_ref.sql`), never into the button. `ref_id` is not part of the
+  signed webhook body.
+- The poll asks for `callback_query` updates too. Every press is answered with
+  `answerCallbackQuery` first (it ends the button's progress bar), refused or not. Then, like a
+  reply: private chat with `from.id == chat.id`, the linked person, the pressed message looked up
+  in `telegram_sent` by (bot, chat, message, person) with a `ref_id`, the directory re-check, and
+  `POST /{approvals|plans|mails}/{id}/decide` with `{allow}`, `{approve}` or `{send}` as that
+  person. The worker checks rights and audits exactly as for the UI.
+- The bot answers on the notification: "Allowed." (and so on) or "This was already decided."
+  remove the buttons (`editMessageReplyMarkup` with an empty keyboard). A refusal (403/404), any
+  other 400 ("Not decided: …"), a mail that failed to send (it goes back to a draft) and errors
+  keep them. A worker that does not answer within 60 s (sending a mail may take the 30 s SMTP
+  timeout) gets "It may still be decided; check in HyperHQ before you press again."
+- Not included: gate requests, agent changes and delivery reviews keep the "open HyperHQ to
+  decide" link. A reason for a decision cannot be given from Telegram.
+
 ## Later slices (into `TODO.md`)
 
-1. Approvals over Telegram: inline buttons (Approve / Reject) with `callback_data` that names the
-   inbox item, decided through the existing `…/decide` routes as the person. This needs the
-   notification to carry the approval/plan/mail id, not only the task.
+1. Buttons for gate requests, agent changes and delivery reviews.
 2. Messages without a reply: answer the person's single open question, or ask which one.
 3. Chat with an agent from Telegram (`chat_send`), one chat per Telegram conversation.
 4. Persisting the poll offset, if duplicates after a crash show up in practice.

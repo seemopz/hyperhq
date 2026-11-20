@@ -276,29 +276,11 @@ pub(crate) async fn handle(st: &FrontState, bot: &str, update: &serde_json::Valu
         Ok(u) => u,
         Err(text) => return Some(text.into()),
     };
-    let ident = identity_headers(st, &Caller::User(user.clone()));
-    let mut headers: Vec<(&str, &str)> = ident.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    headers.push(("content-type", "application/json"));
-    headers.push(("x-hyperhq-via", "telegram"));
-    let body = json!({ "body": text }).to_string();
     let uri = format!("/tasks/{task}/comments");
-    // A worker that never answers must not freeze polling for everyone. Giving up does not stop
-    // a worker that already has the request, so the person is told the comment may still appear.
-    let res = tokio::time::timeout(
-        WORKER_TIMEOUT,
-        worker(st, &company).request(Method::POST, &uri, &headers, body.into()),
-    )
-    .await;
-    let res = match res {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => {
-            tracing::warn!(user = %user.id, %company, %task, "telegram comment: worker unreachable: {e:#}");
-            return Some(NOT_POSTED.into());
-        }
-        Err(_) => {
-            tracing::warn!(user = %user.id, %company, %task, "telegram comment: no answer within {WORKER_TIMEOUT:?}");
-            return Some(SLOW.into());
-        }
+    let res = match post_as(st, &company, &user, &uri, json!({ "body": text }), WORKER_TIMEOUT).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return Some(SLOW.into()),
+        Err(()) => return Some(NOT_POSTED.into()),
     };
     match res.status {
         StatusCode::CREATED => {
@@ -321,6 +303,178 @@ pub(crate) async fn handle(st: &FrontState, bot: &str, update: &serde_json::Valu
             Some(NOT_POSTED.into())
         }
     }
+}
+
+/// POSTs `body` to the company's worker as `user`, marked as coming from Telegram. A worker that
+/// never answers must not freeze polling for everyone; giving up does not stop a worker that
+/// already has the request, so `Ok(None)` (no answer in time) means "may still happen".
+/// `Err`: the worker could not be reached.
+async fn post_as(
+    st: &FrontState,
+    company: &str,
+    user: &User,
+    uri: &str,
+    body: serde_json::Value,
+    wait: Duration,
+) -> Result<Option<crate::uds::Response>, ()> {
+    let ident = identity_headers(st, &Caller::User(user.clone()));
+    let mut headers: Vec<(&str, &str)> = ident.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    headers.push(("content-type", "application/json"));
+    headers.push(("x-hyperhq-via", "telegram"));
+    let client = worker(st, company);
+    let req = client.request(Method::POST, uri, &headers, body.to_string().into());
+    match tokio::time::timeout(wait, req).await {
+        Ok(Ok(r)) => Ok(Some(r)),
+        Ok(Err(e)) => {
+            tracing::warn!(user = %user.id, %company, %uri, "telegram: worker unreachable: {e:#}");
+            Err(())
+        }
+        Err(_) => {
+            tracing::warn!(user = %user.id, %company, %uri, "telegram: no answer within {wait:?}");
+            Ok(None)
+        }
+    }
+}
+
+/// A kind of notification whose buttons decide it: its decide route, the route body's yes/no
+/// field, the button labels and what the bot says afterwards (Inbox.tsx uses the same words).
+struct Buttons {
+    kind: &'static str,
+    route: &'static str,
+    field: &'static str,
+    labels: (&'static str, &'static str),
+    done: (&'static str, &'static str),
+}
+
+const BUTTONS: &[Buttons] = &[
+    Buttons {
+        kind: "approval",
+        route: "approvals",
+        field: "allow",
+        labels: ("Allow", "Deny"),
+        done: ("Allowed.", "Denied."),
+    },
+    Buttons {
+        kind: "plan",
+        route: "plans",
+        field: "approve",
+        labels: ("Approve", "Reject"),
+        done: ("Approved.", "Rejected."),
+    },
+    Buttons {
+        kind: "mail",
+        route: "mails",
+        field: "send",
+        labels: ("Send", "Discard"),
+        done: ("Sent.", "Discarded."),
+    },
+];
+const CANNOT_DECIDE: &str = "You can't decide this here. Open HyperHQ to decide.";
+
+/// Yes/no buttons for a notification about one approval, plan or mail. A press carries only `y`
+/// or `n`: what it decides, and for whom, is looked up from the message (`telegram_sent`).
+pub(crate) fn keyboard(m: &crate::notify::Message) -> Option<serde_json::Value> {
+    m.ref_id.as_ref()?;
+    let b = BUTTONS.iter().find(|b| b.kind == m.kind)?;
+    Some(json!({"inline_keyboard": [[
+        {"text": b.labels.0, "callback_data": "y"},
+        {"text": b.labels.1, "callback_data": "n"},
+    ]]}))
+}
+
+/// What a button press did: the text the bot answers with, and whether the buttons go (the item
+/// is decided, here or elsewhere). `None` to stay silent. Same checks as a reply (`handle`).
+pub(crate) async fn press(st: &FrontState, bot: &str, update: &serde_json::Value) -> Option<(String, bool)> {
+    let q = &update["callback_query"];
+    let m = &q["message"];
+    let chat = m["chat"]["id"].as_i64()?;
+    if m["chat"]["type"] != "private" || q["from"]["id"].as_i64() != Some(chat) {
+        return None;
+    }
+    let yes = match q["data"].as_str()? {
+        "y" => true,
+        "n" => false,
+        _ => return None,
+    };
+    let message_id = m["message_id"].as_i64()?;
+    let chat_s = chat.to_string();
+    let (user, directory_id) = match linked_person(st, &chat_s).await {
+        Ok(Some(u)) => u,
+        Ok(None) => return Some((NOT_LINKED.into(), false)),
+        Err(e) => {
+            tracing::error!("telegram: finding the person: {e:#}");
+            return Some((TRY_LATER.into(), false));
+        }
+    };
+    let (bot, uid) = (bot.to_owned(), user.id.clone());
+    let sent = st
+        .db
+        .call(move |c| {
+            Ok(c.query_row(
+                "SELECT company, kind, ref_id FROM telegram_sent
+                 WHERE bot_id=?1 AND chat_id=?2 AND message_id=?3 AND user_id=?4 AND ref_id IS NOT NULL",
+                params![bot, chat_s, message_id, uid],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            )
+            .optional()?)
+        })
+        .await;
+    let (company, kind, ref_id) = match sent {
+        Ok(Some(s)) => s,
+        Ok(None) => return Some((CANNOT_DECIDE.into(), false)),
+        Err(e) => {
+            tracing::error!("telegram: looking up the pressed message: {e:#}");
+            return Some((TRY_LATER.into(), false));
+        }
+    };
+    let Some(b) = BUTTONS.iter().find(|b| b.kind == kind) else {
+        return Some((CANNOT_DECIDE.into(), false));
+    };
+    let user = match recheck(st, &company, user, directory_id).await {
+        Ok(u) => u,
+        Err(text) => return Some((text.into(), false)),
+    };
+    let uri = format!("/{}/{ref_id}/decide", b.route);
+    // Sending a mail may take the SMTP timeout (30 s) on its own.
+    let res = match post_as(st, &company, &user, &uri, json!({ b.field: yes }), 2 * WORKER_TIMEOUT).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            let text =
+                "HyperHQ did not answer in time. It may still be decided; check in HyperHQ before you press again.";
+            return Some((text.into(), false));
+        }
+        Err(()) => return Some(("Could not decide. Try again later.".into(), false)),
+    };
+    let error = || {
+        res.json::<serde_json::Value>()
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_owned))
+    };
+    Some(match res.status {
+        s if s.is_success() => {
+            // A failed send goes back to a draft that can be sent again.
+            let mail = res.json::<serde_json::Value>().unwrap_or_default();
+            if b.kind == "mail" && yes && mail["status"] != "sent" {
+                let why = mail["error"].as_str().unwrap_or("unknown error");
+                (
+                    format!("Sending failed: {why}. The draft is still open in HyperHQ."),
+                    false,
+                )
+            } else {
+                ((if yes { b.done.0 } else { b.done.1 }).into(), true)
+            }
+        }
+        StatusCode::BAD_REQUEST => match error() {
+            Some(e) if e.contains("already decided") => ("This was already decided.".into(), true),
+            Some(e) => (format!("Not decided: {e}."), false),
+            None => ("Could not decide. Try again later.".into(), false),
+        },
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => ("You can't decide this.".into(), false),
+        s => {
+            tracing::warn!(user = %user.id, %company, %uri, status = %s, "telegram decision: worker refused");
+            ("Could not decide. Try again later.".into(), false)
+        }
+    })
 }
 
 /// The active person whose verified Telegram channel (on or off) has this chat id, with their
@@ -487,7 +641,7 @@ async fn poll_once(st: &Arc<FrontState>, http: &reqwest::Client, pos: &mut (Stri
     // The URL carries the token: errors leave without it.
     let r = http
         .post(format!("{api}/bot{token}/getUpdates"))
-        .json(&json!({"offset": *offset, "timeout": 25, "allowed_updates": ["message"]}))
+        .json(&json!({"offset": *offset, "timeout": 25, "allowed_updates": ["message", "callback_query"]}))
         .send()
         .await
         .map_err(|e| e.without_url())?;
@@ -515,33 +669,57 @@ async fn poll_once(st: &Arc<FrontState>, http: &reqwest::Client, pos: &mut (Stri
         if let Some(id) = u["update_id"].as_i64() {
             *offset = (*offset).max(id + 1);
         }
+        let q = &u["callback_query"];
+        if let Some(id) = q["id"].as_str() {
+            // Ends the button's progress bar; Telegram wants this for every press, refused or not.
+            bot_call(
+                http,
+                &api,
+                &token,
+                "answerCallbackQuery",
+                json!({"callback_query_id": id}),
+            )
+            .await;
+        }
         let reply = {
             let (st, u, bot) = (st.clone(), u.clone(), bot.to_owned());
-            tokio::spawn(async move { handle(&st, &bot, &u).await }).await
+            tokio::spawn(async move {
+                if u["callback_query"].is_object() {
+                    press(&st, &bot, &u).await
+                } else {
+                    handle(&st, &bot, &u).await.map(|t| (t, false))
+                }
+            })
+            .await
         };
         let reply = reply.unwrap_or_else(|e| {
             tracing::error!("telegram: handling an update panicked: {e}");
             None
         });
-        if let Some(text) = reply {
-            let m = &u["message"];
-            let sent = http
-                .post(format!("{api}/bot{token}/sendMessage"))
-                .json(&json!({
-                    "chat_id": m["chat"]["id"], "text": text,
-                    "reply_parameters": {"message_id": m["message_id"]},
-                    "link_preview_options": {"is_disabled": true},
-                }))
-                .send()
-                .await;
-            match sent {
-                Ok(r) if r.status().is_success() => {}
-                Ok(r) => tracing::warn!("telegram reply answered {}", r.status()),
-                Err(e) => tracing::warn!("telegram reply failed: {}", e.without_url()),
-            }
+        let Some((text, decided)) = reply else { continue };
+        // A press answers on the notification it came from, a reply on the person's message.
+        let m = if q.is_object() { &q["message"] } else { &u["message"] };
+        if decided {
+            let markup = json!({"chat_id": m["chat"]["id"], "message_id": m["message_id"], "reply_markup": {"inline_keyboard": []}});
+            bot_call(http, &api, &token, "editMessageReplyMarkup", markup).await;
         }
+        let body = json!({
+            "chat_id": m["chat"]["id"], "text": text,
+            "reply_parameters": {"message_id": m["message_id"]},
+            "link_preview_options": {"is_disabled": true},
+        });
+        bot_call(http, &api, &token, "sendMessage", body).await;
     }
     Ok(true)
+}
+
+/// Calls a Bot API method; a failure is logged without the URL, which carries the token.
+async fn bot_call(http: &reqwest::Client, api: &str, token: &str, method: &str, body: serde_json::Value) {
+    match http.post(format!("{api}/bot{token}/{method}")).json(&body).send().await {
+        Ok(r) if r.status().is_success() => {}
+        Ok(r) => tracing::warn!("telegram {method} answered {}", r.status()),
+        Err(e) => tracing::warn!("telegram {method} failed: {}", e.without_url()),
+    }
 }
 
 #[cfg(test)]
@@ -786,17 +964,17 @@ mod tests {
                     (15, "gate", a.as_str()),
                 ] {
                     c.execute(
-                        "INSERT INTO telegram_sent VALUES('123', '42', ?1, 'one', 't1', ?2, ?3, 0)",
+                        "INSERT INTO telegram_sent VALUES('123', '42', ?1, 'one', 't1', ?2, ?3, 0, CASE WHEN ?2='approval' THEN 'ap1' END)",
                         params![id, kind, uid],
                     )?;
                 }
                 // Recorded under another bot: must not be replyable.
                 c.execute(
-                    "INSERT INTO telegram_sent VALUES('999', '42', 16, 'one', 't1', 'question', ?1, 0)",
+                    "INSERT INTO telegram_sent VALUES('999', '42', 16, 'one', 't1', 'question', ?1, 0, NULL)",
                     [&a],
                 )?;
                 c.execute(
-                    "INSERT INTO telegram_sent VALUES('123', '42', 13, 'one', NULL, 'system', ?1, 0)",
+                    "INSERT INTO telegram_sent VALUES('123', '42', 13, 'one', NULL, 'system', ?1, 0, NULL)",
                     [&a],
                 )?;
                 Ok(())
@@ -1217,6 +1395,214 @@ mod tests {
         assert_eq!(log.lock().unwrap().len(), 2, "nothing posted");
     }
 
+    /// A press of `data` on message `msg` in Ada's chat.
+    fn pressed(msg: i64, data: &str) -> Value {
+        json!({"update_id": 8, "callback_query": {"id": "q1", "from": {"id": 42}, "data": data,
+               "message": {"message_id": msg, "chat": {"id": 42, "type": "private"}}}})
+    }
+
+    type Answer = Arc<Mutex<(u16, Value)>>;
+
+    /// A worker whose decide routes record `(path, user id, body)` and give `answer`.
+    fn deciding_worker(st: &FrontState) -> (Seen, Answer) {
+        let seen: Seen = Default::default();
+        let answer: Answer = Arc::new(Mutex::new((204, Value::Null)));
+        let (s, a) = (seen.clone(), answer.clone());
+        let app = Router::new().route(
+            "/{route}/{id}/decide",
+            post(
+                move |axum::extract::Path((route, id)): axum::extract::Path<(String, String)>,
+                      headers: HeaderMap,
+                      Json(b): Json<Value>| async move {
+                    let user = headers
+                        .get("x-hyperhq-user-id")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    s.lock().unwrap().push((Some(format!("/{route}/{id}")), user, b));
+                    let (code, body) = a.lock().unwrap().clone();
+                    (StatusCode::from_u16(code).unwrap(), Json(body))
+                },
+            ),
+        );
+        std::fs::create_dir_all(&st.cfg.run_dir).unwrap();
+        let l = crate::uds::bind_exclusive(&st.cfg.worker_socket("one")).unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await });
+        (seen, answer)
+    }
+
+    #[tokio::test]
+    async fn buttons_decide_an_approval_as_the_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with_telegram(dir.path(), mock_api().await).await;
+        let (seen, answer) = deciding_worker(&st);
+        let ada = seed(&st).await;
+        let r = press(&st, "123", &pressed(11, "y")).await;
+        assert_eq!(r, Some(("Allowed.".into(), true)));
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            vec![(Some("/approvals/ap1".into()), Some(ada), json!({"allow": true}))]
+        );
+        *answer.lock().unwrap() = (400, json!({"error": "this request was already decided"}));
+        let r = press(&st, "123", &pressed(11, "n")).await;
+        assert_eq!(r, Some(("This was already decided.".into(), true)), "the buttons go");
+        assert_eq!(seen.lock().unwrap()[1].2, json!({"allow": false}));
+        *answer.lock().unwrap() = (403, Value::Null);
+        let r = press(&st, "123", &pressed(11, "y")).await;
+        assert_eq!(r, Some(("You can't decide this.".into(), false)));
+
+        // Nothing to decide on a question; nothing at all from strangers or with odd data.
+        let r = press(&st, "123", &pressed(10, "y")).await;
+        assert_eq!(r, Some((CANNOT_DECIDE.into(), false)));
+        let r = press(&st, "999", &pressed(11, "y")).await;
+        assert_eq!(r, Some((CANNOT_DECIDE.into(), false)), "another bot's message");
+        assert_eq!(press(&st, "123", &pressed(11, "maybe")).await, None);
+        let mut stranger = pressed(11, "y");
+        stranger["callback_query"]["from"]["id"] = 43.into();
+        assert_eq!(press(&st, "123", &stranger).await, None);
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_mail_that_fails_to_send_keeps_its_buttons() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with_telegram(dir.path(), mock_api().await).await;
+        let (seen, answer) = deciding_worker(&st);
+        let ada = seed(&st).await;
+        st.db
+            .call(move |c| {
+                Ok(c.execute(
+                    "INSERT INTO telegram_sent VALUES('123', '42', 17, 'one', 't1', 'mail', ?1, 0, 'm1')",
+                    [ada],
+                )?)
+            })
+            .await
+            .unwrap();
+        *answer.lock().unwrap() = (200, json!({"status": "draft", "error": "SMTP refused"}));
+        let r = press(&st, "123", &pressed(17, "y")).await;
+        assert_eq!(
+            r,
+            Some((
+                "Sending failed: SMTP refused. The draft is still open in HyperHQ.".into(),
+                false
+            ))
+        );
+        assert_eq!(seen.lock().unwrap()[0].2, json!({"send": true}));
+        *answer.lock().unwrap() = (200, json!({"status": "discarded"}));
+        assert_eq!(
+            press(&st, "123", &pressed(17, "n")).await,
+            Some(("Discarded.".into(), true))
+        );
+    }
+
+    #[test]
+    fn only_approvals_plans_and_mails_with_an_id_get_buttons() {
+        let m = |kind: &str, ref_id: Option<&str>| crate::notify::Message {
+            company: "one".into(),
+            kind: kind.into(),
+            text: "x".into(),
+            task_id: Some("t1".into()),
+            link: None,
+            ref_id: ref_id.map(str::to_owned),
+        };
+        let k = keyboard(&m("plan", Some("p1"))).unwrap();
+        assert_eq!(
+            k["inline_keyboard"][0][0],
+            json!({"text": "Approve", "callback_data": "y"})
+        );
+        assert_eq!(
+            k["inline_keyboard"][0][1],
+            json!({"text": "Reject", "callback_data": "n"})
+        );
+        assert!(keyboard(&m("mail", Some("m1"))).is_some());
+        assert!(keyboard(&m("approval", None)).is_none());
+        assert!(keyboard(&m("gate", Some("g1"))).is_none());
+        assert!(keyboard(&m("question", Some("q"))).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_press_is_answered_then_its_buttons_go() {
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Default::default();
+        let c = calls.clone();
+        let api = Router::new().route(
+            "/bot123:TOKEN/{method}",
+            post(
+                move |axum::extract::Path(method): axum::extract::Path<String>, Json(b): Json<Value>| async move {
+                    c.lock().unwrap().push((method.clone(), b));
+                    if method == "getUpdates" {
+                        return Json(json!({"ok": true, "result": [pressed(11, "y")]}));
+                    }
+                    Json(json!({"ok": true, "result": true}))
+                },
+            ),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, api).await });
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with_telegram(dir.path(), format!("http://{addr}")).await;
+        deciding_worker(&st);
+        seed(&st).await;
+        poll_once(&st, &poll_client(), &mut (String::new(), 0)).await.unwrap();
+        let calls = calls.lock().unwrap().clone();
+        let names: Vec<&str> = calls.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "getUpdates",
+                "answerCallbackQuery",
+                "editMessageReplyMarkup",
+                "sendMessage"
+            ]
+        );
+        assert_eq!(calls[1].1, json!({"callback_query_id": "q1"}));
+        assert_eq!(
+            calls[2].1,
+            json!({"chat_id": 42, "message_id": 11, "reply_markup": {"inline_keyboard": []}})
+        );
+        assert_eq!(calls[3].1["text"], "Allowed.");
+        assert_eq!(calls[3].1["reply_parameters"]["message_id"], 11);
+    }
+
+    #[tokio::test]
+    async fn only_a_verified_chat_gets_buttons() {
+        let bodies: Arc<Mutex<Vec<Value>>> = Default::default();
+        let b2 = bodies.clone();
+        let api = Router::new().route(
+            "/bot123:TOKEN/sendMessage",
+            post(move |Json(b): Json<Value>| async move {
+                b2.lock().unwrap().push(b);
+                Json(json!({"ok": true, "result": {"message_id": 5}}))
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, api).await });
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with_telegram(dir.path(), format!("http://{addr}")).await;
+        let m = crate::notify::Message {
+            company: "one".into(),
+            kind: "approval".into(),
+            text: "wants rm".into(),
+            task_id: Some("t1".into()),
+            link: None,
+            ref_id: Some("ap1".into()),
+        };
+        for verified in [true, false] {
+            let ch = crate::notify::Channel::Telegram {
+                chat_id: "42".into(),
+                verified,
+            };
+            let sent = st.notifier.send(&ch, &m).await.unwrap();
+            assert_eq!(sent, Some(("123".to_string(), 5)));
+        }
+        let b = bodies.lock().unwrap().clone();
+        assert_eq!(b[0]["reply_markup"]["inline_keyboard"][0][0]["text"], "Allow");
+        assert!(
+            b[1].get("reply_markup").is_none(),
+            "an unverified chat id may be anyone's"
+        );
+    }
+
     #[tokio::test]
     async fn a_password_change_unlinks_telegram() {
         let (_d, st, _seen, ada) = fixture(false).await;
@@ -1326,7 +1712,7 @@ mod tests {
         let calls = calls.lock().unwrap().clone();
         assert_eq!(
             calls[0].1,
-            json!({"offset": 0, "timeout": 25, "allowed_updates": ["message"]})
+            json!({"offset": 0, "timeout": 25, "allowed_updates": ["message", "callback_query"]})
         );
         assert_eq!(calls[1].0, "sendMessage");
         assert_eq!(calls[1].1["reply_parameters"]["message_id"], 99);
