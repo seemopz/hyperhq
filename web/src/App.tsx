@@ -461,7 +461,6 @@ export function ReloadHint() {
 
 // Backend gaps the design waits for; listed in the help so nobody looks for them in vain.
 const NOT_YET = [
-  "Run logs stream: they are polled once a second.",
   "Avatars for people: only agents have a pixel avatar.",
 ];
 
