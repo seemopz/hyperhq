@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.0](https://github.com/seemopz/hyperhq/compare/v0.2.0...v0.3.0) (2026-11-20)
+
+
+### Features
+
+* **hosts:** remote hosts for agents over SSH ([#98](https://github.com/seemopz/hyperhq/issues/98)) ([a99590e](https://github.com/seemopz/hyperhq/commit/a99590e951c20431136b416001dcd08b10d6368d))
+* **web:** dashboard timeline of runs, waits and decisions ([#96](https://github.com/seemopz/hyperhq/issues/96)) ([e61da1a](https://github.com/seemopz/hyperhq/commit/e61da1ab7c7f2f7c71e913906ee5b932cd5de465))
+* **web:** live tokens and last tool, "blocks N more" and gate and review marks on the dashboard ([#99](https://github.com/seemopz/hyperhq/issues/99)) ([00c3748](https://github.com/seemopz/hyperhq/commit/00c374803e966377e6b6f75f4e2097ee1e5d488d))
+* **web:** show a reload hint when the server runs a newer version ([#94](https://github.com/seemopz/hyperhq/issues/94)) ([9ea0477](https://github.com/seemopz/hyperhq/commit/9ea04775f3b88e5cf7f08c6e2c26a140e33b0eba))
+
 ## [0.2.0](https://github.com/seemopz/hyperhq/compare/v0.1.0...v0.2.0) (2026-11-17)
 
 
