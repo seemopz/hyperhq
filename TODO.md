@@ -14,7 +14,7 @@
   - [x] Merge-less `GITHUB_TOKEN` check with real secrets (2026-11-16): without `may_merge` the merge answers 403, with it 200; same through the `github` connector
   - [x] An external `/health` monitor (2026-11-20): Uptime Kuma on another host alarms on `systemctl stop hyperhq-front`; /health unreachable, worker keeps running
   - [x] The view inside a run with a project (2026-11-16): the repository is a writable clone per task on branch `task/<id>` (by design; agents push their branch), not read-only
-  - [ ] Re-run `cargo test -p hyperhq --test e2e -- --ignored smoke` with a logged-in CLI: confirms the `mcp__hyperhq__*` allow rule (#71) keeps auto mode from refusing HyperHQ tools
+  - [x] Re-run `cargo test -p hyperhq --test e2e -- --ignored smoke` with a logged-in CLI (2026-11-20, claude 2.1.312, local checkout: passed): confirms the `mcp__hyperhq__*` allow rule (#71) keeps auto mode from refusing HyperHQ tools
 - [ ] Release 1.0 (`Release-As: 1.0.0` after the test company's week)
 
 ## New
