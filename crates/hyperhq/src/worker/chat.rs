@@ -429,7 +429,7 @@ impl Scheduler {
         let credential = setup.credential.clone();
         tokio::spawn(async move {
             let db = this.db().clone();
-            let (cid2, rid2) = (cid.clone(), rid.clone());
+            let (cid2, rid2, this2) = (cid.clone(), rid.clone(), this.clone());
             let report = supervise_with_input(
                 this.adapter.as_ref(),
                 &spec,
@@ -444,6 +444,7 @@ impl Scheduler {
                 |_| {},
                 move |seq, line, ev| {
                     *last2.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
+                    this2.note_progress(&rid2, line, ev);
                     let (db, cid, rid, line) = (
                         db.clone(),
                         cid2.clone(),
@@ -468,6 +469,7 @@ impl Scheduler {
                 },
             )
             .await;
+            this.drop_progress(&rid);
             {
                 let mut chats = this.chats.lock().await;
                 if chats.get(&cid).is_some_and(|s| s.run_id == rid) {

@@ -1445,12 +1445,34 @@ struct TaskQuery {
     project_id: Option<String>,
 }
 
-async fn list_tasks(State(st): S, actor: Actor, Query(q): Query<TaskQuery>) -> ApiResult<Json<Vec<store::Task>>> {
+/// A listed task with the unfinished tasks the reader sees that wait on it (the dashboard's
+/// "blocks N more").
+#[derive(serde::Serialize)]
+struct ListedTask {
+    #[serde(flatten)]
+    task: store::Task,
+    blocks: Vec<String>,
+}
+
+async fn list_tasks(State(st): S, actor: Actor, Query(q): Query<TaskQuery>) -> ApiResult<Json<Vec<ListedTask>>> {
     db(&st, move |c| {
         see(&actor, &Object::Company)?;
+        let mut blocks: std::collections::HashMap<String, Vec<String>> = Default::default();
+        for (on, t) in store::open_dependents(c)? {
+            if visible(&actor, &Object::task(&t)) {
+                blocks.entry(on).or_default().push(t.id);
+            }
+        }
         let mut all = store::list_tasks(c, q.project_id.as_deref())?;
         all.retain(|t| visible(&actor, &Object::task(t)));
-        Ok(Json(all))
+        Ok(Json(
+            all.into_iter()
+                .map(|t| ListedTask {
+                    blocks: blocks.remove(&t.id).unwrap_or_default(),
+                    task: t,
+                })
+                .collect(),
+        ))
     })
     .await
 }
@@ -2441,9 +2463,10 @@ async fn get_run(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResul
     db(&st, move |c| Ok(Json(seen_run(c, &actor, &id)?))).await
 }
 
-/// The running runs: which visible agent works right now, with the run and task only for
-/// those who may see them (the status line and the agent list poll it).
+/// The running runs: which visible agent works right now, with the run, its task, tokens so far
+/// and last tool only for those who may see them (the status line and the agent list poll it).
 async fn live_runs(State(st): S, actor: Actor) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    let sched = st.sched.clone();
     db(&st, move |c| {
         see(&actor, &Object::Company)?;
         let mut out = Vec::new();
@@ -2451,12 +2474,15 @@ async fn live_runs(State(st): S, actor: Actor) -> ApiResult<Json<Vec<serde_json:
             let Some(seen) = run_seen(c, &actor, &r)? else {
                 continue;
             };
+            let p = seen.then(|| sched.progress(&r.id)).flatten();
             out.push(json!({
                 "agent_id": r.agent_id,
                 "kind": r.kind,
                 "started_ms": r.started_ms,
                 "run_id": seen.then_some(&r.id),
                 "task_id": if seen { r.task_id.as_deref() } else { None },
+                "tokens": p.as_ref().map(|p| p.0),
+                "tool": p.and_then(|p| p.1),
             }));
         }
         Ok(Json(out))
@@ -5666,17 +5692,22 @@ mod tests {
             })
             .await
             .unwrap();
+        let line = r#"{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":2,"output_tokens":3},"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"df -h"}}]}}"#;
+        st.sched
+            .note_progress("r-live", line.as_bytes(), &crate::stream::parse_line(line.as_bytes()));
         let (s, v) = call(&app, "GET", "/live", json!(null)).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(
             v,
-            json!([{"agent_id": agent, "kind": "chat", "started_ms": 5, "run_id": "r-live", "task_id": null}])
+            json!([{"agent_id": agent, "kind": "chat", "started_ms": 5, "run_id": "r-live", "task_id": null,
+                    "tokens": 5, "tool": "Bash(df -h)"}])
         );
         // Another member sees that the agent works, not on what: the chat is the admin's.
         let (_, v) = call_as(&app, Some(("m", false)), "GET", "/live", json!(null)).await;
         assert_eq!(
             v,
-            json!([{"agent_id": agent, "kind": "chat", "started_ms": 5, "run_id": null, "task_id": null}])
+            json!([{"agent_id": agent, "kind": "chat", "started_ms": 5, "run_id": null, "task_id": null,
+                    "tokens": null, "tool": null}])
         );
     }
 
@@ -5716,7 +5747,14 @@ mod tests {
                      -- q2's only comment is older than the question: nobody answered it.
                      INSERT INTO inbox(id, kind, task_id, run_id, message, created_ms, updated_ms, resolved_ms) VALUES
                        ('q1', 'question', '{t}', 'r-ask', '?', 400, 400, 1800),
-                       ('q2', 'question', '{o}', 'r-open', '?', 600, 600, 1900);"
+                       ('q2', 'question', '{o}', 'r-open', '?', 600, 600, 1900);
+                     INSERT INTO gate_requests(id, gate, gate_id, task_id, agent_id, action, detail, state, decidable, created_ms) VALUES
+                       ('g1', 'hub', 'x1', '{t}', '{a}', 'deploy', '', 'denied', 1, 0);
+                     -- An agent's audit row is no person's decision.
+                     INSERT INTO audit(ts_ms, actor_kind, actor_id, action, target, detail) VALUES
+                       (1810, 'human', 'm', 'gate.decide', 'g1', '{{\"approve\":false}}'),
+                       (1820, 'human', 'm', 'task.release', '{t}', '{{\"approve\":true}}'),
+                       (1830, 'agent', '{a}', 'task.release', '{t}', '{{\"approve\":true}}');"
                 ))?;
                 Ok(())
             })
@@ -5755,6 +5793,8 @@ mod tests {
                 {"user_id": "m", "ts_ms": 1600, "kind": "approval", "ok": true, "task_id": task},
                 {"user_id": "m", "ts_ms": 1700, "kind": "plan", "ok": false, "task_id": task},
                 {"user_id": "m", "ts_ms": 1800, "kind": "answer", "ok": null, "task_id": task},
+                {"user_id": "m", "ts_ms": 1810, "kind": "gate", "ok": false, "task_id": task},
+                {"user_id": "m", "ts_ms": 1820, "kind": "review", "ok": true, "task_id": task},
             ])
         );
         // Another member sees that the agent chatted, not with whom.
@@ -5770,7 +5810,7 @@ mod tests {
             (&v["runs"][4]["run_id"], &v["runs"][4]["chat_id"]),
             (&json!(null), &json!(null))
         );
-        assert_eq!(v["decisions"].as_array().unwrap().len(), 3);
+        assert_eq!(v["decisions"].as_array().unwrap().len(), 5);
         for bad in ["from=2000&to=1000", "from=0&to=3000000000"] {
             let (s, _) = call(&app, "GET", &format!("/timeline?{bad}"), json!(null)).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
@@ -7388,6 +7428,32 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "cycle rejected");
+    }
+
+    #[tokio::test]
+    async fn task_list_names_the_unfinished_tasks_each_task_blocks() {
+        let (app, _st, _d) = app();
+        let id = |v: (StatusCode, serde_json::Value)| v.1["id"].as_str().unwrap().to_owned();
+        let a = id(call(&app, "POST", "/tasks", json!({"title": "A"})).await);
+        let b = id(call(&app, "POST", "/tasks", json!({"title": "B", "depends_on": [a]})).await);
+        let c = id(call(&app, "POST", "/tasks", json!({"title": "C", "depends_on": [a, b]})).await);
+        let blocks = |list: serde_json::Value, t: &str| {
+            list.as_array().unwrap().iter().find(|x| x["id"] == t).unwrap()["blocks"].clone()
+        };
+        let (s, list) = call(&app, "GET", "/tasks", json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        let mut on_a: Vec<String> = serde_json::from_value(blocks(list.clone(), &a)).unwrap();
+        on_a.sort();
+        let mut want = vec![b.clone(), c.clone()];
+        want.sort();
+        assert_eq!(on_a, want);
+        assert_eq!(blocks(list.clone(), &b), json!([c]));
+        assert_eq!(blocks(list, &c), json!([]));
+        // A finished dependent no longer waits.
+        call(&app, "PATCH", &format!("/tasks/{c}"), json!({"status": "cancelled"})).await;
+        let (_, list) = call(&app, "GET", "/tasks", json!(null)).await;
+        assert_eq!(blocks(list.clone(), &a), json!([b]));
+        assert_eq!(blocks(list, &b), json!([]));
     }
 
     #[tokio::test]

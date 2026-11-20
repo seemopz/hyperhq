@@ -22,6 +22,7 @@ use crate::run::briefing::{self, BRIEFING_CAP, CommentView, LAST_COMMENTS, TaskV
 use crate::run::outcome::{Outcome, RunReport, StopReason, decide};
 use crate::run::retry::{self, Next};
 use crate::run::supervisor::{Timeouts, supervise};
+use crate::stream::{Progress, StreamEvent};
 
 /// How the briefing names a comment's author: `you` for the agent's own, else by name.
 fn comment_author(kind: &str, id: Option<&str>, me: &str, names: &HashMap<String, String>) -> String {
@@ -106,6 +107,8 @@ pub struct Scheduler {
     notify: Arc<Notify>,
     running: Mutex<HashMap<String, Running>>,
     pub(super) chats: Mutex<HashMap<String, super::chat::ChatSession>>,
+    /// Tokens and last tool of each running run, for `/live`; dropped when the run ends.
+    progress: std::sync::Mutex<HashMap<String, Progress>>,
     tick_lock: Mutex<()>,
     shutting_down: AtomicBool,
     last_tick_ms: AtomicI64,
@@ -124,6 +127,7 @@ impl Scheduler {
             notify: Arc::new(Notify::new()),
             running: Mutex::new(HashMap::new()),
             chats: Mutex::new(HashMap::new()),
+            progress: std::sync::Mutex::new(HashMap::new()),
             tick_lock: Mutex::new(()),
             shutting_down: AtomicBool::new(false),
             last_tick_ms: AtomicI64::new(0),
@@ -1109,11 +1113,13 @@ impl Scheduler {
                     let _ = db.call(move |c| store::set_run_pid(c, &rid, pid, blen)).await;
                 });
             },
-            |seq, line, _ev| {
+            |seq, line, ev| {
+                self.note_progress(&run.id, line, ev);
                 let _ = ev_tx.send((seq, now_ms(), String::from_utf8_lossy(line).into_owned()));
             },
         )
         .await;
+        self.drop_progress(&run.id);
         drop(ev_tx);
         let _ = writer.await;
         self.drop_private(&run.id).await;
@@ -1353,6 +1359,21 @@ impl Scheduler {
                 Ok(())
             })
             .await
+    }
+
+    pub(super) fn note_progress(&self, run_id: &str, line: &[u8], ev: &StreamEvent) {
+        let mut map = self.progress.lock().unwrap_or_else(|p| p.into_inner());
+        map.entry(run_id.to_owned()).or_default().see(line, ev);
+    }
+
+    pub(super) fn drop_progress(&self, run_id: &str) {
+        self.progress.lock().unwrap_or_else(|p| p.into_inner()).remove(run_id);
+    }
+
+    /// A running run's tokens so far and last tool; None before its first event.
+    pub fn progress(&self, run_id: &str) -> Option<(i64, Option<String>)> {
+        let map = self.progress.lock().unwrap_or_else(|p| p.into_inner());
+        map.get(run_id).map(|p| (p.tokens, p.tool.clone()))
     }
 
     pub fn hosts_board(&self) -> &super::hosts::Board {

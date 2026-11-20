@@ -42,9 +42,9 @@
    - Progress is per browser (`localStorage`); move it to a per-member column if the tour showing again on a new device annoys people.
 
 6. [x] **Dashboard step 2: timeline.** One lane per agent and person for today, 7 d or 30 d: runs as bars (done, running, waiting for a person, failed), decisions by people as marks, a "now" line; a click opens the run protocol; key `t`. The approved design has it (artifact WxcBBbF85AwKxzNWrpTZVD, `project/Main.dc.html`). Also left out of step 1: j/k/enter/a on the attention list (done).
-   - [ ] Tokens and the last tool of a running run on the dashboard: nothing keeps a live count yet; `/live` would have to read the run's stream events.
-   - [ ] "blocks N more" on a failed task: no read returns a task's dependents (`task_deps` reverse); add a count to `/tasks` or the inbox.
-   - [ ] Gate decisions and delivery reviews (`task.release`) are not on the timeline: neither records who decided.
+   - [x] Tokens and the last tool of a running run on the dashboard (the scheduler keeps them in memory, `/live` returns them).
+   - [x] "blocks N more" on a failed task (`blocks` in `GET /tasks`).
+   - [x] Gate decisions and delivery reviews on the timeline, read from the audit log (`gate.decide`, `task.release`). Gate requests decided at the gate itself have no decider and stay off.
    - [ ] The design's open-question mark on a person's lane is missing: a question has no addressee (`inbox.user_id` is empty); the hatched bar on the agent's lane shows the wait.
 7. [ ] **Remote runner on macOS**: the agent's CLI runs on the Mac itself (native Read/Edit there), on top of the remote hosts. First: how to sandbox a run on macOS (no bubblewrap). ~4–6 days.
 

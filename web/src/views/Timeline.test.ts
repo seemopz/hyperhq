@@ -71,7 +71,8 @@ suite("timeline", () => {
   });
 
   it("names decisions", () => {
-    expect([decisionText(decision("u")), decisionText(decision("u", { kind: "approval", ok: false })), decisionText(decision("u", { kind: "answer", ok: null }))])
-      .toEqual(["approved a plan", "denied a tool", "answered a question"]);
+    expect([decisionText(decision("u")), decisionText(decision("u", { kind: "approval", ok: false })), decisionText(decision("u", { kind: "answer", ok: null })),
+      decisionText(decision("u", { kind: "gate", ok: false })), decisionText(decision("u", { kind: "review", ok: true }))])
+      .toEqual(["approved a plan", "denied a tool", "answered a question", "refused a gate request", "passed on a delivery"]);
   });
 });

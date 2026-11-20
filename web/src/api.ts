@@ -95,6 +95,8 @@ export interface Task {
   department_id: string;
   /// Waits in its department's inbox for someone to assign it.
   triage: boolean;
+  /// Unfinished tasks the reader sees that wait on this one; only in the list (`GET /tasks`).
+  blocks?: string[];
 }
 
 /// One hit of the company-wide search (`GET /search`).
@@ -177,6 +179,9 @@ export interface LiveRun {
   started_ms: number | null;
   run_id: string | null;
   task_id: string | null;
+  /// Tokens so far and the last tool call ("Bash(df -h)"); null with the run hidden or before its first event.
+  tokens: number | null;
+  tool: string | null;
 }
 
 /// The running runs, every 5 s.
