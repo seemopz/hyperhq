@@ -12,6 +12,7 @@ import { NotAllowed, SectionPane } from "./company/parts";
 import "./Company.css";
 
 export { ConnectorsView } from "./company/Connectors";
+export { HostsView } from "./company/Hosts";
 export { SecretsView } from "./company/Secrets";
 export { ClaudeAccess } from "./company/Credentials";
 

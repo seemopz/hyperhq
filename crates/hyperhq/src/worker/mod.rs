@@ -13,6 +13,7 @@ pub mod documents;
 pub mod domain;
 pub mod gates;
 pub mod grants;
+pub mod hosts;
 pub mod mail;
 pub mod mcp;
 pub mod nextcloud;
@@ -132,6 +133,7 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
     crate::sdnotify::ready().map_err(|e| anyhow::anyhow!("ready notify failed: {e}"))?;
     let state = Arc::new(api::WorkerState::new(slug.clone(), sched.clone()));
     tokio::spawn(gates::poll_loop(state.sched.clone()));
+    tokio::spawn(hosts::probe_loop(state.sched.clone()));
     tokio::spawn(crate::db::snapshot_loop(
         cfg.company_db(&slug),
         cfg.company_dir(&slug).join("snapshots"),

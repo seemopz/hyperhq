@@ -168,6 +168,8 @@ form.pane-form { display: contents; }
 /* Help comes first: it is the only pointer route to the keys, and narrow status lines cut off at the end. */
 .status button.key { order: -1; }
 .status button.key:hover b { border-color: var(--vio); color: var(--vio); }
+.status .reload { order: 1; }
+.status .reload b, .status .reload span { border-color: var(--warn); color: var(--warn); }
 .status .live { margin-left: auto; color: var(--fg2); flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Dialogs: popups (create forms, settings, log out) and the ? help. A dialog holds the focus, so the page panes look inactive. */

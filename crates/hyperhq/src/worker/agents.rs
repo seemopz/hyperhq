@@ -55,6 +55,9 @@ pub struct Front {
     pub skills: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<String>,
+    /// Labels of remote hosts the agent works on (`hosts`); it starts only while one is usable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub permissions: BTreeMap<String, bool>,
     #[serde(default)]
@@ -106,6 +109,7 @@ pub fn front_from(name: &str, model: &str, effort: Option<&str>, config: &AgentC
         connectors: vec![],
         skills: vec![],
         secrets: vec![],
+        hosts: vec![],
         permissions: BTreeMap::new(),
         limits: config.limits.clone(),
         retry: config.retry,
@@ -172,6 +176,11 @@ pub fn validate(doc: &AgentDoc) -> Result<(), String> {
         && (a.is_empty() || a.len() > 64 || a.chars().any(char::is_control))
     {
         return Err("avatar: use 1 to 64 characters".into());
+    }
+    if let Some(h) = f.hosts.iter().find(|h| !super::hosts::valid_label(h)) {
+        return Err(format!(
+            "hosts: {h:?} is not a host label (a-z, 0-9 and '-', up to 32 characters)"
+        ));
     }
     if let Some(k) = f.permissions.keys().find(|k| !PERMISSIONS.contains(&k.as_str())) {
         return Err(format!("unknown permission {k:?}; known: {}", PERMISSIONS.join(", ")));
@@ -423,6 +432,7 @@ pub fn grants_beyond(editor: &Front, current: Option<&Front>, new: &Front) -> bo
             .any(|x| !allowed.contains(x) && !had.is_some_and(|h| h.contains(x)))
     };
     let new_secret = outside(&new.secrets, &editor.secrets, current.map(|c| c.secrets.as_slice()));
+    let new_host = outside(&new.hosts, &editor.hosts, current.map(|c| c.hosts.as_slice()));
     let new_connector = outside(
         &new.connectors,
         &editor.connectors,
@@ -457,7 +467,15 @@ pub fn grants_beyond(editor: &Front, current: Option<&Front>, new: &Front) -> bo
             || c.effort != new.effort
             || c.session != new.session
     });
-    new_perm || new_secret || new_connector || more_budget || more_limits || renamed || new_skill || reshaped
+    new_perm
+        || new_secret
+        || new_host
+        || new_connector
+        || more_budget
+        || more_limits
+        || renamed
+        || new_skill
+        || reshaped
 }
 
 /// Claude Code permission rules for a run (spec §7). Without the matching right, pushing and merging
@@ -631,6 +649,18 @@ You are Heimdall, the server operator… (job description = prompt)
     }
 
     #[test]
+    fn hosts_field_parses_and_validates() {
+        let doc = parse("---\nname: ios\nmodel: m\nhosts: [xcode]\n---\n").unwrap();
+        assert_eq!(doc.front.hosts, vec!["xcode".to_string()]);
+        assert!(validate(&doc).is_ok());
+        assert!(
+            parse("---\nname: ios\nmodel: m\nhosts: [X]\n---\n")
+                .unwrap_err()
+                .contains("hosts")
+        );
+    }
+
+    #[test]
     fn grants_beyond_catches_every_widening() {
         let f = |md: &str| parse(md).unwrap().front;
         let lead = f("---\nname: lead\nmodel: m\nsecrets: [a]\npermissions: {may_edit_agents: true}\n---\n");
@@ -654,6 +684,19 @@ You are Heimdall, the server operator… (job description = prompt)
             Some(&helper),
             &f("---\nname: helper\nmodel: m\nsecrets: [b]\nbudget: {monthly_tokens: 100}\n---\n")
         ));
+        assert!(
+            grants_beyond(
+                &lead,
+                Some(&helper),
+                &f("---\nname: helper\nmodel: m\nhosts: [xcode]\nbudget: {monthly_tokens: 100}\n---\n")
+            ),
+            "a remote host is a right like a secret"
+        );
+        let on_mac = f("---\nname: helper\nmodel: m\nhosts: [xcode]\nbudget: {monthly_tokens: 100}\n---\n");
+        assert!(
+            !grants_beyond(&lead, Some(&on_mac), &on_mac),
+            "keeping a host it had is fine"
+        );
         assert!(
             !grants_beyond(
                 &lead,
