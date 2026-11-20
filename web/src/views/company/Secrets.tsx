@@ -89,12 +89,14 @@ function Secrets(
         <div key={s.name} className="co-line row wrap">
           <span className="fill stack gap2">
             <code className="vio break">{s.name}</code>
-            <span className="muted">updated {when(s.updated_ms)} · {used(s.name)}</span>
+            <span className="muted">updated {when(s.updated_ms)} · {s.name.startsWith("HOST_KEY_") ? "a remote host's key, made with the host under Remote hosts" : used(s.name)}</span>
           </span>
-          <span className="row co-acts">
-            <Button size="sm" onClick={() => open(s.name, true)} aria-label={`Replace ${s.name}`}>Replace</Button>
-            <Button variant="danger" size="sm" onClick={() => setDeleting(s)} aria-label={`Delete ${s.name}`}>Delete</Button>
-          </span>
+          {!s.name.startsWith("HOST_KEY_") && (
+            <span className="row co-acts">
+              <Button size="sm" onClick={() => open(s.name, true)} aria-label={`Replace ${s.name}`}>Replace</Button>
+              <Button variant="danger" size="sm" onClick={() => setDeleting(s)} aria-label={`Delete ${s.name}`}>Delete</Button>
+            </span>
+          )}
         </div>
       ))}
       {deleting && (

@@ -78,7 +78,8 @@ pub fn validate(g: &Gate) -> anyhow::Result<()> {
         "token_secret names a company secret"
     );
     ensure!(
-        !super::secrets::WORKER_ONLY_SECRETS.contains(&g.token_secret.as_str()),
+        !super::secrets::WORKER_ONLY_SECRETS.contains(&g.token_secret.as_str())
+            && !super::hosts::is_key_secret(&g.token_secret),
         "that secret is reserved for another purpose"
     );
     Ok(())
@@ -538,9 +539,17 @@ pub(crate) mod tests {
         assert!(
             validate(&Gate {
                 name: "Tor Wart".into(),
-                ..g
+                ..g.clone()
             })
             .is_err()
+        );
+        assert!(
+            validate(&Gate {
+                token_secret: "HOST_KEY_MAC".into(),
+                ..g
+            })
+            .is_err(),
+            "a remote host's key is no gate token"
         );
     }
 }

@@ -388,7 +388,9 @@ impl Scheduler {
                 })
                 .await?;
             let cfg = super::hosts::write_ssh_dir(&private.join("ssh"), &entries)?;
-            let ssh = format!("ssh -F {}", cfg.display());
+            // git runs this through sh and rsync splits it on spaces; both honour single quotes.
+            // shortcut: a data dir with a ' in its path breaks it, quote properly if one shows up.
+            let ssh = format!("ssh -F '{}'", cfg.display());
             env.retain(|(k, _)| !matches!(k.as_str(), "HYPERHQ_SSH_CONFIG" | "GIT_SSH_COMMAND" | "RSYNC_RSH"));
             env.push(("HYPERHQ_SSH_CONFIG".into(), cfg.display().to_string()));
             env.push(("GIT_SSH_COMMAND".into(), ssh.clone()));
@@ -3383,10 +3385,15 @@ mod tests {
         f.s.enqueue(&a, &t, "assignment").await.unwrap();
         assert_eq!(f.s.tick().await.unwrap(), 1);
         tokio::time::sleep(Duration::from_millis(200)).await;
-        // The fake ssh answers only for `ok-host`: one failed probe is no loss yet.
+        // The fake ssh answers only for `ok-host`: one failed probe is no loss yet, nor a second
+        // one right after it (a save's extra round).
+        crate::worker::hosts::probe_round(&f.s, &ssh).await.unwrap();
         crate::worker::hosts::probe_round(&f.s, &ssh).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(f.s.running_count().await, 1, "one failed probe keeps the run");
+        assert_eq!(f.s.running_count().await, 1, "failed probes ms apart keep the run");
+        // A round later the host counts as lost (the streak is moved back instead of waiting 30 s).
+        f.s.hosts_board().forget("mac");
+        f.s.hosts_board().record("mac", false, None, now_ms() - 30_000);
         crate::worker::hosts::probe_round(&f.s, &ssh).await.unwrap();
         wait_idle(&f.s).await;
         let rs = runs(&f.s, &t).await;
@@ -3416,7 +3423,11 @@ mod tests {
         assert!(cfg.starts_with(&setup.private));
         assert!(std::fs::read_to_string(&cfg).unwrap().contains("Host xcode\n"));
         let git = setup.env.iter().find(|(k, _)| k == "GIT_SSH_COMMAND").unwrap();
-        assert_eq!(git.1, format!("ssh -F {}", cfg.display()));
+        assert_eq!(
+            git.1,
+            format!("ssh -F '{}'", cfg.display()),
+            "quoted for a data dir with spaces"
+        );
         assert!(
             setup.prompt_note.contains("Remote hosts: xcode"),
             "{}",
@@ -3530,5 +3541,39 @@ mod tests {
         f.s.hosts_board().record("mac", true, None, now_ms());
         f.s.chat_send(&chat.id, "u1", "hello").await.unwrap();
         assert_eq!(f.s.hosts_board().in_use("mac"), 1, "the live chat holds the host");
+    }
+
+    #[tokio::test]
+    async fn chat_losing_the_host_race_is_refused() {
+        let f = fixture(Limits::default());
+        save_hosts(&f.s, vec![remote("mac", &["xcode"])]).await;
+        let a = host_agent(&f.s, "ios", "fake:success").await;
+        let chat =
+            f.s.db
+                .call(move |c| crate::worker::chat::create(c, &a, "u1"))
+                .await
+                .unwrap();
+        f.s.hosts_board().record("mac", true, None, now_ms());
+        // A task run takes the host's only slot while the chat waits for the chats lock: the claim
+        // under that lock is the check, so the chat is refused, not failed. (The old race, a tick
+        // between a pre-check and the claim, needs no lock and cannot be timed from here.)
+        let held = f.s.chats.lock().await;
+        let (s, cid) = (f.s.clone(), chat.id.clone());
+        let send = tokio::spawn(async move { s.chat_send(&cid, "u1", "hello").await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let hosts = vec![remote("mac", &["xcode"])];
+        assert!(
+            f.s.hosts_board()
+                .claim("r-task", &hosts, &["xcode".to_string()])
+                .is_some()
+        );
+        drop(held);
+        let refused = send.await.unwrap();
+        assert!(
+            matches!(&refused, Err(crate::worker::chat::ChatError::Refused(m)) if m.contains("host xcode")),
+            "{refused:?}"
+        );
+        assert!(chat_runs(&f.s).await.is_empty(), "a refusal leaves no failed run");
+        assert_eq!(f.s.hosts_board().runs_on("mac"), vec!["r-task".to_string()]);
     }
 }

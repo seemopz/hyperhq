@@ -247,30 +247,6 @@ impl Scheduler {
                 }));
             }
         }
-        // An agent tied to remote hosts chats only while one per label is usable (`hosts`).
-        if !self.chat_is_live(chat_id).await {
-            let cid = chat_id.to_owned();
-            let agent: Option<String> = self
-                .db()
-                .call(move |c| {
-                    Ok(rusqlite::OptionalExtension::optional(c.query_row(
-                        "SELECT agent_id FROM chats WHERE id=?1",
-                        [&cid],
-                        |r| r.get(0),
-                    ))?)
-                })
-                .await?;
-            if let Some(agent) = agent {
-                let (labels, hosts) = self.host_wants(&agent).await?;
-                let missing = self.hosts_board().missing(&hosts, &labels);
-                if !missing.is_empty() {
-                    return Err(ChatError::Refused(format!(
-                        "host {} is offline, paused or busy; try again later",
-                        missing.join(", ")
-                    )));
-                }
-            }
-        }
         // Held from the count to the start: two chats starting at once must not both see a free slot.
         let mut sessions = self.chats.lock().await;
         let cid = chat_id.to_owned();
@@ -296,22 +272,47 @@ impl Scheduler {
         if let Some(why) = refused {
             return Err(ChatError::Refused(why));
         }
-        if let Some(s) = sessions.get(chat_id) {
+        let stored = if let Some(s) = sessions.get(chat_id) {
             *s.last.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
             self.store_user_message(chat_id, user, text).await?;
             if s.input.send(user_line(text)).await.is_ok() {
                 return Ok(());
             }
             sessions.remove(chat_id);
+            true
         } else {
             if running.max(sessions.len()) >= self.cfg.limits.chat_pool as usize {
                 return Err(ChatError::Busy);
             }
-            self.store_user_message(chat_id, user, text).await?;
+            false
+        };
+        // An agent tied to remote hosts chats only while one per label is usable (`hosts`). The
+        // claim itself is the check: a task run taking the last slot meanwhile means a refusal.
+        let run_id = new_id();
+        let (labels, hosts) = self.host_wants(&chat.agent_id).await?;
+        if !labels.is_empty() && self.hosts_board().claim(&run_id, &hosts, &labels).is_none() {
+            let missing = self.hosts_board().missing(&hosts, &labels);
+            return Err(ChatError::Refused(format!(
+                "host {} is offline, paused or busy; try again later",
+                if missing.is_empty() { &labels } else { &missing }.join(", ")
+            )));
         }
-        let session = self.start_chat(&chat).await?;
-        sessions.insert(chat_id.to_owned(), session);
-        Ok(())
+        let started = async {
+            if !stored {
+                self.store_user_message(chat_id, user, text).await?;
+            }
+            self.start_chat(&chat, &run_id).await
+        };
+        match started.await {
+            Ok(session) => {
+                sessions.insert(chat_id.to_owned(), session);
+                Ok(())
+            }
+            Err(e) => {
+                self.hosts_board().release(&run_id);
+                Err(e.into())
+            }
+        }
     }
 
     async fn store_user_message(&self, chat: &str, user: &str, text: &str) -> anyhow::Result<()> {
@@ -336,8 +337,9 @@ impl Scheduler {
         true
     }
 
-    async fn start_chat(self: &Arc<Self>, chat: &Chat) -> anyhow::Result<ChatSession> {
-        let (cid, aid) = (chat.id.clone(), chat.agent_id.clone());
+    /// Starts the chat's process as run `run_id`, which already holds the agent's remote hosts.
+    async fn start_chat(self: &Arc<Self>, chat: &Chat, run_id: &str) -> anyhow::Result<ChatSession> {
+        let (cid, aid, rid) = (chat.id.clone(), chat.agent_id.clone(), run_id.to_owned());
         let (agent, history, run_id, me) = self
             .db()
             .call(move |c| {
@@ -349,13 +351,12 @@ impl Scheduler {
                     |r| r.get(0),
                 )?;
                 let me = crate::run::briefing::identity(&agent.name, agent.title.as_deref(), &dept);
-                let run_id = new_id();
                 c.execute(
                     "INSERT INTO runs(id, agent_id, task_id, kind, trigger, status, attempt, not_before_ms, started_ms, created_ms, chat_id, department_id)
                      VALUES(?1, ?2, NULL, 'chat', 'chat', 'running', 1, 0, ?3, ?3, ?4, ?5)",
-                    params![run_id, aid, now_ms(), cid, agent.department_id],
+                    params![rid, aid, now_ms(), cid, agent.department_id],
                 )?;
-                Ok((agent, history, run_id, me))
+                Ok((agent, history, rid, me))
             })
             .await?;
         // The first line carries the history (spec §6.8: the next message after a close starts a
@@ -366,10 +367,6 @@ impl Scheduler {
         // Everything that can fail between the run row and the process: any failure finishes the
         // run, so it never holds a chat slot as "running".
         let prepared = async {
-            let (labels, hosts) = self.host_wants(&agent.id).await?;
-            if !labels.is_empty() && self.hosts_board().claim(&run_id, &hosts, &labels).is_none() {
-                anyhow::bail!("no remote host for {} is usable right now", labels.join(", "));
-            }
             tokio::fs::create_dir_all(&dir).await?;
             let setup = self.process_setup(&run_id, &agent.id).await?;
             let prompt_file = setup.private.join("prompt.md");

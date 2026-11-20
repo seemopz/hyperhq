@@ -60,6 +60,11 @@ pub fn key_secret(name: &str) -> String {
     format!("HOST_KEY_{}", name.to_ascii_uppercase())
 }
 
+/// Whether `name` is (or would be) a remote host's key: made by "Add Mac", never set by hand.
+pub fn is_key_secret(name: &str) -> bool {
+    name.starts_with("HOST_KEY_")
+}
+
 impl Host {
     /// Made by "Add Mac" but the setup script's line not pasted yet: never probed, never picked.
     pub fn pending(&self) -> bool {
@@ -81,6 +86,7 @@ pub fn validate(h: &Host) -> anyhow::Result<()> {
         ensure!(valid_label(l), "labels use a-z, 0-9 and -, up to 32 characters ({l:?})");
     }
     ensure!(h.max_runs >= 1, "a host needs room for at least one run");
+    ensure!(h.port != 0, "the port is 1-65535");
     if let Some(t) = &h.target {
         let (user, host) = t.split_once('@').context("the address is user@host")?;
         let ok = |s: &str| {
@@ -157,10 +163,20 @@ pub enum Change {
     Back,
 }
 
+/// A failure this soon after the first one in a row does not count again: saving a host starts a
+/// round at once, which must not turn one outage into "lost" within milliseconds (rounds are 30 s).
+const LOST_AFTER_MS: i64 = 20_000;
+
+/// The failed probes in a row of one host.
+struct Streak {
+    first_ms: i64,
+    lost: bool,
+}
+
 #[derive(Default)]
 struct BoardInner {
     health: HashMap<String, Health>,
-    failures: HashMap<String, u32>,
+    failures: HashMap<String, Streak>,
     /// run id → (label, host) per label the run asked for.
     picks: HashMap<String, Vec<(String, String)>>,
 }
@@ -189,9 +205,15 @@ impl Board {
             return if was_ok { Change::None } else { Change::Back };
         }
         h.error = error;
-        let n = g.failures.entry(host.to_owned()).or_default();
-        *n += 1;
-        if *n == 2 { Change::Lost } else { Change::None }
+        let s = g.failures.entry(host.to_owned()).or_insert(Streak {
+            first_ms: now,
+            lost: false,
+        });
+        if s.lost || now - s.first_ms < LOST_AFTER_MS {
+            return Change::None;
+        }
+        s.lost = true;
+        Change::Lost
     }
 
     pub fn health(&self, host: &str) -> Health {
@@ -247,7 +269,7 @@ impl Board {
 
 /// Writes a run's (or a probe's) ssh files into `dir` (0700): `config` with one block per alias,
 /// `known_hosts` with the pinned host keys, `key-<host>` (0600). `entries`: (alias, host, private
-/// key). Returns the config's path. The agent calls `ssh -F <config> <alias>`: OpenSSH finds
+/// key). Returns the config's path (paths in it quoted: the data dir may contain spaces). The agent calls `ssh -F <config> <alias>`: OpenSSH finds
 /// `~/.ssh` through the passwd home, not `$HOME`.
 pub fn write_ssh_dir(dir: &Path, entries: &[(String, Host, String)]) -> anyhow::Result<PathBuf> {
     use std::io::Write;
@@ -278,8 +300,8 @@ pub fn write_ssh_dir(dir: &Path, entries: &[(String, Host, String)]) -> anyhow::
             }
         }
         config.push_str(&format!(
-            "Host {alias}\n  HostName {addr}\n  User {user}\n  Port {}\n  IdentityFile {}\n  IdentitiesOnly yes\n  \
-             HostKeyAlias {}\n  UserKnownHostsFile {}\n  StrictHostKeyChecking yes\n  BatchMode yes\n  \
+            "Host {alias}\n  HostName {addr}\n  User {user}\n  Port {}\n  IdentityFile \"{}\"\n  IdentitiesOnly yes\n  \
+             HostKeyAlias {}\n  UserKnownHostsFile \"{}\"\n  StrictHostKeyChecking yes\n  BatchMode yes\n  \
              ConnectTimeout 10\n  ServerAliveInterval 15\n\n",
             h.port,
             key_file.display(),
@@ -511,6 +533,14 @@ mod tests {
         );
         assert!(
             validate(&Host {
+                port: 0,
+                ..host("mac", &[])
+            })
+            .is_err(),
+            "port 0"
+        );
+        assert!(
+            validate(&Host {
                 target: Some("mac".into()),
                 ..host("mac", &[])
             })
@@ -664,19 +694,54 @@ mod tests {
     #[test]
     fn lost_on_second_failure_only() {
         let b = Board::default();
-        assert_eq!(b.record("mac", false, Some("refused".into()), 1), Change::None);
-        assert_eq!(b.record("mac", false, None, 2), Change::Lost);
-        assert_eq!(b.record("mac", false, None, 3), Change::None);
-        assert_eq!(b.record("mac", true, None, 4), Change::Back);
-        assert_eq!(b.health("mac").last_ok_ms, Some(4));
-        assert_eq!(b.record("mac", false, None, 5), Change::None);
+        let r = |n: i64| n * 30_000;
+        assert_eq!(b.record("mac", false, Some("refused".into()), r(1)), Change::None);
+        assert_eq!(b.record("mac", false, None, r(2)), Change::Lost);
+        assert_eq!(b.record("mac", false, None, r(3)), Change::None);
+        assert_eq!(b.record("mac", true, None, r(4)), Change::Back);
+        assert_eq!(b.health("mac").last_ok_ms, Some(r(4)));
+        assert_eq!(b.record("mac", false, None, r(5)), Change::None);
         // One failure is no loss, but the host still counts as back (waiting runs may go).
-        assert_eq!(b.record("mac", true, None, 6), Change::Back);
-        assert_eq!(b.record("mac", false, None, 7), Change::None);
+        assert_eq!(b.record("mac", true, None, r(6)), Change::Back);
+        assert_eq!(b.record("mac", false, None, r(7)), Change::None);
         let h = b.health("mac");
-        assert_eq!((h.ok, h.checked_ms), (Some(false), Some(7)));
+        assert_eq!((h.ok, h.checked_ms), (Some(false), Some(r(7))));
         b.forget("mac");
         assert_eq!(b.health("mac"), Health::default());
+    }
+
+    #[test]
+    fn failures_milliseconds_apart_are_not_lost() {
+        // A save starts a round right after the regular one: both fail, yet only 5 ms apart.
+        let b = Board::default();
+        assert_eq!(b.record("mac", false, None, 1_000), Change::None);
+        assert_eq!(b.record("mac", false, None, 1_005), Change::None);
+        assert_eq!(b.record("mac", false, None, 1_000 + 30_000), Change::Lost);
+    }
+
+    #[test]
+    fn ssh_config_paths_survive_spaces() {
+        let ssh = Path::new("/usr/bin/ssh");
+        if !ssh.exists() {
+            eprintln!("skipped: no ssh");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Application Support").join("ssh");
+        let cfg = write_ssh_dir(&dir, &[("xcode".into(), host("mac", &[]), "K".into())]).unwrap();
+        // `ssh -G` prints the config it would use without connecting.
+        let out = std::process::Command::new(ssh)
+            .arg("-G")
+            .arg("-F")
+            .arg(&cfg)
+            .arg("xcode")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+        let want = |k: &str, f: &str| format!("{k} {}", dir.join(f).display()).to_lowercase();
+        assert!(text.contains(&want("identityfile", "key-mac")), "{text}");
+        assert!(text.contains(&want("userknownhostsfile", "known_hosts")), "{text}");
     }
 
     #[test]
