@@ -1,5 +1,5 @@
-/* Hypi, the onboarding guide: fixed above the status line, under the toast and the popups. */
-.guide { position: fixed; right: var(--gutter-r); bottom: calc(var(--status-h, 32px) + 12px); z-index: 15; width: min(340px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; background: var(--panel); border: 1px solid var(--vio); }
+/* Hypi, the onboarding guide: fixed above the status line and above a toast (--toast-h), under the popups. */
+.guide { position: fixed; right: var(--gutter-r); bottom: calc(var(--status-h, 32px) + 12px + var(--toast-h, 0px)); z-index: 15; width: min(340px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; background: var(--panel); border: 1px solid var(--vio); }
 .guide.mini { width: auto; padding: 0; border: 0; background: none; }
 .guide-bot { display: block; padding: 6px; background: var(--panel); border: 1px solid var(--vio); cursor: pointer; }
 .guide-bot:hover { background: var(--vio-bg); }

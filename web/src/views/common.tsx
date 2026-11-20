@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, useSyncExternalStore, type ButtonHTMLAttributes, type FormEvent, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ButtonHTMLAttributes, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { keyText, useHotkeys } from "../hotkeys";
 import type { Agent } from "../api";
@@ -161,10 +161,15 @@ export function ToastHost({ children }: { children: ReactNode }) {
     t.undo!();
   });
   useHotkeys(undo ? [{ key: "u", text: "undo", run: undo }] : [], "global");
+  // Hypi sits on the same corner: it moves up by this much while a toast shows.
+  const box = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    document.documentElement.style.setProperty("--toast-h", t && box.current ? `${box.current.offsetHeight + 8}px` : "0px");
+  }, [t]);
   return (
     <ToastContext.Provider value={toast}>
       {children}
-      <div className="toast" role="status">{t && <><span>{t.text}</span>{undo && <Button onClick={undo}>[u] Undo</Button>}</>}</div>
+      <div className="toast" role="status" ref={box}>{t && <><span>{t.text}</span>{undo && <Button onClick={undo}>[u] Undo</Button>}</>}</div>
     </ToastContext.Provider>
   );
 }

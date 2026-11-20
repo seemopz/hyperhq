@@ -1,6 +1,6 @@
 import { Component, useEffect, useRef, useState, type ReactNode } from "react";
 import { co, type User } from "../api";
-import { adminDone, adminLoaded, finished, FRESH, greets, GUIDE_EVENT, GUIDE_SEED, loadGuide, markSeen, nextStep, pollEvery, saveGuide, STEPS, trackFor, visitedStep, type AdminData, type Step } from "../guide";
+import { adminDone, adminLoaded, finished, FRESH, greets, GUIDE_EVENT, GUIDE_SEED, guideKey, loadGuide, markSeen, nextStep, pollEvery, saveGuide, STEPS, trackFor, visitedStep, type AdminData, type Step } from "../guide";
 import { usePoll } from "../poll";
 import { href, type Route } from "../router";
 import { Avatar, Button, useShell } from "./common";
@@ -72,8 +72,11 @@ function Hypi({ user, role, route }: { user: User; role: string; route: Route })
   const [firstVisit] = useState(() => stored === null);
   useEffect(() => {
     const again = () => setStored(loadGuide(user.id));
+    // Another tab's change (null key: storage cleared).
+    const other = (e: StorageEvent) => { if (e.key === null || e.key === guideKey(user.id)) again(); };
     window.addEventListener(GUIDE_EVENT, again);
-    return () => window.removeEventListener(GUIDE_EVENT, again);
+    window.addEventListener("storage", other);
+    return () => { window.removeEventListener(GUIDE_EVENT, again); window.removeEventListener("storage", other); };
   }, [user.id]);
   const st = stored ?? FRESH;
   // Read before write: another tab may have closed or skipped meanwhile.
