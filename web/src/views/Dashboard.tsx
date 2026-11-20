@@ -12,7 +12,15 @@ import { Timeline } from "./Timeline";
 import "./Dashboard.css";
 
 /// A queued run (`/queue`); run and task are null when the reader may not see them (someone else's chat).
-export interface Queued { agent_id: string; kind: "task" | "chat"; trigger: string; created_ms: number; not_before_ms: number; run_id: string | null; task_id: string | null }
+export interface Queued { agent_id: string; kind: "task" | "chat"; trigger: string; created_ms: number; not_before_ms: number; run_id: string | null; task_id: string | null; waiting_for_hosts?: string[] }
+
+/// Why a queued run has not started. The agent's own running run comes before the host: it may be what keeps the host busy.
+export const queueReason = (q: Queued, s: { paused: Set<string>; busy: Set<string>; now: number; name: (id: string) => string }) =>
+  s.paused.has(q.agent_id) ? "agent paused"
+    : q.not_before_ms > s.now ? `retry at ${when(q.not_before_ms)}`
+    : s.busy.has(q.agent_id) ? `waits for ${s.name(q.agent_id)}'s current run`
+    : q.waiting_for_hosts?.length ? `waiting for host ${q.waiting_for_hosts.join(", ")}`
+    : "starts soon";
 
 /// "now", "12 min", "1 h 05", "3 d": how long ago, short enough for a phone row.
 export function ago(ms: number, now: number): string {
@@ -185,10 +193,7 @@ export function Dashboard() {
   };
   const queuedRow = (q: Queued, i: number) => {
     const title = taskTitle(q.task_id);
-    const why = paused.has(q.agent_id) ? "agent paused"
-      : q.not_before_ms > now ? `retry at ${when(q.not_before_ms)}`
-      : busy.has(q.agent_id) ? `waits for ${agentName(q.agent_id)}'s current run`
-      : "starts soon";
+    const why = queueReason(q, { paused, busy, now, name: agentName });
     return (
       <li key={`q:${q.run_id ?? i}`} className="d-item">
         <span className="chip sky">queued</span>
