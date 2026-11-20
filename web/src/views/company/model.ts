@@ -164,7 +164,7 @@ export const isCredential = (name: string) =>
 export function blockText(b: CredBlock | null, at: (ms: number) => string): string {
   if (!b) return "";
   if (b.state === "exhausted") return `credit used up since ${at(b.since_ms)}`;
-  if (b.state === "refused") return `refused (auth failure) since ${at(b.since_ms)}`;
+  if (b.state === "refused") return `refused (auth failure) since ${at(b.since_ms)}${b.until_ms ? `, tried again at ${at(b.until_ms)}` : ""}`;
   return `rate-limited until ${at(b.until_ms ?? 0)}`;
 }
 

@@ -169,6 +169,8 @@ suite("claude access", () => {
       .toBe("No credential is free: runs wait (Subscription: rate-limited until t9).");
     expect(activeText({ credential: st("s", "Subscription"), skipped: [st("a", "API key 1", { state: "refused", since_ms: 4, until_ms: null })] }, at))
       .toBe("Runs use Subscription since t4: API key 1: refused (auth failure) since t4.");
+    expect(activeText({ credential: st("s", "Subscription"), skipped: [st("a", "API key 1", { state: "refused", since_ms: 4, until_ms: 8 })] }, at))
+      .toBe("Runs use Subscription since t4: API key 1: refused (auth failure) since t4, tried again at t8.");
   });
   it("moves a credential to any place, and finds the drop row under the pointer", () => {
     expect(reorder(["k1", "sub", "k2", "k3", "k4"], 3, 0)).toEqual(["k3", "k1", "sub", "k2", "k4"]);

@@ -32,9 +32,9 @@
    - Never run on the server: `ssh -F …` inside bubblewrap on Debian, and the probe under the worker unit's hardening (needs the test VM).
    - Review minors (2026-11-19): a host save starts a probe round at once, so the two failures that count as "lost" can be milliseconds apart; members see the probe error, which usually names the address; a chat that loses the host race between `chat_send` and `start_chat` answers 500 instead of a refusal; a gate's `token_secret` may name `HOST_KEY_*` and the secrets page lets an admin overwrite one without a warning; a `data_dir` with spaces breaks the run's ssh config (paths unquoted); port 0 is accepted; `POST /hosts/{name}/key` reads and writes in two transactions.
 5. [x] **Pick a design.** 2026-11-17: the tty rework (#54) is merged, with key symbols and the nav search taken over from the fresh design; #59 is closed.
-6. [ ] **Open points from the 2026-11-16 live test** (fixed items are in PRs #52–#83; state in `docs/HANDOFF.md`):
+6. [x] **Open points from the 2026-11-16 live test** (fixed items are in PRs #52–#83; state in `docs/HANDOFF.md`):
    - [x] The `github` connector exposes every default toolset (incl. `delete_repository`): the preset now sends `default,actions` and excludes `delete_repository`.
-   - A passing auth error marks a valid credential refused until someone clicks "Use again" or replaces it (#78); consider retrying a refused credential after a while.
+   - [x] A passing auth error marks a valid credential refused until someone clicks "Use again" or replaces it (#78): a refused credential is now tried again every 30 minutes.
 
 5. [ ] **Onboarding guide (Hypi) leftovers** (branch `feat/onboarding-guide`, review minors):
    - Two tabs: no `storage` listener, so a second tab shows Hypi's old state until it reloads (writes already read before they write).
