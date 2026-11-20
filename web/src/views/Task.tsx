@@ -3,7 +3,7 @@ import { apiText, co, type Agent, type Comment, type Department, type DocSummary
 import { label } from "../board";
 import { describe, type Line } from "../events";
 import { useHotkeys } from "../hotkeys";
-import { href } from "../router";
+import { href, useRoute } from "../router";
 import { usePoll } from "../poll";
 import { Markdown } from "../markdown";
 import { splitLabels, STATUSES } from "./Board";
@@ -130,10 +130,10 @@ export function Composer(
 }
 
 /// Open on wide screens (summary hidden), folded behind one line on phones.
-export function Fold({ summary, className, children }: { summary: string; className?: string; children: ReactNode }) {
+export function Fold({ summary, className, open, children }: { summary: string; className?: string; open?: boolean; children: ReactNode }) {
   const phone = usePhone();
   return (
-    <details className="tk-fold" open={!phone}>
+    <details className="tk-fold" open={open || !phone}>
       <summary>{summary}</summary>
       <div className={className}>{children}</div>
     </details>
@@ -142,6 +142,9 @@ export function Fold({ summary, className, children }: { summary: string; classN
 
 export function TaskView({ id }: { id: string }) {
   const call = co;
+  // `#/tasks/<id>/runs/<run>` (the dashboard's timeline): that run's protocol opens.
+  const route = useRoute();
+  const linked = route.view === "task" ? route.run : undefined;
   const [back] = useState(() => backTo(cameFrom));
   const { data, error, reload } = usePoll(
     async () => {
@@ -326,8 +329,8 @@ export function TaskView({ id }: { id: string }) {
         <Results id={id} />
         <Pane name="runs" title={<>runs {runs.length}{live && <> · <Spinner className="sky" /> #{liveN} live</>}</>}>
           {runs.length === 0 ? <Empty title="No runs yet." hint="Runs start when an agent works on the task." /> : (
-            <Fold summary={`${runs.length} runs${live ? ` · #${liveN} live` : ""}`} className="tk-rows">
-              {list.map(({ run, n }) => <RunItem key={run.id} run={run} n={n} agent={names.get(run.agent_id)} done={reload} />)}
+            <Fold summary={`${runs.length} runs${live ? ` · #${liveN} live` : ""}`} className="tk-rows" open={!!linked}>
+              {list.map(({ run, n }) => <RunItem key={run.id} run={run} n={n} agent={names.get(run.agent_id)} done={reload} linked={run.id === linked} />)}
             </Fold>
           )}
         </Pane>
@@ -576,13 +579,17 @@ function Results({ id }: { id: string }) {
 }
 
 /// One line per run (glyph, #n, state, trigger, time); details, Stop and the protocol open under it.
-function RunItem({ run, n, agent, done }: { run: Run; n: number; agent?: string; done: () => void }) {
+function RunItem({ run, n, agent, done, linked }: { run: Run; n: number; agent?: string; done: () => void; linked?: boolean }) {
   const running = run.status === "running";
-  const [open, setOpen] = useState(running);
+  const [open, setOpen] = useState(running || !!linked);
+  const ref = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (linked) ref.current?.scrollIntoView({ block: "start" });
+  }, [linked]);
   const act = useAction();
   const glyph = running ? <Spinner /> : <span aria-hidden="true">{run.status === "queued" ? "·" : failed(run) ? "■" : "✓"}</span>;
   return (
-    <details className="tk-run" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
+    <details ref={ref} className="tk-run" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary className="row">
         <span className={`tk-glyph ${runTone(run)}`}>{glyph}</span>
         <span>#{n}</span>

@@ -351,6 +351,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `styles.css` | All styles. |
 | `logic.test.ts` | Vitest unit tests for router, board, events, documents, labels, markdown. |
 | `views/Dashboard.tsx` | The company at a glance: tiles, needs attention, budgets, running and queued runs (`/live`, `/queue`), recent audit entries (admins). Reads the Inbox sources through `loadInbox`. |
+| `views/Timeline.tsx` | The dashboard's timeline: runs, waits for a person and people's decisions of today, 7 or 30 days (`/timeline?from=&to=`, same reading rules as `/live`). |
 | `views/Inbox.tsx` | "Waiting for me": inbox items, approvals, plans, proposals, mails, gate requests, task release. |
 | `views/Board.tsx` | Kanban by status, filters, new task. |
 | `views/Task.tsx` | Task detail: thread, edit, dependencies, documents, runs with live protocol (polls `/runs/{id}/events?after=`), stop, artifacts. |

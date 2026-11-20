@@ -496,6 +496,98 @@ pub fn all_queued_runs(c: &Connection) -> anyhow::Result<Vec<Run>> {
     Ok(st.query_map([], run_row)?.collect::<Result<_, _>>()?)
 }
 
+/// A started run on the dashboard's timeline, with its chat and, for a run that ended waiting for a
+/// person, when that wait ended (None: it still waits).
+pub struct TimelineRun {
+    pub run: Run,
+    pub chat_id: Option<String>,
+    pub wait_end_ms: Option<i64>,
+}
+
+/// The runs that overlap `from..to`: started before `to`, and running, ended at `from` or later, or
+/// still waiting for a person then. A wait ends when that agent's next run on the task is queued (the
+/// answer wakes it), when the task leaves `blocked`, or, for a chat, when the run ends.
+pub fn timeline_runs(c: &Connection, from: i64, to: i64) -> anyhow::Result<Vec<TimelineRun>> {
+    let mut st = c.prepare(&format!(
+        "SELECT {RUN_COLS}, chat_id,
+           CASE WHEN outcome='waiting_human' THEN COALESCE(
+             (SELECT MIN(n.created_ms) FROM runs n
+               WHERE n.agent_id=r.agent_id AND n.task_id=r.task_id AND n.id<>r.id AND n.created_ms>=r.ended_ms),
+             (SELECT t.updated_ms FROM tasks t WHERE t.id=r.task_id AND t.status<>'blocked'),
+             CASE WHEN r.task_id IS NULL THEN r.ended_ms END) END
+         FROM runs r
+         WHERE started_ms IS NOT NULL AND started_ms<?2 AND (ended_ms IS NULL OR ended_ms>=?1 OR outcome='waiting_human')
+         ORDER BY started_ms, id"
+    ))?;
+    let rows = st.query_map([from, to], |r| {
+        Ok(TimelineRun {
+            run: run_row(r)?,
+            chat_id: r.get(21)?,
+            wait_end_ms: r.get(22)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for t in rows {
+        let t = t?;
+        let waits = t.run.outcome.as_deref() == Some("waiting_human");
+        // Only waiting runs come back when they ended before `from`: keep those still waiting then.
+        if t.run.ended_ms.is_none_or(|e| e >= from) || (waits && t.wait_end_ms.is_none_or(|e| e >= from)) {
+            out.push(t);
+        }
+    }
+    Ok(out)
+}
+
+/// A person's decision on the timeline: an approval, a plan, a mail, an agent change or an answer.
+#[derive(Debug, Serialize)]
+pub struct Decision {
+    pub user_id: String,
+    pub ts_ms: i64,
+    /// approval, plan, mail, proposal or answer.
+    pub kind: String,
+    /// Allowed, approved, sent or applied; None for an answer.
+    pub ok: Option<bool>,
+    pub task_id: Option<String>,
+    /// The agent it was about; an agent change without a task is seen as that agent.
+    #[serde(skip)]
+    pub agent_id: Option<String>,
+}
+
+/// Decisions by members between `from` and `to`, oldest first. An answer is the newest person's
+/// comment on the task between the question and its resolution (the comment resolves it).
+pub fn timeline_decisions(c: &Connection, from: i64, to: i64) -> anyhow::Result<Vec<Decision>> {
+    let mut st = c.prepare(
+        "SELECT * FROM (
+           SELECT decided_by AS user_id, decided_ms AS ts_ms, 'approval', status='allowed', task_id, agent_id FROM approvals
+             WHERE decided_ms>=?1 AND decided_ms<?2
+           UNION ALL SELECT decided_by, decided_ms, 'plan', status='approved', task_id, agent_id FROM plans
+             WHERE decided_ms>=?1 AND decided_ms<?2
+           UNION ALL SELECT decided_by, decided_ms, 'mail', status='sent', task_id, agent_id FROM mails
+             WHERE decided_ms>=?1 AND decided_ms<?2
+           UNION ALL SELECT decided_by, decided_ms, 'proposal', status='applied', task_id, agent_id FROM proposals
+             WHERE decided_ms>=?1 AND decided_ms<?2
+           UNION ALL SELECT
+             (SELECT cm.author_id FROM comments cm WHERE cm.task_id=i.task_id AND cm.author_kind='human'
+                AND cm.created_ms BETWEEN i.created_ms AND i.resolved_ms ORDER BY cm.created_ms DESC LIMIT 1),
+             i.resolved_ms, 'answer', NULL, i.task_id, NULL FROM inbox i
+             WHERE i.kind='question' AND i.resolved_ms>=?1 AND i.resolved_ms<?2
+         )
+         WHERE user_id IN (SELECT user_id FROM members)
+         ORDER BY ts_ms",
+    )?;
+    let rows = st.query_map([from, to], |r| {
+        Ok(Decision {
+            user_id: r.get(0)?,
+            ts_ms: r.get(1)?,
+            kind: r.get(2)?,
+            ok: r.get(3)?,
+            task_id: r.get(4)?,
+            agent_id: r.get(5)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 pub fn running_runs(c: &Connection) -> anyhow::Result<Vec<Run>> {
     let mut st = c.prepare(&format!("SELECT {RUN_COLS} FROM runs WHERE status='running'"))?;
     Ok(st.query_map([], run_row)?.collect::<Result<_, _>>()?)

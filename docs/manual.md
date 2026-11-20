@@ -96,6 +96,9 @@ After the server is updated, the status line at the bottom shows **reload · new
 - **budgets**: every budget of this month as a bar; see [Budgets](#budgets).
 - **running now**: the running runs, then the queue in start order, with why a run waits (the agent's current run, a retry time, a paused agent). A run of someone else's chat shows only as "a chat".
 - **recent**: the newest entries of the [audit log](#audit-log). Admins only, as the log itself.
+- **timeline** (`t` jumps there): one lane per agent and per person for **today**, **7 d** or **30 d**. Runs are bars: purple done, blue running, hatched orange waiting for a person (from the run that asked until the answer wakes the agent, the task leaves `blocked`, or now), red failed, grey ended otherwise (stopped, interrupted, rate-limited). A ◆ on a person's lane is a decision: an allowed or denied tool, an approved or rejected plan, a sent or discarded mail, an agent change, an answer to a question. A blue line marks now. Clicking a bar opens the task with that run's protocol (`#/tasks/<id>/runs/<run>`), a chat bar opens the chat; a ◆ opens its task. On a phone the lanes scroll sideways inside the pane.
+
+Keys on the dashboard: `j`/`k` move through **needs attention**, `enter` opens the row, `a` presses its button (answer, open run, review, assign).
 
 Like the Inbox, cards and tasks count for your departments only; if you are in no department, for all. "Done today" counts tasks set to `done` whose last change was today.
 

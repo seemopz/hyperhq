@@ -366,6 +366,7 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/tasks/{id}/artifacts/{*path}", get(get_artifact))
         .route("/live", get(live_runs))
         .route("/queue", get(queued_runs))
+        .route("/timeline", get(timeline))
         .route("/runs/{id}", get(get_run))
         .route("/runs/{id}/events", get(run_events))
         .route("/runs/{id}/stop", post(stop_run))
@@ -2489,6 +2490,65 @@ async fn queued_runs(State(st): S, actor: Actor) -> ApiResult<Json<Vec<serde_jso
             out.push(v);
         }
         Ok(Json(out))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct TimelineQuery {
+    from: Option<i64>,
+    to: Option<i64>,
+}
+
+/// The widest range the timeline reads: its longest switch is 30 days.
+const TIMELINE_MAX_MS: i64 = 32 * 86_400_000;
+
+/// Runs and people's decisions between `from` and `to` (default: the last day) for the dashboard's
+/// timeline. Runs follow the rules of `/live`; a decision shows when its task may be seen (an agent
+/// change without a task: its agent).
+async fn timeline(State(st): S, actor: Actor, Query(q): Query<TimelineQuery>) -> ApiResult<Json<serde_json::Value>> {
+    let to = q.to.unwrap_or_else(now_ms);
+    let from = q.from.unwrap_or(to - 86_400_000);
+    if from >= to || to - from > TIMELINE_MAX_MS {
+        return Err(bad("from must be before to, at most 32 days apart"));
+    }
+    db(&st, move |c| {
+        see(&actor, &Object::Company)?;
+        let mut runs = Vec::new();
+        for t in store::timeline_runs(c, from, to)? {
+            let Some(seen) = run_seen(c, &actor, &t.run)? else {
+                continue;
+            };
+            let r = &t.run;
+            runs.push(json!({
+                "agent_id": r.agent_id,
+                "kind": r.kind,
+                "status": r.status,
+                "outcome": r.outcome,
+                "started_ms": r.started_ms,
+                "ended_ms": r.ended_ms,
+                "wait_end_ms": t.wait_end_ms,
+                "run_id": seen.then_some(&r.id),
+                "task_id": if seen { r.task_id.as_deref() } else { None },
+                "chat_id": if seen { t.chat_id.as_deref() } else { None },
+            }));
+        }
+        let mut decisions = Vec::new();
+        for d in store::timeline_decisions(c, from, to)? {
+            let shown = match (&d.task_id, &d.agent_id) {
+                (Some(task), _) => match seen_task(c, &actor, task) {
+                    Ok(_) => true,
+                    Err(ApiError::Internal(e)) => return Err(ApiError::Internal(e)),
+                    Err(_) => false,
+                },
+                (None, Some(agent)) => visible(&actor, &Object::Agent(agent)),
+                (None, None) => false,
+            };
+            if shown {
+                decisions.push(d);
+            }
+        }
+        Ok(Json(json!({ "runs": runs, "decisions": decisions })))
     })
     .await
 }
@@ -5551,6 +5611,7 @@ mod tests {
         ("/tasks/{id}/artifacts/{*path}", 404),
         ("/live", 404),
         ("/queue", 404),
+        ("/timeline", 404),
         ("/runs/{id}", 404),
         ("/runs/{id}/events", 404),
         ("/inbox", 404),
@@ -5617,6 +5678,103 @@ mod tests {
             v,
             json!([{"agent_id": agent, "kind": "chat", "started_ms": 5, "run_id": null, "task_id": null}])
         );
+    }
+
+    #[tokio::test]
+    async fn timeline_lists_runs_and_waits_overlapping_the_range_and_members_decisions() {
+        let (app, st, _d) = app();
+        member(&app, "m", "member").await;
+        let agent = agent_id(&app, "a").await;
+        let id = |v: (StatusCode, serde_json::Value)| v.1["id"].as_str().unwrap().to_owned();
+        let task = id(call(&app, "POST", "/tasks", json!({"title": "t"})).await);
+        let open = id(call(&app, "POST", "/tasks", json!({"title": "open"})).await);
+        let chat = id(call(&app, "POST", "/chats", json!({"agent_id": agent})).await);
+        let (a, t, o, ch) = (agent.clone(), task.clone(), open.clone(), chat.clone());
+        st.sched
+            .db()
+            .call(move |c| {
+                c.execute_batch(&format!(
+                    "UPDATE tasks SET status='blocked' WHERE id='{o}';
+                     INSERT INTO runs(id, agent_id, task_id, chat_id, kind, trigger, status, attempt, not_before_ms, created_ms, started_ms, ended_ms, outcome) VALUES
+                       ('r-old',   '{a}', '{t}', NULL,   'task', 'x', 'finished', 1, 0, 0,    100,  200,  'success'),
+                       ('r-span',  '{a}', '{t}', NULL,   'task', 'x', 'finished', 1, 0, 0,    900,  1100, 'error'),
+                       ('r-ask',   '{a}', '{t}', NULL,   'task', 'x', 'finished', 1, 0, 0,    300,  400,  'waiting_human'),
+                       ('r-woke',  '{a}', '{t}', NULL,   'task', 'x', 'queued',   1, 0, 1500, NULL, NULL, NULL),
+                       ('r-open',  '{a}', '{o}', NULL,   'task', 'x', 'finished', 1, 0, 0,    500,  600,  'waiting_human'),
+                       ('r-run',   '{a}', '{t}', NULL,   'task', 'x', 'running',  1, 0, 0,    1200, NULL, NULL),
+                       ('r-chat',  '{a}', NULL,  '{ch}', 'chat', 'chat', 'finished', 1, 0, 0, 1300, 1400, 'success'),
+                       ('r-late',  '{a}', '{t}', NULL,   'task', 'x', 'running',  1, 0, 0,    2500, NULL, NULL);
+                     INSERT INTO approvals(id, task_id, agent_id, key, tool_name, input, status, created_ms, decided_by, decided_ms) VALUES
+                       ('ap1', '{t}', '{a}', 'k1', 'Bash', '{{}}', 'allowed', 0, 'm', 1600),
+                       ('ap2', '{t}', '{a}', 'k2', 'Bash', '{{}}', 'denied', 0, '{a}', 1650),
+                       ('ap3', '{t}', '{a}', 'k3', 'Bash', '{{}}', 'denied', 0, 'm', 2100);
+                     INSERT INTO plans(id, task_id, agent_id, summary, steps, status, created_ms, decided_by, decided_ms) VALUES
+                       ('pl1', '{t}', '{a}', 's', '[]', 'rejected', 0, 'm', 1700);
+                     INSERT INTO comments(id, task_id, author_kind, author_id, body, created_ms) VALUES
+                       ('c1', '{t}', 'human', 'm', '30 days', 1799),
+                       ('c2', '{o}', 'human', 'm', 'older', 300);
+                     -- q2's only comment is older than the question: nobody answered it.
+                     INSERT INTO inbox(id, kind, task_id, run_id, message, created_ms, updated_ms, resolved_ms) VALUES
+                       ('q1', 'question', '{t}', 'r-ask', '?', 400, 400, 1800),
+                       ('q2', 'question', '{o}', 'r-open', '?', 600, 600, 1900);"
+                ))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (s, v) = call(&app, "GET", "/timeline?from=1000&to=2000", json!(null)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let runs: Vec<(&str, &str, serde_json::Value)> = v["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["run_id"].as_str().unwrap(),
+                    r["status"].as_str().unwrap(),
+                    r["wait_end_ms"].clone(),
+                )
+            })
+            .collect();
+        // r-ask waited until its answer woke r-woke; r-open still waits (its task stays blocked).
+        assert_eq!(
+            runs,
+            [
+                ("r-ask", "finished", json!(1500)),
+                ("r-open", "finished", json!(null)),
+                ("r-span", "finished", json!(null)),
+                ("r-run", "running", json!(null)),
+                ("r-chat", "finished", json!(null)),
+            ]
+        );
+        assert_eq!(v["runs"][4]["chat_id"], json!(chat));
+        // The agent's own decision and the one after `to` are left out.
+        assert_eq!(
+            v["decisions"],
+            json!([
+                {"user_id": "m", "ts_ms": 1600, "kind": "approval", "ok": true, "task_id": task},
+                {"user_id": "m", "ts_ms": 1700, "kind": "plan", "ok": false, "task_id": task},
+                {"user_id": "m", "ts_ms": 1800, "kind": "answer", "ok": null, "task_id": task},
+            ])
+        );
+        // Another member sees that the agent chatted, not with whom.
+        let (_, v) = call_as(
+            &app,
+            Some(("m", false)),
+            "GET",
+            "/timeline?from=1000&to=2000",
+            json!(null),
+        )
+        .await;
+        assert_eq!(
+            (&v["runs"][4]["run_id"], &v["runs"][4]["chat_id"]),
+            (&json!(null), &json!(null))
+        );
+        assert_eq!(v["decisions"].as_array().unwrap().len(), 3);
+        for bad in ["from=2000&to=1000", "from=0&to=3000000000"] {
+            let (s, _) = call(&app, "GET", &format!("/timeline?{bad}"), json!(null)).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+        }
     }
 
     #[tokio::test]

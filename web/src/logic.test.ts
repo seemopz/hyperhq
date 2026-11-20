@@ -19,11 +19,13 @@ suite("router", () => {
       ...(["me", "dashboard", "inbox", "board", "docs", "notes", "projects", "departments", "agents", "people", "mission", "costs"] as const).map((view) => ({ view })),
       ...(["task", "department", "agent", "chat", "doc", "note"] as const).map((view) => ({ view, id: "x/1" })),
       ...ADMIN_SECTIONS.map(([section]) => ({ view: "admin" as const, section })),
+      { view: "task", id: "x/1", run: "r/1" },
     ];
     for (const r of routes) expect(parse(href(r))).toEqual(r);
   });
   it("maps urls and falls back", () => {
     expect(parse("#/tasks/t%2F1")).toEqual({ view: "task", id: "t/1" });
+    expect(parse("#/tasks/t1/runs/r1")).toEqual({ view: "task", id: "t1", run: "r1" });
     expect(parse("#/")).toEqual({ view: "inbox" });
     expect(parse("#/c/lab")).toEqual({ view: "inbox" });
     expect(parse("#/admin/nope")).toEqual({ view: "admin", section: "settings" });

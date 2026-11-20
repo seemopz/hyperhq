@@ -1,11 +1,14 @@
+import { useState } from "react";
 import { co, getLive, type LiveRun, type Member, type Task } from "../api";
 import { inMine } from "../board";
+import { focusIn, useHotkeys } from "../hotkeys";
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { Empty, ErrorLine, Pane, Spinner, useShell, when } from "./common";
 import { fyi, forMe, loadInbox, type Entry } from "./Inbox";
 import { percent, thisMonth, tok, usd, type Budget, type Report } from "./Costs";
 import type { AuditEntry } from "./company/model";
+import { Timeline } from "./Timeline";
 import "./Dashboard.css";
 
 /// A queued run (`/queue`); run and task are null when the reader may not see them (someone else's chat).
@@ -88,9 +91,11 @@ const stamp = (ms: number, now: number) =>
     ? new Date(ms).toLocaleTimeString(undefined, { timeStyle: "short" })
     : new Date(ms).toLocaleDateString(undefined, { day: "numeric", month: "short" });
 
-/// The company at a glance: counts, what needs a person, budgets, running and queued runs, the latest audit entries (admins).
+/// The company at a glance: counts, what needs a person, budgets, running and queued runs, the latest audit entries (admins), the timeline.
 export function Dashboard() {
   const { role, own, agents } = useShell();
+  // The attention row j/k stand on: kept by id, so a refresh that adds rows does not move it.
+  const [curId, setCurId] = useState<string | null>(null);
   const admin = role === "admin";
   const { data, error } = usePoll(async () => {
     const [inbox, live, queue, usage, members, audit] = await Promise.all([
@@ -112,11 +117,33 @@ export function Dashboard() {
   const agentName = (id: string) => names.get(id) ?? "an agent";
   const paused = new Set(agents.filter((a) => a.paused).map((a) => a.id));
   const head = new Date(now).toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  const o = overview({ entries: data?.inbox.entries ?? [], tasks: data?.inbox.tasks ?? new Map(), own, budgets: data?.usage.budgets ?? [] }, now);
+  const rows = o.rows;
+  const at = Math.max(0, rows.findIndex((r) => r.id === curId));
+  const cur = rows[at];
+  const move = (dir: number) => {
+    const next = rows[Math.max(0, Math.min(rows.length - 1, at + dir))];
+    if (!next) return;
+    setCurId(next.id);
+    document.querySelector(`[data-row="${CSS.escape(next.id)}"]`)?.scrollIntoView({ block: "nearest" });
+  };
+  const timeline = () => {
+    const p = document.querySelector<HTMLElement>('[data-pane="timeline"]');
+    if (!p) return;
+    p.scrollIntoView({ block: "start" });
+    focusIn(p);
+  };
+  useHotkeys([
+    { key: "j/k", text: "move", status: true, run: (k) => move(k === "j" ? 1 : -1) },
+    { key: "enter", text: "open", status: true, run: () => { if (cur) location.hash = cur.href; } },
+    // The current row's button: answer, open run, review or assign.
+    ...(cur?.action ? [{ key: "a", text: cur.action.text, status: true, run: () => { if (cur.action) location.hash = cur.action.href; } }] : []),
+    { key: "t", text: "timeline", status: true, run: timeline },
+  ]);
   if (!data) {
     return <Pane title="dashboard" h1 className="full" aside={head}>{error ? <ErrorLine error={error} /> : <p className="muted">Loading…</p>}</Pane>;
   }
-  const { inbox, live, queue, usage, audit } = data;
-  const o = overview({ entries: inbox.entries, tasks: inbox.tasks, own, budgets: usage.budgets }, now);
+  const { inbox, live, queue, usage, audit, members } = data;
   const busy = new Set(live.map((r) => r.agent_id));
   const company = usage.budgets.find((b) => b.scope === "company");
   const total = usage.total ?? { tokens: 0, cost_usd: 0 };
@@ -189,7 +216,7 @@ export function Dashboard() {
         {o.rows.length ? (
           <ul className="d-list">
             {o.rows.map((r) => (
-              <li key={r.id} className="d-item">
+              <li key={r.id} className={r === cur ? "d-item cur" : "d-item"} data-row={r.id}>
                 <span className={`chip ${r.tone}`}>{r.chip}</span>
                 <div className="d-what"><a href={r.href}>{r.title}</a>{r.sub && <span className="d-sub">{r.sub}</span>}</div>
                 <span className="d-when">{r.ms ? ago(r.ms, now) : "this month"}</span>
@@ -237,6 +264,8 @@ export function Dashboard() {
           ) : <p className="muted">No entries yet.</p>}
         </Pane>
       )}
+
+      <Timeline agents={agents} people={members.map((m) => ({ id: m.user_id, name: m.name }))} title={(id) => inbox.tasks.get(id)?.title} />
     </>
   );
 }
