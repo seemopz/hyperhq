@@ -369,18 +369,27 @@ async fn change_password(State(st): S, headers: HeaderMap, Json(b): Json<Passwor
             st.db.call(move |c| auth::login_record(c, &login, None)).await?;
             return Ok(error(StatusCode::FORBIDDEN, "the current password is wrong"));
         };
-        st.db
+        let uid = user.id.clone();
+        let res = st
+            .db
             .call(move |c| {
-                auth::set_password_hash(c, &user.id, &hash, Some(&token))?;
+                let c = c.transaction()?;
+                auth::set_password_hash(&c, &user.id, &hash, Some(&token))?;
+                // Like the other sessions, a Telegram chat linked from one of them goes.
+                crate::telegram::unlink(&c, &user.id, &format!("human:{}", user.id))?;
                 c.execute("DELETE FROM login_failures WHERE email=?1", [auth::throttle_key(&user.username)])?;
                 c.execute(
                     "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.password', ?3, '{}')",
                     params![now_ms(), format!("human:{}", user.id), user.id],
                 )?;
+                c.commit()?;
                 Ok(())
             })
-            .await
-            .map(|()| StatusCode::NO_CONTENT.into_response())
+            .await;
+        if res.is_ok() {
+            crate::telegram::forget_codes(&st, &uid);
+        }
+        res.map(|()| StatusCode::NO_CONTENT.into_response())
             .or_else(|e| Ok(error(StatusCode::BAD_REQUEST, &format!("{e:#}"))))
     }
     .await;
@@ -406,38 +415,47 @@ async fn directory_login(
         return Ok(Some(user));
     }
     let (st, u) = (st.clone(), user.clone());
-    let (seq, turn) = role_sync_turn(&u.id);
+    let turn = role_sync_turn(&u.id);
     tokio::spawn(async move {
-        // Pushes for one person go out one after another, newest last; an older one that has not
-        // started yet is dropped, so roles from a stale sign-in never overwrite fresher ones.
-        let _turn = turn.lock().await;
-        if !role_sync_is_latest(&u.id, seq) {
-            return;
-        }
         let company = match the_company(&st.db).await {
             Ok(Some(c)) => c,
             // No company yet: nothing to sync; the login itself works.
             Ok(None) => return,
             Err(e) => return tracing::warn!("LDAP role sync skipped: {e:#}"),
         };
-        {
-            let body = serde_json::to_vec(&json!({"name": u.name, "role": role})).unwrap_or_default();
-            let uri = format!("/members/{}/sync", u.id);
-            match system_request(&st, &company, "ldap", Method::PUT, &uri, body.into()).await {
-                Ok(r) if r.status.is_success() => {}
-                Ok(r) => tracing::warn!(%company, "LDAP role sync refused: {}", r.status),
-                Err(e) => tracing::warn!(%company, "LDAP role sync failed: {e:#}"),
-            }
-        }
+        push_role(&st, &company, &u, role, turn).await;
     });
     Ok(Some(user))
+}
+
+/// Pushes a directory person's company role (`None`: not a member) to the company's worker.
+/// Pushes for one person go out one after another, newest last; an older one that has not
+/// started yet is dropped, so roles from a stale sign-in never overwrite fresher ones.
+pub(crate) async fn push_role(
+    st: &FrontState,
+    company: &str,
+    u: &User,
+    role: Option<String>,
+    (seq, turn): (u64, Arc<tokio::sync::Mutex<()>>),
+) {
+    let _turn = turn.lock().await;
+    if !role_sync_is_latest(&u.id, seq) {
+        return;
+    }
+    let body = serde_json::to_vec(&json!({"name": u.name, "role": role})).unwrap_or_default();
+    let uri = format!("/members/{}/sync", u.id);
+    match system_request(st, company, "ldap", Method::PUT, &uri, body.into()).await {
+        Ok(r) if r.status.is_success() => {}
+        Ok(r) => tracing::warn!(%company, "LDAP role sync refused: {}", r.status),
+        Err(e) => tracing::warn!(%company, "LDAP role sync failed: {e:#}"),
+    }
 }
 
 type RoleSyncs = std::collections::HashMap<String, (u64, Arc<tokio::sync::Mutex<()>>)>;
 static ROLE_SYNCS: std::sync::LazyLock<std::sync::Mutex<RoleSyncs>> = std::sync::LazyLock::new(Default::default);
 
 /// A number for this sign-in's role push (higher is newer) and the person's push lock.
-fn role_sync_turn(user: &str) -> (u64, Arc<tokio::sync::Mutex<()>>) {
+pub(crate) fn role_sync_turn(user: &str) -> (u64, Arc<tokio::sync::Mutex<()>>) {
     let mut all = ROLE_SYNCS.lock().unwrap_or_else(|p| p.into_inner());
     let entry = all.entry(user.to_owned()).or_default();
     entry.0 += 1;
@@ -592,6 +610,7 @@ async fn update_user(State(st): S, headers: HeaderMap, Path(id): Path<String>, J
             }
         }
     };
+    let (reset, target) = (hash.is_some(), id.clone());
     let res = st
         .db
         .call(move |c| {
@@ -617,6 +636,7 @@ async fn update_user(State(st): S, headers: HeaderMap, Path(id): Path<String>, J
             }
             if let Some(h) = &hash {
                 auth::set_password_hash(&c, &id, h, None)?;
+                crate::telegram::unlink(&c, &id, &format!("human:{}", admin.id))?;
                 c.execute(
                     "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'user.password', ?3, '{}')",
                     params![now_ms(), format!("human:{}", admin.id), id],
@@ -645,7 +665,12 @@ async fn update_user(State(st): S, headers: HeaderMap, Path(id): Path<String>, J
         })
         .await;
     match res {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            if reset {
+                crate::telegram::forget_codes(&st, &target);
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
     }
 }

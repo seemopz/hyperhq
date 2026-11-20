@@ -63,7 +63,10 @@ only in the text when `public_url` is set.
    - writes `instance_audit` `telegram.link` (actor and target: the person; detail `{}`);
    - answers in the chat: "Linked to <username>. Reply to a notification to comment on its task."
    An unknown or expired code gets "This link has expired. Open HyperHQ and connect again."
-   `/start` without a code gets the same help text.
+   `/start` without a code gets the same help text. A person who may not sign in (disabled,
+   missing in the directory) gets "Your HyperHQ account is switched off, so this chat can't be
+   linked."; a database error gets "Something went wrong in HyperHQ. Try again later." Both keep
+   the code for another try within its 10 minutes.
 3. `Channel::Telegram` gains `#[serde(default)] verified: bool`. Rows saved before this change
    have `false` and keep receiving notifications. The UI tells those people to connect again
    before replies work.
@@ -139,10 +142,20 @@ For each `message`:
 - Rights: unchanged. Every action goes through the worker as the person, and Telegram adds no
   rights.
 - Which actions: only "comment on a task" in slice 1.
-- Known limit of slice 1: for directory (LDAP) people, company role and membership are re-synced
-  only at sign-in, and the Telegram path does not re-check. Someone removed from the company's
-  LDAP group can keep commenting from Telegram until their next sign-in (only with `[ldap]` group
-  mappings; comment-only).
+- Directory (LDAP) people: before posting, the front reads the person's entry again by its stable
+  id with the service account (`ldap::lookup`, 10 s timeout) and updates the account as a sign-in
+  would (`auth::directory_user`). With `[ldap]` group mappings it compares the role with the
+  worker's `GET /members` and pushes `/members/{id}/sync` before the comment when it differs (in
+  the same per-person order as sign-in pushes). An entry that is gone gets "The directory no
+  longer lists your account, so nothing was posted."; directory trouble changes nothing and the
+  comment goes ahead, as for the hourly presence job.
+- A password change (own or reset by the Owner) removes the person's Telegram link
+  (`telegram.unlink`) and drops their pending link codes, like the other sessions.
+- A worker that does not answer within 30 s may still write the comment, so the bot says "HyperHQ
+  did not answer in time. The comment may still appear on the task; check there before you send it
+  again." A refused connection gets "Could not post the comment. Try again later."
+- A database error while finding the person or the replied-to message gets "Something went wrong
+  in HyperHQ. Try again later.", never "not linked" or "can't reply".
 - Secrets: the token is never logged (`without_url`), never put in files by tests. Tests use a
   mock Telegram API (`telegram_api` base URL, as in `notifier_for_tests`).
 

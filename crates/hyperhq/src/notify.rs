@@ -389,8 +389,9 @@ impl Notifier {
         Some((self.telegram_api.clone(), self.now().telegram_token.clone()?))
     }
 
-    /// Sends `m`; for Telegram, returns the id of the message that was sent (when the answer has one).
-    pub async fn send(&self, ch: &Channel, m: &Message) -> anyhow::Result<Option<i64>> {
+    /// Sends `m`; for Telegram, returns the bot id of the token it used and the id of the message
+    /// that was sent (when the answer has one).
+    pub async fn send(&self, ch: &Channel, m: &Message) -> anyhow::Result<Option<(String, i64)>> {
         let t = self.now();
         // Telegram takes at most 4096 characters; the link always fits after the text.
         let short = cut(&m.text, 3000);
@@ -432,7 +433,9 @@ impl Notifier {
                     .map_err(|e| e.without_url())?;
                 anyhow::ensure!(r.status().is_success(), "Telegram answered {}", r.status());
                 let v: serde_json::Value = r.json().await.unwrap_or_default();
-                return Ok(v["result"]["message_id"].as_i64());
+                return Ok(v["result"]["message_id"]
+                    .as_i64()
+                    .map(|id| (bot_id(token).to_owned(), id)));
             }
             Channel::Push { endpoint, p256dh, auth } => {
                 use web_push_native::{Auth, WebPushBuilder, p256::PublicKey};
@@ -604,12 +607,13 @@ async fn put_channel(
     if !st.notifier.available().contains(&b.channel.kind()) {
         return error(StatusCode::BAD_REQUEST, "this channel is not set up on this instance");
     }
-    if let Err(e) = b.channel.validate() {
+    let telegram = matches!(b.channel, Channel::Telegram { .. });
+    // A Telegram body's chat id is ignored below, so it needs no checking.
+    if !telegram && let Err(e) = b.channel.validate() {
         return error(StatusCode::BAD_REQUEST, &format!("{e:#}"));
     }
     let cfg = serde_json::to_string(&b.channel).unwrap_or_default();
     let kind = slot(&b.channel);
-    let telegram = matches!(b.channel, Channel::Telegram { .. });
     let res = st
         .db
         .call(move |c| {
@@ -646,23 +650,30 @@ async fn delete_channel(State(st): S, headers: HeaderMap, Path(kind): Path<Strin
     let Some(u) = current_user(&st, &headers).await else {
         return error(StatusCode::UNAUTHORIZED, "log in first");
     };
-    let _ = st
+    let res = st
         .db
         .call(move |c| {
-            let n = c.execute(
-                "DELETE FROM user_channels WHERE user_id=?1 AND kind=?2",
-                params![u.id, kind],
-            )?;
-            if n > 0 && kind == "telegram" {
+            if kind == "telegram" {
+                // The row and its audit entry, together or not at all.
+                let tx = c.transaction()?;
+                crate::telegram::unlink(&tx, &u.id, &format!("human:{}", u.id))?;
+                tx.commit()?;
+            } else {
                 c.execute(
-                    "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, ?2, 'telegram.unlink', ?3, '{}')",
-                    params![crate::db::now_ms(), format!("human:{}", u.id), u.id],
+                    "DELETE FROM user_channels WHERE user_id=?1 AND kind=?2",
+                    params![u.id, kind],
                 )?;
             }
-            Ok(n)
+            Ok(())
         })
         .await;
-    StatusCode::NO_CONTENT.into_response()
+    match res {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => {
+            tracing::error!("channel delete: {e:#}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
+    }
 }
 
 async fn test_channel(State(st): S, headers: HeaderMap, Path(kind): Path<String>) -> Response {
@@ -774,10 +785,8 @@ pub(crate) async fn deliver(st: &FrontState, user_id: &str, m: &Message) -> (boo
         match st.notifier.send(ch, m).await {
             Ok(sent) => {
                 delivered = true;
-                if let (Channel::Telegram { chat_id, .. }, Some(id), Some((_, token))) =
-                    (ch, sent, st.notifier.telegram())
-                {
-                    record_sent(st, bot_id(&token).to_owned(), chat_id.clone(), id, user_id, m).await;
+                if let (Channel::Telegram { chat_id, .. }, Some((bot, id))) = (ch, sent) {
+                    record_sent(st, bot, chat_id.clone(), id, user_id, m).await;
                 }
             }
             Err(e) if e.is::<Gone>() => {
