@@ -2447,7 +2447,7 @@ async fn task_runs(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiRes
         for r in store::runs_for_task(c, &id)? {
             let mut v = serde_json::to_value(&r).map_err(anyhow::Error::from)?;
             if r.status == "queued" {
-                let waiting = waiting_for_hosts(c, sched.hosts_board(), &r.agent_id)?;
+                let waiting = waiting_for_hosts(c, sched.hosts_board(), &r.agent_id, r.task_id.as_deref())?;
                 if !waiting.is_empty() {
                     v["waiting_for_hosts"] = json!(waiting);
                 }
@@ -2509,7 +2509,7 @@ async fn queued_runs(State(st): S, actor: Actor) -> ApiResult<Json<Vec<serde_jso
                 "run_id": seen.then_some(&r.id),
                 "task_id": if seen { r.task_id.as_deref() } else { None },
             });
-            let waiting = waiting_for_hosts(c, sched.hosts_board(), &r.agent_id)?;
+            let waiting = waiting_for_hosts(c, sched.hosts_board(), &r.agent_id, r.task_id.as_deref())?;
             if !waiting.is_empty() {
                 v["waiting_for_hosts"] = json!(waiting);
             }
@@ -3786,13 +3786,20 @@ fn host_key_line(line: &str) -> String {
     }
 }
 
-/// The host labels a queued run of `agent` still waits for (none, or not tied to hosts: empty).
-fn waiting_for_hosts(c: &Connection, board: &hosts::Board, agent: &str) -> anyhow::Result<Vec<String>> {
+/// The host labels a queued run of `agent` (for `task`) still waits for (none, or not tied to
+/// hosts: empty); a label the task is bound to waits for that host.
+fn waiting_for_hosts(
+    c: &Connection,
+    board: &hosts::Board,
+    agent: &str,
+    task: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
     let labels = agents::doc_of(c, agent)?.map(|d| d.front.hosts).unwrap_or_default();
     if labels.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(board.missing(&hosts::list(c)?, &labels))
+    let bound = task.map(|t| hosts::bound(c, t)).transpose()?.unwrap_or_default();
+    Ok(board.missing(&hosts::list(c)?, &labels, &bound))
 }
 
 async fn list_hosts(State(st): S, actor: Actor) -> ApiResult<Json<Vec<serde_json::Value>>> {

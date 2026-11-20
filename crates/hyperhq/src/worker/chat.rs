@@ -290,8 +290,8 @@ impl Scheduler {
         // claim itself is the check: a task run taking the last slot meanwhile means a refusal.
         let run_id = new_id();
         let (labels, hosts) = self.host_wants(&chat.agent_id).await?;
-        if !labels.is_empty() && self.hosts_board().claim(&run_id, &hosts, &labels).is_none() {
-            let missing = self.hosts_board().missing(&hosts, &labels);
+        if !labels.is_empty() && self.hosts_board().claim(&run_id, &hosts, &labels, &[]).is_none() {
+            let missing = self.hosts_board().missing(&hosts, &labels, &[]);
             return Err(ChatError::Refused(format!(
                 "host {} is offline, paused or busy; try again later",
                 if missing.is_empty() { &labels } else { &missing }.join(", ")

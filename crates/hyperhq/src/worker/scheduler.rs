@@ -718,7 +718,7 @@ impl Scheduler {
             return Ok(0);
         }
         let now = now_ms();
-        let (queued, running, hosts, wants) = self
+        let (queued, running, hosts, wants, bound) = self
             .db
             .call(move |c| {
                 let queued = store::queued_runs(c, now)?;
@@ -737,7 +737,17 @@ impl Scheduler {
                 } else {
                     Vec::new()
                 };
-                Ok((queued, store::running_runs(c)?, hosts, wants))
+                // And the hosts their tasks used before: a retry goes back to the same one.
+                let mut bound: HashMap<String, Vec<(String, String)>> = HashMap::new();
+                for r in &queued {
+                    if let Some(t) = &r.task_id
+                        && wants.get(&r.agent_id).is_some_and(|l| !l.is_empty())
+                        && !bound.contains_key(t)
+                    {
+                        bound.insert(t.clone(), super::hosts::bound(c, t)?);
+                    }
+                }
+                Ok((queued, store::running_runs(c)?, hosts, wants, bound))
             })
             .await?;
         let mut per_agent: HashMap<String, u32> = HashMap::new();
@@ -761,11 +771,15 @@ impl Scheduler {
             {
                 continue;
             }
-            // An agent tied to remote hosts waits until one per label is reachable and has room.
-            if let Some(labels) = wants.get(&run.agent_id).filter(|l| !l.is_empty())
-                && self.hosts.claim(&run.id, &hosts, labels).is_none()
-            {
-                continue;
+            // An agent tied to remote hosts waits until one per label is reachable and has room
+            // (the one its task used before, if any).
+            let mut picks = Vec::new();
+            if let Some(labels) = wants.get(&run.agent_id).filter(|l| !l.is_empty()) {
+                let tied = run.task_id.as_ref().and_then(|t| bound.get(t)).map_or(&[][..], |b| b);
+                match self.hosts.claim(&run.id, &hosts, labels, tied) {
+                    Some(p) => picks = p,
+                    None => continue,
+                }
             }
             let id = run.id.clone();
             // A used-up budget keeps the run queued (not failed) until the month or the budget changes.
@@ -788,7 +802,15 @@ impl Scheduler {
                     if store::department_full(c, &id)? {
                         return Ok(false);
                     }
-                    store::mark_running(c, &id)
+                    let started = store::mark_running(c, &id)?;
+                    if started
+                        && let Some(t) = &task
+                        && let Err(e) = super::hosts::bind(c, t, &picks)
+                    {
+                        // The run goes on without it; only a later retry may land elsewhere.
+                        tracing::warn!(task = %t, "binding the task to its hosts: {e:#}");
+                    }
+                    Ok(started)
                 })
                 .await;
             // A failed claim must not keep the host it picked (it would count against max_runs).
@@ -3356,6 +3378,47 @@ mod tests {
         wait_idle(&f.s).await;
     }
 
+    async fn task_hosts(s: &Scheduler, task: &str) -> Vec<(String, String)> {
+        let t = task.to_owned();
+        s.db.call(move |c| crate::worker::hosts::bound(c, &t)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_retry_goes_back_to_the_tasks_host() {
+        let f = fixture(Limits::default());
+        save_hosts(&f.s, vec![remote("a", &["xcode"]), remote("b", &["xcode"])]).await;
+        f.s.hosts_board().record("a", true, None, now_ms());
+        f.s.hosts_board().record("b", true, None, now_ms());
+        let hosts = vec![remote("a", &["xcode"]), remote("b", &["xcode"])];
+        let want = ["xcode".to_string()];
+        // "a" is busy with another run, so the task's first run lands on "b".
+        assert!(f.s.hosts_board().claim("r-other", &hosts, &want, &[]).is_some());
+        let ag = host_agent(&f.s, "ios", "fake:success").await;
+        let t = task(&f.s, &ag).await;
+        f.s.enqueue(&ag, &t, "assignment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        wait_idle(&f.s).await;
+        assert_eq!(task_hosts(&f.s, &t).await, vec![("xcode".to_string(), "b".to_string())]);
+        // "a" is free now and "b" is down: the retry waits for "b".
+        f.s.hosts_board().release("r-other");
+        f.s.hosts_board().record("b", false, None, now_ms());
+        f.s.enqueue(&ag, &t, "comment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 0, "waits for its own host");
+        f.s.hosts_board().record("b", true, None, now_ms());
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        wait_idle(&f.s).await;
+        // Without "b" the binding goes and the task takes any host.
+        f.s.db
+            .call(|c| crate::worker::hosts::delete(c, "b", Who::SYSTEM))
+            .await
+            .unwrap();
+        f.s.hosts_board().forget("b");
+        f.s.enqueue(&ag, &t, "comment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        wait_idle(&f.s).await;
+        assert_eq!(task_hosts(&f.s, &t).await, vec![("xcode".to_string(), "a".to_string())]);
+    }
+
     #[tokio::test]
     async fn paused_host_is_not_picked() {
         let f = fixture(Limits::default());
@@ -3412,7 +3475,11 @@ mod tests {
         f.s.hosts_board().record("mac", true, None, now_ms());
         let a = host_agent(&f.s, "ios", "fake:success").await;
         let hosts = vec![remote("mac", &["xcode"])];
-        assert!(f.s.hosts_board().claim("r-x", &hosts, &["xcode".to_string()]).is_some());
+        assert!(
+            f.s.hosts_board()
+                .claim("r-x", &hosts, &["xcode".to_string()], &[])
+                .is_some()
+        );
         let setup = f.s.process_setup("r-x", &a).await.unwrap();
         let cfg = setup
             .env
@@ -3446,7 +3513,7 @@ mod tests {
         let a = host_agent(&f.s, "ios", "fake:success").await;
         let hosts = vec![remote("mac", &["xcode"])];
         let want = ["xcode".to_string()];
-        assert!(f.s.hosts_board().claim("r1", &hosts, &want).is_some());
+        assert!(f.s.hosts_board().claim("r1", &hosts, &want, &[]).is_some());
         let setup = f.s.process_setup("r1", &a).await.unwrap();
         f.s.db
             .call(|c| crate::worker::hosts::delete(c, "mac", Who::SYSTEM))
@@ -3461,11 +3528,11 @@ mod tests {
         assert_eq!(f.s.hosts_board().in_use("mac"), 0);
         // A run whose picked host is gone meanwhile fails its setup instead of starting without it.
         assert!(
-            f.s.hosts_board().claim("r2", &hosts, &want).is_none(),
+            f.s.hosts_board().claim("r2", &hosts, &want, &[]).is_none(),
             "health forgotten"
         );
         f.s.hosts_board().record("mac", true, None, now_ms());
-        assert!(f.s.hosts_board().claim("r2", &hosts, &want).is_some());
+        assert!(f.s.hosts_board().claim("r2", &hosts, &want, &[]).is_some());
         assert!(f.s.process_setup("r2", &a).await.is_err());
         f.s.drop_private("r2").await;
     }
@@ -3564,7 +3631,7 @@ mod tests {
         let hosts = vec![remote("mac", &["xcode"])];
         assert!(
             f.s.hosts_board()
-                .claim("r-task", &hosts, &["xcode".to_string()])
+                .claim("r-task", &hosts, &["xcode".to_string()], &[])
                 .is_some()
         );
         drop(held);

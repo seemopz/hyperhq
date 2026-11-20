@@ -136,7 +136,28 @@ pub fn list(c: &Connection) -> anyhow::Result<Vec<Host>> {
     Ok(rows.iter().filter_map(|s| serde_json::from_str(s).ok()).collect())
 }
 
-/// Removes the host and its key secret.
+/// The hosts a task's earlier runs used, per label: (label, host).
+pub fn bound(c: &Connection, task_id: &str) -> anyhow::Result<Vec<(String, String)>> {
+    Ok(
+        c.prepare("SELECT label, host FROM task_hosts WHERE task_id=?1 ORDER BY label")?
+            .query_map([task_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?,
+    )
+}
+
+/// Ties the task to the hosts a run of it got, so its next runs go there too.
+pub fn bind(c: &Connection, task_id: &str, picks: &[(String, String)]) -> anyhow::Result<()> {
+    for (label, host) in picks {
+        c.execute(
+            "INSERT INTO task_hosts(task_id, label, host) VALUES(?1, ?2, ?3)
+             ON CONFLICT(task_id, label) DO UPDATE SET host=?3",
+            params![task_id, label, host],
+        )?;
+    }
+    Ok(())
+}
+
+/// Removes the host and its key secret (its task bindings go with it).
 pub fn delete(c: &Connection, name: &str, who: Who) -> anyhow::Result<bool> {
     // A key left behind would no longer count as worker-only and could be granted to any run.
     super::secrets::delete(c, &key_secret(name), who)?;
@@ -226,16 +247,23 @@ impl Board {
     }
 
     /// Picks a usable host for every label and records it for `run_id`; `None` if one is missing.
-    pub fn claim(&self, run_id: &str, hosts: &[Host], labels: &[String]) -> Option<Vec<(String, String)>> {
+    /// `bound`: (label, host) the run's task used before (`bound`); such a label waits for that host.
+    pub fn claim(
+        &self,
+        run_id: &str,
+        hosts: &[Host],
+        labels: &[String],
+        bound: &[(String, String)],
+    ) -> Option<Vec<(String, String)>> {
         let mut g = self.lock();
-        let got = choose(&g, hosts, labels).ok()?;
+        let got = choose(&g, hosts, labels, bound).ok()?;
         g.picks.insert(run_id.to_owned(), got.clone());
         Some(got)
     }
 
     /// The labels `claim` could not serve right now.
-    pub fn missing(&self, hosts: &[Host], labels: &[String]) -> Vec<String> {
-        choose(&self.lock(), hosts, labels).err().unwrap_or_default()
+    pub fn missing(&self, hosts: &[Host], labels: &[String], bound: &[(String, String)]) -> Vec<String> {
+        choose(&self.lock(), hosts, labels, bound).err().unwrap_or_default()
     }
 
     pub fn picked(&self, run_id: &str) -> Vec<(String, String)> {
@@ -467,21 +495,31 @@ fn count(g: &BoardInner, host: &str) -> u32 {
 
 /// For every label a reachable, not paused, set-up host with room (least busy first, then by
 /// name); a host already chosen for this run serves its other labels without counting twice.
+/// A label in `bound` takes only that host while it still exists and carries the label.
 /// `Err` lists the labels nothing can serve now.
-fn choose(g: &BoardInner, hosts: &[Host], labels: &[String]) -> Result<Vec<(String, String)>, Vec<String>> {
+fn choose(
+    g: &BoardInner,
+    hosts: &[Host],
+    labels: &[String],
+    bound: &[(String, String)],
+) -> Result<Vec<(String, String)>, Vec<String>> {
     let mut got: Vec<(String, String)> = Vec::new();
     let mut missing = Vec::new();
     for l in labels {
+        let tied = bound
+            .iter()
+            .find(|(bl, bh)| bl == l && hosts.iter().any(|x| &x.name == bh && x.has_label(l)))
+            .map(|(_, bh)| bh);
         if let Some((_, h)) = got
             .iter()
-            .find(|(_, h)| hosts.iter().any(|x| &x.name == h && x.has_label(l)))
+            .find(|(_, h)| tied.is_none_or(|t| t == h) && hosts.iter().any(|x| &x.name == h && x.has_label(l)))
         {
             got.push((l.clone(), h.clone()));
             continue;
         }
         let best = hosts
             .iter()
-            .filter(|h| h.has_label(l) && !h.pending() && !h.paused)
+            .filter(|h| h.has_label(l) && !h.pending() && !h.paused && tied.is_none_or(|t| t == &h.name))
             .filter(|h| {
                 g.health
                     .get(&h.name)
@@ -614,8 +652,8 @@ mod tests {
         let hosts = vec![host("mac", &["xcode"])];
         // Probes stopped answering (a stuck round): an old "ok" must not start runs.
         b.record("mac", true, None, now_ms() - 10 * 60_000);
-        assert_eq!(b.claim("r1", &hosts, &labels(&["xcode"])), None);
-        assert_eq!(b.missing(&hosts, &labels(&["xcode"])), labels(&["xcode"]));
+        assert_eq!(b.claim("r1", &hosts, &labels(&["xcode"]), &[]), None);
+        assert_eq!(b.missing(&hosts, &labels(&["xcode"]), &[]), labels(&["xcode"]));
     }
 
     fn labels(l: &[&str]) -> Vec<String> {
@@ -631,25 +669,25 @@ mod tests {
         let b = Board::default();
         let hosts = vec![host("mac", &["xcode"])];
         let want = labels(&["xcode"]);
-        assert_eq!(b.claim("r1", &hosts, &want), None, "unknown health");
+        assert_eq!(b.claim("r1", &hosts, &want, &[]), None, "unknown health");
         up(&b, "mac");
-        assert_eq!(b.claim("r1", &hosts, &want), Some(pick("mac")));
+        assert_eq!(b.claim("r1", &hosts, &want, &[]), Some(pick("mac")));
         assert_eq!(b.picked("r1"), pick("mac"));
-        assert_eq!(b.claim("r2", &hosts, &want), None, "max_runs 1");
+        assert_eq!(b.claim("r2", &hosts, &want, &[]), None, "max_runs 1");
         b.release("r1");
         assert_eq!(b.in_use("mac"), 0);
-        assert_eq!(b.claim("r2", &hosts, &want), Some(pick("mac")));
+        assert_eq!(b.claim("r2", &hosts, &want, &[]), Some(pick("mac")));
         b.release("r2");
         let paused = vec![Host {
             paused: true,
             ..host("mac", &["xcode"])
         }];
-        assert_eq!(b.claim("r3", &paused, &want), None, "paused");
+        assert_eq!(b.claim("r3", &paused, &want, &[]), None, "paused");
         let pending = vec![Host {
             target: None,
             ..host("mac", &["xcode"])
         }];
-        assert_eq!(b.claim("r3", &pending, &want), None, "pending");
+        assert_eq!(b.claim("r3", &pending, &want, &[]), None, "pending");
         assert!(b.picked("r3").is_empty());
     }
 
@@ -668,8 +706,8 @@ mod tests {
         ];
         up(&b, "a");
         up(&b, "b");
-        assert_eq!(b.claim("r1", &hosts, &labels(&["xcode"])), Some(pick("a")));
-        assert_eq!(b.claim("r2", &hosts, &labels(&["xcode"])), Some(pick("b")));
+        assert_eq!(b.claim("r1", &hosts, &labels(&["xcode"]), &[]), Some(pick("a")));
+        assert_eq!(b.claim("r2", &hosts, &labels(&["xcode"]), &[]), Some(pick("b")));
         assert_eq!(b.runs_on("a"), vec!["r1".to_string()]);
     }
 
@@ -678,9 +716,54 @@ mod tests {
         let b = Board::default();
         let hosts = vec![host("mac", &["xcode", "ios"])];
         up(&b, "mac");
-        let got = b.claim("r1", &hosts, &labels(&["xcode", "ios"])).unwrap();
+        let got = b.claim("r1", &hosts, &labels(&["xcode", "ios"]), &[]).unwrap();
         assert_eq!(got, vec![("xcode".into(), "mac".into()), ("ios".into(), "mac".into())]);
         assert_eq!(b.in_use("mac"), 1);
+    }
+
+    #[test]
+    fn a_bound_label_waits_for_its_host() {
+        let b = Board::default();
+        let hosts = vec![host("a", &["xcode", "ios"]), host("b", &["xcode", "ios"])];
+        up(&b, "a");
+        up(&b, "b");
+        let want = labels(&["xcode"]);
+        let to_b = vec![("xcode".to_string(), "b".to_string())];
+        // Unbound, "a" would win (same load, first by name).
+        assert_eq!(b.claim("r1", &hosts, &want, &to_b), Some(pick("b")));
+        assert_eq!(b.claim("r2", &hosts, &want, &to_b), None, "b is full: wait, not a");
+        assert_eq!(b.missing(&hosts, &want, &to_b), want);
+        assert_eq!(
+            b.claim("r3", &hosts, &want, &[]),
+            Some(pick("a")),
+            "unbound runs still use a"
+        );
+        b.release("r1");
+        b.release("r3");
+        // A bound host that is gone or lost the label no longer binds.
+        let gone = vec![("xcode".to_string(), "c".to_string())];
+        assert_eq!(b.claim("r4", &hosts, &want, &gone), Some(pick("a")));
+        b.release("r4");
+        let relabelled = vec![host("a", &["xcode"]), host("b", &["gpu"])];
+        assert_eq!(b.claim("r5", &relabelled, &want, &to_b), Some(pick("a")));
+        b.release("r5");
+        // Another label's host is not reused for a label bound elsewhere.
+        let ios_b = vec![("ios".to_string(), "b".to_string())];
+        let got = b.claim("r6", &hosts, &labels(&["xcode", "ios"]), &ios_b).unwrap();
+        assert_eq!(got, vec![("xcode".into(), "a".into()), ("ios".into(), "b".into())]);
+    }
+
+    #[test]
+    fn bindings_follow_the_task_and_go_with_the_host() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        save(&c, &host("mac", &["xcode"])).unwrap();
+        save(&c, &host("mini", &["xcode"])).unwrap();
+        let t = crate::worker::store::insert_simple_task(&c, "t", "d", None).unwrap().id;
+        bind(&c, &t, &pick("mac")).unwrap();
+        bind(&c, &t, &pick("mini")).unwrap();
+        assert_eq!(bound(&c, &t).unwrap(), pick("mini"), "a new pick replaces the old one");
+        assert!(delete(&c, "mini", Who::SYSTEM).unwrap());
+        assert!(bound(&c, &t).unwrap().is_empty());
     }
 
     #[test]
@@ -688,7 +771,7 @@ mod tests {
         let b = Board::default();
         let hosts = vec![host("mac", &["xcode"])];
         up(&b, "mac");
-        assert_eq!(b.missing(&hosts, &labels(&["xcode", "gpu"])), labels(&["gpu"]));
+        assert_eq!(b.missing(&hosts, &labels(&["xcode", "gpu"]), &[]), labels(&["gpu"]));
     }
 
     #[test]

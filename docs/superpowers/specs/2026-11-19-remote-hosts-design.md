@@ -50,9 +50,10 @@ agent to it, and the agent is only active while the Mac is reachable and only wo
 
 ## Calls made without the owner (check these)
 
-- No task stays bound to one host: with a single Mac it does not matter. With two hosts sharing
-  a label, a retry or resumed session may land on the other one and miss files the previous run
-  left there. Recorded as a known limit; binding per task is a follow-up.
+- A task stays bound to the host its first run got, per label (`task_hosts`, 2026-11-20): a retry
+  or resumed session waits for that host instead of moving to another one with the label, since
+  the files the previous run left are there. The binding ends when the host is deleted or no
+  longer carries the label. Chats are not bound.
 - The setup guide does not recommend "wake for network access": a login probe every 30 s could
   keep the Mac from sleeping. A sleeping or closed MacBook counts as unreachable, which is what
   the owner wants ("only active while the Mac runs"). Check the Mac's sleep during the spike.
