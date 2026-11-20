@@ -199,6 +199,9 @@ set on the bot). `docs/architecture.md`: the new background loop, the `telegram_
   other 400 ("Not decided: …"), a mail that failed to send (it goes back to a draft) and errors
   keep them. A worker that does not answer within 60 s (sending a mail may take the 30 s SMTP
   timeout) gets "It may still be decided; check in HyperHQ before you press again."
+- An approval whose input was cut to 300 characters in the message gets no buttons: Allow must not
+  cover a part the person never saw. A plan's message shows its summary and step count, a mail's
+  its recipients and subject, not the steps or the body; the link opens them in full.
 - Not included: gate requests, agent changes and delivery reviews keep the "open HyperHQ to
   decide" link. A reason for a decision cannot be given from Telegram.
 

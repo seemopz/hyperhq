@@ -990,7 +990,7 @@ Which channels you see depends on the instance:
 Replying in Telegram:
 
 - Reply (Telegram's reply function) to a notification about a task. Your text becomes a comment on that task, written as you, with your rights. If the agent has an open question on the task, the comment answers it, and the bot says so.
-- Approvals, plans and mail drafts come with two buttons (**Allow**/**Deny**, **Approve**/**Reject**, **Send**/**Discard**). A press decides as you, with your rights, exactly like the inbox; the bot answers and removes the buttons once it is decided. A reason cannot be given from Telegram. The buttons need a connected (not typed-in) chat.
+- Approvals, plans and mail drafts come with two buttons (**Allow**/**Deny**, **Approve**/**Reject**, **Send**/**Discard**). A press decides as you, with your rights, exactly like the inbox; the bot answers and removes the buttons once it is decided. A reason cannot be given from Telegram. The buttons need a connected (not typed-in) chat. The message shows a plan's summary but not its steps, and a mail's recipients and subject but not its text: open the link to read them first. A request too long for the message comes without buttons.
 - A reply decides nothing. Delivery reviews, agent changes and gate requests are still decided in HyperHQ; the bot says so and links to it.
 - Changing your password removes the Telegram link, like your other sessions. Connect again afterwards.
 - If you sign in through LDAP, each reply checks the directory first: someone no longer in the company's groups cannot comment from Telegram either. If the directory cannot be reached, the reply is posted with your roles as they were.

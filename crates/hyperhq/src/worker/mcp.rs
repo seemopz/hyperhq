@@ -1089,13 +1089,16 @@ async fn approve(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult
                     crate::db::now_ms()
                 ],
             )?;
-            let summary: String = i.to_string().chars().take(300).collect();
+            let input = i.to_string();
+            let summary: String = input.chars().take(300).collect();
+            // Buttons only for a request the message shows in full: Allow must not cover an unseen tail.
+            let whole = summary.len() == input.len();
             store::upsert_inbox_ref(
                 &tx,
                 "approval",
                 Some(&c2.task_id),
                 Some(&c2.run_id),
-                Some(&aid),
+                whole.then_some(aid.as_str()),
                 &format!("{} wants to use {t}: {summary}", c2.agent_name),
             )?;
             store::set_task_status(&tx, c2.actor().who(), &c2.task_id, "blocked")?;
@@ -1736,6 +1739,41 @@ mod tests {
         let (_, v) = call(&fx, &fx.token, "ask_human", json!({"question": "Use sdb?"})).await;
         assert!(text(&v).contains("assumption"));
         assert_ne!(task_status(&fx).await, "blocked");
+    }
+
+    #[tokio::test]
+    async fn a_request_cut_short_in_its_message_gets_no_buttons() {
+        let fx = fx().await;
+        fx.st
+            .sched
+            .db()
+            .call(|c| {
+                Ok(c.execute(
+                    "INSERT OR IGNORE INTO members(user_id, name, role, created_ms) VALUES('adm', 'Adm', 'admin', 0)",
+                    [],
+                )?)
+            })
+            .await
+            .unwrap();
+        let long = format!("echo ok; {}", "x".repeat(400));
+        call(
+            &fx,
+            &fx.token,
+            "approve",
+            json!({"tool_name": "Bash", "input": {"command": long}}),
+        )
+        .await;
+        let refs: Vec<Option<String>> = fx
+            .st
+            .sched
+            .db()
+            .call(|c| {
+                let mut q = c.prepare("SELECT ref_id FROM notifications WHERE kind='approval'")?;
+                Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(refs, [None], "Allow must not cover a part nobody saw");
     }
 
     #[tokio::test]
