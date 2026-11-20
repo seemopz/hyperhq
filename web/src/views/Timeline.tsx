@@ -11,8 +11,9 @@ export interface TlRun {
   agent_id: string; kind: "task" | "chat"; status: string; outcome: string | null; started_ms: number; ended_ms: number | null;
   wait_end_ms: number | null; run_id: string | null; task_id: string | null; chat_id: string | null;
 }
-/// A person's decision: allowed or denied tool, approved or rejected plan, sent or discarded mail, agent change, answer.
-export interface TlDecision { user_id: string; ts_ms: number; kind: "approval" | "plan" | "mail" | "proposal" | "answer" | "gate" | "review"; ok: boolean | null; task_id: string | null }
+/// A person's decision: allowed or denied tool, approved or rejected plan, sent or discarded mail, agent change, answer;
+/// or `question`: a question to them, still open.
+export interface TlDecision { user_id: string; ts_ms: number; kind: "approval" | "plan" | "mail" | "proposal" | "answer" | "question" | "gate" | "review"; ok: boolean | null; task_id: string | null }
 export type Range = "today" | "7d" | "30d";
 export interface Lane { id: string; name: string; agent: boolean; runs: TlRun[]; marks: TlDecision[] }
 
@@ -92,7 +93,8 @@ const VERBS: Record<string, [string, string]> = {
   mail: ["sent a mail", "discarded a mail"], proposal: ["applied an agent change", "rejected an agent change"],
   gate: ["allowed a gate request", "refused a gate request"], review: ["passed on a delivery", "held back a delivery"],
 };
-export const decisionText = (d: TlDecision) => (d.kind === "answer" ? "answered a question" : VERBS[d.kind]?.[d.ok ? 0 : 1] ?? d.kind);
+export const decisionText = (d: TlDecision) =>
+  d.kind === "answer" ? "answered a question" : d.kind === "question" ? "was asked a question, still open," : VERBS[d.kind]?.[d.ok ? 0 : 1] ?? d.kind;
 
 const STATE_TEXT = { done: "done", run: "running", wait: "waiting for a person", fail: "failed", stop: "ended" };
 
@@ -106,7 +108,8 @@ export function Timeline({ agents, people, title }: { agents: { id: string; name
   const now = Date.now();
   const first = data?.runs.length ? Math.min(...data.runs.map((r) => r.started_ms)) : null;
   const { from, to, ticks } = span(range, now, first);
-  const time = (ms: number) => new Date(ms).toLocaleString(undefined, range === "today" ? { timeStyle: "short" } : { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  // Today shows times alone, unless the moment lies before the window (an old open question).
+  const time = (ms: number) => new Date(ms).toLocaleString(undefined, range === "today" && ms >= from ? { timeStyle: "short" } : { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
   const clock = (ms: number) => new Date(ms).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
   const nowAt = place(now, now, from, to)?.left;
   const nowLine = nowAt !== undefined && <span className="tl-now" style={{ left: `${nowAt}%` }} aria-hidden="true" />;
@@ -124,10 +127,12 @@ export function Timeline({ agents, people, title }: { agents: { id: string; name
     return url ? <a key={r.run_id ?? i} href={url} {...props}>{text}</a> : <span key={i} role="img" {...props}>{text}</span>;
   };
   const mark = (d: TlDecision, lane: Lane, i: number) => {
-    const at = place(d.ts_ms, d.ts_ms, from, to);
+    // An open question asked before the window sits at its left edge: it still waits.
+    const ts = d.kind === "question" ? Math.max(d.ts_ms, from) : d.ts_ms;
+    const at = place(ts, ts, from, to);
     if (!at) return null;
     const label = `${time(d.ts_ms)} ${lane.name} ${decisionText(d)}${d.task_id ? ` on ${title(d.task_id) ?? "a task"}` : ""}`;
-    const props = { className: "tl-mark", style: { left: `${at.left}%` }, title: label, "aria-label": label };
+    const props = { className: d.kind === "question" ? "tl-mark ask" : "tl-mark", style: { left: `${at.left}%` }, title: label, "aria-label": label };
     return d.task_id ? <a key={i} href={href({ view: "task", id: d.task_id })} {...props} /> : <span key={i} role="img" {...props} />;
   };
 
@@ -168,6 +173,7 @@ export function Timeline({ agents, people, title }: { agents: { id: string; name
         <span><span className="tl-sw fail" />failed</span>
         <span><span className="tl-sw stop" />stopped, interrupted</span>
         <span>◆ decision by a person</span>
+        <span><span className="tl-ask">◆</span> open question</span>
         <span className="dim">click a bar → run protocol</span>
       </div>
     </Pane>

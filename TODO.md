@@ -44,7 +44,7 @@
    - [x] Tokens and the last tool of a running run on the dashboard (the scheduler keeps them in memory, `/live` returns them).
    - [x] "blocks N more" on a failed task (`blocks` in `GET /tasks`).
    - [x] Gate decisions and delivery reviews on the timeline, read from the audit log (`gate.decide`, `task.release`). Gate requests decided at the gate itself have no decider and stay off.
-   - [ ] The design's open-question mark on a person's lane is missing: a question has no addressee (`inbox.user_id` is empty); the hatched bar on the agent's lane shows the wait.
+   - [x] The design's open-question mark on a person's lane: a question has no addressee (`inbox.user_id` is empty), so it goes on the lane of the person who created the task (who is notified of it), at the window's left edge when it was asked earlier; on a task an agent created it stays off.
 7. [ ] **Remote runner on macOS**: the agent's CLI runs on the Mac itself (native Read/Edit there), on top of the remote hosts. First: how to sandbox a run on macOS (no bubblewrap). ~4–6 days.
 
 ## From the Paperclip comparison (2026-11-17)
