@@ -29,6 +29,8 @@
    - Try it on a real Mac: the setup script, whether the Simulator boots over SSH for a user without a graphical session, and watching the agent live (Screen Sharing into its own session through an SSH tunnel).
    - Never run on the server: `ssh -F …` inside bubblewrap on Debian, and the probe under the worker unit's hardening (needs the test VM).
    - [x] Done 2026-11-20: "waiting for host" as the dashboard's queue reason; a task bound to the host its first run got per label (`task_hosts`); the 2026-11-19 review minors.
+   - A bound task waits for its host however long it is gone; the only way out is deleting the host or removing the label from it. Consider a "move to another host" action if that hurts.
+   - A data dir with a `'` in its path breaks `GIT_SSH_COMMAND`/`RSYNC_RSH` (single-quoted, rsync knows no backslash escapes).
 5. [x] **Pick a design.** 2026-11-17: the tty rework (#54) is merged, with key symbols and the nav search taken over from the fresh design; #59 is closed.
 6. [ ] **Open points from the 2026-11-16 live test** (fixed items are in PRs #52–#83; state in `docs/HANDOFF.md`):
    - The `github` connector exposes every default toolset (incl. `delete_repository`); consider `--toolsets` in presets.

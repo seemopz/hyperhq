@@ -6760,6 +6760,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_add_macs_at_once_make_one_host() {
+        if !std::path::Path::new("/usr/bin/ssh-keygen").exists() {
+            eprintln!("skipped: no ssh-keygen");
+            return;
+        }
+        let (app, _st, _d) = app();
+        // Both pass a check made before the key exists; the one transaction lets only one win.
+        let body = json!({"labels": ["xcode"]});
+        let (x, y) = tokio::join!(
+            call(&app, "POST", "/hosts/mac/key?create=true", body.clone()),
+            call(&app, "POST", "/hosts/mac/key?create=true", body.clone())
+        );
+        let mut got = [x.0, y.0];
+        got.sort();
+        assert_eq!(got, [StatusCode::OK, StatusCode::CONFLICT], "{x:?} {y:?}");
+        let won = if x.0 == StatusCode::OK { x.1 } else { y.1 };
+        let (_, list) = call(&app, "GET", "/hosts", json!(null)).await;
+        assert_eq!(list[0]["public_key"], won["public_key"]);
+    }
+
+    #[tokio::test]
     async fn add_mac_never_rekeys_an_existing_host() {
         if !std::path::Path::new("/usr/bin/ssh-keygen").exists() {
             eprintln!("skipped: no ssh-keygen");

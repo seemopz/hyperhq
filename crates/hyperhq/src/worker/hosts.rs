@@ -496,7 +496,7 @@ fn count(g: &BoardInner, host: &str) -> u32 {
 /// For every label a reachable, not paused, set-up host with room (least busy first, then by
 /// name); a host already chosen for this run serves its other labels without counting twice.
 /// A label in `bound` takes only that host while it still exists and carries the label.
-/// `Err` lists the labels nothing can serve now.
+/// `Err` lists what nothing can serve now: the label, or for a bound label its host.
 fn choose(
     g: &BoardInner,
     hosts: &[Host],
@@ -530,7 +530,7 @@ fn choose(
             .min_by(|(a, x), (b, y)| a.cmp(b).then(x.name.cmp(&y.name)));
         match best {
             Some((_, h)) => got.push((l.clone(), h.name.clone())),
-            None => missing.push(l.clone()),
+            None => missing.push(tied.unwrap_or(l).clone()),
         }
     }
     if missing.is_empty() { Ok(got) } else { Err(missing) }
@@ -732,7 +732,11 @@ mod tests {
         // Unbound, "a" would win (same load, first by name).
         assert_eq!(b.claim("r1", &hosts, &want, &to_b), Some(pick("b")));
         assert_eq!(b.claim("r2", &hosts, &want, &to_b), None, "b is full: wait, not a");
-        assert_eq!(b.missing(&hosts, &want, &to_b), want);
+        assert_eq!(
+            b.missing(&hosts, &want, &to_b),
+            labels(&["b"]),
+            "names the host it waits for"
+        );
         assert_eq!(
             b.claim("r3", &hosts, &want, &[]),
             Some(pick("a")),

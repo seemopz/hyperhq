@@ -718,7 +718,7 @@ impl Scheduler {
             return Ok(0);
         }
         let now = now_ms();
-        let (queued, running, hosts, wants, bound) = self
+        let (queued, running, hosts, wants, mut bound) = self
             .db
             .call(move |c| {
                 let queued = store::queued_runs(c, now)?;
@@ -783,7 +783,7 @@ impl Scheduler {
             }
             let id = run.id.clone();
             // A used-up budget keeps the run queued (not failed) until the month or the budget changes.
-            let (agent, task) = (run.agent_id.clone(), run.task_id.clone());
+            let (agent, task, picked) = (run.agent_id.clone(), run.task_id.clone(), picks.clone());
             let claimed = self
                 .db
                 .call(move |c| {
@@ -824,6 +824,14 @@ impl Scheduler {
             if !claimed {
                 self.hosts.release(&run.id);
                 continue;
+            }
+            // Another queued run of the same task later in this tick goes to the same hosts.
+            if let Some(t) = &run.task_id
+                && !picked.is_empty()
+            {
+                let b = bound.entry(t.clone()).or_default();
+                b.retain(|(l, _)| !picked.iter().any(|(p, _)| p == l));
+                b.extend(picked);
             }
             if run.kind != "chat" {
                 *per_agent.entry(run.agent_id.clone()).or_default() += 1;
@@ -3420,6 +3428,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_runs_of_a_task_in_one_tick_share_its_host() {
+        let f = fixture(Limits::default());
+        save_hosts(&f.s, vec![remote("a", &["xcode"]), remote("b", &["xcode"])]).await;
+        f.s.hosts_board().record("a", true, None, now_ms());
+        f.s.hosts_board().record("b", true, None, now_ms());
+        let (x, y) = (
+            host_agent(&f.s, "ios", "fake:success").await,
+            host_agent(&f.s, "mac-app", "fake:success").await,
+        );
+        let t = task(&f.s, &x).await;
+        f.s.enqueue(&x, &t, "assignment").await.unwrap();
+        f.s.enqueue(&y, &t, "comment").await.unwrap();
+        // The first run binds the task to "a"; the second waits for it instead of taking "b".
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        wait_idle(&f.s).await;
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        wait_idle(&f.s).await;
+        assert_eq!(task_hosts(&f.s, &t).await, vec![("xcode".to_string(), "a".to_string())]);
+    }
+
+    #[tokio::test]
     async fn paused_host_is_not_picked() {
         let f = fixture(Limits::default());
         save_hosts(
@@ -3621,21 +3650,19 @@ mod tests {
                 .await
                 .unwrap();
         f.s.hosts_board().record("mac", true, None, now_ms());
-        // A task run takes the host's only slot while the chat waits for the chats lock: the claim
-        // under that lock is the check, so the chat is refused, not failed. (The old race, a tick
-        // between a pre-check and the claim, needs no lock and cannot be timed from here.)
-        let held = f.s.chats.lock().await;
-        let (s, cid) = (f.s.clone(), chat.id.clone());
-        let send = tokio::spawn(async move { s.chat_send(&cid, "u1", "hello").await });
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // A chat counted as live whose process is gone restarts it; a task run holds the host's
+        // only slot. The claim is the check, so the chat is refused, not failed with a 500.
+        f.s.chats
+            .lock()
+            .await
+            .insert(chat.id.clone(), crate::worker::chat::ChatSession::dead("r-old"));
         let hosts = vec![remote("mac", &["xcode"])];
         assert!(
             f.s.hosts_board()
                 .claim("r-task", &hosts, &["xcode".to_string()], &[])
                 .is_some()
         );
-        drop(held);
-        let refused = send.await.unwrap();
+        let refused = f.s.chat_send(&chat.id, "u1", "hello").await;
         assert!(
             matches!(&refused, Err(crate::worker::chat::ChatError::Refused(m)) if m.contains("host xcode")),
             "{refused:?}"

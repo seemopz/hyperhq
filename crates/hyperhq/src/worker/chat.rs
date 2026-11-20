@@ -38,6 +38,18 @@ impl ChatSession {
     pub(super) fn stop(&self, why: StopReason) -> bool {
         self.stop.send(Some(why)).is_ok()
     }
+
+    /// A session whose process is gone (nothing reads its input).
+    #[cfg(test)]
+    pub(super) fn dead(run_id: &str) -> Self {
+        let (input, _) = mpsc::channel(1);
+        Self {
+            run_id: run_id.into(),
+            input,
+            last: Arc::new(std::sync::Mutex::new(Instant::now())),
+            stop: Arc::new(watch::channel(None).0),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
