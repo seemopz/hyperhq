@@ -428,27 +428,29 @@ async fn directory_login(
     Ok(Some(user))
 }
 
-/// Pushes a directory person's company role (`None`: not a member) to the company's worker.
-/// Pushes for one person go out one after another, newest last; an older one that has not
-/// started yet is dropped, so roles from a stale sign-in never overwrite fresher ones.
+/// Pushes a directory person's company role (`None`: not a member) to the company's worker;
+/// false when the worker did not take it. Pushes for one person go out one after another, newest
+/// last; an older one that has not started yet is dropped (the newer one carries fresher roles),
+/// so roles from a stale sign-in never overwrite fresher ones.
 pub(crate) async fn push_role(
     st: &FrontState,
     company: &str,
     u: &User,
     role: Option<String>,
     (seq, turn): (u64, Arc<tokio::sync::Mutex<()>>),
-) {
+) -> bool {
     let _turn = turn.lock().await;
     if !role_sync_is_latest(&u.id, seq) {
-        return;
+        return true;
     }
     let body = serde_json::to_vec(&json!({"name": u.name, "role": role})).unwrap_or_default();
     let uri = format!("/members/{}/sync", u.id);
     match system_request(st, company, "ldap", Method::PUT, &uri, body.into()).await {
-        Ok(r) if r.status.is_success() => {}
+        Ok(r) if r.status.is_success() => return true,
         Ok(r) => tracing::warn!(%company, "LDAP role sync refused: {}", r.status),
         Err(e) => tracing::warn!(%company, "LDAP role sync failed: {e:#}"),
     }
+    false
 }
 
 type RoleSyncs = std::collections::HashMap<String, (u64, Arc<tokio::sync::Mutex<()>>)>;

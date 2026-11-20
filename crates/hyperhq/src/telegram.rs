@@ -393,11 +393,25 @@ async fn recheck(
         }
     };
     // Without group mappings the directory decides only the login and instance admin.
-    if !cfg.groups.is_empty() && member_role(st, company, &fresh.id).await.ok() != Some(role.clone()) {
-        let turn = crate::front::role_sync_turn(&fresh.id);
-        crate::front::push_role(st, company, &fresh, role, turn).await;
+    if cfg.groups.is_empty() {
+        return Ok(fresh);
     }
-    Ok(fresh)
+    // A role the worker did not take would let the old one act: nothing is posted then.
+    let synced = tokio::time::timeout(WORKER_TIMEOUT, async {
+        if member_role(st, company, &fresh.id).await.ok() == Some(role.clone()) {
+            return true;
+        }
+        let turn = crate::front::role_sync_turn(&fresh.id);
+        crate::front::push_role(st, company, &fresh, role, turn).await
+    })
+    .await;
+    match synced {
+        Ok(true) => Ok(fresh),
+        Ok(false) | Err(_) => {
+            tracing::warn!(user = %fresh.id, %company, "telegram: role sync did not land; nothing posted");
+            Err(TRY_LATER)
+        }
+    }
 }
 
 /// The person's role in the company (`None`: not a member).
@@ -1140,15 +1154,23 @@ mod tests {
         let log: Arc<Mutex<Vec<String>>> = Default::default();
         let (l1, l2) = (log.clone(), log.clone());
         let ada = seed(&st).await;
-        let a = ada.clone();
+        let (a, role) = (ada.clone(), Arc::new(Mutex::new("admin")));
+        let (r2, refuse) = (role.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let no = refuse.clone();
         let app = Router::new()
             .route(
                 "/members",
-                axum::routing::get(move || async move { Json(json!([{"user_id": a, "role": "admin"}])) }),
+                axum::routing::get(move || async move {
+                    let r = *r2.lock().unwrap();
+                    Json(json!([{"user_id": a, "role": r}]))
+                }),
             )
             .route(
                 "/members/{id}/sync",
                 axum::routing::put(move |b: String| async move {
+                    if no.load(std::sync::atomic::Ordering::SeqCst) {
+                        return StatusCode::INTERNAL_SERVER_ERROR;
+                    }
                     l1.lock().unwrap().push(format!("sync {b}"));
                     StatusCode::NO_CONTENT
                 }),
@@ -1174,6 +1196,20 @@ mod tests {
         assert_eq!(got.len(), 2, "{got:?}");
         assert!(got[0].starts_with("sync ") && got[0].contains("\"member\""), "{got:?}");
         assert_eq!(got[1], "comment", "the role is pushed first");
+
+        // The worker has the role now: no second push.
+        *role.lock().unwrap() = "member";
+        let r = handle(&st, "123", &upd("private", 42, Some("hi"), Some(10))).await;
+        assert_eq!(r.as_deref(), Some("Posted as a comment."));
+        assert_eq!(log.lock().unwrap().clone()[2..], ["comment".to_string()]);
+        log.lock().unwrap().truncate(2);
+
+        // A push the worker refuses posts nothing: the old role must not act.
+        *role.lock().unwrap() = "admin";
+        refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = handle(&st, "123", &upd("private", 42, Some("hi"), Some(10))).await;
+        assert_eq!(r.as_deref(), Some(TRY_LATER));
+        assert_eq!(log.lock().unwrap().len(), 2);
 
         set_id("id-gone").await.unwrap();
         let r = handle(&st, "123", &upd("private", 42, Some("hi"), Some(10))).await;

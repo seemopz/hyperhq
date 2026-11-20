@@ -146,7 +146,9 @@ For each `message`:
   id with the service account (`ldap::lookup`, 10 s timeout) and updates the account as a sign-in
   would (`auth::directory_user`). With `[ldap]` group mappings it compares the role with the
   worker's `GET /members` and pushes `/members/{id}/sync` before the comment when it differs (in
-  the same per-person order as sign-in pushes). An entry that is gone gets "The directory no
+  the same per-person order as sign-in pushes). When that push fails or the worker does not answer
+  within 30 s, nothing is posted ("Something went wrong in HyperHQ. Try again later."), so the old
+  role never acts. An entry that is gone gets "The directory no
   longer lists your account, so nothing was posted."; directory trouble changes nothing and the
   comment goes ahead, as for the hourly presence job.
 - A password change (own or reset by the Owner) removes the person's Telegram link
