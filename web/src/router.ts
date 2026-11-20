@@ -5,6 +5,7 @@ export const ADMIN_SECTIONS = [
   ["settings", "Settings"],
   ["claude", "Claude access"],
   ["connectors", "Connectors"],
+  ["hosts", "Remote hosts"],
   ["secrets", "Secrets & keys"],
   ["gates", "Approval gates"],
   ["deck", "Nextcloud mirror"],
@@ -18,7 +19,7 @@ const isSection = (s: string | undefined): s is AdminSection => ADMIN_SECTIONS.s
 export const ADMIN_GROUPS: [string, AdminSection[]][] = [
   ["Settings", ["settings"]],
   ["Claude access", ["claude"]],
-  ["Integrations", ["connectors", "secrets", "gates", "deck"]],
+  ["Integrations", ["connectors", "hosts", "secrets", "gates", "deck"]],
   ["System", ["system", "audit"]],
 ];
 

@@ -11,6 +11,8 @@ pub enum StopReason {
     RateLimited,
     /// The agent asked a person (question or approval); the run ends so it holds no slot.
     WaitingHuman,
+    /// The remote host the run works on stopped answering; the run waits for it in the queue.
+    HostLost,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -72,7 +74,7 @@ pub fn decide(r: &RunReport) -> Outcome {
             StopReason::Silence => Outcome::TimeoutSilence,
             StopReason::MaxRuntime => Outcome::TimeoutMaxRuntime,
             StopReason::User => Outcome::Stopped,
-            StopReason::Shutdown => Outcome::Interrupted,
+            StopReason::Shutdown | StopReason::HostLost => Outcome::Interrupted,
             StopReason::RateLimited => Outcome::RateLimited,
             StopReason::WaitingHuman => Outcome::WaitingHuman,
         };
@@ -179,6 +181,10 @@ mod tests {
         );
         assert_eq!(
             decide(&report(None, 0, Some(StopReason::Shutdown))),
+            Outcome::Interrupted
+        );
+        assert_eq!(
+            decide(&report(None, 0, Some(StopReason::HostLost))),
             Outcome::Interrupted
         );
         assert_eq!(
