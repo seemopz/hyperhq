@@ -254,9 +254,25 @@ MCP socket) with Mac paths. Shape, in this order (last match wins):
 (allow file-read* file-write* <run dir> <task or chat dir> <memory dir> <rw paths>)
 (allow file-read* ~/hyperhq/bin ~/hyperhq/cli/<version> ~/hyperhq/repos/<project>.git)
 (deny file-write* <masks: task dir/.claude, workdir/.claude>)
+(deny file-read* (regex #"^/Users/[^/]+/"))      ; other users' homes are 0750 group staff by default
+(allow file-read* (subpath "~"))                  ; own home (the denies above still apply: rules
+                                                  ; are re-ordered so the run-dir denies come last)
+(deny signal)
+(allow signal (target same-sandbox))              ; no killing other runs' processes of the same user
 (deny network-outbound (remote unix-socket (subpath "~/hyperhq/runs")))
 (allow network-outbound (remote unix-socket (literal "<run dir>/mcp.sock")))
 ```
+
+What a run can still reach: read the system (`/Applications`, `/usr`, `/Library`), the runner
+user's home except other runs' dirs and `~/.ssh`, `/tmp`; write only its own dirs, Xcode's caches
+and temp; the network; Mach services, so the runner user's login keychain is reachable through
+`securityd` (keep only signing material meant for every run of that runner there); the process
+list of all users (`ps`). Other users' homes: on macOS they are `drwxr-x---` group `staff` and every
+user is in `staff` (seen on the test MacBook: `/Users/agent`, `/Users/lehrling`, `/Users/user`), so
+without the `/Users` rule a run could read their non-protected folders; the setup guide also
+recommends `chmod 700` on every home. The exact rule order is the builder's; a macOS CI test pins
+it (own home readable, other homes and other runs refused, signals to a process outside the
+sandbox refused).
 
 The two per-user temp/cache dirs are resolved by the runner on the Mac and put into the profile
 through `sandbox-exec -D` parameters; everything else is rendered on the server.
