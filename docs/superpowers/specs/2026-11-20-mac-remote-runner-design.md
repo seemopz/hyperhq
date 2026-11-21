@@ -89,6 +89,16 @@ and runs are set apart on Linux: one OS user per runner, one sandbox per run.
 - `sandbox-exec` missing or failing its self-check → the runner host is "unhealthy", runs wait.
   No "off" mode on the Mac in this change.
 
+## Open: who connects to whom
+
+Research on other runners (side-session notes, "How other runners are built"): GitHub Actions,
+Buildkite, Orchard/Tart, Coder and Claude Code's self-hosted runner all let the Mac dial out
+(HTTPS long-poll / WebSocket / gRPC, lease plus heartbeat); only IDEs (VS Code Remote-SSH,
+JetBrains Gateway) go in over SSH. This spec still describes SSH from the server. The tests
+removed the main argument for dialling out (the Simulator works over SSH without a GUI session),
+but two remain: Macs hardened like the owner's forbid the `-R` forwarding this design needs, and
+a dial-out protocol has the heartbeat built in. To be decided by the owner before planning.
+
 ## Approaches considered
 
 Research and test log: side-session notes `mac-runner-sandbox-research.md` (summary in
@@ -121,8 +131,32 @@ App Sandbox was ruled out: `xcrun` refuses to run inside it and children inherit
   readable, others not). Connecting to another run's Unix socket is refused only with an explicit
   `(deny network-outbound (remote unix-socket …))`.
 - Profile paths must be real paths (`/private/var/folders/…`, not `/var/folders/…`).
-- Not tested: a real `claude -p` run under the profile, an iOS app build/install/test, any of
-  this as an SSH user without a GUI session.
+
+Second round, 2026-11-21, on the owner's MacBook Air M4 (macOS 27.0.1), as a fresh non-admin
+user `hyperhq-test` made by `mac-host-setup.sh`, over SSH from localhost, **with no GUI session
+for that user** (`launchctl print gui/<uid>` fails):
+
+- `simctl boot`, `bootstatus`, `io … screenshot` work; the screenshot shows the home screen.
+- `xcodebuild test` of a SwiftPM package on an iOS 26.5 Simulator **under the Seatbelt profile**
+  passes (1 test), once the profile allows `/dev/ptmx` and `^/dev/ttys[0-9]+$` (without them:
+  "Pseudo Terminal Setup Error … Operation not permitted"). Writes to `~` and reads of the
+  owner's home are refused.
+- A real `claude -p` (haiku, stream-json) under a write-restricted profile: Write and Bash tools
+  work and the sandbox refuses `ls ~/projects` and `touch ~/outside.txt`, but only with
+  `CLAUDE_CODE_TMPDIR` inside the run dir: the CLI ignores `TMPDIR` and otherwise writes
+  `/tmp/claude-<uid>/…` (EPERM, every Bash call fails). Run as the owner's user, not
+  `hyperhq-test` (no CLI login there).
+- SSH client killed: a remote process that prints keeps dying of SIGPIPE, but a **silent remote
+  process survives**, re-parented to launchd (ppid 1). The Mac's `sshd` has `ClientAliveInterval`
+  off, so after a real network loss (no RST) the session itself may live for hours: the runner's
+  parent check alone does not fire.
+- The owner's Mac has `/etc/ssh/sshd_config.d/100-agent.conf` with `AllowUsers agent@<ip>`,
+  `AllowTcpForwarding no`, `AllowStreamLocalForwarding no`. `AllowUsers` lines append (sshd_config(5)),
+  so a second file can allow the runner user; the forwarding settings take the first value
+  read, so a later file cannot turn them back on. `mac-host-setup.sh` (#98) checks only
+  `com.apple.access_ssh` and reported success although the login was refused.
+- Not tested: an `.app` install/launch on the Simulator, a lid-close or Wi-Fi loss, two runner
+  users at once, `-R` forwarding (forbidden on this Mac).
 
 ## Design
 
@@ -151,6 +185,11 @@ defaults reach `xcodebuild`, or must the runner pass the flags?), `xcodebuild -l
 `DevToolsSecurity -enable`, `_developer` membership, and installs the `hyperhq` binary from the
 GitHub release matching `--version`. `--remove` deletes the user as in #98.
 
+The setup script must check `sshd -T -C user=<runner user>,host=<server>,addr=<ip>` (root) for
+`allowusers`/`allowgroups`/`denyusers` and for `allowstreamlocalforwarding`, and stop with a clear
+message when the runner user could not log in or forward; the owner's own hardening (as on the
+test MacBook) is not overwritten.
+
 **`authorized_keys`** of the runner user, one line:
 `restrict,port-forwarding,command="~/hyperhq/bin/hyperhq runner" ssh-ed25519 … hyperhq-<slug>-<name>`.
 The key is the host's `HOST_KEY_<NAME>` (worker-only, never given to a run). The forced command
@@ -171,12 +210,16 @@ under `~/hyperhq`):
 - `run <run>` → reads `runs/<run>/env` (the run's complete environment; ssh passes none),
   deletes `.claude/` in the task folder and workdir, starts
   `sandbox-exec -f runs/<run>/profile.sb <claude> <args>` in a new process group with the
-  environment cleared to that file plus `HYPERHQ_RUN=<run>`, `TMPDIR=runs/<run>/tmp`,
+  environment cleared to that file plus `HYPERHQ_RUN=<run>`, `TMPDIR` and `CLAUDE_CODE_TMPDIR`
+  both `runs/<run>/tmp` (the CLI ignores `TMPDIR`),
   `XCODE_XCCONFIG_FILE=~/hyperhq/xcode.xcconfig`; writes `pgid`; passes stdin, stdout and stderr
   through unchanged. The CLI arguments come from the worker (the same `ClaudeCli` adapter, with
-  Mac paths) in a file `runs/<run>/argv`, never through the SSH command line. Every 2 s it checks
-  that its SSH session is still there (parent pid); if not, it stops the group (SIGTERM, 10 s,
-  SIGKILL). When the CLI exits it kills the group and every process of the user whose
+  Mac paths) in a file `runs/<run>/argv`, never through the SSH command line. Two dead-man
+  checks, because a silent process survives a vanished client (tested): every 2 s the parent pid
+  (session gone), and a heartbeat from the worker (one empty line on a second channel every
+  15 s, e.g. a separate `ssh … heartbeat <run>` writing to the runner's fifo; missing for 60 s →
+  stop the group with SIGTERM, 10 s, SIGKILL). sshd's `ClientAliveInterval` is off by default
+  and is the owner's setting, so the runner cannot rely on it. When the CLI exits it kills the group and every process of the user whose
   environment holds `HYPERHQ_RUN=<run>` (`KERN_PROCARGS2`, readable for the user's own
   processes), then writes one last stderr line
   `hyperhq-runner-exit {"code":…,"signal":…}` and exits with the CLI's code.
@@ -205,7 +248,7 @@ MCP socket) with Mac paths. Shape, in this order (last match wins):
 (allow file-write* <task dir> <memory dir> <run dir> <rw paths>
                    ~/Library/Developer ~/Library/Caches
                    /private$(getconf DARWIN_USER_TEMP_DIR) /private$(getconf DARWIN_USER_CACHE_DIR)
-                   /dev/null /dev/tty /dev/dtracehelper)
+                   /dev/null /dev/tty /dev/dtracehelper /dev/ptmx #"^/dev/ttys[0-9]+$")
 (deny file-read* file-write* ~/hyperhq/runs ~/hyperhq/tasks ~/hyperhq/chats ~/hyperhq/memory
                              ~/hyperhq/repos ~/.ssh)
 (allow file-read* file-write* <run dir> <task or chat dir> <memory dir> <rw paths>)
@@ -314,9 +357,10 @@ macOS CI: the real profile test above.
    harmless.
 2. What `sshd` does with a no-pty session's processes when the client vanishes (lid closed,
    Wi-Fi off): does the runner's parent check fire?
-3. The Simulator as `hyperhq-<slug>` over SSH: without a GUI login, with fast user switching,
-   with a LaunchAgent bootstrapped into `gui/<uid>`. Two runner users at once.
-4. A real `claude -p` run and an iOS app build + test on the Simulator under the profile.
+3. ~~The Simulator over SSH without a GUI login~~ (works, see Evidence). Still open: an `.app`
+   install and launch, two runner users with Simulators at once, a lid close mid-run.
+4. ~~A real `claude -p` run and an iOS test on the Simulator under the profile~~ (work, with the
+   pty rules and `CLAUDE_CODE_TMPDIR`).
 5. Whether the Xcode `defaults` replace the command-line flags.
 
 ## Estimate
