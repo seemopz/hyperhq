@@ -37,6 +37,10 @@ and runs are set apart on Linux: one OS user per runner, one sandbox per run.
 - Updating the Mac's `hyperhq` binary from the server. A version mismatch is shown with the
   command to run on the Mac.
 - Binding a task to one runner host across runs (same known limit as #98).
+- Folder projects (`project.folder`) on the Mac: the folder is shared by all tasks of the project
+  and lives on the server. An agent with `run_on` refuses tasks of such projects with a clear
+  reason (an inbox item, the run fails setup as for a missing secret vault). Repository projects
+  work (below).
 - Resuming CLI sessions on the Mac (`session: resume`): the CLI config dir is per run, as in the
   Linux sandbox, so the resume falls back to a fresh run.
 
@@ -71,6 +75,16 @@ and runs are set apart on Linux: one OS user per runner, one sandbox per run.
   after it (rsync, `--delete`, `.claude/` excluded both ways). While a run is on the Mac, the Mac
   copy is the truth; a file a person adds on the server during the run is lost at pull-back. Same
   for the agent's memory: two concurrent runs of one agent in different places → last pull wins.
+  Chats are mirrored the same way (`chats/<id>`).
+- **Work on the Mac is never thrown away.** A task whose files were not pulled back (host lost,
+  worker restart) is bound to that host until they are: its next run waits for that host
+  ("waiting for runner mac to return the task's files"), pulls first, then pushes. Nothing on the
+  Mac deletes a task mirror the worker has not pulled.
+- **A lost connection is not a crash.** An SSH session that ends without the runner's exit
+  trailer is held until the probe decides (at most 90 s): host failing → `HostLost` (requeued, no
+  attempt counted); host fine → `Crashed` (an attempt counted, so a broken runner cannot loop).
+- **`git push` from the Mac** works as on the server: the agent uses its secret files
+  (`GITHUB_TOKEN`); tools such as `gh` must be installed on the Mac (setup guide).
 - Profiles are rendered on the server (testable on Linux CI), the Mac only applies them.
 - `sandbox-exec` missing or failing its self-check → the runner host is "unhealthy", runs wait.
   No "off" mode on the Mac in this change.
@@ -122,7 +136,9 @@ its shell profile, and under the home:
 ~/hyperhq/bin/hyperhq            macOS build, same version as the server
 ~/hyperhq/cli/<version>/         pinned claude CLI versions
 ~/hyperhq/xcode.xcconfig         ENABLE_USER_SCRIPT_SANDBOXING = NO
+~/hyperhq/repos/<project>.git/   mirror of the project's bare repo (read-only for runs)
 ~/hyperhq/tasks/<task>/          mirror of the task folder (repo/, results/)
+~/hyperhq/chats/<chat>/          mirror of a chat's working folder
 ~/hyperhq/memory/<agent>/        mirror of the agent's memory
 ~/hyperhq/runs/<run>/            the run's private dir: prompt.md, settings.json, mcp.json,
                                  token, env, secrets/, skills/, claude-config/, home/, tmp/,
@@ -151,7 +167,7 @@ under `~/hyperhq`):
 - `cli-install <version>` → the same installer code as `hyperhq admin cli-install`, into
   `~/hyperhq/cli/<version>`.
 - `rsync --server …` → passed to `/usr/bin/rsync` only when every path argument lies under
-  `~/hyperhq/{tasks,memory,runs}` (like rsync's `rrsync`).
+  `~/hyperhq/{repos,tasks,chats,memory,runs}` (like rsync's `rrsync`).
 - `run <run>` → reads `runs/<run>/env` (the run's complete environment; ssh passes none),
   deletes `.claude/` in the task folder and workdir, starts
   `sandbox-exec -f runs/<run>/profile.sb <claude> <args>` in a new process group with the
@@ -166,9 +182,11 @@ under `~/hyperhq`):
   `hyperhq-runner-exit {"code":…,"signal":…}` and exits with the CLI's code.
 - `stop <run> <INT|TERM|KILL>` → signals the recorded group.
 - `cleanup <run>` → deletes `runs/<run>`.
-- `sweep [--keep <run>…]` → kills processes of runs not kept (by `HYPERHQ_RUN`), deletes their
-  run dirs. The worker calls it at start (keep none) and the probe after a lost host came back
-  (keep the runs it still has).
+- `sweep [--keep <run>…] [--tasks <task>…]` → kills processes of runs not kept (by
+  `HYPERHQ_RUN`), deletes their run dirs, and deletes task and chat mirrors not in the given
+  live list (the worker passes every task it still has, pulled or not). The worker calls it at
+  start (keep no runs) and the probe after a lost host came back (keep the runs it still has).
+  Run dirs hold secrets and always go; task mirrors go only once the worker no longer needs them.
 
 A child that clears `HYPERHQ_RUN` and detaches escapes the kill but not the sandbox: it keeps its
 run's profile, whose run dir is deleted and which cannot read other runs. Recorded as a known
@@ -188,9 +206,10 @@ MCP socket) with Mac paths. Shape, in this order (last match wins):
                    ~/Library/Developer ~/Library/Caches
                    /private$(getconf DARWIN_USER_TEMP_DIR) /private$(getconf DARWIN_USER_CACHE_DIR)
                    /dev/null /dev/tty /dev/dtracehelper)
-(deny file-read* file-write* ~/hyperhq/runs ~/hyperhq/tasks ~/hyperhq/memory ~/.ssh)
-(allow file-read* file-write* <run dir> <task dir> <memory dir> <rw paths>)
-(allow file-read* ~/hyperhq/bin ~/hyperhq/cli/<version>)
+(deny file-read* file-write* ~/hyperhq/runs ~/hyperhq/tasks ~/hyperhq/chats ~/hyperhq/memory
+                             ~/hyperhq/repos ~/.ssh)
+(allow file-read* file-write* <run dir> <task or chat dir> <memory dir> <rw paths>)
+(allow file-read* ~/hyperhq/bin ~/hyperhq/cli/<version> ~/hyperhq/repos/<project>.git)
 (deny file-write* <masks: task dir/.claude, workdir/.claude>)
 (deny network-outbound (remote unix-socket (subpath "~/hyperhq/runs")))
 (allow network-outbound (remote unix-socket (literal "<run dir>/mcp.sock")))
@@ -224,20 +243,26 @@ hosts"); `http` connectors stay. The briefing gets the Xcode note (`--disable-sa
 
 **One run, in three phases** (new `worker/runner.rs`):
 
-1. *Push*: write the private dir locally as today (plus `env`, `argv`, `profile.sb`), then
-   `rsync -a --delete --exclude .claude/` the task folder, the agent's memory and the private
-   dir to the Mac through `ssh -F <worker cfg>`. The worker's ssh config is the probe's
+1. *Push*: if the task's last Mac run was not pulled back, pull first (see Calls). Write the
+   private dir locally as today (plus `env`, `argv`, `profile.sb`), then
+   `rsync -a --delete --exclude .claude/` the task (or chat) folder, the agent's memory, the
+   private dir and, for a repository project, the bare repo (`repos/<project>.git`, no
+   `--delete`: objects only grow) to the Mac through `ssh -F <worker cfg>`. The task clone's
+   `.git/objects/info/alternates` names the server's bare repo, so it is excluded in both
+   directions and the runner writes the Mac one (`~/hyperhq/repos/<project>.git/objects`) before
+   the CLI starts. The worker's ssh config is the probe's
    (`write_ssh_dir` into a 0700 temp dir under `companies/<slug>/`, removed after the run).
 2. *Run*: `supervise` spawns
    `ssh -F <cfg> -o ExitOnForwardFailure=yes -R <run dir>/mcp.sock:<worker mcp socket> <host> run <run>`
    instead of the CLI or bwrap. stdin carries the briefing (and chat messages), stdout the
    stream-json lines, stderr the tail plus the exit trailer, from which `RunReport.exit_code` and
-   `.signal` are taken (an ssh failure without trailer counts as `Crashed`). Watchdog, rate
+   `.signal` are taken (no trailer: see "A lost connection is not a crash"). Watchdog, rate
    limits, events and progress are unchanged.
-3. *Pull and clean up*: `rsync` back the task folder and the memory (`--delete`, `.claude/`
-   excluded), then `cleanup <run>`; the local private dir is removed as today. A pull that fails
-   (host gone) leaves the server copy as it was and logs a warning on the run; the next run on
-   the Mac pushes the server copy again.
+3. *Pull and clean up*: `rsync` back the task (or chat) folder and the memory (`--delete`,
+   `.claude/` and the alternates file excluded), then `cleanup <run>`; the local private dir is
+   removed as today. Whether the pull happened is stored on the run (new column), so the binding
+   in "Work on the Mac is never thrown away" survives a worker restart. A failed pull leaves the
+   server copy as it was until the host is back.
 
 **Stopping.** `supervise` gets the stop action from the caller instead of calling `killpg`
 directly: local runs keep `killpg`; Mac runs run `ssh … stop <run> <SIG>` with the same
@@ -278,7 +303,9 @@ masks after the allows; socket rules), path mapping for `Place::Mac`, `run_on` p
 `grants_beyond`, runner argument validation (ids, rsync paths), exit-trailer parsing, picking
 runner vs work hosts. Scheduler tests with a fake `ssh` that runs `hyperhq runner` locally
 without `sandbox-exec` (a test-only switch) against `fake-claude`: a run streams, stops, gets
-its results pulled back, cleans up; a lost host requeues; a wrong runner version waits.
+its results pulled back, cleans up; a lost host requeues without an attempt and the next run
+pulls before it pushes; a dropped session on a healthy host counts as `Crashed`; a task with a
+pending pull waits for its host; a wrong runner version waits; a folder-project task is refused.
 macOS CI: the real profile test above.
 
 ## Spike on the real Mac (owner, together with the pending #98 test)
@@ -300,5 +327,5 @@ spike on the Mac.
 
 ## Left to the builder
 
-Exact names of the new files and types, the UI wording on the hosts page, where the `Place`
+Exact names of the new files and types, the column that records a pending pull, the UI wording on the hosts page, where the `Place`
 mapping lives, the rsync flags beyond those named, and how the runner reads `KERN_PROCARGS2`.
