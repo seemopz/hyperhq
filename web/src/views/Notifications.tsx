@@ -155,7 +155,28 @@ export function TelegramWait({ url }: { url: string }) {
   );
 }
 
-/// Opens the Telegram deep link, then reloads every 3 s (at most 10 min, the link's lifetime) until the link is verified.
+/// The link's lifetime on the server.
+export const LINK_TTL_MS = 10 * 60 * 1000;
+
+/// While a link waits for Start: reloads every 3 s while the page is visible and once when it
+/// shows again (a person away in the Telegram app costs nothing), and calls `expire` after the
+/// link's lifetime. Returns the cleanup.
+export function waitForLink(reload: () => unknown, expire: () => void, doc: Pick<Document, "hidden" | "addEventListener" | "removeEventListener"> = document): () => void {
+  const check = () => { if (!doc.hidden) void reload(); };
+  const tick = setInterval(check, 3000);
+  const stop = setTimeout(expire, LINK_TTL_MS);
+  doc.addEventListener("visibilitychange", check);
+  return () => { clearInterval(tick); clearTimeout(stop); doc.removeEventListener("visibilitychange", check); };
+}
+
+/// Asks for a deep link and opens it in a new tab; returns it for the visible fallback link.
+export async function openTelegramLink(open: (url: string, target: string, features: string) => unknown = (...a) => window.open(...a)): Promise<string> {
+  const { url } = await api<{ url: string }>("POST", "/api/me/channels/telegram/link");
+  open(url, "_blank", "noopener"); // may be blocked after the await, hence the visible link
+  return url;
+}
+
+/// Opens the Telegram deep link, then waits (see `waitForLink`) until the link is verified.
 function useTelegramLink(done: () => unknown, verified: boolean) {
   const act = useAction();
   // The pending link; set while we wait for the person to press Start.
@@ -163,19 +184,13 @@ function useTelegramLink(done: () => unknown, verified: boolean) {
   useEffect(() => {
     if (verified) { setUrl(null); return; }
     if (!url) return;
-    const tick = setInterval(() => void done(), 3000);
-    const stop = setTimeout(() => setUrl(null), 10 * 60 * 1000);
-    return () => { clearInterval(tick); clearTimeout(stop); };
+    return waitForLink(done, () => setUrl(null));
   }, [url, verified, done]);
   return {
     url,
     busy: act.busy,
     error: act.error,
-    connect: () => act.run(async () => {
-      const { url } = await api<{ url: string }>("POST", "/api/me/channels/telegram/link");
-      window.open(url, "_blank", "noopener"); // may be blocked after the await, hence the visible link
-      setUrl(url);
-    }),
+    connect: () => act.run(async () => setUrl(await openTelegramLink())),
   };
 }
 
@@ -307,7 +322,7 @@ export function PasswordForm() {
         <input type="password" autoComplete="new-password" minLength={12} value={next} onChange={(e) => setNext(e.target.value)} required />
       </label>
       <ErrorLine error={act.error} />
-      {saved && <p className="hint">Changed. Your other sessions were logged out.</p>}
+      {saved && <p className="hint">Changed. Your other sessions were logged out, and a connected Telegram chat was disconnected.</p>}
       <div><Button variant="primary" type="submit" disabled={act.busy}>Change password</Button></div>
     </form>
   );

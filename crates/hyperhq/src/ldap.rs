@@ -154,16 +154,46 @@ pub async fn present_ids(cfg: &LdapConfig) -> anyhow::Result<std::collections::H
 /// Checks `who` and `password`. `Ok(None)` means wrong credentials or no such person; errors are
 /// directory trouble.
 pub async fn authenticate(cfg: &LdapConfig, who: Who<'_>, password: &str) -> anyhow::Result<Option<DirUser>> {
-    use ldap3::{Scope, SearchEntry, ldap_escape};
-    let (attr, value) = match who {
-        Who::Uid(v) => (&cfg.uid_attribute, v.trim()),
-        Who::Id(v) => (&cfg.id_attribute, v.trim()),
-    };
     // An empty password is an anonymous bind, which LDAP servers accept.
-    if password.is_empty() || value.is_empty() {
+    if password.is_empty() || value_of(cfg, who).1.is_empty() {
         return Ok(None);
     }
     let mut ldap = service_connection(cfg).await?;
+    let Some(e) = find(&mut ldap, cfg, who).await? else {
+        let _ = ldap.unbind().await;
+        return Ok(None);
+    };
+    let ok = ldap.simple_bind(&e.dn, password).await?.success().is_ok();
+    let _ = ldap.unbind().await;
+    if !ok {
+        return Ok(None);
+    }
+    dir_user(cfg, &e).map(Some)
+}
+
+/// The entry with this stable id, read with the service account (no password: for a person who
+/// acts without signing in, such as from Telegram). `Ok(None)`: the directory no longer has them.
+pub async fn lookup(cfg: &LdapConfig, id: &str) -> anyhow::Result<Option<DirUser>> {
+    if id.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut ldap = service_connection(cfg).await?;
+    let e = find(&mut ldap, cfg, Who::Id(id)).await;
+    let _ = ldap.unbind().await;
+    e?.map(|e| dir_user(cfg, &e)).transpose()
+}
+
+fn value_of<'a>(cfg: &'a LdapConfig, who: Who<'a>) -> (&'a str, &'a str) {
+    match who {
+        Who::Uid(v) => (&cfg.uid_attribute, v.trim()),
+        Who::Id(v) => (&cfg.id_attribute, v.trim()),
+    }
+}
+
+/// The one entry `who` names, or `None` for nobody or several.
+async fn find(ldap: &mut ldap3::Ldap, cfg: &LdapConfig, who: Who<'_>) -> anyhow::Result<Option<ldap3::SearchEntry>> {
+    use ldap3::{Scope, SearchEntry, ldap_escape};
+    let (attr, value) = value_of(cfg, who);
     let filter = format!("({attr}={})", ldap_escape(value));
     let (entries, _) = ldap
         .search(
@@ -183,15 +213,12 @@ pub async fn authenticate(cfg: &LdapConfig, who: Who<'_>, password: &str) -> any
         .success()?;
     // Exactly one person, or nobody: an ambiguous login never signs anyone in.
     let [entry] = entries.as_slice() else {
-        let _ = ldap.unbind().await;
         return Ok(None);
     };
-    let e = SearchEntry::construct(entry.clone());
-    let ok = ldap.simple_bind(&e.dn, password).await?.success().is_ok();
-    let _ = ldap.unbind().await;
-    if !ok {
-        return Ok(None);
-    }
+    Ok(Some(SearchEntry::construct(entry.clone())))
+}
+
+fn dir_user(cfg: &LdapConfig, e: &ldap3::SearchEntry) -> anyhow::Result<DirUser> {
     let first = |a: &str| e.attrs.get(a).and_then(|v| v.first()).cloned();
     let id =
         first(&cfg.id_attribute).with_context(|| format!("the LDAP entry {} has no {}", e.dn, cfg.id_attribute))?;
@@ -205,7 +232,7 @@ pub async fn authenticate(cfg: &LdapConfig, who: Who<'_>, password: &str) -> any
         first(&cfg.uid_attribute).with_context(|| format!("the LDAP entry {} has no {}", e.dn, cfg.uid_attribute))?;
     let email = first(&cfg.mail_attribute).context("the LDAP entry has no e-mail")?;
     ensure!(email.contains('@'), "the LDAP e-mail {email:?} is not an address");
-    Ok(Some(DirUser {
+    Ok(DirUser {
         id,
         uid,
         // LLDAP keeps the display name in `cn` too (Authelia's LLDAP defaults read it there).
@@ -214,7 +241,7 @@ pub async fn authenticate(cfg: &LdapConfig, who: Who<'_>, password: &str) -> any
             .unwrap_or_else(|| email.clone()),
         email,
         groups: e.attrs.get("memberOf").cloned().unwrap_or_default(),
-    }))
+    })
 }
 
 #[cfg(test)]
