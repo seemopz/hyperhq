@@ -128,6 +128,7 @@ async fn tell_admins(st: &FrontState, text: &str) -> anyhow::Result<()> {
         text: text.to_owned(),
         task_id: None,
         link: st.notifier.system_link(),
+        ref_id: None,
     };
     for id in admins {
         deliver(st, &id, &m).await;

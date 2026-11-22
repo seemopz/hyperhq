@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 use crate::db::{Db, new_id, now_ms};
@@ -26,6 +26,19 @@ const ESCALATE_AFTER_MS: i64 = 24 * REPEAT_WINDOW_MS;
 /// to the person leading the task's department instead of the admins, who hear of it at once only
 /// when nobody leads it (and after a day otherwise, see `escalate`).
 pub fn queue(c: &Connection, user: Option<&str>, kind: &str, task: Option<&str>, message: &str) -> anyhow::Result<()> {
+    queue_ref(c, user, kind, task, None, message)
+}
+
+/// `queue` for an item about one approval, plan or mail (`ref_id`), which Telegram offers to
+/// decide with buttons. Each one is sent: the repeat window is per item.
+pub fn queue_ref(
+    c: &Connection,
+    user: Option<&str>,
+    kind: &str,
+    task: Option<&str>,
+    ref_id: Option<&str>,
+    message: &str,
+) -> anyhow::Result<()> {
     let recipients: Vec<String> = match user {
         Some(u) => vec![u.to_owned()],
         None => {
@@ -49,14 +62,14 @@ pub fn queue(c: &Connection, user: Option<&str>, kind: &str, task: Option<&str>,
     let now = now_ms();
     for u in recipients {
         let recent: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM notifications WHERE user_id=?1 AND kind=?2 AND task_id IS ?3 AND created_ms>?4)",
-            params![u, kind, task, now - REPEAT_WINDOW_MS],
+            "SELECT EXISTS(SELECT 1 FROM notifications WHERE user_id=?1 AND kind=?2 AND task_id IS ?3 AND ref_id IS ?5 AND created_ms>?4)",
+            params![u, kind, task, now - REPEAT_WINDOW_MS, ref_id],
             |r| r.get(0),
         )?;
         if !recent {
             c.execute(
-                "INSERT INTO notifications(id, user_id, kind, task_id, message, created_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-                params![new_id(), u, kind, task, message, now],
+                "INSERT INTO notifications(id, user_id, kind, task_id, message, created_ms, ref_id) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![new_id(), u, kind, task, message, now, ref_id],
             )?;
         }
     }
@@ -91,12 +104,24 @@ pub fn escalate(c: &Connection, now: i64) -> anyhow::Result<usize> {
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     for (id, kind, task, message) in &due {
+        // The oldest open one, so the admins get buttons too.
+        let open = match kind.as_str() {
+            "approval" => Some("SELECT id FROM approvals WHERE task_id=?1 AND status='pending' ORDER BY created_ms"),
+            "plan" => Some("SELECT id FROM plans WHERE task_id=?1 AND status='pending' ORDER BY created_ms"),
+            "mail" => Some("SELECT id FROM mails WHERE task_id=?1 AND status='draft' ORDER BY created_ms"),
+            _ => None,
+        };
+        let ref_id: Option<String> = match open {
+            Some(q) => c.query_row(q, [task], |r| r.get(0)).optional()?,
+            None => None,
+        };
         for admin in &admins {
-            queue(
+            queue_ref(
                 c,
                 Some(admin),
                 kind,
                 task.as_deref(),
+                ref_id.as_deref(),
                 &format!("Open for a day: {message}"),
             )?;
         }
@@ -111,12 +136,13 @@ pub struct Outgoing {
     pub user_id: String,
     pub kind: String,
     pub task_id: Option<String>,
+    pub ref_id: Option<String>,
     pub message: String,
 }
 
 pub fn pending(c: &Connection, now: i64) -> anyhow::Result<Vec<Outgoing>> {
     let mut q = c.prepare(
-        "SELECT id, user_id, kind, task_id, message FROM notifications
+        "SELECT id, user_id, kind, task_id, message, ref_id FROM notifications
          WHERE sent_ms IS NULL AND next_ms<=?1 ORDER BY created_ms LIMIT ?2",
     )?;
     Ok(q.query_map(params![now, BATCH], |r| {
@@ -126,6 +152,7 @@ pub fn pending(c: &Connection, now: i64) -> anyhow::Result<Vec<Outgoing>> {
             kind: r.get(2)?,
             task_id: r.get(3)?,
             message: r.get(4)?,
+            ref_id: r.get(5)?,
         })
     })?
     .collect::<Result<_, _>>()?)
@@ -253,6 +280,38 @@ mod tests {
             .collect();
         assert_eq!(failing, ["a1"], "failures are for the admins");
     }
+    #[test]
+    fn each_approval_is_sent_and_escalations_name_the_open_one() {
+        let c = routed();
+        queue_ref(&c, Some("m1"), "approval", Some("t1"), Some("a1"), "rm").unwrap();
+        queue_ref(&c, Some("m1"), "approval", Some("t1"), Some("a1"), "rm again").unwrap();
+        queue_ref(&c, Some("m1"), "approval", Some("t1"), Some("a2"), "mv").unwrap();
+        let refs: Vec<Option<String>> = pending(&c, now_ms()).unwrap().into_iter().map(|o| o.ref_id).collect();
+        assert_eq!(
+            refs,
+            [Some("a1".into()), Some("a2".into())],
+            "one per approval, each once"
+        );
+
+        let c = routed();
+        // No agent or run rows needed for this.
+        c.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        c.execute(
+            "INSERT INTO approvals(id, task_id, agent_id, run_id, key, tool_name, input, status, created_ms)
+             VALUES('ap', 't1', 'ag', 'r', 'k', 'Bash', '{}', 'pending', 1)",
+            [],
+        )
+        .unwrap();
+        crate::worker::store::upsert_inbox(&c, "approval", Some("t1"), None, "wants rm").unwrap();
+        c.execute("DELETE FROM notifications", []).unwrap();
+        escalate(&c, now_ms() + 25 * REPEAT_WINDOW_MS).unwrap();
+        let sent = pending(&c, now_ms()).unwrap();
+        assert_eq!(
+            (sent[0].user_id.as_str(), sent[0].ref_id.as_deref()),
+            ("a1", Some("ap"))
+        );
+    }
+
     #[test]
     fn an_answer_lets_the_next_question_through() {
         let c = routed();

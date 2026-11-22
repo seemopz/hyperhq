@@ -810,6 +810,18 @@ pub fn upsert_inbox(
     run_id: Option<&str>,
     message: &str,
 ) -> anyhow::Result<()> {
+    upsert_inbox_ref(c, kind, task_id, run_id, None, message)
+}
+
+/// `upsert_inbox` for an item about one approval, plan or mail, whose notification names it.
+pub fn upsert_inbox_ref(
+    c: &Connection,
+    kind: &str,
+    task_id: Option<&str>,
+    run_id: Option<&str>,
+    ref_id: Option<&str>,
+    message: &str,
+) -> anyhow::Result<()> {
     let now = now_ms();
     let updated = c.execute(
         "UPDATE inbox SET count=count+1, message=?3, run_id=?4, updated_ms=?5
@@ -822,7 +834,7 @@ pub fn upsert_inbox(
             params![new_id(), kind, task_id, run_id, message, now],
         )?;
     }
-    super::notify::queue(c, None, kind, task_id, message)?;
+    super::notify::queue_ref(c, None, kind, task_id, ref_id, message)?;
     Ok(())
 }
 
