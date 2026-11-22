@@ -245,12 +245,13 @@ downloaded with `curl`, so no quarantine flag). Subcommands:
      --display-refit` (window follows resizing; 1920x1200 was too big on a laptop). The image's
      guest daemon grows APFS to the new size at boot (Cirrus' Xcode template relies on it).
   7. Start the VM headless (`tart run --no-graphics --suspendable` with the Softnet filter, as a
-     LaunchAgent of the owner so it comes back after login), wait for SSH, install the client's
-     key for `admin` (the image's default password is used this once, by the client), then over
-     SSH: remove the `NOPASSWD` rule, randomise `admin`'s password (keychain), re-arm auto-login
+     LaunchAgent of the owner so it comes back after login), wait until `tart exec <vm> true`
+     answers (the guest agent; 12 s in the test), then, all through `tart exec` – no SSH key, no
+     use of the default password: remove the `NOPASSWD` rule (last step that needs it; later
+     maintenance passes the new password to `sudo -S` on stdin of `tart exec -i`), randomise `admin`'s password (keychain), re-arm auto-login
      with it (`sysadminctl -autologin set`, because `/etc/kcpassword` holds the old one), change
-     the login keychain's password to match, reboot and check the GUI session, switch off password
-     login for SSH, Xcode first launch and licence, Xcode sandbox defaults for `admin`, keyboard
+     the login keychain's password to match, reboot and check the GUI session, switch off Remote
+     Login (SSH) – the client does not need it, Xcode first launch and licence, Xcode sandbox defaults for `admin`, keyboard
      layout and time zone from the Mac's settings, install `HyperHQ Runner.app`, the runner
      binary and the root helper (root-owned), the runner's LaunchAgent for `admin`.
   8. Pairing: the owner creates a runner in the HyperHQ UI (label, max runs), copies the one-time
@@ -480,14 +481,26 @@ VM, 2026-11-22, Tart 2.42, `macos-tahoe-vanilla:26.6.2`, 6 vCPU, 10 GB, on the s
   MagicDNS resolves: the Mac's Tailscale carries the VM's traffic (Tart's default NAT). Not tested:
   the same with the Softnet filter on.
 
-Pending: iOS Simulator build and test in `macos-golden-gate-xcode:27.2` (downloading).
+VM, 2026-11-22, `macos-golden-gate-xcode:27.2` (macOS 27.2, Xcode 27.2, iOS 27.2 runtimes), 6 vCPU,
+10 GB, 140 GB disk, with Tart's window:
+
+- Download 77 GB: 3–5 MB/s most of the day, 21 MB/s for a while in the evening (ghcr one
+  connection 1.1 MB/s while Cloudflare gave 13.5 MB/s on the same line). One brief network loss made
+  `tart pull` exit; the next pull started again at 0 %.
+- `tart exec` works 12 s after start, without SSH key or password (guest agent).
+- The same SwiftUI app built for the iOS 27 Simulator in 9 s (`swiftc`, no Xcode project), a new
+  iPhone 17 Pro Simulator booted in 33 s, `simctl install` and `launch` worked, `simctl io …
+  screenshot` shows the app ("Taps: 0", button).
+- `xcodebuild test` of a SwiftPM package on that Simulator: TEST SUCCEEDED (73 s incl. build).
+- Not tested in this VM: the Seatbelt profile, the GUI grants, Screen Sharing headless.
 
 ## Spike (before or during the build)
 
 1. Runner as LaunchAgent of `admin` under `HyperHQ Runner.app`: Simulator, `open`,
    `screencapture`, System Events work; grants hold for children and survive a runner update.
 2. `screencapture` and System Events from inside the Seatbelt profile.
-3. iOS Simulator build and test in the Xcode image.
+3. ~~iOS Simulator build and test in the Xcode image~~ (works, see Evidence). Still open: the same
+   under the Seatbelt profile and from the runner's LaunchAgent.
 4. `tart suspend`/resume (needs `--suspendable`) and a laptop sleep with a run going; the
    lost-connection path.
 5. Does the "bypass private window picker" prompt come back, and after how long?
