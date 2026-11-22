@@ -22,10 +22,13 @@ enum Cmd {
         #[arg(long)]
         company: String,
     },
-    /// The MCP server the claude CLI starts for each run (stdio, bridged to the worker socket).
+    /// The MCP server the claude CLI starts for each run (stdio, bridged to the worker socket, or
+    /// on a remote runner to the front's `…/api/company/mcp` URL).
     McpStdio {
+        #[arg(long, required_unless_present = "url", conflicts_with = "url")]
+        socket: Option<PathBuf>,
         #[arg(long)]
-        socket: PathBuf,
+        url: Option<String>,
         #[arg(long)]
         token_file: PathBuf,
     },
@@ -140,8 +143,19 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let cli = Cli::parse();
     // The bridge runs inside agent runs and needs no config file.
-    if let Cmd::McpStdio { socket, token_file } = &cli.cmd {
-        return hyperhq::mcp_stdio::run(socket, token_file).await;
+    if let Cmd::McpStdio {
+        socket,
+        url,
+        token_file,
+    } = &cli.cmd
+    {
+        use hyperhq::mcp_stdio::Transport;
+        let transport = match (socket, url) {
+            (Some(s), _) => Transport::socket(s.clone()),
+            (None, Some(u)) => Transport::url(u)?,
+            (None, None) => unreachable!("clap requires one"),
+        };
+        return hyperhq::mcp_stdio::run(transport, token_file).await;
     }
     let cfg = Config::load(&cli.config).unwrap_or_else(|e| hyperhq::config::exit(e));
     match cli.cmd {
