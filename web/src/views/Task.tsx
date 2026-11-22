@@ -612,7 +612,8 @@ function RunItem({ run, n, agent, done, linked }: { run: Run; n: number; agent?:
 
 const MARK: Record<Line["kind"], [string, string]> = { tool: ["▸", "muted"], result: ["✓", "ok"], error: ["!", "danger"], info: [" ", "muted"], text: [" ", ""] };
 
-/// The run's stream, polled every second while it runs (spec §15: live view; no streaming yet).
+/// The run's stream, polled every second while it runs (spec §15: live view). Polling on purpose:
+/// the CLI emits whole messages seconds apart, so SSE would save under a second (TODO.md, Ideas).
 function Protocol({ run }: { run: Run }) {
   const [lines, setLines] = useState<Line[]>([]);
   const after = useRef(-1);

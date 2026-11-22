@@ -1,6 +1,6 @@
 import { describe as suite, expect, it } from "vitest";
 import type { LiveRun, Task } from "../api";
-import { ago, overview, progress } from "./Dashboard";
+import { ago, overview, progress, queueReason, type Queued } from "./Dashboard";
 import type { Entry } from "./Inbox";
 
 const now = new Date(2026, 10, 17, 10, 15).getTime();
@@ -14,6 +14,14 @@ const entry = (id: string, kind: string, task: string | null, ms: number, extra:
 });
 
 suite("dashboard", () => {
+  it("names the host a queued run waits for, after the agent's own run", () => {
+    const q: Queued = { agent_id: "a", kind: "task", trigger: "assignment", created_ms: 0, not_before_ms: 0, run_id: "r", task_id: "t", waiting_for_hosts: ["xcode"] };
+    const s = { paused: new Set<string>(), busy: new Set<string>(), now, name: () => "nova" };
+    expect(queueReason(q, s)).toBe("waiting for host xcode");
+    expect(queueReason(q, { ...s, busy: new Set(["a"]) })).toBe("waits for nova's current run");
+    expect(queueReason({ ...q, waiting_for_hosts: undefined }, s)).toBe("starts soon");
+  });
+
   it("says how long ago in short units", () => {
     expect([ago(now, now), ago(now - 45 * min, now), ago(now - 75 * min, now), ago(now - 120 * min, now), ago(now - 3 * 1440 * min, now)])
       .toEqual(["now", "45 min", "1 h 15", "2 h", "3 d"]);

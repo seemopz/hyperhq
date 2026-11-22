@@ -523,8 +523,9 @@ gets only `get_task`, `get_comments`, `read_knowledge`, `approve` (`CHAT_TOOLS`,
    (default 2) caps chats (enforced in `chat_send`, `src/worker/chat.rs:240`).
    **Remote hosts** (§8.9): a run of an agent with `hosts:` needs, per label, a reachable, not
    paused, set-up host with fewer than `max_runs` runs on it; `Board::claim` records the pick
-   (released when the run's private dir is removed, `drop_private`). Otherwise the run stays
-   queued; the API shows the labels as `waiting_for_hosts`.
+   (released when the run's private dir is removed, `drop_private`). A task is bound to the host
+   its first run got per label (`task_hosts`): its later runs wait for that host. Otherwise the
+   run stays queued; the API shows the labels (or the bound host) as `waiting_for_hosts`.
 5. **Budgets**: `usage::exhausted` (`src/worker/usage.rs`) checks the agent's AGENT.md budget,
    the task's project budget, the budget of the task's department (a chat: the agent's) and the
    company budget for the current month; a used-up budget leaves the run queued and files one
@@ -1022,15 +1023,22 @@ script ran again.
   (15 s timeout), reading keys as `Who::SYSTEM` (not audited) into a `probe-*` dir under the
   run-private root. Health lives only in memory (`Board`). A host whose key cannot be read
   counts as failed; the others are still probed. An "ok" older than 90 s does not count
-  (stuck probes must not keep runs starting).
-- **Gate**: `tick` and `start_chat` call `Board::claim` for agents with `hosts:`; `chat_send`
-  refuses a new chat while a label has no usable host. The pick is released when the run leaves
-  `running` (task runs, in `start`) or its private dir is removed (`drop_private`, chats).
+  (stuck probes must not keep runs starting). Members see the status but not the probe's error
+  (ssh's last line names the address).
+- **Gate**: `tick` and `chat_send` (under the chats lock, before the run row exists) call
+  `Board::claim` for agents with `hosts:`; a chat with no usable host is refused. The pick is
+  released when the run leaves `running` (task runs, in `start`) or its private dir is removed
+  (`drop_private`, chats).
+- **Binding** (`031_task_hosts.sql`): `tick` writes a task run's picks into `task_hosts` with
+  `mark_running`; a bound label takes only that host while it exists and carries the label (the
+  row goes with the host), so a retry finds the files the previous run left. Chats are not bound.
 - **Run setup**: `process_setup` writes `<private>/ssh/{config,known_hosts,key-<host>}` (one
   `Host <label>` block each, `StrictHostKeyChecking yes`, `BatchMode yes`, `HostKeyAlias`),
   sets `HYPERHQ_SSH_CONFIG`, `GIT_SSH_COMMAND`, `RSYNC_RSH` and names the aliases in the prompt.
+  Paths are quoted (double quotes in the config, single quotes in the two commands).
   `-F` is needed: OpenSSH reads `~/.ssh` from the passwd home, not `$HOME`.
-- **Loss**: the second failed probe in a row stops every run on the host with
+- **Loss**: the second failed probe in a row, at least 20 s after the first (a save's extra
+  round does not count), stops every run on the host with
   `StopReason::HostLost` → `Outcome::Interrupted`, requeued without an attempt counted (trigger
   `resume_after_host_lost`); it waits in the queue until the host is back. Pausing a host never
   stops running runs.

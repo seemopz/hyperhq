@@ -9,7 +9,7 @@ export interface Secret { name: string; updated_ms: number; updated_by: string }
 export interface Key { id: string; name: string; scopes: string[]; created_ms: number; last_used_ms: number | null; revoked_ms: number | null }
 export interface Gate { name: string; url: string; token_secret: string }
 /// Admins get the whole connector; others only name and kind.
-/// A remote host (`GET /hosts`); address and keys only for admins.
+/// A remote host (`GET /hosts`); address, keys and the probe's error only for admins.
 export interface Host {
   name: string;
   labels: string[];
@@ -18,7 +18,7 @@ export interface Host {
   status: "pending" | "unknown" | "ok" | "down";
   checked_ms: number | null;
   last_ok_ms: number | null;
-  error: string | null;
+  error?: string | null;
   in_use: number;
   target?: string | null;
   port?: number;
@@ -211,18 +211,22 @@ const bearer = (name: string, token: string): { headers: Record<string, string>;
   ? { headers: { Authorization: `secret:${name}:token` }, secrets: { [`${name}:token`]: `Bearer ${token.trim()}` } }
   : { headers: {}, secrets: {} };
 
+/// The server's default toolsets (context, repos, issues, pull_requests, users) plus Actions; `repos` holds
+/// delete_repository, so it is excluded by name. Merging stays with the GITHUB_TOKEN lock.
+const GITHUB_TOOLS = { "X-MCP-Toolsets": "default,actions", "X-MCP-Exclude-Tools": "delete_repository" };
+
 /// The ready-made kinds of connector for the New connector form; JSON stays available for everything else.
 export const PRESETS: Preset[] = [
   {
     // The company's GITHUB_TOKEN pair, so the merge lock applies: agents without may_merge get the merge-less twin.
     id: "github", label: "GitHub", name: "github",
-    hint: "GitHub's hosted MCP server: issues, pull requests, code. Nothing to install. Uses the secrets GITHUB_TOKEN and GITHUB_TOKEN_NO_MERGE.",
+    hint: "GitHub's hosted MCP server: code, issues, pull requests and Actions, without delete_repository. Nothing to install. Uses the secrets GITHUB_TOKEN and GITHUB_TOKEN_NO_MERGE.",
     fields: [
       { key: "nomerge", label: "Token without merge rights", secret: true, optional: true, placeholder: "github_pat_…", hint: "Saved as GITHUB_TOKEN_NO_MERGE. Every agent that may not merge gets this one, so it must not be able to merge. Empty keeps the saved one." },
       { key: "merge", label: "Token that may merge", secret: true, optional: true, placeholder: "github_pat_…", hint: "Saved as GITHUB_TOKEN. Only agents with may_merge get it. github.com → Settings → Developer settings → Personal access tokens. Empty keeps the saved one." },
     ],
     build: (name, v) => ({
-      connector: { name, kind: "http", url: "https://api.githubcopilot.com/mcp/", headers: { Authorization: "Bearer secret:GITHUB_TOKEN" } },
+      connector: { name, kind: "http", url: "https://api.githubcopilot.com/mcp/", headers: { Authorization: "Bearer secret:GITHUB_TOKEN", ...GITHUB_TOOLS } },
       secrets: Object.fromEntries([["GITHUB_TOKEN_NO_MERGE", v.nomerge.trim()], ["GITHUB_TOKEN", v.merge.trim()]].filter(([, t]) => t)),
     }),
   },

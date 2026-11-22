@@ -18,8 +18,8 @@ agent to it, and the agent is only active while the Mac is reachable and only wo
 - The worker probes every host every 30 s. A task of an agent whose label has no reachable host
   with a free slot stays queued and says why ("waiting for host xcode"); it starts by itself once
   a host is back. A live chat with such an agent is refused with the same reason.
-- The hosts page shows each host as reachable / unreachable / unknown, with last contact and the
-  last error.
+- The hosts page shows each host as reachable / unreachable / unknown, with last contact and,
+  for admins, the last error (it usually names the address).
 - A host that goes away mid-run (lid closed, Wi-Fi lost) pauses the run instead of failing it:
   after two failed probes in a row (60–90 s) HyperHQ stops the run and requeues it without
   counting an attempt; once the host is back the task goes on (as after a restart: the briefing
@@ -50,9 +50,10 @@ agent to it, and the agent is only active while the Mac is reachable and only wo
 
 ## Calls made without the owner (check these)
 
-- No task stays bound to one host: with a single Mac it does not matter. With two hosts sharing
-  a label, a retry or resumed session may land on the other one and miss files the previous run
-  left there. Recorded as a known limit; binding per task is a follow-up.
+- A task stays bound to the host its first run got, per label (`task_hosts`, 2026-11-20): a retry
+  or resumed session waits for that host instead of moving to another one with the label, since
+  the files the previous run left are there. The binding ends when the host is deleted or no
+  longer carries the label. Chats are not bound.
 - The setup guide does not recommend "wake for network access": a login probe every 30 s could
   keep the Mac from sleeping. A sleeping or closed MacBook counts as unreachable, which is what
   the owner wants ("only active while the Mac runs"). Check the Mac's sleep during the spike.
@@ -142,15 +143,17 @@ the task then waits.
   in-memory map `run_id → hosts` on the scheduler (counts for `in_use`), removed where the run's
   private dir is removed (task end, `fail_setup`, chat end). After a restart runs are requeued,
   so memory is enough.
-- Host lost mid-run: the probe loop counts consecutive failures per host; at the second one it
+- Host lost mid-run: the probe loop counts consecutive failures per host; at the second one, at
+  least 20 s after the first (a save's extra round right after a regular one does not count), it
   stops every run in the map that uses this host with a new `StopReason::HostLost`
   (`run/outcome.rs`), which `decide` maps to `Outcome::Interrupted` like `Shutdown`: requeued, no
   attempt counted, trigger `resume_after_host_lost` (briefing note shared with
   `resume_after_shutdown`, worded for both); the requeued run then waits in `tick` like any other
   until the host is reachable again. Pausing a host does not stop running runs. A chat stopped
   this way just ends (outcome `interrupted`).
-- `chat_send` (`chat.rs`): the same pick; `None` → `ChatError::Refused("host xcode is offline or
-  busy")`.
+- `chat_send` (`chat.rs`): the same pick, made under the chats lock before the run row exists;
+  `None` → `ChatError::Refused("host xcode is offline or busy")`, also when a task run took the
+  last slot meanwhile.
 - `process_setup`: with picked hosts, `write_ssh_dir(<private>/ssh, …)` (key read through the
   vault, audited like any secret a run gets), env `HYPERHQ_SSH_CONFIG`,
   `GIT_SSH_COMMAND=ssh -F <cfg>`, `RSYNC_RSH=ssh -F <cfg>`, and one line in the briefing naming

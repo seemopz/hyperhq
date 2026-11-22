@@ -168,7 +168,10 @@ pub const WORKER_ONLY_SECRETS: &[&str] = &[
 /// agent holding it could approve its own requests at the gate) and remote hosts' keys.
 pub fn worker_only(c: &Connection, name: &str) -> anyhow::Result<bool> {
     // A remote host's private key reaches only runs that picked that host (`hosts`).
-    if WORKER_ONLY_SECRETS.contains(&name) || super::credentials::is_credential(name) || name.starts_with("HOST_KEY_") {
+    if WORKER_ONLY_SECRETS.contains(&name)
+        || super::credentials::is_credential(name)
+        || super::hosts::is_key_secret(name)
+    {
         return Ok(true);
     }
     Ok(c.query_row(

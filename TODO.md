@@ -22,18 +22,17 @@
 1. [x] **Decide: subscription or API key for agent runs.** Decided 2026-11-12: company and department level only, no per-person credentials. A company keeps an ordered list of API keys and subscription tokens (drag to reorder); runs move to the next one when a credential's credit is used up or it is rate-limited; a department may have its own list (Admin → Claude access, `worker/credentials.rs`). Source: https://code.claude.com/docs/en/legal-and-compliance
 2. [ ] **Terminal look for the web UI** (branch `feat/tty-design`). Shared parts and app frame done (panes, hotkey registry, status line, ? help, popups, New task, one route per company section). Inbox ported (list + detail, `toEntries` model, a/x with undo). Board ported (card cursor h/j/k/l, H/L or drag to move with undo, filter on /, phone column strip). Task, Chat, Agents, Docs, Costs, Notifications, Company (split into `web/src/views/company/`) and the terminal login ported too; each view keeps its styles in `web/src/views/<View>.css`. Walked on 2026-11-12 (every route and popup at 1280 and 375px: scripted overflow check plus screenshots); live status, tokens and cost per run, inbox sender and `set_title` are in.
    Still open (also listed in the ? help under "Not yet available"):
-   - Run logs only by 1 s polling, no streaming.
    - Avatars for people (agents have pixel bots, `web/src/bot.ts`); agent avatars show blocked once a live source has it (`status` prop of `Avatar`).
 3. [x] ~~**Claude login via web terminal.**~~ Dropped 2026-11-18, superseded by 1: a `claude setup-token` token pasted into Admin → Claude access does the job. A Paperclip-style CLI login on the server would not reach sandboxed runs (each gets a fresh `CLAUDE_CONFIG_DIR`), and copying its OAuth login into parallel runs breaks when one refreshes the token.
 4. [x] **Remote hosts** (replaces "remote worker, variant A", decided 2026-11-19): agents tied to SSH hosts by label (first a Mac with Xcode), probed every 30 s, runs wait for a usable host and pause when it goes away, Mac set up with `ops/mac-host-setup.sh` (design `docs/superpowers/specs/2026-11-19-remote-hosts-design.md`). Tailscale SSH was ruled out: it forwards Unix sockets only under the login user's home, `/tmp` or `/run/user/<uid>`. Still open:
    - Try it on a real Mac: the setup script, whether the Simulator boots over SSH for a user without a graphical session, and watching the agent live (Screen Sharing into its own session through an SSH tunnel).
-   - The dashboard's queue reason does not show "waiting for host" yet (`waiting_for_hosts` in `GET /queue`).
-   - A task is not bound to one host: with two hosts sharing a label, a retry may land on the other one.
    - Never run on the server: `ssh -F …` inside bubblewrap on Debian, and the probe under the worker unit's hardening (needs the test VM).
-   - Review minors (2026-11-19): a host save starts a probe round at once, so the two failures that count as "lost" can be milliseconds apart; members see the probe error, which usually names the address; a chat that loses the host race between `chat_send` and `start_chat` answers 500 instead of a refusal; a gate's `token_secret` may name `HOST_KEY_*` and the secrets page lets an admin overwrite one without a warning; a `data_dir` with spaces breaks the run's ssh config (paths unquoted); port 0 is accepted; `POST /hosts/{name}/key` reads and writes in two transactions.
+   - [x] Done 2026-11-20: "waiting for host" as the dashboard's queue reason; a task bound to the host its first run got per label (`task_hosts`); the 2026-11-19 review minors.
+   - A bound task waits for its host however long it is gone; the only way out is deleting the host or removing the label from it. Consider a "move to another host" action if that hurts.
+   - A data dir with a `'` in its path breaks `GIT_SSH_COMMAND`/`RSYNC_RSH` (single-quoted, rsync knows no backslash escapes).
 5. [x] **Pick a design.** 2026-11-17: the tty rework (#54) is merged, with key symbols and the nav search taken over from the fresh design; #59 is closed.
 6. [ ] **Open points from the 2026-11-16 live test** (fixed items are in PRs #52–#83; state in `docs/HANDOFF.md`):
-   - The `github` connector exposes every default toolset (incl. `delete_repository`); consider `--toolsets` in presets.
+   - [x] The `github` connector exposes every default toolset (incl. `delete_repository`): the preset now sends `default,actions` and excludes `delete_repository`.
    - A passing auth error marks a valid credential refused until someone clicks "Use again" or replaces it (#78); consider retrying a refused credential after a while.
 
 5. [ ] **Onboarding guide (Hypi) leftovers** (branch `feat/onboarding-guide`, review minors):
@@ -68,7 +67,7 @@
 
 ## Ideas (not decided)
 
-- Live output via SSE instead of 1 s polling
+- ~~Live output via SSE instead of 1 s polling~~ Dropped 2026-11-20: the CLI emits whole messages and tool calls seconds apart (no `--include-partial-messages`), so SSE would save under a second against 1 s polling that only runs while a log is open. Worth it only together with token-by-token output.
 - Command line (`:assign @nova 42`, `:pause all`)
 - Agent wall: all running agents side by side
 - Run replay with jumps to tool calls
