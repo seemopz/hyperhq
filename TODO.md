@@ -22,7 +22,6 @@
 1. [x] **Decide: subscription or API key for agent runs.** Decided 2026-11-12: company and department level only, no per-person credentials. A company keeps an ordered list of API keys and subscription tokens (drag to reorder); runs move to the next one when a credential's credit is used up or it is rate-limited; a department may have its own list (Admin → Claude access, `worker/credentials.rs`). Source: https://code.claude.com/docs/en/legal-and-compliance
 2. [ ] **Terminal look for the web UI** (branch `feat/tty-design`). Shared parts and app frame done (panes, hotkey registry, status line, ? help, popups, New task, one route per company section). Inbox ported (list + detail, `toEntries` model, a/x with undo). Board ported (card cursor h/j/k/l, H/L or drag to move with undo, filter on /, phone column strip). Task, Chat, Agents, Docs, Costs, Notifications, Company (split into `web/src/views/company/`) and the terminal login ported too; each view keeps its styles in `web/src/views/<View>.css`. Walked on 2026-11-12 (every route and popup at 1280 and 375px: scripted overflow check plus screenshots); live status, tokens and cost per run, inbox sender and `set_title` are in.
    Still open (also listed in the ? help under "Not yet available"):
-   - Run logs only by 1 s polling, no streaming.
    - Avatars for people (agents have pixel bots, `web/src/bot.ts`); agent avatars show blocked once a live source has it (`status` prop of `Avatar`).
 3. [x] ~~**Claude login via web terminal.**~~ Dropped 2026-11-18, superseded by 1: a `claude setup-token` token pasted into Admin → Claude access does the job. A Paperclip-style CLI login on the server would not reach sandboxed runs (each gets a fresh `CLAUDE_CONFIG_DIR`), and copying its OAuth login into parallel runs breaks when one refreshes the token.
 4. [x] **Remote hosts** (replaces "remote worker, variant A", decided 2026-11-19): agents tied to SSH hosts by label (first a Mac with Xcode), probed every 30 s, runs wait for a usable host and pause when it goes away, Mac set up with `ops/mac-host-setup.sh` (design `docs/superpowers/specs/2026-11-19-remote-hosts-design.md`). Tailscale SSH was ruled out: it forwards Unix sockets only under the login user's home, `/tmp` or `/run/user/<uid>`. Still open:
@@ -67,7 +66,7 @@
 
 ## Ideas (not decided)
 
-- Live output via SSE instead of 1 s polling
+- ~~Live output via SSE instead of 1 s polling~~ Dropped 2026-11-20: the CLI emits whole messages and tool calls seconds apart (no `--include-partial-messages`), so SSE would save under a second against 1 s polling that only runs while a log is open. Worth it only together with token-by-token output.
 - Command line (`:assign @nova 42`, `:pause all`)
 - Agent wall: all running agents side by side
 - Run replay with jumps to tool calls
