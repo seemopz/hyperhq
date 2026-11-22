@@ -357,7 +357,7 @@ as above. A session that ends without an exit report and without host loss count
 (allow default)
 (deny file-write*)
 (allow file-write* <task dir> <memory dir> <run dir> <rw paths>
-                   ~/Library/Developer ~/Library/Caches
+                   ~/Library/Developer ~/Library/Caches <toolchain dirs, see Calls>
                    /private$(getconf DARWIN_USER_TEMP_DIR) /private$(getconf DARWIN_USER_CACHE_DIR)
                    /dev/null /dev/tty /dev/dtracehelper /dev/ptmx #"^/dev/ttys[0-9]+$")
 (deny file-read* file-write* ~/hyperhq/runs ~/hyperhq/tasks ~/hyperhq/chats ~/hyperhq/memory
