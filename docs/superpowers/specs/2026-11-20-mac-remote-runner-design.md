@@ -267,11 +267,23 @@ downloaded with `curl`, so no quarantine flag). Subcommands:
   (`--display-refit` only matters there).
 - `start`, `stop`, `pause` (`tart suspend`; spike: with a run going), `status` (VM state, IP,
   runner state, current run).
-- `reset` – recreate the VM from the pulled image, then steps 7–9. First it asks the runner to
+- `reset` – recreate the VM from `<vm>-base` if an `upgrade` made one, else from the pulled
+  image, then steps 7–9. First it asks the runner to
   upload pending results and memory, lists task folders with unpushed commits or uncommitted
   changes, and asks before deleting. Bound tasks are unbound (inbox item, next run from origin).
-- `upgrade` – new runner version and pinned CLI versions into the VM; with `--image <tag>` a new
-  image (implies reset).
+- `upgrade` – brings the VM up to date in place, 10–30 min, all through `tart exec` (owner's
+  pick 2026-11-22: one command, no separate `update`):
+  1. pause the runner (no new runs) and wait for the current run to end;
+  2. macOS minor updates with `softwareupdate` (Apple's CDN), reboot;
+  3. Xcode: if the Mac's Xcode is newer, stream it in (`tar | tart exec -i`, 2.5 min for 3.9 GB in
+     the test), first launch; missing Simulator runtimes with `xcodebuild -downloadPlatform`;
+  4. `brew update && brew upgrade`;
+  5. runner, launcher, root helper and the server's pinned CLI versions;
+  6. self-test (screenshot, Accessibility read, Simulator boot), then resume the runner;
+  7. keep the result as the local base for `reset`: stop the VM, `tart clone <vm> <vm>-base`
+     (APFS copy-on-write, no download), start it again.
+  With `--image <tag>` it moves to a new image instead (implies reset; needed for a new major
+  macOS). Scheduled upgrades (e.g. nightly) are a later change.
 - `remove` – as `reset` without recreating: delete the VM, its LaunchAgent and keychain items;
   `--all` also the pulled image and Tart.
 - `sudo on|off` – the "agents may sudo" setting (also on the runners page).
