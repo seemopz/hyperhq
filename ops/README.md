@@ -127,6 +127,10 @@ With `[ldap]` in the config, people sign in with their LLDAP uid (the username);
 
 Sharing one subscription across a team is not allowed; team members bring their own seat or the company uses an API key.
 
+### External health monitor
+
+`/health` answers 503 when the worker is down, unlinked or unsandboxed, and is unreachable when the front is stopped, so a monitor on another host catches both. With Uptime Kuma (any HTTP monitor works the same way): type `HTTP(s) - Keyword`, URL `https://<host>.<tailnet>.ts.net/health`, keyword `"status":"ok"`, interval 60 s, retries 1, notification to your Telegram or e-mail channel. The Kuma host must be able to reach the URL (with `tailscale serve` it must be on the tailnet). Check it once with `sudo systemctl stop hyperhq-front`: the alarm comes after about 2 minutes; `sudo systemctl start hyperhq-front` ends it.
+
 ## Moving a local try-out to the server
 
 The data of `scripts/try-local.sh` (`~/.hyperhq-local/data`, macOS or Linux) moves over as it is: people, agents, tasks, threads, secrets (the company's `secret.key` comes along) and history. Paths inside `data_dir` are derived from the config, not stored, so a new `data_dir` is fine; the try-out's own config (`dev = true`, no sandbox) stays behind, and the server runs with `/etc/hyperhq/hyperhq.toml`. This replaces "First start": the account, the company and your login are already in the copied databases, and `hyperhq setup` refuses an instance that has them.

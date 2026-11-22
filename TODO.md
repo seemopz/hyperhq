@@ -9,10 +9,10 @@
 - [x] Exit 78 for the remaining start-time config errors: a missing `front_socket_group`, a too-long `run_dir` and unreadable notify secrets (checked on vm-hyperhq)
 - [ ] Cutover from Paperclip (`ops/CUTOVER.md`, acceptance checklist in `ops/README.md`): HyperHQ goes fresh onto vm-hyperhq with the company `home`; the try-out instance (company `test`) is removed first
   - [x] Acceptance checklist on vm-hyperhq (2026-11-11, company `test`): health, watchdog/exit 78, login throttle (429 on the sixth), haiku "Reply with: ok" with its report in the thread (after this fix; before it the run was stopped by its own `set_status done`), file permissions, the view inside a run, restart during a run (`interrupted`, requeued as `resume_after_shutdown`), worker keeps its queue with the front stopped, `admin update`/`rollback`, routine disabled/run now/webhook, password change logs out other sessions
-  - [ ] Recheck `/health` snapshot ages after a day of running on the fresh instance
+  - [x] Recheck `/health` snapshot ages after a day of running on the fresh instance (2026-11-20, after 5 days: both about 44 min, limit 6 h; snapshots every 6 h, journal clean)
   - [x] Notification channel "Send test" with a real target (2026-11-16): Telegram test and a real ask_human notification arrived; e-mail test sent over SMTP port 465 (delivery to be confirmed by the user)
   - [x] Merge-less `GITHUB_TOKEN` check with real secrets (2026-11-16): without `may_merge` the merge answers 403, with it 200; same through the `github` connector
-  - [ ] An external `/health` monitor: check that it alarms on `systemctl stop hyperhq-front` (front stop itself checked: /health unreachable, worker keeps running)
+  - [x] An external `/health` monitor (2026-11-20): Uptime Kuma on another host alarms on `systemctl stop hyperhq-front`; /health unreachable, worker keeps running
   - [x] The view inside a run with a project (2026-11-16): the repository is a writable clone per task on branch `task/<id>` (by design; agents push their branch), not read-only
   - [ ] Re-run `cargo test -p hyperhq --test e2e -- --ignored smoke` with a logged-in CLI: confirms the `mcp__hyperhq__*` allow rule (#71) keeps auto mode from refusing HyperHQ tools
 - [ ] Release 1.0 (`Release-As: 1.0.0` after the test company's week)
