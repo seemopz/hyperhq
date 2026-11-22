@@ -2450,7 +2450,7 @@ async fn task_runs(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiRes
         for r in store::runs_for_task(c, &id)? {
             let mut v = serde_json::to_value(&r).map_err(anyhow::Error::from)?;
             if r.status == "queued" {
-                let waiting = waiting_for_hosts(c, sched.hosts_board(), &r.agent_id)?;
+                let waiting = waiting_for_hosts(c, sched.hosts_board(), &r.agent_id, r.task_id.as_deref())?;
                 if !waiting.is_empty() {
                     v["waiting_for_hosts"] = json!(waiting);
                 }
@@ -2512,7 +2512,7 @@ async fn queued_runs(State(st): S, actor: Actor) -> ApiResult<Json<Vec<serde_jso
                 "run_id": seen.then_some(&r.id),
                 "task_id": if seen { r.task_id.as_deref() } else { None },
             });
-            let waiting = waiting_for_hosts(c, sched.hosts_board(), &r.agent_id)?;
+            let waiting = waiting_for_hosts(c, sched.hosts_board(), &r.agent_id, r.task_id.as_deref())?;
             if !waiting.is_empty() {
                 v["waiting_for_hosts"] = json!(waiting);
             }
@@ -3754,7 +3754,8 @@ async fn delete_connector(State(st): S, actor: Actor, Path(name): Path<String>) 
 
 use super::hosts::{self, Host};
 
-/// A host for the API: everyone sees its labels and health; admins also its address and keys.
+/// A host for the API: everyone sees its labels and health; admins also its address, keys and the
+/// probe's error (ssh's last line, which usually names the address).
 fn host_json(h: &Host, board: &hosts::Board, full: bool) -> serde_json::Value {
     let health = board.health(&h.name);
     let status = match (h.pending(), health.ok) {
@@ -3766,9 +3767,10 @@ fn host_json(h: &Host, board: &hosts::Board, full: bool) -> serde_json::Value {
     let mut v = json!({
         "name": h.name, "labels": h.labels, "paused": h.paused, "max_runs": h.max_runs,
         "status": status, "checked_ms": health.checked_ms, "last_ok_ms": health.last_ok_ms,
-        "error": health.error, "in_use": board.in_use(&h.name),
+        "in_use": board.in_use(&h.name),
     });
     if full {
+        v["error"] = json!(health.error);
         v["target"] = json!(h.target);
         v["port"] = json!(h.port);
         v["host_keys"] = json!(h.host_keys);
@@ -3787,13 +3789,20 @@ fn host_key_line(line: &str) -> String {
     }
 }
 
-/// The host labels a queued run of `agent` still waits for (none, or not tied to hosts: empty).
-fn waiting_for_hosts(c: &Connection, board: &hosts::Board, agent: &str) -> anyhow::Result<Vec<String>> {
+/// The host labels a queued run of `agent` (for `task`) still waits for (none, or not tied to
+/// hosts: empty); a label the task is bound to waits for that host.
+fn waiting_for_hosts(
+    c: &Connection,
+    board: &hosts::Board,
+    agent: &str,
+    task: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
     let labels = agents::doc_of(c, agent)?.map(|d| d.front.hosts).unwrap_or_default();
     if labels.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(board.missing(&hosts::list(c)?, &labels))
+    let bound = task.map(|t| hosts::bound(c, t)).transpose()?.unwrap_or_default();
+    Ok(board.missing(&hosts::list(c)?, &labels, &bound))
 }
 
 async fn list_hosts(State(st): S, actor: Actor) -> ApiResult<Json<Vec<serde_json::Value>>> {
@@ -3879,46 +3888,44 @@ async fn host_key(
     Query(q): Query<CreateQuery>,
     Json(b): Json<HostKeyBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let (a, n) = (actor.clone(), name.clone());
-    let host = db(&st, move |c| {
-        check(c, &a, Permission::ManageCompany, None)?;
-        let old = hosts::get(c, &n)?;
-        if q.create && old.is_some() {
-            return Err(ApiError::Conflict(format!("a host named {n} exists")));
-        }
-        // A new key: the Mac knows only the old one until the script runs again, so wait for it.
-        let old = old.map(|h| Host {
-            host_keys: Vec::new(),
-            ..h
-        });
-        let h = old.unwrap_or(Host {
-            name: n.clone(),
-            target: None,
-            port: 22,
-            public_key: None,
-            host_keys: Vec::new(),
-            labels: b.labels,
-            max_runs: 1,
-            paused: false,
-        });
-        hosts::validate(&h).map_err(|e| bad(format!("{e:#}")))?;
-        Ok(h)
-    })
-    .await?;
+    let a = actor.clone();
+    db(&st, move |c| check(c, &a, Permission::ManageCompany, None)).await?;
+    if !hosts::valid_label(&name) {
+        return Err(bad("host names use a-z, 0-9 and -, up to 32 characters"));
+    }
     let tmp = st.sched.run_private_dir(&format!("keygen-{}", crate::db::new_id()));
     let (private, public) = hosts::generate_key(std::path::Path::new("ssh-keygen"), &tmp, &format!("hyperhq-{name}"))
         .await
         .map_err(ApiError::Internal)?;
     let vault = st.sched.vault().cloned().ok_or_else(|| bad("no secrets vault"))?;
     let public2 = public.clone();
+    // Read and write in one transaction: a host saved while the key was made is not overwritten.
     db(&st, move |c| {
         let tx = c.transaction()?;
-        vault.put(&tx, &hosts::key_secret(&name), &private, actor.who())?;
-        let h = Host {
-            public_key: Some(public2),
-            ..host
+        let old = hosts::get(&tx, &name)?;
+        if q.create && old.is_some() {
+            return Err(ApiError::Conflict(format!("a host named {name} exists")));
+        }
+        // A new key: the Mac knows only the old one until the script runs again, so wait for it.
+        let h = match old {
+            Some(h) => Host {
+                host_keys: Vec::new(),
+                public_key: Some(public2),
+                ..h
+            },
+            None => Host {
+                name: name.clone(),
+                target: None,
+                port: 22,
+                public_key: Some(public2),
+                host_keys: Vec::new(),
+                labels: b.labels,
+                max_runs: 1,
+                paused: false,
+            },
         };
         hosts::save(&tx, &h).map_err(|e| bad(format!("{e:#}")))?;
+        vault.put(&tx, &hosts::key_secret(&name), &private, actor.who())?;
         audit::record(&tx, actor.who(), "host.key", &name, &json!({}))?;
         tx.commit()?;
         Ok(())
@@ -5152,6 +5159,11 @@ async fn put_secret(
     if super::credentials::is_credential(&name) {
         return Err(bad("Claude credentials are set under Admin → Claude access"));
     }
+    if hosts::is_key_secret(&name) {
+        return Err(bad(
+            "a remote host's key is made on the server when the host is added under Company → Remote hosts",
+        ));
+    }
     let v = vault(&st)?;
     db(&st, move |c| {
         check(c, &actor, Permission::ManageCompany, None)?;
@@ -5166,6 +5178,11 @@ async fn put_secret(
 async fn delete_secret(State(st): S, actor: Actor, Path(name): Path<String>) -> ApiResult<StatusCode> {
     if super::credentials::is_credential(&name) {
         return Err(bad("Claude credentials are removed under Admin → Claude access"));
+    }
+    if hosts::is_key_secret(&name) {
+        return Err(bad(
+            "a remote host's key goes with its host under Company → Remote hosts",
+        ));
     }
     db(&st, move |c| {
         check(c, &actor, Permission::ManageCompany, None)?;
@@ -6681,6 +6698,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn host_probe_errors_and_keys_stay_with_admins() {
+        let (app, st, _d) = app();
+        member(&app, "m", "member").await;
+        let mac = json!({"name": "mac", "target": "agent@mac.ts.net", "host_keys": ["ssh-ed25519 AAAAC3"]});
+        assert_eq!(call(&app, "PUT", "/hosts/mac", mac).await.0, StatusCode::NO_CONTENT);
+        let err = "ssh: connect to host mac.ts.net port 22: Connection refused";
+        st.sched.hosts_board().record("mac", false, Some(err.into()), now_ms());
+        let (_, list) = call_as(&app, Some(("m", false)), "GET", "/hosts", json!(null)).await;
+        assert_eq!(list[0]["status"], "down");
+        assert!(
+            !list.to_string().contains("mac.ts.net"),
+            "members see no address: {list}"
+        );
+        let (_, list) = call(&app, "GET", "/hosts", json!(null)).await;
+        assert_eq!(list[0]["error"], err);
+        // The key is made on the server: the secrets page neither sets nor removes one.
+        let set = call(&app, "PUT", "/secrets/HOST_KEY_MAC", json!({"value": "x"})).await;
+        assert_eq!(set.0, StatusCode::BAD_REQUEST, "{}", set.1);
+        let del = call(&app, "DELETE", "/secrets/HOST_KEY_MAC", json!(null)).await;
+        assert_eq!(del.0, StatusCode::BAD_REQUEST, "{}", del.1);
+    }
+
+    #[tokio::test]
+    async fn host_port_zero_is_refused() {
+        let (app, _st, _d) = app();
+        let mac = json!({"name": "mac", "target": "agent@mac.ts.net", "port": 0});
+        assert_eq!(call(&app, "PUT", "/hosts/mac", mac).await.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn host_key_route_never_returns_private_key() {
         if !std::path::Path::new("/usr/bin/ssh-keygen").exists() {
             eprintln!("skipped: no ssh-keygen");
@@ -6713,6 +6760,27 @@ mod tests {
             (list[0]["status"].as_str(), &list[0]["public_key"]),
             (Some("unknown"), &v["public_key"])
         );
+    }
+
+    #[tokio::test]
+    async fn two_add_macs_at_once_make_one_host() {
+        if !std::path::Path::new("/usr/bin/ssh-keygen").exists() {
+            eprintln!("skipped: no ssh-keygen");
+            return;
+        }
+        let (app, _st, _d) = app();
+        // Both pass a check made before the key exists; the one transaction lets only one win.
+        let body = json!({"labels": ["xcode"]});
+        let (x, y) = tokio::join!(
+            call(&app, "POST", "/hosts/mac/key?create=true", body.clone()),
+            call(&app, "POST", "/hosts/mac/key?create=true", body.clone())
+        );
+        let mut got = [x.0, y.0];
+        got.sort();
+        assert_eq!(got, [StatusCode::OK, StatusCode::CONFLICT], "{x:?} {y:?}");
+        let won = if x.0 == StatusCode::OK { x.1 } else { y.1 };
+        let (_, list) = call(&app, "GET", "/hosts", json!(null)).await;
+        assert_eq!(list[0]["public_key"], won["public_key"]);
     }
 
     #[tokio::test]

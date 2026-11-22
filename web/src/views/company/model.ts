@@ -9,7 +9,7 @@ export interface Secret { name: string; updated_ms: number; updated_by: string }
 export interface Key { id: string; name: string; scopes: string[]; created_ms: number; last_used_ms: number | null; revoked_ms: number | null }
 export interface Gate { name: string; url: string; token_secret: string }
 /// Admins get the whole connector; others only name and kind.
-/// A remote host (`GET /hosts`); address and keys only for admins.
+/// A remote host (`GET /hosts`); address, keys and the probe's error only for admins.
 export interface Host {
   name: string;
   labels: string[];
@@ -18,7 +18,7 @@ export interface Host {
   status: "pending" | "unknown" | "ok" | "down";
   checked_ms: number | null;
   last_ok_ms: number | null;
-  error: string | null;
+  error?: string | null;
   in_use: number;
   target?: string | null;
   port?: number;
