@@ -5740,7 +5740,17 @@ mod tests {
         let task = id(call(&app, "POST", "/tasks", json!({"title": "t"})).await);
         let open = id(call(&app, "POST", "/tasks", json!({"title": "open"})).await);
         let chat = id(call(&app, "POST", "/chats", json!({"agent_id": agent})).await);
-        let (a, t, o, ch) = (agent.clone(), task.clone(), open.clone(), chat.clone());
+        // m's tasks: their open questions count as asked of m, the older one too.
+        let asked = id(call_as(&app, Some(("m", false)), "POST", "/tasks", json!({"title": "asked"})).await);
+        let early = id(call_as(&app, Some(("m", false)), "POST", "/tasks", json!({"title": "early"})).await);
+        let (a, t, o, ch, q, e) = (
+            agent.clone(),
+            task.clone(),
+            open.clone(),
+            chat.clone(),
+            asked.clone(),
+            early.clone(),
+        );
         st.sched
             .db()
             .call(move |c| {
@@ -5767,7 +5777,9 @@ mod tests {
                      -- q2's only comment is older than the question: nobody answered it.
                      INSERT INTO inbox(id, kind, task_id, run_id, message, created_ms, updated_ms, resolved_ms) VALUES
                        ('q1', 'question', '{t}', 'r-ask', '?', 400, 400, 1800),
-                       ('q2', 'question', '{o}', 'r-open', '?', 600, 600, 1900);
+                       ('q2', 'question', '{o}', 'r-open', '?', 600, 600, 1900),
+                       ('q3', 'question', '{q}', NULL, '?', 1550, 1550, NULL),
+                       ('q4', 'question', '{e}', NULL, '?', 500, 500, NULL);
                      INSERT INTO gate_requests(id, gate, gate_id, task_id, agent_id, action, detail, state, decidable, created_ms) VALUES
                        ('g1', 'hub', 'x1', '{t}', '{a}', 'deploy', '', 'denied', 1, 0);
                      -- An agent's audit row is no person's decision.
@@ -5810,6 +5822,8 @@ mod tests {
         assert_eq!(
             v["decisions"],
             json!([
+                {"user_id": "m", "ts_ms": 500, "kind": "question", "ok": null, "task_id": early},
+                {"user_id": "m", "ts_ms": 1550, "kind": "question", "ok": null, "task_id": asked},
                 {"user_id": "m", "ts_ms": 1600, "kind": "approval", "ok": true, "task_id": task},
                 {"user_id": "m", "ts_ms": 1700, "kind": "plan", "ok": false, "task_id": task},
                 {"user_id": "m", "ts_ms": 1800, "kind": "answer", "ok": null, "task_id": task},
@@ -5830,7 +5844,7 @@ mod tests {
             (&v["runs"][4]["run_id"], &v["runs"][4]["chat_id"]),
             (&json!(null), &json!(null))
         );
-        assert_eq!(v["decisions"].as_array().unwrap().len(), 5);
+        assert_eq!(v["decisions"].as_array().unwrap().len(), 7);
         for bad in ["from=2000&to=1000", "from=0&to=3000000000"] {
             let (s, _) = call(&app, "GET", &format!("/timeline?{bad}"), json!(null)).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");

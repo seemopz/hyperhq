@@ -567,6 +567,9 @@ pub struct Decision {
 
 /// Decisions by members between `from` and `to`, oldest first. An answer is the newest person's
 /// comment on the task between the question and its resolution (the comment resolves it).
+/// An open question (kind `question`) counts as asked of its addressee, else of the person who
+/// created the task (who is notified of it); questions on tasks an agent created go to nobody. It
+/// shows however long ago it was asked, as long as it is still open.
 pub fn timeline_decisions(c: &Connection, from: i64, to: i64) -> anyhow::Result<Vec<Decision>> {
     let mut st = c.prepare(
         "SELECT * FROM (
@@ -583,6 +586,11 @@ pub fn timeline_decisions(c: &Connection, from: i64, to: i64) -> anyhow::Result<
                 AND cm.created_ms BETWEEN i.created_ms AND i.resolved_ms ORDER BY cm.created_ms DESC LIMIT 1),
              i.resolved_ms, 'answer', NULL, i.task_id, NULL FROM inbox i
              WHERE i.kind='question' AND i.resolved_ms>=?1 AND i.resolved_ms<?2
+           UNION ALL SELECT
+             COALESCE(i.user_id, CASE WHEN t.created_by_kind='human' THEN t.created_by_id END),
+             i.created_ms, 'question', NULL, i.task_id, r.agent_id
+             FROM inbox i LEFT JOIN tasks t ON t.id=i.task_id LEFT JOIN runs r ON r.id=i.run_id
+             WHERE i.kind='question' AND i.resolved_ms IS NULL AND i.created_ms<?2
            -- Gate and delivery-review decisions keep their decider in the audit log only. A gate
            -- request decided at the gate itself has none, so it is not here.
            -- shortcut: audit has no index on ts_ms, so these scan it; add one if the timeline gets slow.
