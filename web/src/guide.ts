@@ -98,7 +98,8 @@ export interface GuideState { closed: boolean; skipped: string[]; seen: string[]
 export const FRESH: GuideState = { closed: false, skipped: [], seen: [], collapsed: false };
 
 // shortcut: browser storage, so a new device shows the tour again; move to a per-member column if that annoys people.
-const key = (user: string) => `hyperhq.guide.${user}`;
+/// The storage key of a person's progress; other tabs see changes to it as `storage` events.
+export const guideKey = (user: string) => `hyperhq.guide.${user}`;
 const changed = () => { if (typeof window !== "undefined") window.dispatchEvent(new Event(GUIDE_EVENT)); };
 
 // The progress of this page: what counts when storage is blocked or empty.
@@ -107,7 +108,7 @@ const page = new Map<string, GuideState>();
 /// The stored progress, or null when nothing is stored yet.
 export function loadGuide(user: string): GuideState | null {
   try {
-    const raw = localStorage.getItem(key(user));
+    const raw = localStorage.getItem(guideKey(user));
     if (raw) {
       const v = JSON.parse(raw);
       const list = (x: unknown) => (Array.isArray(x) ? x.filter((i): i is string => typeof i === "string") : []);
@@ -119,7 +120,7 @@ export function loadGuide(user: string): GuideState | null {
 
 export function saveGuide(user: string, s: GuideState) {
   page.set(user, s);
-  try { localStorage.setItem(key(user), JSON.stringify(s)); } catch { /* no storage: progress lasts for this page */ }
+  try { localStorage.setItem(guideKey(user), JSON.stringify(s)); } catch { /* no storage: progress lasts for this page */ }
   changed();
 }
 
