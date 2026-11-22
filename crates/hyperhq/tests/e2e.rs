@@ -1052,9 +1052,46 @@ async fn mcp_over_the_front_takes_run_tokens_only() {
         .await
         .unwrap();
     assert_eq!(status(junk), 401, "a token that is not hex");
+    let call = http
+        .post(format!("{base}/mcp/call"))
+        .header("authorization", format!("Run {token}"))
+        .json(&json!({"name": "get_task", "arguments": {}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status(call), 200, "a tool call through the front");
+    for (method, path) in [
+        ("GET", "mcp/call"),
+        ("POST", "mcp/tools"),
+        ("GET", "mcp/tools/"),
+        ("GET", "mcp//tools"),
+        ("GET", "mcp%2Ftools"),
+    ] {
+        let r = http
+            .request(method.parse().unwrap(), format!("{base}/{path}"))
+            .header("authorization", format!("Run {token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status(r), 404, "{method} {path}");
+    }
     // People and service keys do not reach the MCP routes, nor anyone the worker's internals.
     let (code, _) = s.front_get("/api/company/mcp/tools").await;
     assert_eq!(code, 404, "a session on the MCP routes");
+    let key = s
+        .api(
+            "POST",
+            "/service-keys",
+            json!({"name": "probe", "scopes": ["tasks:read"]}),
+        )
+        .await;
+    let sk = http
+        .get(format!("{base}/mcp/tools"))
+        .header("authorization", format!("Bearer {}", key["token"].as_str().unwrap()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status(sk), 404, "a service key on the MCP routes");
     let (code, _) = s.front_get("/api/company/health").await;
     assert_eq!(code, 404);
     let internal = http
