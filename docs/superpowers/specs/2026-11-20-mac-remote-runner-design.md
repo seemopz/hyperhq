@@ -90,8 +90,8 @@ can do anything inside the VM. The VM stays the boundary to the owner's Mac.
   2026-11-22: no extra user). Cirrus already set it up with auto-login, Screen Sharing and the
   Setup Assistant done. The client removes `/etc/sudoers.d/admin-nopasswd`, gives `admin` a random
   password and keeps it in two places, never in the VM: the owner's login keychain on the Mac
-  (`security add-generic-password`), which the client uses for maintenance (`sudo -S` over SSH,
-  key login only), and HyperHQ's vault as worker-only secret `RUNNER_PASSWORD_<LABEL>` (like #98's
+  (`security add-generic-password`), which the client uses for maintenance (`sudo -S` through
+  `tart exec -i`; SSH is off), and HyperHQ's vault as worker-only secret `RUNNER_PASSWORD_<LABEL>` (like #98's
   `HOST_KEY_*`: no run ever receives it), which the runners page shows to admins ("Show
   password") for Screen Sharing from the browser. The client sends it along with the pairing
   code; the runner token cannot read it, because a process escaped from a run could read that
@@ -286,7 +286,7 @@ goes on. macOS may also show "… requesting to bypass the system private window
 and whether a PPPC profile could pre-grant any of it without MDM, is unverified – spike.
 
 Xcode on the host is not copied into the VM in this change (the default image has it). If a later
-change does: stream it (`tar | ssh 'sudo tar -x'`); a `--dir` share breaks Xcode's symlinks
+change does: stream it (`tar | tart exec -i <vm> sudo -S tar -x`); a `--dir` share breaks Xcode's symlinks
 (tested).
 
 ### Inside the VM
