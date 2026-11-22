@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod nextcloud;
 pub mod notes;
 pub mod notify;
+pub mod place;
 pub mod ratelimit;
 pub mod routines;
 pub mod scheduler;
