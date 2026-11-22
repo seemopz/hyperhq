@@ -268,7 +268,9 @@ downloaded with `curl`, so no quarantine flag). Subcommands:
 - `start`, `stop`, `pause` (`tart suspend`; spike: with a run going), `status` (VM state, IP,
   runner state, current run).
 - `reset` – recreate the VM from `<vm>-base` if an `upgrade` made one, else from the pulled
-  image, then steps 7–9. First it asks the runner to
+  image, then steps 7–9. A base copy also holds the old task folders, memory and runner token, so
+  after a reset from it the client deletes `~/hyperhq/{tasks,chats,memory,runs,token}` before
+  pairing again. First it asks the runner to
   upload pending results and memory, lists task folders with unpushed commits or uncommitted
   changes, and asks before deleting. Bound tasks are unbound (inbox item, next run from origin).
 - `upgrade` – brings the VM up to date in place, 10–30 min, all through `tart exec` (owner's
