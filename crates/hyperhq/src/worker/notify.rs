@@ -63,6 +63,17 @@ pub fn queue(c: &Connection, user: Option<&str>, kind: &str, task: Option<&str>,
     Ok(())
 }
 
+/// Ends the repeat window of `kind` on `task` for everyone, so the next item of that kind is sent
+/// at once (a follow-up question right after an answer). Only sent rows go: an unsent one is still
+/// being handed over.
+pub fn reset_repeats(c: &Connection, kind: &str, task: &str) -> anyhow::Result<()> {
+    c.execute(
+        "DELETE FROM notifications WHERE kind=?1 AND task_id=?2 AND sent_ms IS NOT NULL",
+        params![kind, task],
+    )?;
+    Ok(())
+}
+
 /// An approval nobody decided within a day reaches the admins too, once (org model spec §5).
 pub fn escalate(c: &Connection, now: i64) -> anyhow::Result<usize> {
     let due: Vec<(String, String, Option<String>, String)> = c
@@ -242,6 +253,24 @@ mod tests {
             .collect();
         assert_eq!(failing, ["a1"], "failures are for the admins");
     }
+    #[test]
+    fn an_answer_lets_the_next_question_through() {
+        let c = routed();
+        queue(&c, Some("m1"), "question", Some("t1"), "Which disk?").unwrap();
+        let ids: Vec<String> = pending(&c, now_ms()).unwrap().into_iter().map(|o| o.id).collect();
+        mark_sent(&c, &ids, now_ms()).unwrap();
+        queue(&c, Some("m1"), "question", Some("t1"), "And the size?").unwrap();
+        assert!(pending(&c, now_ms()).unwrap().is_empty(), "held within the hour");
+        reset_repeats(&c, "question", "t1").unwrap();
+        queue(&c, Some("m1"), "question", Some("t1"), "And the size?").unwrap();
+        let p = pending(&c, now_ms()).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].message, "And the size?");
+        // An unsent one stays, so its hand-over can still settle.
+        reset_repeats(&c, "question", "t1").unwrap();
+        assert_eq!(pending(&c, now_ms()).unwrap().len(), 1);
+    }
+
     #[test]
     fn only_the_items_the_front_names_are_tried_again() {
         let reply = |status: u16, body: &str| -> anyhow::Result<Response> {

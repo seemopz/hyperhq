@@ -1,8 +1,8 @@
-import { describe as suite, expect, it } from "vitest";
+import { afterEach, describe as suite, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { blocks, CostTable, monthName, months, percent, thisMonth, tok, type Usage } from "./Costs";
-import { ChannelPane, channelState, PasswordForm, TelegramWait, type Channel } from "./Notifications";
+import { ChannelPane, channelState, LINK_TTL_MS, openTelegramLink, PasswordForm, TelegramWait, waitForLink, type Channel } from "./Notifications";
 
 const u = (key: string | null, tokens: number, cost_usd: number, runs: number): Usage => ({ key, name: key, tokens, cost_usd, runs });
 
@@ -94,6 +94,46 @@ suite("notifications", () => {
     expect(html).toContain('href="https://t.me/bot?start=abc"');
     expect(html).toContain('rel="noopener noreferrer"');
     expect(html).toContain("Open Telegram");
+  });
+
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+  it("polls for the Telegram link only while the page is visible, and stops after the link's lifetime", () => {
+    vi.useFakeTimers();
+    const listeners: Array<() => void> = [];
+    const doc = {
+      hidden: false,
+      addEventListener: (_: string, f: () => void) => listeners.push(f),
+      removeEventListener: (_: string, f: () => void) => listeners.splice(listeners.indexOf(f), 1),
+    };
+    const reload = vi.fn();
+    const expire = vi.fn();
+    const stop = waitForLink(reload, expire, doc as unknown as Document);
+    vi.advanceTimersByTime(9000);
+    expect(reload).toHaveBeenCalledTimes(3);
+    doc.hidden = true;
+    vi.advanceTimersByTime(30_000);
+    expect(reload).toHaveBeenCalledTimes(3);
+    doc.hidden = false;
+    listeners.forEach((f) => f());
+    expect(reload).toHaveBeenCalledTimes(4);
+    vi.advanceTimersByTime(LINK_TTL_MS);
+    expect(expire).toHaveBeenCalledOnce();
+    stop();
+    expect(listeners).toHaveLength(0);
+    const n = reload.mock.calls.length;
+    vi.advanceTimersByTime(60_000);
+    expect(reload).toHaveBeenCalledTimes(n);
+  });
+
+  it("opens the Telegram deep link in a new tab without an opener", async () => {
+    const url = "https://t.me/hq_bot?start=abc";
+    const fetch = vi.fn(async () => new Response(JSON.stringify({ url })));
+    vi.stubGlobal("fetch", fetch);
+    const open = vi.fn();
+    expect(await openTelegramLink(open)).toBe(url);
+    expect(fetch).toHaveBeenCalledWith("/api/me/channels/telegram/link", expect.objectContaining({ method: "POST" }));
+    expect(open).toHaveBeenCalledWith(url, "_blank", "noopener");
   });
 
   it("keeps the password form for the settings popup", () => {

@@ -2308,6 +2308,9 @@ async fn comment_via(
                 "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='question' AND resolved_ms IS NULL",
                 params![id, now_ms()],
             )? > 0;
+            if answered {
+                super::notify::reset_repeats(&tx, "question", &id)?;
+            }
         }
         tx.commit()?;
         Ok((task, comment, asker, answered))
@@ -8110,6 +8113,11 @@ mod tests {
                     "INSERT INTO inbox(id,kind,task_id,message,created_ms,updated_ms) VALUES('q','question',?1,'?',0,0)",
                     [&t2],
                 )?;
+                // The question's notification went out just now.
+                c.execute(
+                    "INSERT INTO notifications(id, user_id, kind, task_id, message, created_ms, sent_ms) VALUES('n', 'u', 'question', ?1, '?', ?2, ?2)",
+                    params![t2, now_ms()],
+                )?;
                 Ok(())
             })
             .await
@@ -8151,6 +8159,16 @@ mod tests {
         assert_eq!(v["answered"], true);
         assert!(v["id"].is_string(), "{v}");
         assert_eq!(last_via().await, Some(json!("telegram")));
+        let left: i64 = st
+            .sched
+            .db()
+            .call(|c| Ok(c.query_row("SELECT count(*) FROM notifications WHERE id='n'", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!(
+            left, 0,
+            "the answer ends the repeat window, so a follow-up question is sent"
+        );
         let v = body(post(human(), "telegram").await.unwrap()).await;
         assert_eq!(v["answered"], false);
         // Any other value is ignored.

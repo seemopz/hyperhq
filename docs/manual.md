@@ -181,7 +181,7 @@ If the owner configured LDAP, enter your LDAP uid as the username and your LDAP 
 2. Under **Password**, enter your **Current password** and a **New password (at least 12 characters)**.
 3. Click **Change password**.
 
-All your other sessions end.
+All your other sessions end, and your Telegram link is removed: connect Telegram again under Notifications.
 
 ### Reset someone's password (the Owner)
 
@@ -189,7 +189,7 @@ All your other sessions end.
 2. Click **reset password** next to the person. It is shown for local logins only, and not for yourself.
 3. Enter a new password with 12 or more characters and click **Set**.
 
-The person is logged out everywhere.
+The person is logged out everywhere, and their Telegram link is removed.
 
 ---
 
@@ -993,14 +993,16 @@ Replying in Telegram:
 
 - Reply (Telegram's reply function) to a notification about a task. Your text becomes a comment on that task, written as you, with your rights. If the agent has an open question on the task, the comment answers it, and the bot says so.
 - A reply decides nothing. Approvals, plans, mail drafts, delivery reviews, agent changes and gate requests are still decided in HyperHQ; the bot says so and links to it.
-- Changing your password does not remove the Telegram link. After a suspected account compromise, remove Telegram under Notifications and connect it again.
+- Changing your password removes the Telegram link, like your other sessions. Connect again afterwards.
+- If you sign in through LDAP, each reply checks the directory first: someone no longer in the company's groups cannot comment from Telegram either. If the directory cannot be reached, the reply is posted with your roles as they were.
+- If HyperHQ is slow to answer, the bot says the comment may still appear. Look at the task before you send it again.
 - Only text works, and only as a reply to a notification. A photo's caption is posted as the comment (the photo itself is not). Other messages, photos without a caption, and replies to test messages get a short answer from the bot.
 
 What you receive:
 
 - Items addressed to you: tasks for you, reminders, reviews of tasks you created, delivery reviews and handed-over tasks for a department you lead.
 - Shared items, as [Inbox](#3-inbox) lists them: approvals, plans and mail drafts go to the department's lead (to the admins without one, and after 24 hours); questions, agent changes and failures go to the admins.
-- The same item is sent at most once an hour. The inbox count still rises.
+- The same item is sent at most once an hour. The inbox count still rises. An answered question ends that hour, so the agent's next question on the task reaches you at once.
 
 Webhook messages are JSON with `company`, `kind`, `text`, `task_id` and `link`. The header `x-hyperhq-signature: sha256=<hex>` is an HMAC-SHA256 of the body with your secret.
 
