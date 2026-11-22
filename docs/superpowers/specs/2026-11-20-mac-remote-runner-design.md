@@ -49,7 +49,8 @@ this up and opens the VM's screen on request.
 - A fresh VM per run. The VM is persistent; `hyperhq mac reset` recreates it from the image.
 - More than two macOS VMs per Mac: Virtualization.framework and the macOS licence allow two.
 - `stdio` connectors on the runner: their programs live on the server. `http` connectors work.
-- Network egress filtering in the VM. A run has the VM's network (NAT through the Mac); documented.
+- Filtering internet traffic from the VM. Private networks and the tailnet are blocked (below);
+  the internet is open to runs, documented.
 - Folder projects (`project.folder`): the folder lives on the server and is shared by all tasks
   of the project. A `run_on` agent's run for such a task fails setup with an inbox item.
   Repository projects and tasks without a project work.
@@ -82,13 +83,28 @@ this up and opens the VM's screen on request.
   sha256 checked), not through Homebrew, whose `openai/tools` tap needs `brew trust`. Tart's
   licence (FSL-1.1-ALv2, "Competing Use" clause, Apache 2.0 after two years) – the owner checks
   whether HyperHQ as a product counts as competing use before release.
-- **The VM's default login `admin`/`admin` is replaced at setup.** The client creates the
-  runner user `hq` (standard user, no sudo, auto-login), gives `admin` a random password and stores
-  both passwords in the owner's login keychain (`security add-generic-password`). Screen Sharing
-  logs in as `hq`; macOS' Screen Sharing app can keep the password in the keychain.
-- **Runs execute as `hq`, which has no sudo.** `admin` keeps sudo for the client's maintenance
-  over SSH (key only, password login switched off). Otherwise a run could `sudo launchctl …` its
-  way out of every sandbox.
+- **Runs execute as the image's own user `admin`, without passwordless sudo** (owner's pick
+  2026-11-22: no extra user). Cirrus already set it up with auto-login, Screen Sharing and the
+  Setup Assistant done. The client removes `/etc/sudoers.d/admin-nopasswd`, gives `admin` a random
+  password, stores it in the owner's login keychain (`security add-generic-password`) and uses it
+  for maintenance (`sudo -S` over SSH, key login only). Screen Sharing logs in as `admin` with it.
+  Without this a run could `sudo` its way out of every sandbox.
+- **sudo for agents goes through an approval by default.** Agents sometimes need root (install a
+  built `.pkg`, a LaunchDaemon or system extension of the app under test, `xcode-select`,
+  `/etc/hosts`, certificates). The agent calls the MCP tool `request_sudo(command, reason)`; the
+  owner sees the exact command as an approval in HyperHQ; once approved, a small root helper in the
+  VM runs it and the output goes back to the agent. A runner setting **"agents may sudo"** puts
+  the `NOPASSWD` rule back instead; then `max_runs` is forced to 1 (higher only with a warning),
+  because parallel runs with root collide (`xcode-select`, `simctl erase all`, a `.pkg` over the
+  app the other run tests) and one prompt-injected run could read the other's secrets. The way
+  back from any damage is `hyperhq mac reset`.
+- **All runs of a task bound to a runner go to that runner**, including agents without `run_on`
+  (reviewers, mentioned agents, leads) (owner's pick 2026-11-22). There is one working copy, in the
+  VM. A task is bound by its first runner run and stays bound until it is closed or the runner is
+  revoked or reset (then: inbox item, task unbound, next run starts from origin).
+- **`admin` can write `/Applications` and Homebrew (`/opt/homebrew`).** A sandboxed run cannot;
+  an app it starts through LaunchServices could (see "Inside the VM"). Accepted: one VM belongs to
+  one company, and `hyperhq mac reset` restores the image.
 - **Secrets leave the server.** During a run the Claude credential, the run token and the
   agent's secret files sit in the run folder in the VM (0600 in a 0700 home) and are deleted when
   the run ends and at every runner start.
@@ -101,16 +117,26 @@ this up and opens the VM's screen on request.
 - **Cloning in the VM** uses the run's `GITHUB_TOKEN` secret for `https://github.com/…` URLs;
   other URLs need access the runner user already has (documented). The worker's git settings for
   task clones are applied the same way.
-- **Xcode's own sandboxes are off for `hq`.** Any outer Seatbelt makes inner `sandbox-exec`
+- **Xcode's own sandboxes are off for `admin`.** Any outer Seatbelt makes inner `sandbox-exec`
   calls fail (tested). Setup turns off SwiftPM's manifest and plugin sandboxes and Xcode's
-  user-script sandboxing for `hq`; the briefing tells the agent to use `swift build|test
+  user-script sandboxing for `admin`; the briefing tells the agent to use `swift build|test
   --disable-sandbox`.
 - **`~/Library/Developer` and `~/Library/Caches` are shared by all runs in the VM**
   (DerivedData, Simulator devices, SwiftPM caches): builds stay fast and the Simulator works. A
   run could tamper with another run's DerivedData. Accepted: one VM belongs to one company.
 - **Mach services are open** (`(allow default)` base): the Simulator, LaunchServices and GUI
   scripting need them. Seatbelt here guards files and signals, not IPC.
-- **One run at a time per runner by default** (`max_runs = 1`), more by setting.
+- **One run at a time per runner by default** (`max_runs = 1`), more by setting (not with
+  "agents may sudo", see above).
+- **The VM reaches HyperHQ through the Mac's Tailscale** (tested: the front's `/health` answers
+  from inside the VM, MagicDNS resolves). That path also reaches the rest of the owner's tailnet
+  and LAN, so the VM runs with Tart's Softnet filter: allow the front's address and Tailscale DNS
+  (`100.100.100.100`), block `100.64.0.0/10`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`
+  and link-local; the internet stays open. Spike: Softnet together with the Mac's Tailscale.
+- **Protocol version with a window.** The runner reports its protocol version; the server accepts
+  its own and the previous one, so a server release does not stop Mac runs. Only a missing pinned
+  CLI version makes the runner "not ready" until `hyperhq mac upgrade`. Self-update of the runner
+  is a later change.
 - **Privacy grants are given to a small launcher app, not to the runner binary.** Screen
   Recording and Accessibility (needed for screenshots and clicks) are tied to the code signature
   of the process macOS holds responsible. An ad-hoc signed `hyperhq` changes signature on every
@@ -135,6 +161,18 @@ Where the agent works (research and tests: side-session notes `mac-runner-sandbo
 3. **Apple `container`**: Linux containers only, no Xcode. Not applicable.
 4. **Per-run fresh VM clone** (Orchard/CI style): strongest isolation, ~30 s start, but loses
    build caches and the owner's "look at what the agent left open". Possible later.
+
+Which image:
+
+1. **Cirrus images (chosen).** Cirrus' macOS 27 template creates `admin` with Tart's
+   `--provisioning-opts` (Virtualization.framework's first-boot provisioning: user, password,
+   auto-login, SSH), then disables Gatekeeper and enables Screen Sharing by typing into System
+   Settings over VNC (Screen Sharing needs a UI grant), and sets sudo, sleep, screen lock and
+   `safaridriver` by shell. `base` and `xcode` add the guest agent (clipboard, disk growth),
+   Homebrew, Rosetta, Xcode and runtimes. Cirrus maintains that keystroke automation per release.
+2. **Our own image from an IPSW** (`tart create --from-ipsw` with `--provisioning-opts`): smaller
+   download from Apple's CDN, our user from the start. We would have to maintain the Gatekeeper and
+   Screen Sharing automation ourselves, which breaks when Apple changes System Settings. Fallback.
 
 App Sandbox was ruled out: `xcrun` refuses to run inside it and children inherit it.
 
@@ -170,24 +208,29 @@ downloaded with `curl`, so no quarantine flag). Subcommands:
   6. `tart clone`, `tart set <vm> --cpu … --memory … --disk-size 140 --display 1280x800
      --display-refit` (window follows resizing; 1920x1200 was too big on a laptop). The image's
      guest daemon grows APFS to the new size at boot (Cirrus' Xcode template relies on it).
-  7. Start the VM headless (`tart run --no-graphics`, as a LaunchAgent of the owner so it comes
-     back after login), wait for SSH, install the client's key for `admin`, then over SSH as
-     `admin`: create `hq` (standard), auto-login `hq`, switch off password login for SSH,
-     randomise `admin`'s password, Xcode first launch and licence, Xcode sandbox defaults for
-     `hq`, install `HyperHQ Runner.app` and the runner binary, its LaunchAgent for `hq`.
+  7. Start the VM headless (`tart run --no-graphics --suspendable` with the Softnet filter, as a
+     LaunchAgent of the owner so it comes back after login), wait for SSH, install the client's
+     key for `admin` (the image's default password is used this once, by the client), then over
+     SSH: remove the `NOPASSWD` rule, randomise `admin`'s password (keychain), switch off password
+     login for SSH, Xcode first launch and licence, Xcode sandbox defaults for `admin`, keyboard
+     layout and time zone from the Mac's settings, install `HyperHQ Runner.app`, the runner
+     binary and the root helper (root-owned), the runner's LaunchAgent for `admin`.
   8. Pairing: the owner creates a runner in the HyperHQ UI (label, max runs), copies the one-time
      pairing code and pastes it; the runner exchanges it for its runner token.
   9. Privacy step (below). Then a self-test: the runner takes a screenshot (must not be blank)
      and reads its own window through Accessibility, and reports "ready" to HyperHQ.
-- `open` – opens the VM's screen in macOS Screen Sharing (`open vnc://hq@<vm ip>`; the guest's
+- `open` – opens the VM's screen in macOS Screen Sharing (`open vnc://admin@<vm ip>`; the guest's
   own Screen Sharing, enabled in Cirrus images). `--window` shows Tart's window instead.
 - `start`, `stop`, `pause` (`tart suspend`; spike: with a run going), `status` (VM state, IP,
   runner state, current run).
-- `reset` – recreate the VM from the pulled image (asks first: deletes everything in the VM),
-  then steps 7–9.
-- `upgrade` – new runner version into the VM; with `--image <tag>` a new image (implies reset).
-- `remove` – delete the VM, its LaunchAgent and keychain items; `--all` also the pulled image and
-  Tart.
+- `reset` – recreate the VM from the pulled image, then steps 7–9. First it asks the runner to
+  upload pending results and memory, lists task folders with unpushed commits or uncommitted
+  changes, and asks before deleting. Bound tasks are unbound (inbox item, next run from origin).
+- `upgrade` – new runner version and pinned CLI versions into the VM; with `--image <tag>` a new
+  image (implies reset).
+- `remove` – as `reset` without recreating: delete the VM, its LaunchAgent and keychain items;
+  `--all` also the pulled image and Tart.
+- `sudo on|off` – the "agents may sudo" setting (also on the runners page).
 
 **The privacy step must be easy** (owner, after the test: the manual way was too fiddly). The
 client shows the VM's screen, opens the exact pane inside the VM
@@ -205,35 +248,46 @@ change does: stream it (`tar | ssh 'sudo tar -x'`); a `--dir` share breaks Xcode
 ### Inside the VM
 
 ```
-/Applications/HyperHQ Runner.app     launcher, holds the privacy grants (root-owned)
-/usr/local/hyperhq/bin/hyperhq       runner binary (root-owned, hq can't change it)
-/usr/local/hyperhq/cli/<version>/    pinned claude CLI versions (root-owned)
-~hq/hyperhq/runner.toml              server URL, label (0600)
-~hq/hyperhq/token                    runner token (0600)
-~hq/hyperhq/tasks/<task>/            task folder: repo/ (clone from origin), results/
-~hq/hyperhq/chats/<chat>/            a chat's working folder
-~hq/hyperhq/memory/<agent>/          the agent's memory (downloaded per run, uploaded after)
-~hq/hyperhq/runs/<run>/              private dir: prompt.md, settings.json, mcp.json, token,
-                                     env, argv, secrets/, skills/, claude-config/, home/, tmp/,
-                                     profile.sb, pgid
+/Library/HyperHQ/HyperHQ Runner.app   launcher, holds the privacy grants (root-owned; not in
+                                      /Applications, which admin can write)
+/usr/local/hyperhq/bin/hyperhq        runner binary (root-owned)
+/usr/local/hyperhq/cli/<version>/     pinned claude CLI versions (root-owned)
+/Library/LaunchDaemons/…root-helper   root helper for approved sudo commands (root-owned)
+~admin/hyperhq/runner.toml            server URL, label (0600)
+~admin/hyperhq/token                  runner token (0600)
+~admin/hyperhq/tasks/<task>/          task folder: repo/ (clone from origin), results/
+~admin/hyperhq/chats/<chat>/          a chat's working folder
+~admin/hyperhq/memory/<agent>/        the agent's memory (downloaded per run, uploaded after)
+~admin/hyperhq/runs/<run>/            private dir: prompt.md, settings.json, mcp.json, token,
+                                      env, argv, secrets/, skills/, claude-config/, home/, tmp/,
+                                      profile.sb, pgid
 ```
 
-Binaries and the launcher are owned by root and installed by the client over `admin`, so a run
-(as `hq`, no sudo) cannot replace what later runs execute. For the same reason the runner does
-not install CLI versions itself: it reports a missing pinned version, the server shows "runner
-not ready: CLI <v> missing", and `hyperhq mac upgrade` installs it as `admin`.
+Binaries, launcher and root helper are owned by root and installed by the client with `admin`'s
+password, so a run (no sudo) cannot replace what later runs execute. For the same reason the runner
+does not install CLI versions itself: it reports a missing pinned version, the server shows "runner
+not ready: CLI <v> missing", and `hyperhq mac upgrade` installs it.
 
-`HyperHQ Runner.app` runs as a LaunchAgent in `hq`'s GUI session (auto-login), so the Simulator,
-LaunchServices (`open`), `screencapture` and System Events work. It starts `hyperhq runner` as a
-child and restarts it on exit.
+`HyperHQ Runner.app` runs as a LaunchAgent in `admin`'s GUI session (auto-login), so the
+Simulator, LaunchServices (`open`), `screencapture` and System Events work. It starts `hyperhq
+runner` as a child and restarts it on exit.
+
+**Root helper.** A LaunchDaemon (`hyperhq runner --root`) with its own token (root-only file,
+scope: this runner's approved sudo commands). It does not listen locally: it fetches approved
+commands from the server itself, so nothing in the VM can hand it a command. It runs each as root
+in the run's working directory with a timeout and posts the output, which the server returns to
+the agent's `request_sudo` call (the call waits up to the approval timeout). With "agents may
+sudo" the helper is idle and `admin` has the `NOPASSWD` rule.
 
 **Known limit:** a process a run starts through LaunchServices (`open App.app`) or `launchctl
-submit` is started by launchd, outside the run's Seatbelt profile, as `hq`. Opening the built app
-is exactly what GUI tests need, so this stays open. Such a process can read what `hq` can read
-(other runs' folders while they exist, the token file). Mitigations: `max_runs = 1` by default;
-after every run the runner kills every `hq` process it did not start (except the session's own:
-Finder, Dock, …, listed) and deletes the run dir. The runner token can still be read by such a
-process; it only lets its holder take this runner's jobs, and the owner can revoke it. The VM is
+submit` is started by launchd, outside the run's Seatbelt profile, as `admin`. Opening the built
+app is exactly what GUI tests need, so this stays open. Such a process can read what `admin` can
+read (other runs' folders while they exist, the runner token) and write `/Applications` and
+Homebrew. Mitigations: `max_runs = 1` by default; the run dir is deleted after the run; after the
+run the runner ends every `admin` process started during the run's time window that it did not
+start itself – unless the owner was connected over Screen Sharing during the run: then it ends
+nothing and lists those processes in the run log, so it never closes the owner's windows. The
+runner token only lets its holder take this runner's jobs, and the owner can revoke it. The VM is
 the boundary to the owner's Mac.
 
 ### The runner protocol (over the front, HTTPS)
@@ -297,14 +351,21 @@ and System Events from inside this profile.
 
 ### Worker side
 
-- **Runner records** (new table: label, max runs, last poll, reported state, VM IP), a runners
-  page next to hosts with "Add runner" (pairing code), pause, revoke, and an "Open screen" link
-  (`vnc://hq@<VM IP>`, shown with the note "works in a browser on that Mac": the VM's address is
-  only reachable from the Mac it runs on).
+- **Runner records** (new table: label, max runs, "agents may sudo", last poll, reported state,
+  protocol version, VM IP), a runners page next to hosts with "Add runner" (pairing code), pause,
+  revoke, the sudo setting, and an "Open screen" link (`vnc://admin@<VM IP>`, shown with the note
+  "works in a browser on that Mac": the VM's address is only reachable from the Mac it runs on).
 - **Agent config**: `Front` (`worker/agents.rs`) gets `run_on: Option<String>` (one label),
   validated like `hosts` and guarded by `grants_beyond`.
 - **Scheduler**: `tick` picks a runner for `run_on` like hosts for `hosts` (`Board::claim`,
-  `max_runs`, pause, last poll < 60 s), waiting reason "waiting for runner <label>".
+  `max_runs`, pause, last poll < 60 s), waiting reason "waiting for runner <label>". A task bound
+  to a runner (#105's `task_hosts`, extended to runners) sends every run there, whatever the
+  agent's `run_on`; it waits for that runner, never runs on the server meanwhile. Two runs of one
+  agent at once (a chat and a task, or two runners with one label) both upload memory: last upload
+  wins, as for two concurrent local runs today.
+- **sudo approvals**: `request_sudo` is a new MCP tool, offered only on runners. It creates an
+  approval with the command, reason, run and runner (the existing approval flow and inbox); on
+  approve the root helper gets it on its next poll.
   `process_setup` and `write_mcp_config` take a `Place` (`Local` or `Runner { home }`) and render
   every path the run sees for that place; `stdio` connectors are dropped with a
   `connector_missing` inbox item; the briefing gets the Xcode note and "you have a screen: use
@@ -371,12 +432,15 @@ VM, 2026-11-22, Tart 2.42, `macos-tahoe-vanilla:26.6.2`, 6 vCPU, 10 GB, on the s
   14.4 s, VM 6 vCPU 14.6 s.
 - The window at 1920x1200 was too big; `--display 1280x800 --display-refit` fixed it.
 - Vanilla has no shared clipboard (needs the guest agent): the owner could not paste into it.
+- From inside the VM, the HyperHQ test server's `/health` over its tailnet name answers 200 and
+  MagicDNS resolves: the Mac's Tailscale carries the VM's traffic (Tart's default NAT). Not tested:
+  the same with the Softnet filter on.
 
 Pending: iOS Simulator build and test in `macos-golden-gate-xcode:27.2` (downloading).
 
 ## Spike (before or during the build)
 
-1. Runner as LaunchAgent of `hq` under `HyperHQ Runner.app`: Simulator, `open`,
+1. Runner as LaunchAgent of `admin` under `HyperHQ Runner.app`: Simulator, `open`,
    `screencapture`, System Events work; grants hold for children and survive a runner update.
 2. `screencapture` and System Events from inside the Seatbelt profile.
 3. iOS Simulator build and test in the Xcode image.
@@ -384,6 +448,8 @@ Pending: iOS Simulator build and test in `macos-golden-gate-xcode:27.2` (downloa
 5. Does the "bypass private window picker" prompt come back, and after how long?
 6. `base` image with `--disk-size 140`: does APFS grow?
 7. Two VMs at once (two runners on one Mac).
+8. Softnet filter with the Mac's Tailscale: front reachable, rest of the tailnet and LAN not.
+9. Removing the `NOPASSWD` rule keeps auto-login, Screen Sharing and the guest agent working.
 
 ## Testing
 
@@ -393,14 +459,20 @@ runner token scopes, pairing code expiry, job bundle contents. Scheduler tests w
 (the real `hyperhq runner` without `sandbox-exec`, a test-only switch) against `fake-claude`
 over the real routes: a run streams, stops, uploads results; a silent runner requeues without an
 attempt and the task waits for it; a reconnecting runner uploads before it takes work; a session
-without exit report on a healthy runner counts as `Crashed`; a wrong runner version waits; a
-folder-project task is refused. macOS CI: the real profile test.
+without exit report on a healthy runner counts as `Crashed`; a runner one protocol version behind
+still runs, two behind waits; a missing CLI version waits; a folder-project task is refused; a
+reviewer without `run_on` on a bound task runs on that runner; `request_sudo` creates an approval
+and returns the helper's output, a denied one returns the refusal; "agents may sudo" forces
+`max_runs` to 1. macOS CI: the real profile test.
 
 ## Estimate
 
-About 8–9 days: runner protocol and worker integration 3, runner in the VM (launcher, sandbox,
-clone, upload) 2, Mac client 2, runners page and open-screen link 0.5, tests and docs 1. Plus the
-spike.
+About 10 days: runner protocol and worker integration incl. task binding 3, runner in the VM
+(launcher, sandbox, clone, upload, cleanup) 2, root helper and sudo approvals 1, Mac client incl.
+Softnet 2.5, runners page and open-screen link 0.5, tests and docs 1. Plus the spike.
+
+Depends on #105 (`task_hosts`), still an open PR when this was written; the runner binding
+extends it.
 
 ## Left to the builder
 
