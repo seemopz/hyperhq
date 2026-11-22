@@ -329,7 +329,8 @@ New routes under the company API, behind the front's existing proxy, authenticat
 runner token (`ghq_rk_<slug>_…`, a new key kind next to service keys, scoped to runner routes
 only, revocable on the runners page):
 
-- `POST runner/pair` – pairing code → runner token (code: one-time, 15 min).
+- `POST runner/pair` – called by the Mac client: pairing code and VM password → runner token
+  (code: one-time, 15 min; the password goes to the vault).
 - `POST runner/poll` – long-poll (≤ 30 s). Body: version, OS, CLI versions, sandbox self-check,
   VM IP, free disk, current runs. Answer: nothing, a new job, or control messages for current
   runs (stop with signal, chat input). Every poll is the heartbeat.
