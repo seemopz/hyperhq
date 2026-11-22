@@ -229,8 +229,18 @@ downloaded with `curl`, so no quarantine flag). Subcommands:
      `sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict DHCPLeaseTimeSecs -int 600`
   4. Image choice: `xcode` (default) or `base`, with sizes. CPU and memory: default half the
      cores and half the RAM (at least 4 / 8 GB), disk 140 GB.
-  5. `tart pull <image>:<tag> --concurrency 4` with progress; an interrupted pull resumes on the
-     next `setup`. (ghcr delivered ~3–4 MB/s here; more connections did not help.)
+  5. Download: `tart pull <image>:<tag> --concurrency 8`, with the client's own progress line
+     (owner's request 2026-11-22), updated every second:
+     `Downloading macos-golden-gate-xcode:27.2   41 %   31.6 / 77.0 GB   4.2 MB/s   ~2 h 10 min left   (2 retries)`.
+     Percent from Tart's output; GB and speed from the growth of `~/.tart/tmp` (speed averaged
+     over the last minute); time left from that average, shown as a range while the speed swings
+     (ghcr went from 3 to 21 MB/s and back in one evening while the line did 13–16 MB/s). Before
+     starting, the client says the size and that it may take one to several hours. Lost
+     connections are retried by Tart; if `tart pull` still exits (it did after the Mac was
+     offline for a moment, and the next pull started again at 0 %), the client waits for the
+     network and starts it again itself instead of failing, and says so in the progress line.
+     `hyperhq mac status` shows the same line while a download runs; Ctrl-C stops the client,
+     not the download state on disk.
   6. `tart clone`, `tart set <vm> --cpu … --memory … --disk-size 140 --display 1280x800
      --display-refit` (window follows resizing; 1920x1200 was too big on a laptop). The image's
      guest daemon grows APFS to the new size at boot (Cirrus' Xcode template relies on it).
