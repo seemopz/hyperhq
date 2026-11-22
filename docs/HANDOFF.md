@@ -22,7 +22,6 @@ State on 2026-11-22, after a round of parallel sessions that cleared most open p
 ## Waiting for you
 
 - **Rotate secrets** once the work round is over: the API key, the subscription token, the Telegram bot token and the admin password appeared in plain text in an earlier session transcript.
-- **Check delivery** of the e-mail notification test to the address in `MAIL_TEST_TO`.
 - **Release**: release-please has PR #107 (0.4.0) open; merging it cuts the release. 1.0 still needs a license and the test company's week.
 - **Remote hosts on a real Mac** (#98): `ops/mac-host-setup.sh`, Simulator over SSH, Screen Sharing; never run against a real Mac so far.
 - **Deploy** the current `main` to the test VM (steps below) when you want the new features there.
