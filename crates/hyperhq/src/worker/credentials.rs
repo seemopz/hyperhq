@@ -20,8 +20,10 @@ pub const LEGACY_FALLBACK: &str = "ANTHROPIC_API_KEY_FALLBACK";
 
 pub const EXHAUSTED: &str = "exhausted";
 pub const RATE_LIMITED: &str = "rate_limited";
-/// It failed authentication (a broken or revoked value): skipped until replaced or reset.
+/// It failed authentication (a broken or revoked value, or a passing error): skipped for
+/// `REFUSED_RETRY_MS`, then tried again; replacing or resetting it ends that at once.
 pub const REFUSED: &str = "refused";
+pub const REFUSED_RETRY_MS: i64 = 30 * 60_000;
 
 /// The vault secret holding a credential's value.
 pub fn secret_name(id: &str) -> String {
@@ -138,10 +140,15 @@ fn row(c: &Connection, id: &str) -> anyhow::Result<Option<Block>> {
     .optional()?)
 }
 
-/// Why `cred` cannot be used now, if it cannot: its credit is used up, it was refused, or it is
-/// rate-limited.
+/// Why `cred` cannot be used now, if it cannot: its credit is used up, or it was refused or is
+/// rate-limited until a time still ahead.
 pub fn blocked(c: &Connection, cred: &Credential, now: i64) -> anyhow::Result<Option<Block>> {
-    Ok(row(c, &cred.id)?.filter(|b| b.state == EXHAUSTED || b.state == REFUSED || b.until_ms.is_some_and(|u| u > now)))
+    Ok(row(c, &cred.id)?.filter(|b| {
+        b.state == EXHAUSTED
+            // Refusals from before the retry have no end stored: they count from `since_ms`.
+            || (b.state == REFUSED && b.until_ms.is_none() && b.since_ms + REFUSED_RETRY_MS > now)
+            || b.until_ms.is_some_and(|u| u > now)
+    }))
 }
 
 /// The credential a run of `dept` uses now, if any is free.
@@ -154,7 +161,7 @@ pub fn choose(c: &Connection, dept: Option<&str>, now: i64) -> anyhow::Result<Op
     Ok(None)
 }
 
-/// When the first rate-limited candidate frees up; `None` when only used-up credit blocks.
+/// When the first rate-limited or refused candidate frees up; `None` when only used-up credit blocks.
 pub fn next_free_ms(c: &Connection, dept: Option<&str>, now: i64) -> anyhow::Result<Option<i64>> {
     let mut first: Option<i64> = None;
     for cred in candidates(c, dept)? {
@@ -171,9 +178,35 @@ pub fn mark_exhausted(c: &Connection, id: &str, now: i64) -> anyhow::Result<bool
     mark(c, id, EXHAUSTED, now)
 }
 
-/// Marks the credential as refused (auth failure). True when it was not marked yet.
+/// Marks the credential as refused (auth failure) for `REFUSED_RETRY_MS`; a retry that is refused
+/// again starts the wait anew. True when it was not refused yet (only the first notices, so a dead
+/// value does not file a notice per retry).
 pub fn mark_refused(c: &Connection, id: &str, now: i64) -> anyhow::Result<bool> {
-    mark(c, id, REFUSED, now)
+    let fresh = !row(c, id)?.is_some_and(|b| b.state == REFUSED);
+    c.execute(
+        "INSERT INTO credential_state(name, state, since_ms, until_ms) VALUES(?1, ?2, ?3, ?4)
+         ON CONFLICT(name) DO UPDATE SET
+           since_ms = CASE WHEN state=?2 THEN since_ms ELSE ?3 END, state=?2, until_ms=?4",
+        params![id, REFUSED, now, now + REFUSED_RETRY_MS],
+    )?;
+    Ok(fresh)
+}
+
+/// A chat was refused on it: a refusal whose wait is over waits anew. A chat never refuses a
+/// credential the first time; task runs do that, with the notice.
+pub fn refused_again(c: &Connection, id: &str, now: i64) -> anyhow::Result<()> {
+    c.execute(
+        "UPDATE credential_state SET until_ms=?3 WHERE name=?1 AND state=?2",
+        params![id, REFUSED, now + REFUSED_RETRY_MS],
+    )?;
+    Ok(())
+}
+
+/// A run got past authentication with it: an earlier refusal is forgotten, so a later one files
+/// a notice again.
+pub fn passed(c: &Connection, id: &str) -> anyhow::Result<()> {
+    c.execute("DELETE FROM credential_state WHERE name=?1 AND state=?2", [id, REFUSED])?;
+    Ok(())
 }
 
 /// A state without end, until someone clears it.
@@ -189,15 +222,17 @@ fn mark(c: &Connection, id: &str, state: &str, now: i64) -> anyhow::Result<bool>
     Ok(true)
 }
 
-/// Marks the credential rate-limited until `until`; never shortens, never overrides exhaustion.
+/// Marks the credential rate-limited until `until`; never shortens, never overrides exhaustion or
+/// a refusal still waiting for its retry.
 pub fn mark_limited(c: &Connection, id: &str, until: i64, now: i64) -> anyhow::Result<()> {
     c.execute(
         "INSERT INTO credential_state(name, state, since_ms, until_ms) VALUES(?1, ?2, ?3, ?4)
          ON CONFLICT(name) DO UPDATE SET
-           since_ms = CASE WHEN until_ms IS NOT NULL AND until_ms > ?3 THEN since_ms ELSE ?3 END,
-           until_ms = MAX(COALESCE(until_ms, 0), ?4)
-         WHERE state=?2",
-        params![id, RATE_LIMITED, now, until],
+           since_ms = CASE WHEN state=?2 AND until_ms IS NOT NULL AND until_ms > ?3 THEN since_ms ELSE ?3 END,
+           until_ms = CASE WHEN state=?2 THEN MAX(COALESCE(until_ms, 0), ?4) ELSE ?4 END,
+           state = ?2
+         WHERE state=?2 OR (state=?5 AND COALESCE(until_ms, since_ms + ?6) <= ?3)",
+        params![id, RATE_LIMITED, now, until, REFUSED, REFUSED_RETRY_MS],
     )?;
     Ok(())
 }
@@ -513,12 +548,87 @@ mod tests {
         assert!(!mark_refused(&c, &k.id, 6).unwrap(), "only the first notices");
         mark_limited(&c, &k.id, 900, 7).unwrap();
         let b = blocked(&c, &k, 10_000).unwrap().unwrap();
-        assert_eq!((b.state.as_str(), b.since_ms, b.until_ms), (REFUSED, 5, None));
+        assert_eq!(
+            (b.state.as_str(), b.since_ms, b.until_ms),
+            (REFUSED, 5, Some(6 + REFUSED_RETRY_MS))
+        );
         let a = active(&c, None, 10_000).unwrap();
         assert_eq!(a.credential.map(|x| x.label).as_deref(), Some("Subscription"));
         assert_eq!(a.skipped[0].credential.id, k.id);
         set_value(&v, &c, &k.id, "fixed", Who::SYSTEM).unwrap();
         assert_eq!(chosen(&c, None, 10_000).as_deref(), Some("API key 1"));
+        // "Use again" ends the wait just as well.
+        mark_refused(&c, &k.id, 20_000).unwrap();
+        assert!(clear(&c, &k.id).unwrap());
+        assert_eq!(chosen(&c, None, 20_000).as_deref(), Some("API key 1"));
+    }
+
+    /// An auth error can pass: a refused credential is tried again after the wait, and one that is
+    /// refused again waits anew without a second notice.
+    #[test]
+    fn a_refused_credential_is_tried_again_after_a_while() {
+        let (c, _d, v) = setup();
+        let k = add(&v, &c, None, API_KEY, None, "flaky", Who::SYSTEM).unwrap();
+        add(&v, &c, None, SUBSCRIPTION, None, "tok", Who::SYSTEM).unwrap();
+        let back = 5 + REFUSED_RETRY_MS;
+        assert!(mark_refused(&c, &k.id, 5).unwrap());
+        assert_eq!(chosen(&c, None, back - 1).as_deref(), Some("Subscription"));
+        assert_eq!(
+            next_free_ms(&c, None, back - 1).unwrap(),
+            Some(back),
+            "runs waiting for it wake then"
+        );
+        assert_eq!(chosen(&c, None, back).as_deref(), Some("API key 1"), "back in rotation");
+        // The retry is refused too: no new notice, the wait starts again, the first time stays.
+        assert!(!mark_refused(&c, &k.id, back).unwrap());
+        let b = blocked(&c, &k, back).unwrap().unwrap();
+        assert_eq!((b.since_ms, b.until_ms), (5, Some(back + REFUSED_RETRY_MS)));
+        // A run gets past the login: the refusal is forgotten and a later one notices again.
+        passed(&c, &k.id).unwrap();
+        assert!(blocked(&c, &k, back).unwrap().is_none());
+        assert!(mark_refused(&c, &k.id, back + 1).unwrap());
+        // A rate limit takes over a refusal whose wait is over, but not one still waiting.
+        let later = back + 1 + REFUSED_RETRY_MS;
+        mark_limited(&c, &k.id, later + 500, later - 1).unwrap();
+        assert_eq!(blocked(&c, &k, later - 1).unwrap().unwrap().state, REFUSED);
+        mark_limited(&c, &k.id, later + 500, later).unwrap();
+        let b = blocked(&c, &k, later).unwrap().unwrap();
+        assert_eq!(
+            (b.state.as_str(), b.since_ms, b.until_ms),
+            (RATE_LIMITED, later, Some(later + 500))
+        );
+        // Passing never clears another state.
+        passed(&c, &k.id).unwrap();
+        assert!(blocked(&c, &k, later).unwrap().is_some());
+        // A chat refused on a credential whose wait is over re-arms it, but never refuses a new one.
+        let other = add(&v, &c, None, API_KEY, None, "other", Who::SYSTEM).unwrap();
+        refused_again(&c, &other.id, later).unwrap();
+        assert!(blocked(&c, &other, later).unwrap().is_none());
+        mark_refused(&c, &other.id, 0).unwrap();
+        assert!(blocked(&c, &other, later).unwrap().is_none(), "its wait is over");
+        refused_again(&c, &other.id, later).unwrap();
+        assert_eq!(
+            blocked(&c, &other, later).unwrap().and_then(|b| b.until_ms),
+            Some(later + REFUSED_RETRY_MS)
+        );
+    }
+
+    /// Refusals stored before the retry existed have no end: they count from when they happened.
+    #[test]
+    fn an_old_refusal_without_an_end_is_tried_again_too() {
+        let (c, _d, v) = setup();
+        let k = add(&v, &c, None, API_KEY, None, "old", Who::SYSTEM).unwrap();
+        c.execute(
+            "INSERT INTO credential_state(name, state, since_ms, until_ms) VALUES(?1, ?2, 5, NULL)",
+            [&k.id, REFUSED],
+        )
+        .unwrap();
+        assert!(blocked(&c, &k, 4 + REFUSED_RETRY_MS).unwrap().is_some());
+        assert!(blocked(&c, &k, 5 + REFUSED_RETRY_MS).unwrap().is_none());
+        assert!(
+            !mark_refused(&c, &k.id, 10 + REFUSED_RETRY_MS).unwrap(),
+            "it noticed before"
+        );
     }
 
     /// Tokens of different Claude accounts have their own limits: one limited token does not

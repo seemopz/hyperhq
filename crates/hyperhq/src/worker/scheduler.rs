@@ -787,7 +787,7 @@ impl Scheduler {
             let claimed = self
                 .db
                 .call(move |c| {
-                    // No Claude credential free for its department (rate-limited, credit used up):
+                    // No Claude credential free for its department (rate-limited, refused, credit used up):
                     // the run waits in the queue.
                     let dept = run_department(c, &id)?;
                     if super::credentials::choose(c, dept.as_deref(), now_ms())?.is_none() {
@@ -1240,6 +1240,10 @@ impl Scheduler {
                     ],
                 )?;
                 super::usage::warn_if_close(&tx, &run.agent_id, Some(tid), now_ms())?;
+                // The CLI got an answer past the login: an earlier refusal of this credential passed.
+                if outcome != Outcome::AuthFailure && report.result.is_some() {
+                    super::credentials::passed(&tx, &credential)?;
+                }
                 match &outcome {
                     Outcome::Success => {
                         // The agent's short report goes into the thread (spec §6.2).
@@ -1302,21 +1306,28 @@ impl Scheduler {
                         store::upsert_inbox(&tx, "auth_failure", Some(tid), Some(&run.id), msg)?;
                     }
                     Outcome::AuthFailure => {
-                        // A refused credential is skipped from now on: the run goes on with the next one.
+                        // A refused credential is skipped for a while, then tried again: the run goes
+                        // on with the next one.
                         let now = now_ms();
                         let fresh = super::credentials::mark_refused(&tx, &credential, now)?;
                         let dept = run_department(&tx, &run.id)?;
                         let label = super::credentials::get(&tx, &credential)?
                             .map_or_else(|| "A removed credential".to_owned(), |x| x.label);
+                        let mins = super::credentials::REFUSED_RETRY_MS / 60_000;
                         if let Some(next) = super::credentials::choose(&tx, dept.as_deref(), now)? {
                             if fresh {
-                                let msg = format!("{label} was refused (auth failure). Runs use {} until it is replaced under Admin → Claude access (or on the department's page).", next.label);
+                                let msg = format!("{label} was refused (auth failure). Runs use {} and try {label} again every {mins} minutes; replace it under Admin → Claude access (or on the department's page) if it stays refused.", next.label);
                                 store::upsert_inbox(&tx, "auth_failure", None, Some(&run.id), &msg)?;
                             }
                             store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(&run.trigger, "credential_switch"), run.attempt, now)?;
+                        } else if !fresh {
+                            // Its retry was refused again and nothing else is free: the notice is
+                            // out already, so the run waits for the next try like the queue does.
+                            let at = super::credentials::next_free_ms(&tx, dept.as_deref(), now)?.unwrap_or(now + MIN_PAUSE_MS);
+                            store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(&run.trigger, "credential_switch"), run.attempt, at)?;
                         } else {
                             block_unless_finished(&tx, tid)?;
-                            let msg = format!("{label} was refused (auth failure) and no other Claude credential is free. Replace it under Admin → Claude access (or on the department's page), then unblock the task.");
+                            let msg = format!("{label} was refused (auth failure) and no other Claude credential is free. Other runs wait and try it again in {mins} minutes; this task stays blocked until you unblock it. If it stays refused, replace it under Admin → Claude access (or on the department's page) first.");
                             store::upsert_inbox(&tx, "auth_failure", Some(tid), Some(&run.id), &msg)?;
                         }
                     }
@@ -2317,6 +2328,71 @@ mod tests {
         let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
         assert!(notice(items.clone(), &t2).is_none());
         assert!(notice(items, &t).is_some());
+    }
+
+    /// A passing auth error: the only credential is tried again after the wait. A retry refused
+    /// again waits for the next one without a new notice; one that gets through forgets the refusal.
+    #[tokio::test]
+    async fn a_refused_credential_is_tried_again_after_the_wait() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:auth_error", RetryPolicy::default()).await;
+        let ids = credentials(&f.s, &[(None, "api_key", "sk-flaky")]).await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(
+            items[0].message.contains("try it again in 30 minutes"),
+            "{}",
+            items[0].message
+        );
+        // The wait is over: a second task runs on it and is refused again.
+        async fn expire(s: &Scheduler) {
+            s.db.call(|c| {
+                c.execute("UPDATE credential_state SET until_ms=0", [])?;
+                Ok(c.execute("UPDATE runs SET not_before_ms=0 WHERE status='queued'", [])?)
+            })
+            .await
+            .unwrap();
+        }
+        let t2 = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t2, "assignment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 0, "it waits while the credential is refused");
+        expire(&f.s).await;
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        wait_idle(&f.s).await;
+        let rs = runs(&f.s, &t2).await;
+        assert_eq!(rs[0].outcome.as_deref(), Some("auth_failure"));
+        assert_eq!(rs[1].status, "queued", "waits for the next try, not blocked");
+        assert!(rs[1].not_before_ms > now_ms() + 20 * 60_000);
+        let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
+        assert_eq!(items.len(), 1, "no new notice: {items:?}");
+        assert_eq!(items[0].count, 1);
+        // The next try gets through: runs use it again and its refusal is forgotten.
+        let aid = a.clone();
+        f.s.db
+            .call(move |c| Ok(c.execute("UPDATE agents SET model='fake:success' WHERE id=?1", [aid])?))
+            .await
+            .unwrap();
+        expire(&f.s).await;
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        wait_idle(&f.s).await;
+        assert_eq!(runs(&f.s, &t2).await[1].outcome.as_deref(), Some("success"));
+        let id = ids[0].clone();
+        let left: i64 =
+            f.s.db
+                .call(move |c| {
+                    Ok(
+                        c.query_row("SELECT COUNT(*) FROM credential_state WHERE name=?1", [id], |r| {
+                            r.get(0)
+                        })?,
+                    )
+                })
+                .await
+                .unwrap();
+        assert_eq!(left, 0);
     }
 
     #[tokio::test]

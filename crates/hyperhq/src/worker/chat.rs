@@ -251,7 +251,7 @@ impl Scheduler {
                 let paused = free_at.map_or(0, |t| t - now_ms());
                 return Err(ChatError::Refused(if paused > 0 {
                     format!(
-                        "no Claude credential is free: they are rate-limited for about {} more minutes; try again then",
+                        "no Claude credential is free: the first is rate-limited or refused for about {} more minutes; try again then",
                         paused / 60_000 + 1
                     )
                 } else {
@@ -505,6 +505,9 @@ impl Scheduler {
                 .call(move |c| {
                     if outcome == Outcome::CreditExhausted {
                         super::scheduler::credit_exhausted(c, &rid, &credential)?;
+                    }
+                    if outcome == Outcome::AuthFailure {
+                        super::credentials::refused_again(c, &credential, now_ms())?;
                     }
                     let f = Finish {
                         outcome: outcome.as_str(),

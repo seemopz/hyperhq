@@ -31,9 +31,9 @@
    - A bound task waits for its host however long it is gone; the only way out is deleting the host or removing the label from it. Consider a "move to another host" action if that hurts.
    - A data dir with a `'` in its path breaks `GIT_SSH_COMMAND`/`RSYNC_RSH` (single-quoted, rsync knows no backslash escapes).
 5. [x] **Pick a design.** 2026-11-17: the tty rework (#54) is merged, with key symbols and the nav search taken over from the fresh design; #59 is closed.
-6. [ ] **Open points from the 2026-11-16 live test** (fixed items are in PRs #52–#83; state in `docs/HANDOFF.md`):
+6. [x] **Open points from the 2026-11-16 live test** (fixed items are in PRs #52–#83; state in `docs/HANDOFF.md`):
    - [x] The `github` connector exposes every default toolset (incl. `delete_repository`): the preset now sends `default,actions` and excludes `delete_repository`.
-   - A passing auth error marks a valid credential refused until someone clicks "Use again" or replaces it (#78); consider retrying a refused credential after a while.
+   - [x] A passing auth error marks a valid credential refused until someone clicks "Use again" or replaces it (#78): a refused credential is now tried again every 30 minutes.
 
 5. [ ] **Onboarding guide (Hypi) leftovers** (branch `feat/onboarding-guide`, review minors):
    - Two tabs: no `storage` listener, so a second tab shows Hypi's old state until it reloads (writes already read before they write).

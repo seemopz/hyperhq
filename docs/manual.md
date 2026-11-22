@@ -238,7 +238,7 @@ Notices show a kind, a message, a count if it happened several times, **Open tas
 | **review** | A task waits for your review: the review gate asks for it, or the agent's run ended without setting a status. | Set it to `done`, or back to `open` with a comment. |
 | **run failing** | An agent's run failed several times in a row. Retries continue. | Look at the run protocol. Fix the cause or stop the work. |
 | **run failed** | The runs failed as often as the agent's retry rule allows. The task is `blocked`. | Fix the cause, then set the task to `open` or comment to wake the agent. |
-| **auth failure** | A stored credential was refused: runs use the next one, and the notice names both. With none left, or when the CLI's own login expired, the task is `blocked`. | An admin replaces the credential (see [Claude access](#claude-access)); a blocked task is then reopened. |
+| **auth failure** | A stored credential was refused: runs use the next one and try the refused one again every 30 minutes, and the notice names both. With none left, or when the CLI's own login expired, the task is `blocked`. | If it stays refused, an admin replaces the credential (see [Claude access](#claude-access)); a blocked task is then reopened. |
 | **credential exhausted** | A run found the credit of an API key used up. The notice says which credential runs use now, or that none is left and runs wait. | Add credit and click **Use again** under [Claude access](#claude-access) (or on the department's page), or add another credential. |
 | **connector missing** | A connector an agent should get is not available. | An admin fixes the connector or the agent. |
 | **secret not granted** | An agent lists a secret that the task's department or project was not granted. The run started without it. | An admin grants it on the department's page under **secrets and connectors** (see [Grants](#grants)), or removes it from the agent. |
@@ -376,7 +376,7 @@ Task folders are removed 14 days after `done` or `cancelled` (instance setting).
 | `interrupted` | The worker restarted, or the remote host the run worked on stopped answering. | Queued again; does not count as a failure. A run waiting for a remote host shows "waiting for host …". |
 | `rate_limited` | The credential the run used hit its rate limit. | Queued again at once on the next free credential, else after the reset (see [Claude access](#claude-access)). |
 | `credit_exhausted` | The API key's credit is used up (`Credit balance is too low`). | Queued again at once on the next credential, with a **credential exhausted** notice. Does not count as a failure. |
-| `auth_failure` | The credential was refused. | Queued again at once on the next free credential, with an **auth failure** notice. With none left: task `blocked`. |
+| `auth_failure` | The credential was refused. | Queued again at once on the next free credential, with an **auth failure** notice. With none left: task `blocked`; when a retry of an already refused credential fails, queued for its next retry instead. |
 | `error`, `crashed`, `timeout_silence`, `timeout_max_runtime` | The run failed. | Retried by the agent's retry rule. |
 
 A task does not stay `in_progress` with nothing running. The briefing tells the agent to set `done` when it is finished. If its run succeeds and the task is still `in_progress`, the task goes to `in_review`, the thread gets a system note, and the person who created the task gets a **review** notice (without one, the notice is shared). This always goes to a person, whatever the review gate says. The task is left alone while another run is queued or running, or while it has unfinished sub-tasks.
@@ -933,7 +933,7 @@ A department's page has the same list under **claude access**. Its runs try the 
 A run takes the first credential from the top that is not
 
 - **used up**: a run got `Credit balance is too low`. It stays skipped until you add credit and click **Use again**, or replace the value. A **credential exhausted** notice says which one runs use now.
-- **refused**: a run failed to log in with it (a broken or revoked value). It stays skipped until you replace the value or click **Use again**. An **auth failure** notice says which one runs use now.
+- **refused**: a run failed to log in with it (a broken or revoked value, or an error that passes). It is skipped for 30 minutes, then tried again; a retry that is refused again waits another 30 minutes, without a new notice. Replace the value or click **Use again** to end the wait at once. An **auth failure** notice says which one runs use now; once a run gets through with it, a later refusal files a new one.
 - **rate-limited**: until its reset, or until you click **Use again**. Each credential has its own limit: a rate-limited subscription token does not hold back another one.
 
 The page says which one runs use now and why, e.g. "Runs use API key 2 since 14:02: API key 1: credit used up since 14:02." When none is free, runs and new chats wait. With no credential at all, runs use the CLI's own login.
