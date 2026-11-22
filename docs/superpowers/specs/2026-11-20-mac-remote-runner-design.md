@@ -71,6 +71,9 @@ this up and opens the VM's screen on request.
 - A runner token that can do more than run this runner's jobs.
 - The VM reaching the owner's files: no shared folders from the Mac into the running VM.
 
+With "agents may sudo" on, the first three hold only against runs without root: a run with root
+can do anything inside the VM. The VM stays the boundary to the owner's Mac.
+
 ## Calls made without the owner (check these)
 
 - **The default image is Cirrus' `macos-golden-gate-xcode` (macOS 27, Xcode 27.2, iOS/tvOS/
@@ -99,7 +102,8 @@ this up and opens the VM's screen on request.
   app the other run tests) and one prompt-injected run could read the other's secrets. The way
   back from any damage is `hyperhq mac reset`.
 - **All runs of a task bound to a runner go to that runner**, including agents without `run_on`
-  (reviewers, mentioned agents, leads) (owner's pick 2026-11-22). There is one working copy, in the
+  (reviewers, mentioned agents, leads) (assumed from the owner's "klingt perfekt" to this
+  recommendation, 2026-11-22 – confirm). There is one working copy, in the
   VM. A task is bound by its first runner run and stays bound until it is closed or the runner is
   revoked or reset (then: inbox item, task unbound, next run starts from origin).
 - **`admin` can write `/Applications` and Homebrew (`/opt/homebrew`).** A sandboxed run cannot;
@@ -130,13 +134,28 @@ this up and opens the VM's screen on request.
   "agents may sudo", see above).
 - **The VM reaches HyperHQ through the Mac's Tailscale** (tested: the front's `/health` answers
   from inside the VM, MagicDNS resolves). That path also reaches the rest of the owner's tailnet
-  and LAN, so the VM runs with Tart's Softnet filter: allow the front's address and Tailscale DNS
-  (`100.100.100.100`), block `100.64.0.0/10`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`
-  and link-local; the internet stays open. Spike: Softnet together with the Mac's Tailscale.
+  and LAN. Tart's Softnet filter fixes that: by default it lets the VM reach only globally
+  routable addresses, so the client allows just the front's address and Tailscale DNS
+  (`--net-softnet-allow <front ip>/32,100.100.100.100/32`); the internet stays open. **Softnet
+  needs root on the Mac** (tested: "root privileges are required to run and passwordless sudo was
+  not available"). Homebrew's `softnet` belongs to the owner, so a `NOPASSWD` rule for it would let
+  any of the owner's processes become root. The client therefore installs `softnet` root-owned
+  (pinned release, sha256) under `/usr/local/libexec/hyperhq/` and adds one sudoers rule for
+  exactly that path – a change to the owner's Mac, asked for with an explanation; the owner can
+  decline. **Without Softnet the VM reaches the owner's whole tailnet and LAN**; `status` and the
+  runners page say so. Spike: Softnet together with the Mac's Tailscale.
 - **Protocol version with a window.** The runner reports its protocol version; the server accepts
   its own and the previous one, so a server release does not stop Mac runs. Only a missing pinned
   CLI version makes the runner "not ready" until `hyperhq mac upgrade`. Self-update of the runner
   is a later change.
+- **Toolchains and caches are shared and writable for runs.** The images bring Homebrew, Node 24,
+  pnpm, yarn, mise, rbenv, gh, cmake (base) and Xcode tools, SwiftLint, xcodes (xcode); no Rust.
+  Runs may install and cache toolchains: the profile allows writes to `/opt/homebrew`, `~/.cargo`,
+  `~/.rustup`, `~/.npm`, `~/Library/pnpm`, `~/.cache`, `~/.local/share/mise` (list the builder's
+  to extend). Builds stay fast and an agent can `brew install` or `rustup` what it needs. Trade:
+  a run can change the tools later runs use – accepted like the shared DerivedData; `reset`
+  restores the image. Runner binary, launcher, CLI, shell profiles and LaunchAgents stay
+  protected.
 - **Privacy grants are given to a small launcher app, not to the runner binary.** Screen
   Recording and Accessibility (needed for screenshots and clicks) are tied to the code signature
   of the process macOS holds responsible. An ad-hoc signed `hyperhq` changes signature on every
@@ -195,9 +214,11 @@ The macOS build of `hyperhq` (release asset `hyperhq-<version>-aarch64-apple-dar
 downloaded with `curl`, so no quarantine flag). Subcommands:
 
 - `setup` – interactive, every step printed before it runs, idempotent (re-running continues):
-  1. Check: Apple silicon, macOS ≥ 14, free disk ≥ image size + 20 GB, FileVault state (auto-login
-     inside the VM does not depend on it).
-  2. Install Tart (pinned release, sha256) into `~/Applications/Tart.app` + `~/.local/bin/tart`.
+  1. Check: Apple silicon, free disk ≥ image size + 20 GB. The image follows the Mac's macOS:
+     a macOS 27 Mac gets `macos-golden-gate-*`, a macOS 26 Mac `macos-tahoe-*` (a guest newer
+     than the host is not assumed to work; to verify).
+  2. Install Tart (pinned GitHub release `tart.tar.gz`, checked against its `checksums.txt`) into
+     `~/Applications/Tart.app` + `~/.local/bin/tart`; Softnet as above, if the owner agrees.
   3. Shorter DHCP leases for the VM network (Tart's advice when VMs come and go; asks for the
      owner's password via `sudo`):
      `sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict DHCPLeaseTimeSecs -int 600`
@@ -211,7 +232,9 @@ downloaded with `curl`, so no quarantine flag). Subcommands:
   7. Start the VM headless (`tart run --no-graphics --suspendable` with the Softnet filter, as a
      LaunchAgent of the owner so it comes back after login), wait for SSH, install the client's
      key for `admin` (the image's default password is used this once, by the client), then over
-     SSH: remove the `NOPASSWD` rule, randomise `admin`'s password (keychain), switch off password
+     SSH: remove the `NOPASSWD` rule, randomise `admin`'s password (keychain), re-arm auto-login
+     with it (`sysadminctl -autologin set`, because `/etc/kcpassword` holds the old one), change
+     the login keychain's password to match, reboot and check the GUI session, switch off password
      login for SSH, Xcode first launch and licence, Xcode sandbox defaults for `admin`, keyboard
      layout and time zone from the Mac's settings, install `HyperHQ Runner.app`, the runner
      binary and the root helper (root-owned), the runner's LaunchAgent for `admin`.
@@ -220,7 +243,10 @@ downloaded with `curl`, so no quarantine flag). Subcommands:
   9. Privacy step (below). Then a self-test: the runner takes a screenshot (must not be blank)
      and reads its own window through Accessibility, and reports "ready" to HyperHQ.
 - `open` – opens the VM's screen in macOS Screen Sharing (`open vnc://admin@<vm ip>`; the guest's
-  own Screen Sharing, enabled in Cirrus images). `--window` shows Tart's window instead.
+  own Screen Sharing, enabled in Cirrus images). The first time, the client hands the password
+  to Screen Sharing so it can remember it in the keychain; `hyperhq mac password` prints it for
+  the browser's "Open screen" link. `--window` restarts the VM with Tart's window instead
+  (`--display-refit` only matters there).
 - `start`, `stop`, `pause` (`tart suspend`; spike: with a run going), `status` (VM state, IP,
   runner state, current run).
 - `reset` – recreate the VM from the pulled image, then steps 7–9. First it asks the runner to
@@ -444,12 +470,15 @@ Pending: iOS Simulator build and test in `macos-golden-gate-xcode:27.2` (downloa
    `screencapture`, System Events work; grants hold for children and survive a runner update.
 2. `screencapture` and System Events from inside the Seatbelt profile.
 3. iOS Simulator build and test in the Xcode image.
-4. `tart suspend`/resume and a laptop sleep with a run going; the lost-connection path.
+4. `tart suspend`/resume (needs `--suspendable`) and a laptop sleep with a run going; the
+   lost-connection path.
 5. Does the "bypass private window picker" prompt come back, and after how long?
 6. `base` image with `--disk-size 140`: does APFS grow?
 7. Two VMs at once (two runners on one Mac).
 8. Softnet filter with the Mac's Tailscale: front reachable, rest of the tailnet and LAN not.
-9. Removing the `NOPASSWD` rule keeps auto-login, Screen Sharing and the guest agent working.
+9. After the password change and a reboot: GUI session, login keychain, Screen Sharing and the
+   guest agent still work.
+10. Screen Sharing into a headless VM (`--no-graphics`); tested so far only with Tart's window.
 
 ## Testing
 
