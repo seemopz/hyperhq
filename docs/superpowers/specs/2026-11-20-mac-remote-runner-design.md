@@ -89,22 +89,27 @@ can do anything inside the VM. The VM stays the boundary to the owner's Mac.
 - **Runs execute as the image's own user `admin`, without passwordless sudo** (owner's pick
   2026-11-22: no extra user). Cirrus already set it up with auto-login, Screen Sharing and the
   Setup Assistant done. The client removes `/etc/sudoers.d/admin-nopasswd`, gives `admin` a random
-  password, stores it in the owner's login keychain (`security add-generic-password`) and uses it
-  for maintenance (`sudo -S` over SSH, key login only). Screen Sharing logs in as `admin` with it.
-  Without this a run could `sudo` its way out of every sandbox.
+  password and keeps it in two places, never in the VM: the owner's login keychain on the Mac
+  (`security add-generic-password`), which the client uses for maintenance (`sudo -S` over SSH,
+  key login only), and HyperHQ's vault as worker-only secret `RUNNER_PASSWORD_<LABEL>` (like #98's
+  `HOST_KEY_*`: no run ever receives it), which the runners page shows to admins ("Show
+  password") for Screen Sharing from the browser. The client sends it along with the pairing
+  code; the runner token cannot read it, because a process escaped from a run could read that
+  token. Screen Sharing logs in as `admin` with it. Without this a run could `sudo` its way out of
+  every sandbox.
 - **sudo for agents goes through an approval by default.** Agents sometimes need root (install a
   built `.pkg`, a LaunchDaemon or system extension of the app under test, `xcode-select`,
   `/etc/hosts`, certificates). The agent calls the MCP tool `request_sudo(command, reason)`; the
   owner sees the exact command as an approval in HyperHQ; once approved, a small root helper in the
-  VM runs it and the output goes back to the agent. A runner setting **"agents may sudo"** puts
-  the `NOPASSWD` rule back instead; then `max_runs` is forced to 1 (higher only with a warning),
+  VM runs it and the output goes back to the agent. A runner setting **"agents may sudo"**
+  (runners page or `hyperhq mac sudo on|off`) makes the root helper put the `NOPASSWD` rule back
+  instead, and take it away again when switched off – no password involved; then `max_runs` is forced to 1 (higher only with a warning),
   because parallel runs with root collide (`xcode-select`, `simctl erase all`, a `.pkg` over the
   app the other run tests) and one prompt-injected run could read the other's secrets. The way
   back from any damage is `hyperhq mac reset`.
 - **All runs of a task bound to a runner go to that runner**, including agents without `run_on`
-  (reviewers, mentioned agents, leads) (assumed from the owner's "klingt perfekt" to this
-  recommendation, 2026-11-22 – confirm). There is one working copy, in the
-  VM. A task is bound by its first runner run and stays bound until it is closed or the runner is
+  (reviewers, mentioned agents, leads) (owner left it to this recommendation, 2026-11-22). There
+  is one working copy, in the VM, and a reviewer can try the app in the Simulator itself. A task is bound by its first runner run and stays bound until it is closed or the runner is
   revoked or reset (then: inbox item, task unbound, next run starts from origin).
 - **`admin` can write `/Applications` and Homebrew (`/opt/homebrew`).** A sandboxed run cannot;
   an app it starts through LaunchServices could (see "Inside the VM"). Accepted: one VM belongs to
@@ -239,13 +244,15 @@ downloaded with `curl`, so no quarantine flag). Subcommands:
      layout and time zone from the Mac's settings, install `HyperHQ Runner.app`, the runner
      binary and the root helper (root-owned), the runner's LaunchAgent for `admin`.
   8. Pairing: the owner creates a runner in the HyperHQ UI (label, max runs), copies the one-time
-     pairing code and pastes it; the runner exchanges it for its runner token.
+     pairing code and pastes it; the client exchanges it (with the VM password, for the vault)
+     for the runner token and installs that in the VM. `reset` ends with a new pairing code,
+     which also replaces the stored password.
   9. Privacy step (below). Then a self-test: the runner takes a screenshot (must not be blank)
      and reads its own window through Accessibility, and reports "ready" to HyperHQ.
 - `open` – opens the VM's screen in macOS Screen Sharing (`open vnc://admin@<vm ip>`; the guest's
   own Screen Sharing, enabled in Cirrus images). The first time, the client hands the password
-  to Screen Sharing so it can remember it in the keychain; `hyperhq mac password` prints it for
-  the browser's "Open screen" link. `--window` restarts the VM with Tart's window instead
+  to Screen Sharing so it can remember it in the keychain; `hyperhq mac password` prints it, and
+  the runners page shows it to admins for the browser's "Open screen" link. `--window` restarts the VM with Tart's window instead
   (`--display-refit` only matters there).
 - `start`, `stop`, `pause` (`tart suspend`; spike: with a run going), `status` (VM state, IP,
   runner state, current run).
@@ -302,8 +309,8 @@ runner` as a child and restarts it on exit.
 scope: this runner's approved sudo commands). It does not listen locally: it fetches approved
 commands from the server itself, so nothing in the VM can hand it a command. It runs each as root
 in the run's working directory with a timeout and posts the output, which the server returns to
-the agent's `request_sudo` call (the call waits up to the approval timeout). With "agents may
-sudo" the helper is idle and `admin` has the `NOPASSWD` rule.
+the agent's `request_sudo` call (the call waits up to the approval timeout). It also applies the "agents may sudo" setting it
+receives from the server: writes or removes `/etc/sudoers.d/admin-nopasswd`.
 
 **Known limit:** a process a run starts through LaunchServices (`open App.app`) or `launchctl
 submit` is started by launchd, outside the run's Seatbelt profile, as `admin`. Opening the built
