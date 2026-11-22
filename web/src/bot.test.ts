@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { botPixels, parts } from "./bot";
+import { botPixels, HUES, parts, personHue } from "./bot";
 
 describe("bot avatars", () => {
+  it("gives a person the same hue every time and spreads names over the hues", () => {
+    expect(personHue("simon")).toBe(personHue("simon"));
+    const hues = new Set(["simon", "eve", "ada", "mo", "sam", "lena", "omar", "kim"].map(personHue));
+    expect([...hues].every((h) => h >= 0 && h < HUES)).toBe(true);
+    expect(hues.size).toBeGreaterThan(3);
+  });
+
   it("draws the same bot for the same seed and a different one for another", () => {
     expect(botPixels("nova", null, "idle", 16, 0)).toEqual(botPixels("nova", null, "idle", 16, 0));
     const differ = ["atlas", "quill", "ember", "orbit"].filter((s) => JSON.stringify(parts(s)) !== JSON.stringify(parts("nova")));

@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffe
 import { createPortal } from "react-dom";
 import { keyText, useHotkeys } from "../hotkeys";
 import type { Agent } from "../api";
-import { paint, type BotState } from "../bot";
+import { paint, personColours, type BotState } from "../bot";
 
 /// Links go somewhere, buttons do something: every action is one of these four.
 export function Button(
@@ -319,7 +319,7 @@ export function Badge({ value }: { value: string | null | undefined }) {
   return <span className={`badge b-${value}`}>{value === "running" && <Spinner />}{value.replace(/_/g, " ")}</span>;
 }
 
-/// Agents get their pixel bot (web/src/bot.ts), people their initial in a circle. `bot` is the agent when
+/// Agents get their pixel bot (web/src/bot.ts), people their initial in a circle in a colour of their name. `bot` is the agent when
 /// the caller has it fresh, else it is looked up by name in the shell's list; `status` is the hook for
 /// live status (running, blocked), which no route delivers yet, so agents show idle or paused.
 export function Avatar(
@@ -332,9 +332,12 @@ export function Avatar(
     const a = bot ?? agents.find((x) => x.name === plain);
     return <BotAvatar seed={a?.avatar ?? plain} role={a?.role ?? null} state={status ?? (a?.paused ? "paused" : "idle")} size={size} />;
   }
-  const initial = name.replace(/^@/, "").charAt(0).toUpperCase() || "?";
+  const plain = name.replace(/^@/, "");
+  const initial = plain.charAt(0).toUpperCase() || "?";
+  // Nobody ("?", unassigned) keeps the neutral circle.
+  const tint = plain && plain !== "?" ? personColours(plain) : null;
   return (
-    <span className={agent ? "avatar agent" : "avatar"} style={{ width: size, height: size, fontSize: size * 0.45 }} aria-hidden="true">
+    <span className="avatar" style={{ width: size, height: size, fontSize: size * 0.45, ...tint }} aria-hidden="true">
       {initial}
     </span>
   );

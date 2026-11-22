@@ -459,11 +459,6 @@ export function ReloadHint() {
   );
 }
 
-// Backend gaps the design waits for; listed in the help so nobody looks for them in vain.
-const NOT_YET = [
-  "Avatars for people: only agents have a pixel avatar.",
-];
-
 function Help({ close, onGuide }: { close: () => void; onGuide: () => void }) {
   const keys = useHotkeyList();
   const rows = (list: Pick<Hotkey, "key" | "text">[]) => list.map((k) => <tr key={k.key}><td><Key k={k.key} /></td><td>{k.text}</td></tr>);
@@ -473,7 +468,6 @@ function Help({ close, onGuide }: { close: () => void; onGuide: () => void }) {
         {keys.page.length > 0 && <><h3>On this page</h3><table><tbody>{rows(keys.page)}</tbody></table></>}
         <h3>Everywhere</h3>
         <table><tbody>{rows([...keys.global, { key: "⌘K", text: "search (also Ctrl+K)" }, { key: "tab", text: "next control" }, { key: "enter", text: "activate the focused control" }, { key: "esc", text: "leave a field, close this help" }])}</tbody></table>
-        <details className="more"><summary>Not yet available</summary><ul className="steps">{NOT_YET.map((t) => <li key={t} className="muted">{t}</li>)}</ul></details>
         <div className="row wrap">
           <Button variant="primary" onClick={close} autoFocus>Close</Button>
           <Button onClick={onGuide}>Show the guide again</Button>

@@ -45,6 +45,17 @@ export function parts(seed: string): Parts {
   return { head: i(6), face: i(3), eyes: i(6), mouth: i(5), ant: i(5), ears: i(3), chest: i(3), deco: i(4), hue, body, phase: r() * 3000 };
 }
 
+/// A person's colour (one of the bot hues), picked by their name.
+export const personHue = (name: string) => fnv1a(name) % HUES;
+
+/// A person's initial in their hue: darkest as fill, main as ring, light as letter; null without a
+/// page to read the palette from (server-side rendering in tests).
+export function personColours(name: string) {
+  if (typeof getComputedStyle === "undefined") return null;
+  const [m, l, , dd] = colours().hues[personHue(name)].map((c) => `rgb(${c.join(" ")})`);
+  return { background: dd, borderColor: m, color: l };
+}
+
 /// A fresh seed for "reroll": short, printable, unlikely to repeat.
 export function newSeed(): string {
   return Math.random().toString(36).slice(2, 10);
