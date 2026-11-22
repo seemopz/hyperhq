@@ -11,7 +11,7 @@ export const CONNECTOR_TEMPLATE = `{
   "name": "github",
   "kind": "stdio",
   "command": "/usr/local/bin/github-mcp-server",
-  "args": ["stdio"],
+  "args": ["stdio", "--toolsets=default,actions", "--exclude-tools=delete_repository"],
   "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "secret:github:token" }
 }`;
 

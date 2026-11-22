@@ -843,7 +843,7 @@ Tick **people may use it for personal agents** on a template to approve it for p
 Connectors are MCP servers agents may use. Admins manage them under **Integrations → Connectors**.
 
 1. Click **New connector**.
-2. Pick a kind: **GitHub** (GitHub's hosted server; enter a token without merge rights and one that may merge), **Nextcloud** (`nextcloud-mcp-server` through `uvx`; enter URL, user and an app password), **Other server (URL)** (an optional token is sent as `Authorization: Bearer`), **Program on the server**, or **JSON**.
+2. Pick a kind: **GitHub** (GitHub's hosted server, without `delete_repository`; enter a token without merge rights and one that may merge), **Nextcloud** (`nextcloud-mcp-server` through `uvx`; enter URL, user and an app password), **Other server (URL)** (an optional token is sent as `Authorization: Bearer`), **Program on the server**, or **JSON**.
 3. Fill in the fields. Click **Add connector**.
 
 Tokens and passwords become company secrets named `<connector>:token` or `<connector>:password`; the connector refers to them. **GitHub** saves its two tokens as `GITHUB_TOKEN_NO_MERGE` and `GITHUB_TOKEN` instead, so the `may_merge` lock applies; an empty field keeps the saved token. **Edit** shows a connector as JSON, for example:
@@ -853,10 +853,12 @@ Tokens and passwords become company secrets named `<connector>:token` or `<conne
   "name": "github",
   "kind": "stdio",
   "command": "/usr/local/bin/github-mcp-server",
-  "args": ["stdio"],
+  "args": ["stdio", "--toolsets=default,actions", "--exclude-tools=delete_repository"],
   "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "secret:GITHUB_TOKEN" }
 }
 ```
+
+The **GitHub** kind turns on GitHub's default toolsets (code, issues, pull requests, the user) plus Actions, and leaves out `delete_repository`: it sends the headers `X-MCP-Toolsets: default,actions` and `X-MCP-Exclude-Tools: delete_repository`. A program on the server takes the same as `--toolsets=…` and `--exclude-tools=…`, as above. To change the set, edit the connector's JSON; GitHub's [server configuration guide](https://github.com/github/github-mcp-server/blob/main/docs/server-configuration.md) lists the toolsets and tools.
 
 - `kind` is `stdio` (a program on the server, absolute path) or `http` (a `url`, optional `headers`).
 - A value `secret:NAME` is replaced by the company secret `NAME` for each run; `Bearer secret:NAME` puts `Bearer ` before it (for an `Authorization` header). The `may_merge` lock applies here too.

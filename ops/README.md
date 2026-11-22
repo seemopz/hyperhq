@@ -109,6 +109,8 @@ Fine-grained tokens cannot allow pushing while refusing merges: merging a pull r
 - Contents **read**, Pull requests and Issues write: agents comment, review and open issues, but cannot push branches (tested: merge and branch creation answer 403).
 - Contents **write**, Pull requests and Issues write, plus a branch ruleset on the default branch that requires an approving review: agents push branches and open pull requests; GitHub refuses their merges until someone else approves. GitHub does not let an author approve their own pull request, so this needs the tokens to belong to a separate account (a machine user), not to the person who approves. Not tested yet.
 
+GitHub connectors made before the toolset default (2026-11-20) still expose every default tool, including `delete_repository`. Under Admin → Integrations → Connectors, **Edit** the connector and add to `headers`: `"X-MCP-Toolsets": "default,actions", "X-MCP-Exclude-Tools": "delete_repository"`; for a `github-mcp-server` program, add `"--toolsets=default,actions", "--exclude-tools=delete_repository"` to `args` instead. The next run uses the new set.
+
 ### Mail (hard lock)
 
 Agents only write drafts (`send_mail`); a person sends or discards each one in the inbox. Sending uses the company secrets `MAIL_SMTP_URL` (with TLS, e.g. `smtps://user:password@mail.example.org:465`) and `MAIL_FROM`; runs never receive these two, even if an AGENT.md lists them. These secrets are only for agent mail: notification e-mail has its own SMTP setting (next section), and setting one does not set the other.

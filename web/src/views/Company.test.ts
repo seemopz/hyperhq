@@ -83,7 +83,7 @@ suite("connectors and secrets", () => {
   it("builds connectors from presets, with tokens as secrets", () => {
     const gh = preset("github").build("gh", { nomerge: " pat1 ", merge: "" });
     expect(gh).toEqual({
-      connector: { name: "gh", kind: "http", url: "https://api.githubcopilot.com/mcp/", headers: { Authorization: "Bearer secret:GITHUB_TOKEN" } },
+      connector: { name: "gh", kind: "http", url: "https://api.githubcopilot.com/mcp/", headers: { Authorization: "Bearer secret:GITHUB_TOKEN", "X-MCP-Toolsets": "default,actions", "X-MCP-Exclude-Tools": "delete_repository" } },
       secrets: { GITHUB_TOKEN_NO_MERGE: "pat1" },
     });
     expect(connectorSecrets(gh.connector)).toEqual(["GITHUB_TOKEN", "GITHUB_TOKEN_NO_MERGE"]);
