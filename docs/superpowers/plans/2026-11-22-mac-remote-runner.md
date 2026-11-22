@@ -170,7 +170,7 @@ Total ≈ 11.5 days plus the spike on `hq-ios`. Until S7, pairing on the real VM
 - `worker/runners.rs`: `Runner`, `create(c, label, max_runs) -> (Runner, pair_code)`, `pair(c, code, password, vault) -> token` (one-time, 15 min, atomic `UPDATE … WHERE pair_code_hash=? AND pair_expires_ms>?`), `by_token`, `record_poll`, `usable(now)` (not paused, not revoked, polled < 60 s, sandbox ok or `dev`, protocol in window, pinned CLI present).
 - Front: `Bearer ghq_rk_<slug>_…` → `Caller::Runner` → `authorization: Runner <token>`, allowed on `runner/*` only; `POST runner/pair` passes without auth (the code is the credential).
 - Worker: `RunnerCaller` extractor; routes `POST runners` (admin), `POST runner/pair`, `POST runner/poll` (records state, answers `{}` after ≤ 30 s while nothing is claimable).
-- `agents.rs`: `run_on: Option<String>` (one label, `hosts::valid_label`), refused together with `hosts:`, covered by `grants_beyond`.
+- `agents.rs`: `run_on: Option<String>` (one label, `hosts::valid_label`), refused together with `hosts:` (the run's ssh config names server paths, S1 review), covered by `grants_beyond`.
 - Scheduler: a queued run whose agent has `run_on` never starts on the server; the queue reason is "waiting for runner <label>".
 - Tests: `run_on` parsing and `grants_beyond`; pairing (wrong, reused, expired, racing → one token); token scopes (runner token on `tasks` → 404/403, on `runner/poll` → 200); `run_on` run stays queued with the reason.
 
@@ -181,6 +181,7 @@ Total ≈ 11.5 days plus the spike on `hq-ios`. Until S7, pairing on the real VM
 - Routes: `GET runner/jobs/{run}/bundle`, `POST runner/runs/{run}/events`, `POST runner/runs/{run}/exit`, `PUT runner/runs/{run}/files/{results|memory}/{path}?offset=`, all checked against the caller's runner and the run's current claim.
 - Lost: a sweep every 10 s; no poll for 60 s with runs → `StopReason::HostLost` for its runs. A remote session ending without exit on a healthy runner → `Crashed`.
 - Binding: `task_runners` set on the first runner run; every later run of that task (reviewer, mention, lead) goes there whatever its `run_on`; unbound when the task closes or the runner is revoked (inbox item).
+- From the S1 review: a run token that comes through the front is valid only for a runner run (the front marks the request, the worker's `RunCaller` checks it), run tokens are exactly 64 hex characters, the bridge sends no redirects (`redirect::Policy::none()`) and maps 401 the same for `tools/list` and `tools/call`, `--url` is parsed at start (https except loopback), a remote run stores no pid (decide what marks "CLI started"), `Place::see` warns when a runner place leaves a path under the data dir unmapped.
 - Restart: runs requeue as today; a poll that reports a run the server no longer runs gets a stop for it.
 - Refusals: folder project → setup fails with an inbox item; protocol two versions behind or missing CLI → runner not usable (waits with reason).
 - Tests with a scripted runner client in `scheduler.rs` tests (calls the router in-process): streams/stops/uploads; silent runner requeues without attempt; exit missing → `Crashed`; version window; reviewer on bound task; folder project refused; review-focus items 2–4; bundle contents (no other run's secrets, token file present, `@SERVER@` in mcp.json); unsandboxed runner gets nothing without `dev`.
