@@ -483,6 +483,8 @@ pub fn grants_beyond(editor: &Front, current: Option<&Front>, new: &Front) -> bo
             || c.model != new.model
             || c.effort != new.effort
             || c.session != new.session
+            // Where it runs moves its secrets and working copy: a runner and the server alike.
+            || c.run_on != new.run_on
     });
     new_perm
         || new_secret
@@ -702,9 +704,16 @@ You are Heimdall, the server operator… (job description = prompt)
             "a runner is a right like a host"
         );
         assert!(!grants_beyond(&lead, Some(&on_mac), &on_mac), "keeping it is fine");
-        assert!(!grants_beyond(&lead, Some(&on_mac), &plain), "dropping it is fine");
+        assert!(
+            grants_beyond(&lead, Some(&on_mac), &plain),
+            "moving the agent back to the server is a change like its model"
+        );
         let mac_lead = f("---\nname: lead\nmodel: m\nrun_on: mac\n---\n");
-        assert!(!grants_beyond(&mac_lead, Some(&plain), &on_mac));
+        assert!(
+            !grants_beyond(&mac_lead, None, &on_mac),
+            "a lead on the runner may create a helper there"
+        );
+        assert!(grants_beyond(&lead, None, &on_mac), "one that is not may not");
     }
 
     #[test]

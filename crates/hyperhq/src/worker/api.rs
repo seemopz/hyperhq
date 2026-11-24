@@ -3895,19 +3895,32 @@ async fn create_runner(
     .await
 }
 
+/// A change to a runner: the fields left out stay as they are.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunnerPatch {
+    labels: Option<Vec<String>>,
+    max_runs: Option<u32>,
+    paused: Option<bool>,
+}
+
 async fn patch_runner(
     State(st): S,
     actor: Actor,
     Path(name): Path<String>,
-    Json(s): Json<runners::Settings>,
+    Json(p): Json<RunnerPatch>,
 ) -> ApiResult<StatusCode> {
     db(&st, move |c| {
         check(c, &actor, Permission::ManageCompany, None)?;
-        runners::validate(&name, &s).map_err(|e| bad(format!("{e:#}")))?;
         let tx = c.transaction()?;
-        if !runners::set(&tx, &name, &s)? {
-            return Err(ApiError::NotFound(format!("runner {name}")));
-        }
+        let old = runners::get(&tx, &name)?.ok_or_else(|| ApiError::NotFound(format!("runner {name}")))?;
+        let s = runners::Settings {
+            labels: p.labels.unwrap_or(old.labels),
+            max_runs: p.max_runs.unwrap_or(old.max_runs),
+            paused: p.paused.unwrap_or(old.paused),
+        };
+        runners::validate(&name, &s).map_err(|e| bad(format!("{e:#}")))?;
+        runners::set(&tx, &name, &s)?;
         audit::record(
             &tx,
             actor.who(),
@@ -6923,6 +6936,16 @@ mod tests {
             StatusCode::NO_CONTENT
         );
         assert_eq!(call(&app, "GET", "/runners", json!(null)).await.1[0]["paused"], true);
+        assert_eq!(
+            call(&app, "PATCH", "/runners/mac", json!({"paused": false})).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let r = call(&app, "GET", "/runners", json!(null)).await.1[0].clone();
+        assert_eq!(
+            (r["paused"].clone(), r["labels"].clone()),
+            (json!(false), json!(["xcode"])),
+            "fields left out stay"
+        );
         let (s, b) = call(&app, "POST", "/runners/mac/code", json!(null)).await;
         assert_eq!(s, StatusCode::OK);
         assert!(b["code"].as_str().unwrap().starts_with("ghq_rp_lab_"));
@@ -6947,7 +6970,16 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(actions, ["runner.create", "runner.set", "runner.code", "runner.delete"]);
+        assert_eq!(
+            actions,
+            [
+                "runner.create",
+                "runner.set",
+                "runner.set",
+                "runner.code",
+                "runner.delete"
+            ]
+        );
     }
 
     #[tokio::test]
