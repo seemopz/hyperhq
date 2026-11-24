@@ -336,8 +336,9 @@ async fn post_as(
     }
 }
 
-/// A kind of notification whose buttons decide it: its decide route, the route body's yes/no
-/// field, the button labels and what the bot says afterwards (Inbox.tsx uses the same words).
+/// A kind of notification whose buttons decide it: its decide route (`{}` is the item's id), the
+/// route body's yes/no field, the button labels and what the bot says afterwards (Inbox.tsx uses
+/// the same words).
 struct Buttons {
     kind: &'static str,
     route: &'static str,
@@ -349,29 +350,50 @@ struct Buttons {
 const BUTTONS: &[Buttons] = &[
     Buttons {
         kind: "approval",
-        route: "approvals",
+        route: "/approvals/{}/decide",
         field: "allow",
         labels: ("Allow", "Deny"),
         done: ("Allowed.", "Denied."),
     },
     Buttons {
         kind: "plan",
-        route: "plans",
+        route: "/plans/{}/decide",
         field: "approve",
         labels: ("Approve", "Reject"),
         done: ("Approved.", "Rejected."),
     },
     Buttons {
         kind: "mail",
-        route: "mails",
+        route: "/mails/{}/decide",
         field: "send",
         labels: ("Send", "Discard"),
         done: ("Sent.", "Discarded."),
     },
+    Buttons {
+        kind: "gate",
+        route: "/gate-requests/{}/decide",
+        field: "approve",
+        labels: ("Approve", "Deny"),
+        done: ("Approved.", "Denied."),
+    },
+    Buttons {
+        kind: "agent_change",
+        route: "/proposals/{}/decide",
+        field: "apply",
+        labels: ("Apply", "Reject"),
+        done: ("Applied.", "Rejected."),
+    },
+    Buttons {
+        kind: "delivery_review",
+        route: "/tasks/{}/release",
+        field: "approve",
+        labels: ("Let through", "Reject"),
+        done: ("Let through.", "Rejected."),
+    },
 ];
 const CANNOT_DECIDE: &str = "You can't decide this here. Open HyperHQ to decide.";
 
-/// Yes/no buttons for a notification about one approval, plan or mail. A press carries only `y`
+/// Yes/no buttons for a notification about one decidable item (`BUTTONS`). A press carries only `y`
 /// or `n`: what it decides, and for whom, is looked up from the message (`telegram_sent`).
 pub(crate) fn keyboard(m: &crate::notify::Message) -> Option<serde_json::Value> {
     m.ref_id.as_ref()?;
@@ -434,7 +456,7 @@ pub(crate) async fn press(st: &FrontState, bot: &str, update: &serde_json::Value
         Ok(u) => u,
         Err(text) => return Some((text.into(), false)),
     };
-    let uri = format!("/{}/{ref_id}/decide", b.route);
+    let uri = b.route.replace("{}", &ref_id);
     // Sending a mail may take the SMTP timeout (30 s) on its own.
     let res = match post_as(st, &company, &user, &uri, json!({ b.field: yes }), 2 * WORKER_TIMEOUT).await {
         Ok(Some(r)) => r,
@@ -1408,22 +1430,20 @@ mod tests {
         let seen: Seen = Default::default();
         let answer: Answer = Arc::new(Mutex::new((204, Value::Null)));
         let (s, a) = (seen.clone(), answer.clone());
-        let app = Router::new().route(
-            "/{route}/{id}/decide",
-            post(
-                move |axum::extract::Path((route, id)): axum::extract::Path<(String, String)>,
-                      headers: HeaderMap,
-                      Json(b): Json<Value>| async move {
-                    let user = headers
-                        .get("x-hyperhq-user-id")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned);
-                    s.lock().unwrap().push((Some(format!("/{route}/{id}")), user, b));
-                    let (code, body) = a.lock().unwrap().clone();
-                    (StatusCode::from_u16(code).unwrap(), Json(body))
-                },
-            ),
+        let decide = post(
+            move |uri: axum::http::Uri, headers: HeaderMap, Json(b): Json<Value>| async move {
+                let user = headers
+                    .get("x-hyperhq-user-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                s.lock().unwrap().push((Some(uri.path().to_owned()), user, b));
+                let (code, body) = a.lock().unwrap().clone();
+                (StatusCode::from_u16(code).unwrap(), Json(body))
+            },
         );
+        let app = Router::new()
+            .route("/{route}/{id}/decide", decide.clone())
+            .route("/tasks/{id}/release", decide);
         std::fs::create_dir_all(&st.cfg.run_dir).unwrap();
         let l = crate::uds::bind_exclusive(&st.cfg.worker_socket("one")).unwrap();
         tokio::spawn(async move { axum::serve(l, app).await });
@@ -1440,7 +1460,7 @@ mod tests {
         assert_eq!(r, Some(("Allowed.".into(), true)));
         assert_eq!(
             seen.lock().unwrap().clone(),
-            vec![(Some("/approvals/ap1".into()), Some(ada), json!({"allow": true}))]
+            vec![(Some("/approvals/ap1/decide".into()), Some(ada), json!({"allow": true}))]
         );
         *answer.lock().unwrap() = (400, json!({"error": "this request was already decided"}));
         let r = press(&st, "123", &pressed(11, "n")).await;
@@ -1494,8 +1514,70 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn gates_agent_changes_and_delivery_reviews_are_decided_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with_telegram(dir.path(), mock_api().await).await;
+        let (seen, answer) = deciding_worker(&st);
+        let ada = seed(&st).await;
+        let a = ada.clone();
+        st.db
+            .call(move |c| {
+                for (id, kind, ref_id) in [
+                    (20, "gate", "g1"),
+                    (21, "agent_change", "p1"),
+                    (22, "delivery_review", "t1"),
+                ] {
+                    c.execute(
+                        "INSERT INTO telegram_sent VALUES('123', '42', ?1, 'one', 't1', ?2, ?3, 0, ?4)",
+                        params![id, kind, a, ref_id],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let cases = [
+            (
+                20,
+                "y",
+                "/gate-requests/g1/decide",
+                json!({"approve": true}),
+                "Approved.",
+            ),
+            (21, "n", "/proposals/p1/decide", json!({"apply": false}), "Rejected."),
+            (22, "y", "/tasks/t1/release", json!({"approve": true}), "Let through."),
+        ];
+        for (msg, data, path, body, said) in cases {
+            assert_eq!(
+                press(&st, "123", &pressed(msg, data)).await,
+                Some((said.into(), true)),
+                "{path}"
+            );
+            let last = seen.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(last, (Some(path.into()), Some(ada.clone()), body));
+        }
+        // The worker's "already decided" words for each of them take the buttons away.
+        for e in [
+            "this request was already decided",
+            "this proposal was already decided",
+            "this task was already decided or never waited for approval",
+        ] {
+            *answer.lock().unwrap() = (400, json!({"error": e}));
+            let r = press(&st, "123", &pressed(22, "n")).await;
+            assert_eq!(r, Some(("This was already decided.".into(), true)), "{e}");
+        }
+        // A gate that decides for itself keeps the buttons and says why.
+        *answer.lock().unwrap() = (400, json!({"error": "this request is decided at the gate itself"}));
+        let r = press(&st, "123", &pressed(20, "y")).await;
+        assert_eq!(
+            r,
+            Some(("Not decided: this request is decided at the gate itself.".into(), false))
+        );
+    }
+
     #[test]
-    fn only_approvals_plans_and_mails_with_an_id_get_buttons() {
+    fn only_decidable_items_with_an_id_get_buttons() {
         let m = |kind: &str, ref_id: Option<&str>| crate::notify::Message {
             company: "one".into(),
             kind: kind.into(),
@@ -1515,7 +1597,19 @@ mod tests {
         );
         assert!(keyboard(&m("mail", Some("m1"))).is_some());
         assert!(keyboard(&m("approval", None)).is_none());
-        assert!(keyboard(&m("gate", Some("g1"))).is_none());
+        assert_eq!(
+            keyboard(&m("gate", Some("g1"))).unwrap()["inline_keyboard"][0][0]["text"],
+            "Approve"
+        );
+        assert_eq!(
+            keyboard(&m("delivery_review", Some("t1"))).unwrap()["inline_keyboard"][0][0]["text"],
+            "Let through"
+        );
+        assert!(keyboard(&m("agent_change", Some("p1"))).is_some());
+        assert!(
+            keyboard(&m("agent_change", None)).is_none(),
+            "a widening change has no id"
+        );
         assert!(keyboard(&m("question", Some("q"))).is_none());
     }
 

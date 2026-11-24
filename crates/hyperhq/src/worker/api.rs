@@ -1579,11 +1579,12 @@ pub(crate) async fn create_task_as(st: &WorkerState, actor: Actor, mut n: NewTas
                 let msg = format!("An agent wants to give a task to a person: {}", t.title);
                 let approvers = domain::delivery_approvers(&tx, &t.id)?;
                 // Nobody to ask by name (no lead, no admin member): everyone who may act sees it.
+                // The task itself is what gets decided (`/tasks/{id}/release`).
                 if approvers.is_empty() {
-                    store::upsert_inbox(&tx, "delivery_review", Some(&t.id), None, &msg)?;
+                    store::upsert_inbox_ref(&tx, "delivery_review", Some(&t.id), None, Some(&t.id), &msg)?;
                 }
                 for approver in approvers {
-                    store::notify_user(&tx, &approver, "delivery_review", Some(&t.id), &msg)?;
+                    store::notify_user_ref(&tx, &approver, "delivery_review", Some(&t.id), Some(&t.id), &msg)?;
                 }
             } else {
                 store::notify_user(&tx, p, "task_assigned", Some(&t.id), &format!("New task for you: {}", t.title))?;
@@ -1719,7 +1720,7 @@ async fn release_task(
         // Leads decide for their reports, but must still be members who can see the task.
         let task = seen_task(c, &actor, &id)?;
         if !task.held {
-            return Err(bad("this task is not waiting for approval"));
+            return Err(bad("this task was already decided or never waited for approval"));
         }
         let person = task.assignee_user_id.clone();
         if !domain::delivery_approvers(c, &id)?.contains(&actor.id) {
@@ -3467,7 +3468,10 @@ async fn decide_gate_request(
         let task = task_or_404(c, &req.task_id)?;
         // Elevated access is the company's call, not any project member's.
         check(c, &a, Permission::ManageCompany, task.project_id.as_deref())?;
-        if req.state != "pending" || !req.decidable {
+        if req.state != "pending" {
+            return Err(bad("this request was already decided"));
+        }
+        if !req.decidable {
             return Err(bad("this request is decided at the gate itself"));
         }
         let gate = gates::get(c, &req.gate)?.ok_or_else(|| bad("the gate was removed"))?;

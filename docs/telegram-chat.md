@@ -1,7 +1,8 @@
 # Two-way Telegram
 
-Status: implemented (slices 1 and 2), designed 2026-11-17. Slice 1 is replying to notifications,
-slice 2 deciding approvals, plans and mail drafts with buttons; later slices are listed at the end.
+Status: implemented (slices 1 to 3), designed 2026-11-17. Slice 1 is replying to notifications,
+slice 2 deciding approvals, plans and mail drafts with buttons, slice 3 the same buttons for gate
+requests, agent changes and delivery reviews; later slices are listed at the end.
 
 ## Why
 
@@ -202,12 +203,32 @@ set on the bot). `docs/architecture.md`: the new background loop, the `telegram_
 - An approval whose input was cut to 300 characters in the message gets no buttons: Allow must not
   cover a part the person never saw. A plan's message shows its summary and step count, a mail's
   its recipients and subject, not the steps or the body; the link opens them in full.
-- Not included: gate requests, agent changes and delivery reviews keep the "open HyperHQ to
-  decide" link. A reason for a decision cannot be given from Telegram.
+- Not included: a reason for a decision cannot be given from Telegram.
+
+## Slice 3: buttons for gate requests, agent changes and delivery reviews
+
+- `BUTTONS` names each kind's decide route with the item id in it, so a delivery review can use
+  `POST /tasks/{id}/release`. The other two use `/gate-requests/{id}/decide` (`{approve}`) and
+  `/proposals/{id}/decide` (`{apply}`). Labels as in the inbox: Approve/Deny, Apply/Reject,
+  Let through/Reject.
+- The worker sets the id where the item is filed: the gate request id (`request_approval`), the
+  proposal id (`propose_agent_change`), and for a delivery review the held task's id, also on the
+  per-approver notice (`store::notify_user_ref`) and on the day-old escalation.
+- A gate request's buttons are offered before the gate says whether HyperHQ may decide it
+  (`decidable` is learnt from the gate's answer later). A press on one that the gate decides itself
+  answers "Not decided: this request is decided at the gate itself." and keeps the buttons.
+- An agent change gets buttons only when it gives the agent nothing it lacks now
+  (`agents::grants_beyond` against its current AGENT.md: no new right, secret, host, connector or
+  skill, no more budget or limits, the same model, role, manager and question mode). The message
+  shows only the proposer's reason, and Apply must not cover a widening nobody saw. A proposed
+  new agent, or an agent without a stored AGENT.md, never gets buttons.
+- The worker's "already decided" refusals of all three say "already decided", so the buttons go:
+  the gate route now tells a decided request from one the gate decides itself, and `release`
+  says "this task was already decided or never waited for approval".
 
 ## Later slices (into `TODO.md`)
 
-1. Buttons for gate requests, agent changes and delivery reviews.
+1. ~~Buttons for gate requests, agent changes and delivery reviews.~~ Slice 3.
 2. Messages without a reply: answer the person's single open question, or ask which one.
 3. Chat with an agent from Telegram (`chat_send`), one chat per Telegram conversation.
 4. Persisting the poll offset, if duplicates after a crash show up in practice.

@@ -924,11 +924,14 @@ async fn request_approval(st: &WorkerState, caller: &RunCaller, args: Value) -> 
                     &format!("Asked gate {} for: {action}", gate.name),
                 )?;
                 store::set_task_status(&tx, c2.actor().who(), &c2.task_id, "blocked")?;
-                store::upsert_inbox(
+                // Whether HyperHQ may decide it is known only once the gate answers: the
+                // buttons are offered anyway, and a press then says it is decided at the gate.
+                store::upsert_inbox_ref(
                     &tx,
                     "gate",
                     Some(&c2.task_id),
                     Some(&c2.run_id),
+                    Some(&id2),
                     &format!("{} asks gate {} for: {action}", c2.agent_name, gate.name),
                 )?;
                 audit::record(
@@ -1153,6 +1156,11 @@ async fn propose_agent_change(st: &WorkerState, caller: &RunCaller, args: Value)
         let is_report = !personal && reports_to.as_deref() == Some(c2.agent_name.as_str());
         let current = agents::doc_of(c, &target_id)?;
         let widens = agents::grants_beyond(&me.front, current.as_ref().map(|d| &d.front), &doc.front);
+        // Telegram shows only the reason, so its buttons may apply only a change that gives the
+        // agent nothing it lacks now (no new right, secret, host, connector, budget or limit).
+        let harmless = current
+            .as_ref()
+            .is_some_and(|d| !agents::grants_beyond(&d.front, Some(&d.front), &doc.front));
         let tx = c.transaction()?;
         if may_edit && (is_self || is_report) && !widens && !c2.mentioned {
             agents::save(&tx, Some(&target_id), &doc, c2.actor().who()).map_err(|e| match e {
@@ -1176,11 +1184,12 @@ async fn propose_agent_change(st: &WorkerState, caller: &RunCaller, args: Value)
                 crate::db::now_ms()
             ],
         )?;
-        store::upsert_inbox(
+        store::upsert_inbox_ref(
             &tx,
             "agent_change",
             Some(&c2.task_id),
             Some(&c2.run_id),
+            harmless.then_some(id.as_str()),
             &format!("{} proposes a change to {name}: {reason}", c2.agent_name),
         )?;
         tx.commit()?;
@@ -1868,10 +1877,59 @@ mod tests {
         );
     }
 
+    /// An admin to notify, so shared items queue notifications.
+    async fn add_admin(fx: &Fx) {
+        fx.st
+            .sched
+            .db()
+            .call(|c| {
+                Ok(c.execute(
+                    "INSERT OR IGNORE INTO members(user_id, name, role, created_ms) VALUES('adm', 'Adm', 'admin', 0)",
+                    [],
+                )?)
+            })
+            .await
+            .unwrap();
+    }
+
+    /// What the notifications of `kind` name (Telegram's buttons decide that item), sorted.
+    async fn notified_refs(fx: &Fx, kind: &'static str) -> Vec<Option<String>> {
+        fx.st
+            .sched
+            .db()
+            .call(move |c| {
+                let mut q = c.prepare("SELECT DISTINCT ref_id FROM notifications WHERE kind=?1 ORDER BY ref_id")?;
+                Ok(q.query_map([kind], |r| r.get(0))?.collect::<Result<_, _>>()?)
+            })
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn agent_changes_need_the_right_and_never_widen_self() {
         let fx = fx().await;
+        add_admin(&fx).await;
         let helper_md = "---\nname: helper\nmodel: m\nreports_to: lead\n---\nNew job";
+        // An AGENT.md to compare with: without one, no change counts as harmless.
+        let helper_id = fx
+            .st
+            .sched
+            .db()
+            .call(|c| {
+                Ok(c.query_row("SELECT id FROM agents WHERE name='helper'", [], |r| {
+                    r.get::<_, String>(0)
+                })?)
+            })
+            .await
+            .unwrap();
+        let (s, _) = human(
+            &fx,
+            "PUT",
+            &format!("/agents/{helper_id}/agent.md"),
+            json!({"agent_md": "---\nname: helper\nmodel: m\nreports_to: lead\n---\nold"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
         // Without may_edit_agents: a proposal.
         let (_, v) = call(
             &fx,
@@ -1906,17 +1964,6 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::OK);
-        let helper_id = fx
-            .st
-            .sched
-            .db()
-            .call(|c| {
-                Ok(c.query_row("SELECT id FROM agents WHERE name='helper'", [], |r| {
-                    r.get::<_, String>(0)
-                })?)
-            })
-            .await
-            .unwrap();
         let (s, _) = human(
             &fx,
             "PUT",
@@ -1955,6 +2002,14 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
+        let harmless = pending.iter().find(|p| p["target"] == "helper").unwrap()["id"]
+            .as_str()
+            .map(str::to_owned);
+        assert_eq!(
+            notified_refs(&fx, "agent_change").await,
+            [None, harmless],
+            "Telegram may apply the new job, not the widening it never shows"
+        );
         let (s, _) = human(&fx, "POST", &format!("/proposals/{id}/decide"), json!({"apply": true})).await;
         assert_eq!(s, StatusCode::NO_CONTENT);
         let (_, inbox) = human(&fx, "GET", "/inbox", Value::Null).await;
@@ -2229,6 +2284,11 @@ mod tests {
         };
         assert_eq!(inbox("lea").await[0]["kind"], "delivery_review");
         assert_eq!(inbox("bea").await, json!([]));
+        assert_eq!(
+            notified_refs(&fx, "delivery_review").await,
+            [Some(sub.clone())],
+            "the held task is what Telegram's buttons release"
+        );
         let (s, _) = human(&fx, "POST", &format!("/tasks/{sub}/release"), json!({"approve": true})).await;
         assert_eq!(s, StatusCode::NO_CONTENT);
         assert_eq!(inbox("bea").await[0]["kind"], "task_assigned");
@@ -2474,6 +2534,7 @@ mod tests {
     #[tokio::test]
     async fn gate_requests_end_the_run_and_hand_over_the_credential() {
         let fx = fx().await;
+        add_admin(&fx).await;
         let (_, v) = call(
             &fx,
             &fx.token,
@@ -2511,6 +2572,7 @@ mod tests {
             .await
             .unwrap()
             .remove(0);
+        assert_eq!(notified_refs(&fx, "gate").await, [Some(req.id.clone())]);
         crate::worker::gates::refresh(&fx.st.sched, req.clone()).await.unwrap();
         // Two people decide at the same moment: the gate hears one decision.
         let uri = format!("/gate-requests/{}/decide", req.id);
