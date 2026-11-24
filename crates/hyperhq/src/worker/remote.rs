@@ -248,6 +248,63 @@ impl Board {
         true
     }
 
+    /// What a poll says the runner is running. A fetched run it no longer lists ended without
+    /// an exit report: it ends here as a crash. A run it lists that is not live here (the worker
+    /// restarted, or the run was given up) is killed there.
+    pub fn reported(&self, runner: &str, runs: &[String]) {
+        let mut g = self.lock();
+        let gone: Vec<String> = g
+            .live
+            .iter()
+            .filter(|(id, l)| l.runner == runner && l.fetched && l.exit.is_some() && !runs.contains(id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in gone {
+            if let Some(mut e) = g.end(&id, Exit::default()) {
+                tokio::spawn(async move {
+                    let _ = e
+                        .write_all(b"the runner no longer runs it and sent no exit report")
+                        .await;
+                });
+            }
+        }
+        let unknown: Vec<&String> = runs
+            .iter()
+            .filter(|r| !g.live.get(*r).is_some_and(|l| l.runner == runner))
+            .collect();
+        let kills: Vec<Value> = unknown.iter().map(|r| json!({"run": r, "signal": "KILL"})).collect();
+        let woke = !kills.is_empty();
+        for k in kills {
+            g.push(runner, k);
+        }
+        drop(g);
+        if woke {
+            self.notify.notify_waiters();
+        }
+    }
+
+    /// Runners that have live runs now.
+    pub fn busy_runners(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.lock().live.values().map(|l| l.runner.clone()).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// The runner went quiet: its live runs can no longer be signalled, so the first signal of
+    /// each ends it here. Returns them, for the scheduler to stop as `HostLost`.
+    pub fn lose(&self, runner: &str) -> Vec<String> {
+        let mut g = self.lock();
+        g.live
+            .iter_mut()
+            .filter(|(_, l)| l.runner == runner && l.exit.is_some())
+            .map(|(id, l)| {
+                l.lost = true;
+                id.clone()
+            })
+            .collect()
+    }
+
     /// Drops a finished run: its pick, its pipes and anything still queued for it.
     pub fn forget(&self, run_id: &str) {
         let mut g = self.lock();

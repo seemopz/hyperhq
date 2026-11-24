@@ -577,6 +577,27 @@ impl Scheduler {
         }
     }
 
+    /// A runner with live runs that stopped polling is lost: its runs stop as `HostLost`, so they
+    /// are requeued without an attempt and wait for it (their tasks stay bound to it).
+    async fn check_runners(&self) -> anyhow::Result<()> {
+        let busy = self.runners.busy_runners();
+        if busy.is_empty() {
+            return Ok(());
+        }
+        let list = self.db.call(|c| super::runners::list(c)).await?;
+        let now = now_ms();
+        for name in busy {
+            if list.iter().any(|r| r.name == name && r.online(now)) {
+                continue;
+            }
+            for run in self.runners.lose(&name) {
+                tracing::warn!(runner = %name, run = %run, "runner stopped polling; the run waits for it");
+                self.stop_run(&run, StopReason::HostLost).await;
+            }
+        }
+        Ok(())
+    }
+
     /// The home folder a runner reported in its last poll.
     pub(super) async fn runner_home(&self, runner: &str) -> anyhow::Result<PathBuf> {
         let name = runner.to_owned();
@@ -821,6 +842,7 @@ impl Scheduler {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Ok(0);
         }
+        self.check_runners().await?;
         let now = now_ms();
         let (queued, running, hosts, wants, mut bound, run_on, mut on_runner, runners) = self
             .db
@@ -4342,5 +4364,76 @@ mod tests {
             f.s.runners.take("mac", Duration::ZERO).await.0.is_empty(),
             "no job sent"
         );
+    }
+
+    async fn set_last_poll(s: &Scheduler, runner: &str, ms: i64) {
+        let r = runner.to_owned();
+        s.db.call(move |c| {
+            Ok(c.execute(
+                "UPDATE runners SET last_poll_ms=?2 WHERE name=?1",
+                rusqlite::params![r, ms],
+            )?)
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_silent_runner_requeues_without_an_attempt_and_the_task_waits() {
+        let f = fixture(Limits::default());
+        runner(&f.s, "mac", &[], true).await;
+        let a = doc_agent(&f.s, "---\nname: ios\nmodel: fake:success\nrun_on: mac\n---\np").await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        let (run, _) = next_job(&f.s, "mac").await.unwrap();
+        set_last_poll(&f.s, "mac", now_ms() - crate::worker::runners::ONLINE_MS - 1_000).await;
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let rs = runs(&f.s, &t).await;
+        assert_eq!(rs[0].id, run);
+        assert_eq!(rs[0].outcome.as_deref(), Some("interrupted"), "{rs:?}");
+        assert_eq!(
+            (rs[1].status.as_str(), rs[1].trigger.as_str(), rs[1].attempt),
+            ("queued", "resume_after_host_lost", rs[0].attempt),
+            "requeued without an attempt"
+        );
+        f.s.tick().await.unwrap();
+        assert_eq!(
+            runs(&f.s, &t).await[1].status,
+            "queued",
+            "the task waits for its runner"
+        );
+        set_last_poll(&f.s, "mac", now_ms()).await;
+        f.s.tick().await.unwrap();
+        assert!(next_job(&f.s, "mac").await.is_some(), "back: the task goes on there");
+    }
+
+    #[tokio::test]
+    async fn a_run_missing_from_a_healthy_poll_is_crashed() {
+        let f = fixture(Limits::default());
+        runner(&f.s, "mac", &[], true).await;
+        let a = doc_agent(&f.s, "---\nname: ios\nmodel: fake:success\nrun_on: mac\n---\np").await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        let (run, _) = next_job(&f.s, "mac").await.unwrap();
+        f.s.runners.reported("mac", std::slice::from_ref(&run));
+        assert_eq!(
+            runs(&f.s, &t).await[0].status,
+            "running",
+            "still reported: still running"
+        );
+        f.s.runners.reported("mac", &[]);
+        wait_idle(&f.s).await;
+        assert_eq!(runs(&f.s, &t).await[0].outcome.as_deref(), Some("crashed"));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_run_in_a_poll_gets_killed() {
+        let f = fixture(Limits::default());
+        f.s.runners.reported("mac", &["ghost".to_string()]);
+        let (_, control) = f.s.runners.take("mac", Duration::ZERO).await;
+        assert_eq!(control, vec![serde_json::json!({"run": "ghost", "signal": "KILL"})]);
     }
 }

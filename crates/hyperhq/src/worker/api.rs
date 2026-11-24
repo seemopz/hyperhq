@@ -4008,12 +4008,17 @@ async fn runner_poll(
     Json(state): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let wait = state["wait_ms"].as_u64().unwrap_or(0).min(POLL_WAIT_MAX_MS);
+    // The runs the runner is running, when it says (absent: it does not know yet, e.g. a test).
+    let runs: Option<Vec<String>> = state.get("runs").and_then(|r| serde_json::from_value(r.clone()).ok());
     let name = runner.name.clone();
     db(&st, move |c| {
         runners::record_poll(c, &name, &state, now_ms())?;
         Ok(())
     })
     .await?;
+    if let Some(runs) = runs {
+        st.sched.runners.reported(&runner.name, &runs);
+    }
     st.sched.poke();
     let (jobs, control) = st
         .sched
