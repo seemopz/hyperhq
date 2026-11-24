@@ -429,6 +429,7 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/runner/jobs/{run}", post(runner_job))
         .route("/runner/runs/{run}/events", post(runner_events))
         .route("/runner/runs/{run}/exit", post(runner_exit))
+        .route("/runner/runs/{run}/files/{kind}/{*path}", put(runner_upload))
         .route("/secrets", get(list_secrets))
         .route("/secrets/{name}", put(put_secret).delete(delete_secret))
         .route("/service-keys", get(list_keys).post(create_key))
@@ -4022,6 +4023,51 @@ async fn runner_poll(
     Ok(Json(json!({"jobs": jobs, "control": control})))
 }
 
+#[derive(Deserialize)]
+struct OffsetQuery {
+    #[serde(default)]
+    offset: u64,
+}
+
+/// One part of a result file or a memory file of the caller's run, also after the run ended (a
+/// runner that lost its connection uploads when it is back).
+async fn runner_upload(
+    State(st): S,
+    runner: RunnerCaller,
+    Path((run, kind, path)): Path<(String, String, String)>,
+    Query(q): Query<OffsetQuery>,
+    body: axum::body::Bytes,
+) -> ApiResult<StatusCode> {
+    let rel = super::remote::safe_rel(&path).ok_or_else(|| bad("a plain relative path is required"))?;
+    let name = runner.name.clone();
+    let rid = run.clone();
+    let owner: Option<(String, Option<String>)> = db(&st, move |c| {
+        Ok(c.query_row(
+            "SELECT agent_id, task_id FROM runs WHERE id=?1 AND runner=?2",
+            params![rid, name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+    })
+    .await?;
+    let (agent, task) = owner.ok_or_else(|| ApiError::NotFound(format!("run {run}")))?;
+    let base = match (kind.as_str(), task) {
+        ("results", Some(t)) => st.sched.layout().task_dir(&t).join("results"),
+        ("memory", _) => st.sched.agent_memory_dir(&agent),
+        _ => return Err(ApiError::NotFound(format!("{kind} of run {run}"))),
+    };
+    let written = tokio::task::spawn_blocking(move || super::remote::write_part(&base, &rel, q.offset, &body))
+        .await
+        .map_err(anyhow::Error::from)??;
+    match written {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(super::remote::PartError::Gap) => {
+            Err(ApiError::Conflict("the part must start at the end of the file".into()))
+        }
+        Err(super::remote::PartError::NotPlain) => Err(bad("the path runs through a link or a file")),
+    }
+}
+
 async fn runner_job(State(st): S, runner: RunnerCaller, Path(run): Path<String>) -> ApiResult<Json<serde_json::Value>> {
     st.sched
         .runners
@@ -7211,6 +7257,108 @@ mod tests {
             call_auth(&app, &mac, "POST", "/runner/jobs/r1", json!(null)).await.0,
             StatusCode::NOT_FOUND
         );
+    }
+
+    /// A finished run of a fresh task that went to runner `runner`: (task, agent, run).
+    async fn runner_run(st: &Arc<WorkerState>, runner: &str) -> (String, String, String) {
+        let runner = runner.to_owned();
+        st.sched
+            .db()
+            .call(move |c| {
+                let a = store::insert_agent(c, "mac-agent", "m", "medium", "p", &AgentConfig::default())?.id;
+                let t = store::insert_simple_task(c, "t", "d", Some(&a))?.id;
+                let r = crate::db::new_id();
+                c.execute(
+                    "INSERT INTO runs(id, agent_id, task_id, kind, trigger, status, attempt, not_before_ms, created_ms, runner)
+                     VALUES(?1, ?2, ?3, 'task', 'assignment', 'finished', 1, 0, 0, ?4)",
+                    params![r, a, t, runner],
+                )?;
+                Ok((t, a, r))
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn put_bytes(app: &Router, auth: &str, uri: &str, body: &'static [u8]) -> StatusCode {
+        let req = Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .header("authorization", auth)
+            .body(Body::from(body))
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn results_and_memory_upload_in_parts() {
+        let (app, st, _d) = app();
+        let mac = format!("Runner {}", paired(&app, "mac").await);
+        let (t, a, r) = runner_run(&st, "mac").await;
+        let base = format!("/runner/runs/{r}/files");
+        assert_eq!(
+            put_bytes(&app, &mac, &format!("{base}/results/out/report.md?offset=0"), b"hello ").await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            put_bytes(&app, &mac, &format!("{base}/results/out/report.md?offset=6"), b"world").await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            put_bytes(&app, &mac, &format!("{base}/results/out/report.md?offset=3"), b"x").await,
+            StatusCode::CONFLICT,
+            "a part goes exactly at the end"
+        );
+        let file = st.sched.layout().task_dir(&t).join("results/out/report.md");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "hello world");
+        assert_eq!(
+            put_bytes(&app, &mac, &format!("{base}/memory/MEMORY.md?offset=0"), b"- learned").await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            std::fs::read_to_string(st.sched.agent_memory_dir(&a).join("MEMORY.md")).unwrap(),
+            "- learned"
+        );
+        assert_eq!(
+            put_bytes(&app, &mac, &format!("{base}/results/out/report.md?offset=0"), b"new").await,
+            StatusCode::NO_CONTENT,
+            "offset 0 starts over"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_paths_are_checked() {
+        let (app, st, _d) = app();
+        let mac = format!("Runner {}", paired(&app, "mac").await);
+        let other = format!("Runner {}", paired(&app, "other").await);
+        let (t, _, r) = runner_run(&st, "mac").await;
+        let base = format!("/runner/runs/{r}/files");
+        for bad in [
+            "results/../x",
+            "results/a/../../x",
+            "results/.claude/settings.json",
+            "results/%2Fetc%2Fpasswd",
+            "tmp/x",
+            "results/",
+        ] {
+            let s = put_bytes(&app, &mac, &format!("{base}/{bad}?offset=0"), b"x").await;
+            assert!(s == StatusCode::BAD_REQUEST || s == StatusCode::NOT_FOUND, "{bad}: {s}");
+        }
+        assert_eq!(
+            put_bytes(&app, &other, &format!("{base}/results/x?offset=0"), b"x").await,
+            StatusCode::NOT_FOUND,
+            "another runner's run"
+        );
+        let results = st.sched.layout().task_dir(&t).join("results");
+        std::fs::create_dir_all(&results).unwrap();
+        let outside = _d.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, results.join("link")).unwrap();
+        assert_eq!(
+            put_bytes(&app, &mac, &format!("{base}/results/link/x?offset=0"), b"x").await,
+            StatusCode::BAD_REQUEST,
+            "never through a link"
+        );
+        assert!(!outside.join("x").exists());
     }
 
     #[tokio::test]

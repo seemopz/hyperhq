@@ -266,6 +266,62 @@ impl Board {
     }
 }
 
+/// An uploaded file's path below `results/` or the memory folder: plain names only, nothing
+/// hidden as `.claude` (settings planted there would load in later runs).
+pub fn safe_rel(path: &str) -> Option<std::path::PathBuf> {
+    let parts: Vec<&str> = path.split('/').collect();
+    let ok = !parts.is_empty()
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && *p != "." && *p != ".." && *p != ".claude" && !p.contains('\0'));
+    ok.then(|| parts.iter().collect())
+}
+
+#[derive(Debug, PartialEq)]
+pub enum PartError {
+    /// A link (or something not a folder) on the way: refused.
+    NotPlain,
+    /// The part does not start at the file's current end.
+    Gap,
+}
+
+/// Writes one part of an upload: `offset` 0 starts the file anew, any other must be its length.
+/// Folders on the way are created; an existing link anywhere below `base` is refused.
+pub fn write_part(
+    base: &std::path::Path,
+    rel: &std::path::Path,
+    offset: u64,
+    body: &[u8],
+) -> anyhow::Result<Result<(), PartError>> {
+    use std::io::Write;
+    let mut at = base.to_owned();
+    std::fs::create_dir_all(&at)?;
+    let comps: Vec<_> = rel.components().collect();
+    for (i, c) in comps.iter().enumerate() {
+        at.push(c);
+        let last = i + 1 == comps.len();
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() => return Ok(Err(PartError::NotPlain)),
+            Ok(m) if !last && !m.is_dir() => return Ok(Err(PartError::NotPlain)),
+            Ok(m) if last && !m.is_file() => return Ok(Err(PartError::NotPlain)),
+            Ok(_) => {}
+            Err(_) if !last => std::fs::create_dir(&at)?,
+            Err(_) => {}
+        }
+    }
+    let mut f = if offset == 0 {
+        std::fs::File::create(&at)?
+    } else {
+        let f = std::fs::OpenOptions::new().append(true).open(&at)?;
+        if f.metadata()?.len() != offset {
+            return Ok(Err(PartError::Gap));
+        }
+        f
+    };
+    f.write_all(body)?;
+    Ok(Ok(()))
+}
+
 /// Every regular file below `root` as `relative path → base64`, and every directory (relative)
 /// so empty ones exist on the runner too. Links are skipped: an agent may plant them.
 pub fn pack(root: &std::path::Path) -> anyhow::Result<(std::collections::BTreeMap<String, String>, Vec<String>)> {
