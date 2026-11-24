@@ -88,6 +88,48 @@ pub(super) fn write_memory(dir: &Path, files: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// git from the system, never through PATH: a run can write `/opt/homebrew/bin` (spec), and this
+/// git runs outside the sandbox with the run's GitHub token.
+const GIT: &str = "/usr/bin/git";
+
+/// The task (or chat) folder and the workdir must be what they claim: real folders below
+/// `tasks/` or `chats/`, no link anywhere on the way. A run can replace `repo` with a link (to
+/// `~/Library/LaunchAgents`, say), and the runner works there outside the sandbox.
+pub(super) fn check_task_paths(data: &Path, task_dir: &Path, workdir: &Path) -> anyhow::Result<()> {
+    let root = [data.join("tasks"), data.join("chats")]
+        .into_iter()
+        .find(|r| task_dir.starts_with(r))
+        .with_context(|| format!("{} is not below tasks/ or chats/", task_dir.display()))?;
+    anyhow::ensure!(
+        workdir.starts_with(task_dir),
+        "the workdir {} is outside its task folder",
+        workdir.display()
+    );
+    let mut at = root;
+    for c in workdir.strip_prefix(&at)?.components() {
+        at.push(c);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() => anyhow::bail!("{} is a link: refused", at.display()),
+            Ok(m) if !m.is_dir() => anyhow::bail!("{} is not a folder", at.display()),
+            Ok(_) => {}
+            // Not made yet: the runner makes it, as a plain folder.
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+/// The CLI to run: the one runner.toml names, else the pinned version from the root-owned
+/// install. Never a PATH lookup: a run could plant a `claude` in `/opt/homebrew/bin`.
+pub(super) fn program(fixed: Option<&PathBuf>, version: Option<&str>) -> anyhow::Result<PathBuf> {
+    if let Some(p) = fixed {
+        return Ok(p.clone());
+    }
+    let v = version.context("the server pins no CLI version and runner.toml names no claude")?;
+    anyhow::ensure!(crate::cli::valid_version(v), "not a CLI version: {v:?}");
+    Ok(Path::new(super::CLI_ROOT).join(v).join("bin/claude"))
+}
+
 /// Clones the task's repository into `workdir` (once) on the branch `task/<id>`.
 async fn clone(repo: &Value, workdir: &Path, private: &Path) -> anyhow::Result<()> {
     let (Some(url), Some(branch)) = (repo["url"].as_str(), repo["branch"].as_str()) else {
@@ -110,7 +152,7 @@ async fn clone(repo: &Value, workdir: &Path, private: &Path) -> anyhow::Result<(
         ];
     }
     let git = |args: &[&str], cwd: Option<&Path>| {
-        let mut c = tokio::process::Command::new("git");
+        let mut c = tokio::process::Command::new(GIT);
         c.args(args)
             .envs(auth.iter().map(|(k, v)| (k, v)))
             .env("GIT_TERMINAL_PROMPT", "0");
@@ -305,6 +347,10 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
             std::fs::create_dir_all(Path::new(dir).join("results"))?;
         }
         let workdir = PathBuf::from(job["workdir"].as_str().context("the job has no workdir")?);
+        let task_dir = job["task"]["dir"]
+            .as_str()
+            .map_or_else(|| workdir.clone(), PathBuf::from);
+        check_task_paths(&r.data, &task_dir, &workdir)?;
         clone(&job["task"]["repo"], &workdir, &private).await?;
         std::fs::create_dir_all(&workdir)?;
         anyhow::Ok(workdir)
@@ -332,10 +378,20 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
         return Ok(());
     }
     let args: Vec<String> = serde_json::from_value(job["args"].clone()).unwrap_or_default();
-    // The pinned version from the root-owned install, unless runner.toml names a CLI.
-    let program = match job["cli_version"].as_str().filter(|_| !r.cli_fixed) {
-        Some(v) => Path::new(super::CLI_ROOT).join(v).join("bin/claude"),
-        None => r.claude.clone(),
+    let program = match program(r.cli_fixed.then_some(&r.claude), job["cli_version"].as_str()) {
+        Ok(p) => p,
+        Err(e) => {
+            let stderr = format!("{e:#}");
+            finish(
+                r,
+                id,
+                &job,
+                &private,
+                json!({"code": null, "signal": null, "stderr": stderr}),
+            )
+            .await;
+            return Ok(());
+        }
     };
     // `.claude` where the agent writes starts empty: no run loads settings another planted there.
     let mut masks = vec![workdir.join(".claude")];
@@ -561,5 +617,51 @@ mod tests {
         write_memory(&memory, &files).unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "server = 1");
         assert_eq!(std::fs::read_to_string(memory.join("notes/n.md")).unwrap(), "n");
+    }
+
+    #[test]
+    fn a_task_folder_or_repo_that_is_a_link_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path().join("hyperhq");
+        let task = data.join("tasks/t1");
+        std::fs::create_dir_all(&task).unwrap();
+        assert!(
+            check_task_paths(&data, &task, &task.join("repo")).is_ok(),
+            "not there yet is fine"
+        );
+        std::fs::create_dir_all(task.join("repo")).unwrap();
+        assert!(check_task_paths(&data, &task, &task.join("repo")).is_ok());
+        std::fs::remove_dir(task.join("repo")).unwrap();
+        let agents = d.path().join("Library/LaunchAgents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::os::unix::fs::symlink(&agents, task.join("repo")).unwrap();
+        let e = check_task_paths(&data, &task, &task.join("repo")).unwrap_err();
+        assert!(e.to_string().contains("link"), "{e}");
+        let other = data.join("tasks/t2");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::remove_file(task.join("repo")).unwrap();
+        std::fs::remove_dir(&task).unwrap();
+        std::os::unix::fs::symlink(&other, &task).unwrap();
+        assert!(check_task_paths(&data, &task, &task).is_err(), "the task folder itself");
+        let elsewhere = d.path().join("elsewhere");
+        assert!(
+            check_task_paths(&data, &elsewhere, &elsewhere).is_err(),
+            "outside tasks/ and chats/"
+        );
+    }
+
+    #[test]
+    fn the_cli_is_the_pinned_one_or_the_fixed_one_never_a_lookup() {
+        let pinned = program(None, Some("2.1.312")).unwrap();
+        assert_eq!(pinned, Path::new(super::super::CLI_ROOT).join("2.1.312/bin/claude"));
+        assert!(
+            program(None, None).is_err(),
+            "nothing pinned and nothing fixed: no PATH lookup"
+        );
+        for bad in ["../../bin", "/usr/bin", "2.1.312/../x", ""] {
+            assert!(program(None, Some(bad)).is_err(), "{bad:?}");
+        }
+        let fixed = PathBuf::from("/opt/fake/claude");
+        assert_eq!(program(Some(&fixed), Some("2.1.312")).unwrap(), fixed);
     }
 }

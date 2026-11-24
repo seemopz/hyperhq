@@ -202,10 +202,18 @@ pub fn seatbelt_profile(m: &MacPaths) -> String {
     let closed: Vec<String> = ["runs", "tasks", "chats", "memory"]
         .iter()
         .map(|d| sub(&data.join(d)))
-        .chain([
-            format!("(literal {})", sbpl(&data.join("token"))),
-            sub(&m.home.join(".ssh")),
-        ])
+        .chain(
+            ["token", "runner.toml"]
+                .iter()
+                .map(|f| format!("(literal {})", sbpl(&data.join(f)))),
+        )
+        // The runner user's own credentials (ssh, gh, git, netrc) stay out of reach of runs.
+        .chain([sub(&m.home.join(".ssh")), sub(&m.home.join(".config/gh"))])
+        .chain(
+            [".git-credentials", ".netrc"]
+                .iter()
+                .map(|f| format!("(literal {})", sbpl(&m.home.join(f)))),
+        )
         .collect();
     let mut masks = vec![m.work_dir.join(".claude")];
     if m.workdir != m.work_dir {
@@ -221,6 +229,7 @@ pub fn seatbelt_profile(m: &MacPaths) -> String {
     p.push_str(
         "    (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\") (literal \"/dev/ptmx\")\n",
     );
+    p.push_str("    (literal \"/dev/stdout\") (literal \"/dev/stderr\") (regex #\"^/dev/fd/[0-9]+$\")\n");
     p.push_str("    (regex #\"^/dev/ttys[0-9]+$\"))\n");
     p.push_str(&format!(
         "(deny file-read* file-write*\n    {})\n",
@@ -423,6 +432,10 @@ mod tests {
             "/Users/admin/hyperhq/memory\"",
             "(literal \"/Users/admin/hyperhq/token\")",
             "/Users/admin/.ssh\"",
+            "(literal \"/Users/admin/hyperhq/runner.toml\")",
+            "/Users/admin/.config/gh\"",
+            "(literal \"/Users/admin/.git-credentials\")",
+            "(literal \"/Users/admin/.netrc\")",
         ] {
             let i = at(closed);
             assert!(i > deny_others && i < allow_own, "{closed} in the deny block\n{p}");
@@ -443,6 +456,9 @@ mod tests {
             "/opt/homebrew",
             "/dev/ptmx",
             "#\"^/dev/ttys[0-9]+$\"",
+            "(literal \"/dev/stdout\")",
+            "(literal \"/dev/stderr\")",
+            "#\"^/dev/fd/[0-9]+$\"",
         ] {
             assert!(p[allow_writes..deny_others].contains(w), "{w} writable\n{p}");
         }
@@ -513,6 +529,12 @@ mod tests {
         assert!(!read.status.success(), "another run's token cannot be read");
         let read = sh(format!("cat '{}'", data.join("token").display()));
         assert!(!read.status.success(), "nor the runner's");
+        assert!(
+            sh("echo x > /dev/stderr && echo y > /dev/stdout".into())
+                .status
+                .success(),
+            "build tools write to the terminal streams"
+        );
         assert_eq!(std::fs::read_to_string(data.join("token")).unwrap(), "ghq_rk_x");
     }
 }

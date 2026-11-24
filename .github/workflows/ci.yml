@@ -63,6 +63,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The runner tests start fake-claude and the real front and worker.
+      # The macOS-only code (cfg(target_os = "macos") tests) is linted here only.
+      - run: cargo clippy -p hyperhq --all-targets -- -D warnings
       - run: cargo build -p fake-claude -p hyperhq
       - run: "cargo test -p hyperhq --lib sandbox::"
       - run: cargo test -p hyperhq --test runner

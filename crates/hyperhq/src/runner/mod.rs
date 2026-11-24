@@ -112,6 +112,8 @@ fn self_check(data: &Path, dirs: &(PathBuf, PathBuf)) -> Result<(), String> {
     for d in [&own, &other] {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
+    let token = home.join("hyperhq/token");
+    std::fs::write(&token, "secret").map_err(|e| e.to_string())?;
     let profile = own.join("profile.sb");
     let m = crate::run::sandbox::MacPaths {
         home: home.clone(),
@@ -123,9 +125,10 @@ fn self_check(data: &Path, dirs: &(PathBuf, PathBuf)) -> Result<(), String> {
     };
     std::fs::write(&profile, crate::run::sandbox::seatbelt_profile(&m)).map_err(|e| e.to_string())?;
     let script = format!(
-        "echo ok > '{}/in' && ! (echo no > '{}/out') 2>/dev/null",
+        "echo ok > '{}/in' && ! (echo no > '{}/out') 2>/dev/null && ! cat '{}' >/dev/null 2>&1",
         own.display(),
-        other.display()
+        other.display(),
+        token.display()
     );
     let out = std::process::Command::new(SANDBOX_EXEC)
         .arg("-f")
