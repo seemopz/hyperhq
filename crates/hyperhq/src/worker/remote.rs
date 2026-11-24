@@ -266,6 +266,30 @@ impl Board {
     }
 }
 
+/// Every regular file below `root` as `relative path → base64`, and every directory (relative)
+/// so empty ones exist on the runner too. Links are skipped: an agent may plant them.
+pub fn pack(root: &std::path::Path) -> anyhow::Result<(std::collections::BTreeMap<String, String>, Vec<String>)> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut dirs = Vec::new();
+    let mut todo = vec![root.to_owned()];
+    while let Some(dir) = todo.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd {
+            let e = e?;
+            let (path, kind) = (e.path(), e.file_type()?);
+            let rel = path.strip_prefix(root)?.to_string_lossy().into_owned();
+            if kind.is_dir() {
+                dirs.push(rel);
+                todo.push(path);
+            } else if kind.is_file() {
+                files.insert(rel, Base64::encode_string(&std::fs::read(&path)?));
+            }
+        }
+    }
+    dirs.sort();
+    Ok((files, dirs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
