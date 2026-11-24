@@ -20,6 +20,7 @@ use super::audit;
 use super::authz::{self, Actor, ActorKind, Object, Permission, ProjectRight, Role, visible};
 use super::departments::{self, DepartmentFields};
 use super::domain::{self, GoalFields, ProjectFields};
+use super::runners;
 use super::scheduler::Scheduler;
 use super::store::{self, AgentConfig, NewTask, PRIORITIES};
 use crate::db::now_ms;
@@ -417,6 +418,14 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/hosts", get(list_hosts))
         .route("/hosts/{name}", put(put_host).delete(delete_host))
         .route("/hosts/{name}/key", post(host_key))
+        .route("/runners", get(list_runners).post(create_runner))
+        .route(
+            "/runners/{name}",
+            axum::routing::patch(patch_runner).delete(delete_runner),
+        )
+        .route("/runners/{name}/code", post(runner_code))
+        .route("/runner/pair", post(runner_pair))
+        .route("/runner/poll", post(runner_poll))
         .route("/secrets", get(list_secrets))
         .route("/secrets/{name}", put(put_secret).delete(delete_secret))
         .route("/service-keys", get(list_keys).post(create_key))
@@ -3805,6 +3814,180 @@ fn waiting_for_hosts(
     Ok(board.missing(&hosts::list(c)?, &labels, &bound))
 }
 
+/// A remote runner calling with its token (`authorization: Runner ghq_rk_…`, set by the front).
+pub struct RunnerCaller {
+    pub name: String,
+}
+
+fn runner_credential(parts: &Parts) -> Option<String> {
+    parts
+        .headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Runner "))
+        .map(str::to_owned)
+}
+
+impl FromRequestParts<Arc<WorkerState>> for RunnerCaller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, st: &Arc<WorkerState>) -> Result<Self, Self::Rejection> {
+        let token = runner_credential(parts).ok_or(ApiError::Unauthorized)?;
+        let name = db(st, move |c| Ok(runners::by_token(c, &token)?)).await?;
+        Ok(RunnerCaller {
+            name: name.ok_or(ApiError::Unauthorized)?,
+        })
+    }
+}
+
+fn runner_json(r: &runners::Runner) -> serde_json::Value {
+    let mut v = serde_json::to_value(r).unwrap_or_default();
+    v["online"] = json!(r.online(now_ms()));
+    v
+}
+
+async fn list_runners(State(st): S, actor: Actor) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    db(&st, move |c| {
+        see(&actor, &Object::Company)?;
+        Ok(Json(runners::list(c)?.iter().map(runner_json).collect()))
+    })
+    .await
+}
+
+async fn create_runner(
+    State(st): S,
+    actor: Actor,
+    Json(b): Json<serde_json::Value>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    // `flatten` and `deny_unknown_fields` do not mix: split the name off by hand.
+    let mut b = b;
+    let name = b
+        .as_object_mut()
+        .and_then(|o| o.remove("name"))
+        .and_then(|n| n.as_str().map(str::to_owned))
+        .ok_or_else(|| bad("name is required"))?;
+    let settings: runners::Settings = serde_json::from_value(b).map_err(|e| bad(e.to_string()))?;
+    let slug = st.company.clone();
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        runners::validate(&name, &settings).map_err(|e| bad(format!("{e:#}")))?;
+        let tx = c.transaction()?;
+        if runners::get(&tx, &name)?.is_some() {
+            return Err(ApiError::Conflict(format!("a runner named {name} exists")));
+        }
+        let code = runners::create(&tx, &name, &settings, &slug)?;
+        audit::record(
+            &tx,
+            actor.who(),
+            "runner.create",
+            &name,
+            &json!({"labels": settings.labels, "max_runs": settings.max_runs}),
+        )?;
+        tx.commit()?;
+        Ok((StatusCode::CREATED, Json(json!({"code": code}))))
+    })
+    .await
+}
+
+async fn patch_runner(
+    State(st): S,
+    actor: Actor,
+    Path(name): Path<String>,
+    Json(s): Json<runners::Settings>,
+) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        runners::validate(&name, &s).map_err(|e| bad(format!("{e:#}")))?;
+        let tx = c.transaction()?;
+        if !runners::set(&tx, &name, &s)? {
+            return Err(ApiError::NotFound(format!("runner {name}")));
+        }
+        audit::record(
+            &tx,
+            actor.who(),
+            "runner.set",
+            &name,
+            &json!({"labels": s.labels, "max_runs": s.max_runs, "paused": s.paused}),
+        )?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn runner_code(State(st): S, actor: Actor, Path(name): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+    let slug = st.company.clone();
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let tx = c.transaction()?;
+        if runners::get(&tx, &name)?.is_none() {
+            return Err(ApiError::NotFound(format!("runner {name}")));
+        }
+        let code = runners::new_code(&tx, &name, &slug)?;
+        audit::record(&tx, actor.who(), "runner.code", &name, &json!({}))?;
+        tx.commit()?;
+        Ok(Json(json!({"code": code})))
+    })
+    .await
+}
+
+async fn delete_runner(State(st): S, actor: Actor, Path(name): Path<String>) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let tx = c.transaction()?;
+        if !runners::delete(&tx, &name, actor.who())? {
+            return Err(ApiError::NotFound(format!("runner {name}")));
+        }
+        audit::record(&tx, actor.who(), "runner.delete", &name, &json!({}))?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct PairBody {
+    password: String,
+}
+
+/// The Mac client trades the pairing code (as the credential) and the VM's password for the token.
+async fn runner_pair(State(st): S, parts: Parts, Json(b): Json<PairBody>) -> ApiResult<Json<serde_json::Value>> {
+    let code = runner_credential(&parts).ok_or(ApiError::Unauthorized)?;
+    if b.password.is_empty() {
+        return Err(bad("the VM's password is required"));
+    }
+    let vault = st
+        .sched
+        .vault()
+        .cloned()
+        .ok_or_else(|| bad("runners need the secrets vault"))?;
+    let slug = st.company.clone();
+    db(&st, move |c| {
+        let tx = c.transaction()?;
+        let Some((name, token)) = runners::pair(&tx, &vault, &code, &b.password, &slug, now_ms())? else {
+            return Err(ApiError::Unauthorized);
+        };
+        audit::record(&tx, audit::Who::SYSTEM, "runner.pair", &name, &json!({}))?;
+        tx.commit()?;
+        Ok(Json(json!({"name": name, "token": token})))
+    })
+    .await
+}
+
+/// Every poll is the runner's heartbeat and carries its state.
+async fn runner_poll(
+    State(st): S,
+    runner: RunnerCaller,
+    Json(state): Json<serde_json::Value>,
+) -> ApiResult<Json<serde_json::Value>> {
+    db(&st, move |c| {
+        runners::record_poll(c, &runner.name, &state, now_ms())?;
+        Ok(())
+    })
+    .await?;
+    Ok(Json(json!({"jobs": [], "control": []})))
+}
+
 async fn list_hosts(State(st): S, actor: Actor) -> ApiResult<Json<Vec<serde_json::Value>>> {
     let sched = st.sched.clone();
     db(&st, move |c| {
@@ -5679,6 +5862,7 @@ mod tests {
         ("/skills/{name}", 404),
         ("/connectors", 404),
         ("/hosts", 404),
+        ("/runners", 404),
         ("/secrets", 403),
         ("/service-keys", 403),
     ];
@@ -6652,6 +6836,159 @@ mod tests {
         assert_eq!(
             call(&app, "DELETE", "/connectors/github", json!(null)).await.0,
             StatusCode::NO_CONTENT
+        );
+    }
+
+    /// A request with only an `authorization` header, as the front forwards a runner's.
+    async fn call_auth(
+        app: &Router,
+        auth: &str,
+        method: &str,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("authorization", auth)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn runners_admin_only_and_audited() {
+        let (app, st, _d) = app();
+        member(&app, "m", "member").await;
+        let m = Some(("m", false));
+        let mac = json!({"name": "mac", "labels": ["xcode"]});
+        assert_eq!(
+            call_as(&app, m, "POST", "/runners", mac.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let (s, b) = call(&app, "POST", "/runners", mac.clone()).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        assert!(b["code"].as_str().unwrap().starts_with("ghq_rp_lab_"), "{b}");
+        assert_eq!(
+            call(&app, "POST", "/runners", mac.clone()).await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            call(&app, "POST", "/runners", json!({"name": "Bad"})).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let (_, list) = call_as(&app, m, "GET", "/runners", json!(null)).await;
+        assert_eq!(list[0]["name"], "mac");
+        assert_eq!(list[0]["online"], false);
+        assert!(list[0].get("code").is_none());
+        assert_eq!(
+            call_as(
+                &app,
+                m,
+                "PATCH",
+                "/runners/mac",
+                json!({"labels": ["xcode"], "paused": true})
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                &app,
+                "PATCH",
+                "/runners/mac",
+                json!({"labels": ["xcode"], "paused": true})
+            )
+            .await
+            .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(call(&app, "GET", "/runners", json!(null)).await.1[0]["paused"], true);
+        let (s, b) = call(&app, "POST", "/runners/mac/code", json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(b["code"].as_str().unwrap().starts_with("ghq_rp_lab_"));
+        assert_eq!(
+            call(&app, "POST", "/runners/nope/code", json!(null)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(&app, "DELETE", "/runners/mac", json!(null)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(&app, "DELETE", "/runners/mac", json!(null)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let actions: Vec<String> = st
+            .sched
+            .db()
+            .call(|c| {
+                let mut q = c.prepare("SELECT action FROM audit WHERE action LIKE 'runner.%' ORDER BY rowid")?;
+                Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(actions, ["runner.create", "runner.set", "runner.code", "runner.delete"]);
+    }
+
+    #[tokio::test]
+    async fn runner_pairs_and_polls_with_its_token_only() {
+        let (app, _st, _d) = app();
+        let code = call(&app, "POST", "/runners", json!({"name": "mac"})).await.1["code"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let pair = |auth: String, pw: &'static str| {
+            let app = app.clone();
+            async move { call_auth(&app, &auth, "POST", "/runner/pair", json!({"password": pw})).await }
+        };
+        assert_eq!(pair(format!("Runner {code}"), "").await.0, StatusCode::BAD_REQUEST);
+        let (s, b) = pair(format!("Runner {code}"), "pw").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(b["name"], "mac");
+        let token = b["token"].as_str().unwrap().to_owned();
+        assert_eq!(
+            pair(format!("Runner {code}"), "pw").await.0,
+            StatusCode::UNAUTHORIZED,
+            "once"
+        );
+        assert_eq!(pair(format!("Runner {token}"), "pw").await.0, StatusCode::UNAUTHORIZED);
+
+        let state = json!({"protocol": 1, "os": "macos", "vm_ip": "192.168.64.2", "home": "/Users/admin"});
+        let (s, b) = call_auth(&app, &format!("Runner {token}"), "POST", "/runner/poll", state.clone()).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(b, json!({"jobs": [], "control": []}));
+        let (_, list) = call(&app, "GET", "/runners", json!(null)).await;
+        assert_eq!(
+            (list[0]["online"].clone(), list[0]["state"]["vm_ip"].clone()),
+            (json!(true), json!("192.168.64.2"))
+        );
+        assert_eq!(
+            call_auth(&app, &format!("Runner {code}"), "POST", "/runner/poll", state.clone())
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED,
+            "a code is no token"
+        );
+        assert_eq!(
+            call_auth(&app, &format!("Runner {token}"), "GET", "/tasks", json!(null))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED,
+            "a runner token is nobody on the people API"
+        );
+        assert_eq!(
+            call(&app, "POST", "/runner/poll", state).await.0,
+            StatusCode::UNAUTHORIZED,
+            "a person is no runner"
         );
     }
 
