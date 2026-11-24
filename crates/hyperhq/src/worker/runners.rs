@@ -1,0 +1,307 @@
+//! Remote runners (mac remote runner design 2026-11-20): machines, first a macOS VM on the
+//! owner's Mac, where a runner program dials out to HyperHQ and runs agents' CLIs itself. An admin
+//! creates a runner and gets a one-time pairing code; the runner trades it (with the VM's
+//! password, which goes to the vault) for its own token and then polls for work.
+
+use anyhow::ensure;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::audit::Who;
+use super::hosts::valid_label;
+use super::secrets::Vault;
+use crate::auth::{new_token, sha256_hex};
+use crate::db::now_ms;
+
+/// The runner protocol version this server speaks; it also takes the one before.
+pub const PROTOCOL: u32 = 1;
+/// A pairing code works once, for this long.
+pub const CODE_TTL_MS: i64 = 15 * 60_000;
+/// A runner that polled within this time is online.
+pub const ONLINE_MS: i64 = 60_000;
+
+fn one() -> u32 {
+    1
+}
+
+/// What an admin sets for a runner.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default = "one")]
+    pub max_runs: u32,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Runner {
+    pub name: String,
+    pub labels: Vec<String>,
+    pub max_runs: u32,
+    pub paused: bool,
+    /// What the runner reported in its last poll.
+    pub state: Option<Value>,
+    pub last_poll_ms: Option<i64>,
+    /// Whether a pairing went through (it has a token).
+    pub paired: bool,
+}
+
+impl Runner {
+    /// A runner's name counts as one of its labels.
+    pub fn has_label(&self, l: &str) -> bool {
+        self.name == l || self.labels.iter().any(|x| x == l)
+    }
+
+    pub fn online(&self, now: i64) -> bool {
+        self.last_poll_ms.is_some_and(|t| now - t <= ONLINE_MS)
+    }
+}
+
+pub fn validate(name: &str, s: &Settings) -> anyhow::Result<()> {
+    ensure!(
+        valid_label(name),
+        "runner names use a-z, 0-9 and -, up to 32 characters"
+    );
+    for l in &s.labels {
+        ensure!(valid_label(l), "labels use a-z, 0-9 and -, up to 32 characters ({l:?})");
+    }
+    ensure!(s.max_runs >= 1, "a runner needs room for at least one run");
+    Ok(())
+}
+
+/// The vault secret holding the runner VM's password (for Screen Sharing; never given to a run).
+pub fn password_secret(name: &str) -> String {
+    format!("RUNNER_PASSWORD_{}", name.to_ascii_uppercase())
+}
+
+pub fn is_password_secret(name: &str) -> bool {
+    name.starts_with("RUNNER_PASSWORD_")
+}
+
+fn secret_of(kind: &str, slug: &str) -> (String, String) {
+    let plain = format!("ghq_{kind}_{slug}_{}", new_token().0);
+    let hash = sha256_hex(&plain);
+    (plain, hash)
+}
+
+/// Adds a runner; returns its pairing code (shown once).
+pub fn create(c: &Connection, name: &str, s: &Settings, slug: &str) -> anyhow::Result<String> {
+    validate(name, s)?;
+    let (code, hash) = secret_of("rp", slug);
+    let now = now_ms();
+    c.execute(
+        "INSERT INTO runners(name, labels, max_runs, paused, code_hash, code_expires_ms, created_ms)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            name,
+            serde_json::to_string(&s.labels)?,
+            s.max_runs,
+            s.paused,
+            hash,
+            now + CODE_TTL_MS,
+            now
+        ],
+    )?;
+    Ok(code)
+}
+
+/// A fresh pairing code (after a reset); pairing with it replaces the token and the password.
+pub fn new_code(c: &Connection, name: &str, slug: &str) -> anyhow::Result<String> {
+    let (code, hash) = secret_of("rp", slug);
+    let n = c.execute(
+        "UPDATE runners SET code_hash=?2, code_expires_ms=?3 WHERE name=?1",
+        params![name, hash, now_ms() + CODE_TTL_MS],
+    )?;
+    ensure!(n == 1, "no runner named {name}");
+    Ok(code)
+}
+
+pub fn set(c: &Connection, name: &str, s: &Settings) -> anyhow::Result<bool> {
+    validate(name, s)?;
+    Ok(c.execute(
+        "UPDATE runners SET labels=?2, max_runs=?3, paused=?4 WHERE name=?1",
+        params![name, serde_json::to_string(&s.labels)?, s.max_runs, s.paused],
+    )? == 1)
+}
+
+fn row(r: &rusqlite::Row) -> rusqlite::Result<Runner> {
+    let labels: String = r.get(1)?;
+    let state: Option<String> = r.get(4)?;
+    Ok(Runner {
+        name: r.get(0)?,
+        labels: serde_json::from_str(&labels).unwrap_or_default(),
+        max_runs: r.get(2)?,
+        paused: r.get(3)?,
+        state: state.and_then(|s| serde_json::from_str(&s).ok()),
+        last_poll_ms: r.get(5)?,
+        paired: r.get(6)?,
+    })
+}
+
+const COLUMNS: &str = "name, labels, max_runs, paused, state, last_poll_ms, token_hash IS NOT NULL";
+
+pub fn get(c: &Connection, name: &str) -> anyhow::Result<Option<Runner>> {
+    Ok(
+        c.query_row(&format!("SELECT {COLUMNS} FROM runners WHERE name=?1"), [name], row)
+            .optional()?,
+    )
+}
+
+pub fn list(c: &Connection) -> anyhow::Result<Vec<Runner>> {
+    Ok(c.prepare(&format!("SELECT {COLUMNS} FROM runners ORDER BY name"))?
+        .query_map([], row)?
+        .collect::<Result<_, _>>()?)
+}
+
+/// Removes the runner, its password and its task bindings; its token stops working at once.
+pub fn delete(c: &Connection, name: &str, who: Who) -> anyhow::Result<bool> {
+    super::secrets::delete(c, &password_secret(name), who)?;
+    c.execute("DELETE FROM task_runners WHERE runner=?1", [name])?;
+    Ok(c.execute("DELETE FROM runners WHERE name=?1", [name])? > 0)
+}
+
+/// Trades a valid pairing code for the runner's token (one use, within `CODE_TTL_MS`) and keeps
+/// the VM password in the vault. `None` for a wrong, used or expired code.
+pub fn pair(
+    c: &Connection,
+    vault: &Vault,
+    code: &str,
+    password: &str,
+    slug: &str,
+    now: i64,
+) -> anyhow::Result<Option<(String, String)>> {
+    let (token, hash) = secret_of("rk", slug);
+    // One statement: two racing calls with the same code cannot both get a token.
+    let name: Option<String> = c
+        .query_row(
+            "UPDATE runners SET token_hash=?2, code_hash=NULL, code_expires_ms=NULL
+             WHERE code_hash=?1 AND code_expires_ms>=?3 RETURNING name",
+            params![sha256_hex(code), hash, now],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(name) = name else { return Ok(None) };
+    vault.put(c, &password_secret(&name), password, Who::SYSTEM)?;
+    Ok(Some((name, token)))
+}
+
+/// The runner a token belongs to.
+pub fn by_token(c: &Connection, token: &str) -> anyhow::Result<Option<String>> {
+    Ok(c.query_row(
+        "SELECT name FROM runners WHERE token_hash=?1",
+        [sha256_hex(token)],
+        |r| r.get(0),
+    )
+    .optional()?)
+}
+
+pub fn record_poll(c: &Connection, name: &str, state: &Value, now: i64) -> anyhow::Result<()> {
+    c.execute(
+        "UPDATE runners SET state=?2, last_poll_ms=?3 WHERE name=?1",
+        params![name, state.to_string(), now],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{COMPANY_MIGRATIONS, open_memory};
+    use crate::worker::secrets::Vault;
+
+    fn settings(labels: &[&str]) -> Settings {
+        Settings {
+            labels: labels.iter().map(|s| s.to_string()).collect(),
+            max_runs: 1,
+            paused: false,
+        }
+    }
+
+    #[test]
+    fn validate_names_labels_and_max_runs() {
+        assert!(validate("mac-air", &settings(&["xcode"])).is_ok());
+        for bad in ["Mac", "", "x_y"] {
+            assert!(validate(bad, &settings(&[])).is_err(), "{bad:?}");
+        }
+        assert!(validate("mac", &settings(&["x_y"])).is_err());
+        let mut s = settings(&[]);
+        s.max_runs = 0;
+        assert!(validate("mac", &s).is_err());
+    }
+
+    #[test]
+    fn create_pair_once_within_the_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let vault = Vault::open(&dir.path().join("k")).unwrap();
+        let code = create(&c, "mac", &settings(&["xcode"]), "lab").unwrap();
+        assert!(code.starts_with("ghq_rp_lab_"), "{code}");
+        assert!(create(&c, "mac", &settings(&[]), "lab").is_err(), "names are unique");
+        let now = now_ms();
+        let (name, token) = pair(&c, &vault, &code, "pw", "lab", now).unwrap().unwrap();
+        assert_eq!(name, "mac");
+        assert!(token.starts_with("ghq_rk_lab_"), "{token}");
+        assert_eq!(by_token(&c, &token).unwrap().as_deref(), Some("mac"));
+        assert_eq!(by_token(&c, &code).unwrap(), None, "a code is no token");
+        assert_eq!(
+            vault.read(&c, &password_secret("mac"), Who::SYSTEM).unwrap().as_deref(),
+            Some("pw")
+        );
+        assert!(crate::worker::secrets::worker_only(&c, &password_secret("mac")).unwrap());
+        assert!(get(&c, "mac").unwrap().unwrap().paired);
+        assert!(
+            pair(&c, &vault, &code, "pw", "lab", now).unwrap().is_none(),
+            "used once"
+        );
+
+        let late = new_code(&c, "mac", "lab").unwrap();
+        assert!(
+            pair(&c, &vault, &late, "pw", "lab", now_ms() + CODE_TTL_MS + 1_000)
+                .unwrap()
+                .is_none(),
+            "expired"
+        );
+        let again = new_code(&c, "mac", "lab").unwrap();
+        let (_, token2) = pair(&c, &vault, &again, "pw2", "lab", now_ms()).unwrap().unwrap();
+        assert_eq!(by_token(&c, &token).unwrap(), None, "a new pairing ends the old token");
+        assert_eq!(by_token(&c, &token2).unwrap().as_deref(), Some("mac"));
+        assert!(new_code(&c, "nope", "lab").is_err());
+    }
+
+    #[test]
+    fn record_poll_and_online() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        create(&c, "mac", &settings(&[]), "lab").unwrap();
+        let now = now_ms();
+        assert!(!get(&c, "mac").unwrap().unwrap().online(now));
+        record_poll(&c, "mac", &serde_json::json!({"vm_ip": "192.168.64.2"}), now).unwrap();
+        let r = get(&c, "mac").unwrap().unwrap();
+        assert!(r.online(now) && !r.online(now + ONLINE_MS + 1));
+        assert_eq!(r.state.as_ref().unwrap()["vm_ip"], "192.168.64.2");
+        assert!(r.has_label("mac"));
+    }
+
+    #[test]
+    fn delete_removes_secret_and_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let vault = Vault::open(&dir.path().join("k")).unwrap();
+        let code = create(&c, "mac", &settings(&[]), "lab").unwrap();
+        pair(&c, &vault, &code, "pw", "lab", now_ms()).unwrap().unwrap();
+        let t = crate::worker::store::insert_simple_task(&c, "t", "d", None).unwrap().id;
+        c.execute("INSERT INTO task_runners(task_id, runner) VALUES(?1, 'mac')", [&t])
+            .unwrap();
+        assert!(delete(&c, "mac", Who::SYSTEM).unwrap());
+        assert!(get(&c, "mac").unwrap().is_none() && list(&c).unwrap().is_empty());
+        assert_eq!(vault.read(&c, &password_secret("mac"), Who::SYSTEM).unwrap(), None);
+        let n: i64 = c
+            .query_row("SELECT COUNT(*) FROM task_runners", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+        assert!(!delete(&c, "mac", Who::SYSTEM).unwrap());
+    }
+}

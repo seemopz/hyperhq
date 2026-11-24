@@ -171,6 +171,7 @@ pub fn worker_only(c: &Connection, name: &str) -> anyhow::Result<bool> {
     if WORKER_ONLY_SECRETS.contains(&name)
         || super::credentials::is_credential(name)
         || super::hosts::is_key_secret(name)
+        || super::runners::is_password_secret(name)
     {
         return Ok(true);
     }
