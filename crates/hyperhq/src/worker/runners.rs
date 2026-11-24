@@ -207,8 +207,49 @@ pub fn record_poll(c: &Connection, name: &str, state: &Value, now: i64) -> anyho
     Ok(())
 }
 
+/// Whether a runner speaking `reported` may work with a server speaking `ours`: the same version or
+/// the one before, so a server release does not stop the Macs until they are upgraded.
+pub fn in_window_of(ours: u32, reported: u32) -> bool {
+    reported == ours || reported + 1 == ours
+}
+
+pub fn in_window(reported: u32) -> bool {
+    in_window_of(PROTOCOL, reported)
+}
+
+/// Whether runs may go to `r` now; `Err` says why not (shown as the queue reason).
+/// `allow_unsandboxed`: the worker runs with `dev = true`, where a runner without its sandbox is
+/// fine (tests, a developer's machine); otherwise such a runner never gets work.
+pub fn usable(r: &Runner, now: i64, allow_unsandboxed: bool) -> Result<(), String> {
+    if !r.paired {
+        return Err(format!("runner {} is not paired yet", r.name));
+    }
+    if r.paused {
+        return Err(format!("runner {} is paused", r.name));
+    }
+    if !r.online(now) {
+        return Err(format!("runner {} is offline", r.name));
+    }
+    let state = r.state.clone().unwrap_or_default();
+    if state["home"].as_str().is_none_or(str::is_empty) {
+        return Err(format!("runner {} did not report its home folder", r.name));
+    }
+    let protocol = state["protocol"].as_u64().and_then(|p| u32::try_from(p).ok());
+    if !protocol.is_some_and(in_window) {
+        return Err(format!(
+            "runner {} speaks protocol {}, this server {PROTOCOL}: upgrade it with hyperhq mac upgrade",
+            r.name,
+            protocol.map_or("?".into(), |p| p.to_string())
+        ));
+    }
+    if state["sandbox"]["ok"] != Value::Bool(true) && !allow_unsandboxed {
+        return Err(format!("runner {} has no working sandbox", r.name));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::db::{COMPANY_MIGRATIONS, open_memory};
     use crate::worker::secrets::Vault;
@@ -303,5 +344,52 @@ mod tests {
             .unwrap();
         assert_eq!(n, 0);
         assert!(!delete(&c, "mac", Who::SYSTEM).unwrap());
+    }
+
+    pub(crate) fn ready(name: &str, labels: &[&str], now: i64) -> Runner {
+        Runner {
+            name: name.into(),
+            labels: labels.iter().map(|s| s.to_string()).collect(),
+            max_runs: 1,
+            paused: false,
+            state: Some(serde_json::json!({"protocol": PROTOCOL, "home": "/Users/admin", "sandbox": {"ok": true}})),
+            last_poll_ms: Some(now),
+            paired: true,
+        }
+    }
+
+    #[test]
+    fn in_window_takes_own_and_previous_only() {
+        assert!(in_window(PROTOCOL) && in_window(PROTOCOL - 1));
+        assert!(!in_window(PROTOCOL + 1));
+        assert!(!in_window_of(3, 1) && in_window_of(3, 2) && in_window_of(3, 3));
+    }
+
+    #[test]
+    fn usable_says_why_not() {
+        let now = now_ms();
+        let ok = ready("mac", &[], now);
+        assert_eq!(usable(&ok, now, false), Ok(()));
+        let why = |f: &dyn Fn(&mut Runner), allow: bool| {
+            let mut r = ok.clone();
+            f(&mut r);
+            usable(&r, now, allow).unwrap_err()
+        };
+        assert!(why(&|r| r.paired = false, false).contains("not paired"));
+        assert!(why(&|r| r.paused = true, false).contains("paused"));
+        assert!(why(&|r| r.last_poll_ms = Some(now - ONLINE_MS - 1), false).contains("offline"));
+        assert!(why(&|r| r.state.as_mut().unwrap()["home"] = Value::Null, false).contains("home"));
+        assert!(
+            why(
+                &|r| r.state.as_mut().unwrap()["protocol"] = serde_json::json!(PROTOCOL + 1),
+                false
+            )
+            .contains("protocol")
+        );
+        let unsandboxed = |r: &mut Runner| r.state.as_mut().unwrap()["sandbox"]["ok"] = serde_json::json!(false);
+        assert!(why(&unsandboxed, false).contains("sandbox"));
+        let mut r = ok.clone();
+        unsandboxed(&mut r);
+        assert_eq!(usable(&r, now, true), Ok(()), "dev workers take unsandboxed runners");
     }
 }

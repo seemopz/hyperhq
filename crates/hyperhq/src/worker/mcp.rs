@@ -1281,6 +1281,7 @@ mod tests {
             chat_idle: Duration::from_secs(600),
             mcp: None,
             sandbox: None,
+            allow_unsandboxed_runners: true,
             secrets: Some(crate::worker::scheduler::SecretSetup {
                 vault: Arc::new(crate::worker::secrets::Vault::open(&dir.path().join("secret.key")).unwrap()),
                 root: dir.path().join("run-secrets"),

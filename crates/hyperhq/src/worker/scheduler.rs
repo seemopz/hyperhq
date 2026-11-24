@@ -51,6 +51,8 @@ pub struct SchedulerConfig {
     pub secrets: Option<SecretSetup>,
     /// bubblewrap per run (Linux); `None` runs agents unisolated, which `/health` reports.
     pub sandbox: Option<SandboxSetup>,
+    /// A `dev` worker also sends runs to a runner without its sandbox (tests, `--no-sandbox`).
+    pub allow_unsandboxed_runners: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +118,8 @@ pub struct Scheduler {
     hosts: super::hosts::Board,
     /// Fired when a host was saved: the probe loop checks at once.
     pub hosts_changed: Notify,
+    /// Remote runners: which run went where, their outboxes and live remote runs.
+    pub(super) runners: super::remote::Board,
 }
 
 impl Scheduler {
@@ -132,6 +136,7 @@ impl Scheduler {
             shutting_down: AtomicBool::new(false),
             last_tick_ms: AtomicI64::new(0),
             hosts: super::hosts::Board::default(),
+            runners: super::remote::Board::default(),
             hosts_changed: Notify::new(),
         })
     }
@@ -1964,6 +1969,7 @@ mod tests {
             chat_idle: Duration::from_millis(800),
             mcp: None,
             sandbox: None,
+            allow_unsandboxed_runners: true,
             secrets: Some(SecretSetup {
                 vault: Arc::new(crate::worker::secrets::Vault::open(&dir.path().join("secret.key")).unwrap()),
                 root: dir.path().join("run-secrets"),

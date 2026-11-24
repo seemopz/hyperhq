@@ -5686,6 +5686,7 @@ mod tests {
             chat_idle: Duration::from_secs(600),
             mcp: None,
             sandbox: None,
+            allow_unsandboxed_runners: true,
             secrets,
         };
         let sched = Scheduler::new(
