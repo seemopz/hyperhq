@@ -272,6 +272,14 @@ Commit `fix(runner): S1/S2a review leftovers`
 
 ## S3: Runner binary (`feat/runner-binary`) – outline
 
+Contract from S2b (the server relies on it):
+- A job id stays in every poll answer until `POST runner/jobs/{run}` fetched it; a fetched job not run (already running) is ignored.
+- Apply control messages before taking new jobs from the same answer (a KILL for an old run comes with its requeued job).
+- List a run in `runs` of every poll from the fetch until its exit report was answered 204; one poll without it is tolerated, two crash it.
+- `{"run", "input"}` goes to the CLI's stdin, `{"run", "eof": true}` closes it; `signal` INT/TERM/KILL goes to the run's process group.
+- Upload results and memory before the exit report.
+- Deferred from the S2b review: upload size cap, indexing results that arrive after the run finished, outbox of deleted runners, a reused runner name inheriting old runs' uploads, a test for late events/exit after a requeue.
+
 - `hyperhq runner [--config ~/hyperhq/runner.toml] [--no-sandbox]` in `crates/hyperhq/src/runner/` (`mod.rs` loop, `job.rs` run dir + clone + spawn, `upload.rs`).
 - Startup: delete leftover `runs/*`; upload pending results/memory of task folders marked `pending-upload`; then poll.
 - Per job: write files 0600 in a 0700 run dir, substitute `@SERVER@`, clone `repo.url` at `task/<id>` with `GITHUB_TOKEN` for `https://github.com/…`, spawn in a new process group, post events in ≤ 1 s batches, apply control messages, post exit, upload `results/` and memory, delete the run dir.

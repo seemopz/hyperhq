@@ -33,6 +33,11 @@ struct Live {
     exit: Option<oneshot::Sender<Exit>>,
     /// The runner stopped polling: signals cannot reach it, so the first one ends the run here.
     lost: bool,
+    /// A signal went out already (a stop has begun).
+    signalled: bool,
+    /// Polls in a row that did not list the fetched run.
+    missed: u8,
+    since_ms: i64,
 }
 
 #[derive(Default)]
@@ -138,6 +143,9 @@ impl Board {
                     stderr: Some(stderr_w),
                     exit: Some(exit_tx),
                     lost: false,
+                    signalled: false,
+                    missed: 0,
+                    since_ms: crate::db::now_ms(),
                 },
             );
             g.outbox
@@ -150,13 +158,19 @@ impl Board {
         let (me, run, to) = (self.clone(), run_id.to_owned(), runner.to_owned());
         tokio::spawn(async move {
             let mut buf = vec![0u8; 1 << 16];
-            while let Ok(n) = stdin_r.read(&mut buf).await {
-                if n == 0 {
+            loop {
+                let msg = match stdin_r.read(&mut buf).await {
+                    Ok(n) if n > 0 => json!({"run": run, "input": Base64::encode_string(&buf[..n])}),
+                    // The supervisor closed stdin (a task run's briefing is complete, a chat
+                    // closed): the CLI there must see the end too.
+                    _ => json!({"run": run, "eof": true}),
+                };
+                let eof = msg["eof"] == true;
+                me.lock().push(&to, msg);
+                me.notify.notify_waiters();
+                if eof {
                     break;
                 }
-                let input = Base64::encode_string(&buf[..n]);
-                me.lock().push(&to, json!({"run": run, "input": input}));
-                me.notify.notify_waiters();
             }
         });
         let (me, run, to) = (self.clone(), run_id.to_owned(), runner.to_owned());
@@ -177,6 +191,9 @@ impl Board {
                     );
                     return;
                 }
+                if let Some(l) = g.live.get_mut(&run) {
+                    l.signalled = true;
+                }
                 g.push(&to, json!({"run": run, "signal": signal_name(sig)}));
                 drop(g);
                 me.notify.notify_waiters();
@@ -195,10 +212,12 @@ impl Board {
             notified.as_mut().enable();
             {
                 let mut g = self.lock();
+                // Jobs stay offered until fetched: an answer lost on the way (a half-open
+                // connection after sleep) must not lose the run.
                 if let Some(o) = g.outbox.get_mut(runner)
                     && (!o.jobs.is_empty() || !o.control.is_empty())
                 {
-                    return (std::mem::take(&mut o.jobs), std::mem::take(&mut o.control));
+                    return (o.jobs.clone(), std::mem::take(&mut o.control));
                 }
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -212,7 +231,11 @@ impl Board {
         let mut g = self.lock();
         let l = g.live.get_mut(run).filter(|l| l.runner == runner)?;
         l.fetched = true;
-        Some(l.job.clone())
+        let job = l.job.clone();
+        if let Some(o) = g.outbox.get_mut(runner) {
+            o.jobs.retain(|j| j != run);
+        }
+        Some(job)
     }
 
     /// Stream lines from the runner into the run's stdout. False: not this runner's live run.
@@ -248,17 +271,27 @@ impl Board {
         true
     }
 
-    /// What a poll says the runner is running. A fetched run it no longer lists ended without
-    /// an exit report: it ends here as a crash. A run it lists that is not live here (the worker
-    /// restarted, or the run was given up) is killed there.
+    /// What a poll says the runner is running. A fetched run it does not list in two polls in a
+    /// row ended without an exit report (one poll may have been built before the fetch): it ends
+    /// here as a crash. A run it lists that is not live here (the worker restarted, or the run
+    /// was given up) is killed there.
     pub fn reported(&self, runner: &str, runs: &[String]) {
         let mut g = self.lock();
-        let gone: Vec<String> = g
+        let mut gone = Vec::new();
+        for (id, l) in g
             .live
-            .iter()
-            .filter(|(id, l)| l.runner == runner && l.fetched && l.exit.is_some() && !runs.contains(id))
-            .map(|(id, _)| id.clone())
-            .collect();
+            .iter_mut()
+            .filter(|(_, l)| l.runner == runner && l.fetched && l.exit.is_some())
+        {
+            if runs.contains(id) {
+                l.missed = 0;
+            } else {
+                l.missed += 1;
+                if l.missed >= 2 {
+                    gone.push(id.clone());
+                }
+            }
+        }
         for id in gone {
             if let Some(mut e) = g.end(&id, Exit::default()) {
                 tokio::spawn(async move {
@@ -291,21 +324,62 @@ impl Board {
         v
     }
 
-    /// The runner went quiet: its live runs can no longer be signalled, so the first signal of
-    /// each ends it here. Returns them, for the scheduler to stop as `HostLost`.
+    /// The runner went quiet: its live runs can no longer be signalled, so the next signal of
+    /// each ends it here. A run whose stop began already ends now (its signals went nowhere).
+    /// Returns the others, for the scheduler to stop as `HostLost`.
     pub fn lose(&self, runner: &str) -> Vec<String> {
-        let mut g = self.lock();
-        g.live
-            .iter_mut()
-            .filter(|(_, l)| l.runner == runner && l.exit.is_some())
-            .map(|(id, l)| {
-                l.lost = true;
-                id.clone()
-            })
-            .collect()
+        self.lose_where(|_, l| l.runner == runner)
     }
 
-    /// Drops a finished run: its pick, its pipes and anything still queued for it.
+    /// Like `lose`, for runs whose job no runner fetched since `before_ms`.
+    pub fn lose_unfetched(&self, before_ms: i64) -> Vec<String> {
+        self.lose_where(|_, l| !l.fetched && l.since_ms < before_ms)
+    }
+
+    fn lose_where(&self, pick: impl Fn(&str, &Live) -> bool) -> Vec<String> {
+        let mut g = self.lock();
+        let ids: Vec<String> = g
+            .live
+            .iter()
+            .filter(|(id, l)| l.exit.is_some() && !l.lost && pick(id, l))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut stop = Vec::new();
+        for id in ids {
+            let l = g.live.get_mut(&id).expect("listed above");
+            l.lost = true;
+            if l.signalled {
+                g.end(
+                    &id,
+                    Exit {
+                        code: None,
+                        signal: Some(Signal::SIGKILL as i32),
+                    },
+                );
+            } else {
+                stop.push(id);
+            }
+        }
+        stop
+    }
+
+    /// The worker stops: every remote run is told to end (best effort) and ends here at its next
+    /// signal, whether its runner answers or not.
+    pub fn shutdown(&self) {
+        let mut g = self.lock();
+        let live: Vec<(String, String)> = g.live.iter().map(|(id, l)| (id.clone(), l.runner.clone())).collect();
+        for (id, runner) in live {
+            g.push(&runner, json!({"run": id, "signal": "KILL"}));
+            if let Some(l) = g.live.get_mut(&id) {
+                l.lost = true;
+            }
+        }
+        drop(g);
+        self.notify.notify_waiters();
+    }
+
+    /// Drops a finished run: its pick, its pipes and its unfetched job. Control messages stay:
+    /// a stop or kill sent at the end must still reach the runner.
     pub fn forget(&self, run_id: &str) {
         let mut g = self.lock();
         g.picks.remove(run_id);
@@ -313,7 +387,6 @@ impl Board {
             && let Some(o) = g.outbox.get_mut(&l.runner)
         {
             o.jobs.retain(|j| j != run_id);
-            o.control.retain(|c| c["run"] != run_id);
         }
     }
 
@@ -351,6 +424,10 @@ pub fn write_part(
     body: &[u8],
 ) -> anyhow::Result<Result<(), PartError>> {
     use std::io::Write;
+    // `results` sat in a task folder agents could write before the task moved to a runner.
+    if std::fs::symlink_metadata(base).is_ok_and(|m| !m.is_dir()) {
+        return Ok(Err(PartError::NotPlain));
+    }
     let mut at = base.to_owned();
     std::fs::create_dir_all(&at)?;
     let comps: Vec<_> = rel.components().collect();
@@ -366,10 +443,20 @@ pub fn write_part(
             Err(_) => {}
         }
     }
+    use std::os::unix::fs::OpenOptionsExt;
+    let nofollow = nix::fcntl::OFlag::O_NOFOLLOW.bits();
     let mut f = if offset == 0 {
-        std::fs::File::create(&at)?
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(nofollow)
+            .open(&at)?
     } else {
-        let f = std::fs::OpenOptions::new().append(true).open(&at)?;
+        let f = std::fs::OpenOptions::new()
+            .append(true)
+            .custom_flags(nofollow)
+            .open(&at)?;
         if f.metadata()?.len() != offset {
             return Ok(Err(PartError::Gap));
         }
@@ -456,5 +543,35 @@ mod tests {
             "a is full, b paused"
         );
         assert_eq!(b.runner_of("r1").as_deref(), Some("a"));
+    }
+
+    #[tokio::test]
+    async fn an_unfetched_job_stays_offered_and_stdin_ends_with_eof() {
+        use tokio::io::AsyncWriteExt;
+        let b = Board::default();
+        let mut p = b.start_remote("r1", "mac", json!({"run": "r1"}));
+        assert_eq!(b.take("mac", Duration::ZERO).await.0, ["r1"]);
+        assert_eq!(
+            b.take("mac", Duration::ZERO).await.0,
+            ["r1"],
+            "offered again until fetched"
+        );
+        assert!(b.bundle("mac", "r1").is_some());
+        assert!(b.take("mac", Duration::ZERO).await.0.is_empty());
+        p.stdin.write_all(b"brief").await.unwrap();
+        drop(p.stdin);
+        let mut control = Vec::new();
+        for _ in 0..20 {
+            control.extend(b.take("mac", Duration::from_millis(100)).await.1);
+            if control.iter().any(|c| c["eof"] == true) {
+                break;
+            }
+        }
+        assert_eq!(
+            control.last().unwrap(),
+            &json!({"run": "r1", "eof": true}),
+            "{control:?}"
+        );
+        assert!(control.iter().any(|c| c["input"].is_string()));
     }
 }

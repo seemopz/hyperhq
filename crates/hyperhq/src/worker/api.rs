@@ -7385,6 +7385,15 @@ mod tests {
             "never through a link"
         );
         assert!(!outside.join("x").exists());
+        // Nor when `results` itself is the link.
+        std::fs::remove_file(results.join("link")).unwrap();
+        std::fs::remove_dir(&results).unwrap();
+        std::os::unix::fs::symlink(&outside, &results).unwrap();
+        assert_eq!(
+            put_bytes(&app, &mac, &format!("{base}/results/y?offset=0"), b"x").await,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(!outside.join("y").exists());
     }
 
     #[tokio::test]

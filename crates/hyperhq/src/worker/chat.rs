@@ -315,6 +315,8 @@ impl Scheduler {
                 Ok((label, runners))
             })
             .await?;
+        // Before the runner claim: an error here must not leave the claim behind.
+        let (labels, hosts) = self.host_wants(&chat.agent_id).await?;
         if let Some(label) = &label {
             let (now, allow) = (now_ms(), self.cfg.allow_unsandboxed_runners);
             if self
@@ -330,7 +332,6 @@ impl Scheduler {
                 return Err(ChatError::Refused(format!("{why}; try again later")));
             }
         }
-        let (labels, hosts) = self.host_wants(&chat.agent_id).await?;
         if label.is_none() && !labels.is_empty() && self.hosts_board().claim(&run_id, &hosts, &labels, &[]).is_none() {
             let missing = self.hosts_board().missing(&hosts, &labels, &[]);
             return Err(ChatError::Refused(format!(
