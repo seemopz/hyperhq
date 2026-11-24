@@ -16,7 +16,7 @@ use super::store::{self, Finish};
 use crate::adapter::RunSpec;
 use crate::db::{new_id, now_ms};
 use crate::run::outcome::{Outcome, RunReport, StopReason, decide};
-use crate::run::supervisor::{Timeouts, supervise_with_input};
+use crate::run::supervisor::{Timeouts, supervise_process};
 use crate::stream::StreamEvent;
 
 /// History lines carried into a fresh process.
@@ -298,22 +298,40 @@ impl Scheduler {
             }
             false
         };
-        // An agent tied to remote hosts chats only while one per label is usable (`hosts`). The
-        // claim itself is the check: a task run taking the last slot meanwhile means a refusal.
-        let aid = chat.agent_id.clone();
-        let runner = self
-            .db()
-            .call(move |c| Ok(super::agents::doc_of(c, &aid)?.and_then(|d| d.front.run_on)))
-            .await?;
-        if let Some(label) = runner {
-            // shortcut: chats on a runner come with remote runs (slice S2b).
-            return Err(ChatError::Refused(format!(
-                "this agent runs on runner {label}, which takes no chats yet"
-            )));
-        }
+        // An agent on a remote runner (`run_on`) chats there, while one is usable; one tied to
+        // remote hosts only while one per label is usable (`hosts`). The claim itself is the
+        // check: a task run taking the last slot meanwhile means a refusal.
         let run_id = new_id();
+        let aid = chat.agent_id.clone();
+        let (label, runners) = self
+            .db()
+            .call(move |c| {
+                let label = super::agents::doc_of(c, &aid)?.and_then(|d| d.front.run_on);
+                let runners = if label.is_some() {
+                    super::runners::list(c)?
+                } else {
+                    Vec::new()
+                };
+                Ok((label, runners))
+            })
+            .await?;
+        if let Some(label) = &label {
+            let (now, allow) = (now_ms(), self.cfg.allow_unsandboxed_runners);
+            if self
+                .runners
+                .claim(&run_id, &runners, Some(label), None, now, allow)
+                .is_none()
+            {
+                let why = runners
+                    .iter()
+                    .filter(|r| r.has_label(label))
+                    .find_map(|r| super::runners::usable(r, now, allow).err())
+                    .unwrap_or_else(|| format!("runner {label} is busy or not set up"));
+                return Err(ChatError::Refused(format!("{why}; try again later")));
+            }
+        }
         let (labels, hosts) = self.host_wants(&chat.agent_id).await?;
-        if !labels.is_empty() && self.hosts_board().claim(&run_id, &hosts, &labels, &[]).is_none() {
+        if label.is_none() && !labels.is_empty() && self.hosts_board().claim(&run_id, &hosts, &labels, &[]).is_none() {
             let missing = self.hosts_board().missing(&hosts, &labels, &[]);
             return Err(ChatError::Refused(format!(
                 "host {} is offline, paused or busy; try again later",
@@ -333,6 +351,7 @@ impl Scheduler {
             }
             Err(e) => {
                 self.hosts_board().release(&run_id);
+                self.runners.forget(&run_id);
                 Err(e.into())
             }
         }
@@ -387,20 +406,33 @@ impl Scheduler {
         let first = history_briefing(&me, &history);
 
         let dir = self.layout().company_dir.join("chats").join(&chat.id);
+        let remote = self.runners.runner_of(&run_id);
         // Everything that can fail between the run row and the process: any failure finishes the
         // run, so it never holds a chat slot as "running".
         let prepared = async {
             tokio::fs::create_dir_all(&dir).await?;
-            let place = super::place::Place::local();
+            let place = match &remote {
+                Some(r) => {
+                    let (rid, name) = (run_id.clone(), r.clone());
+                    self.db()
+                        .call(move |c| Ok(c.execute("UPDATE runs SET runner=?2 WHERE id=?1", params![rid, name])?))
+                        .await?;
+                    super::place::Place::runner(&self.runner_home(r).await?)
+                        .dir(&dir, &format!("chats/{}", chat.id))
+                        .dir(&self.run_private_dir(&run_id), &format!("runs/{run_id}"))
+                        .dir(&self.agent_memory_dir(&agent.id), &format!("memory/{}", agent.id))
+                }
+                None => super::place::Place::local(),
+            };
             let setup = self.process_setup(&run_id, &agent.id, &place).await?;
             let prompt_file = setup.private.join("prompt.md");
             tokio::fs::write(&prompt_file, format!("{}{}", agent.prompt, setup.prompt_note)).await?;
             // HyperHQ's tools as in every run (spec §8), limited to reading in a chat (see `mcp`).
             let mcp = self.write_mcp_config(&setup, &run_id, &agent.id, None, &place).await?;
-            anyhow::Ok((setup, prompt_file, mcp))
+            anyhow::Ok((setup, prompt_file, mcp, place))
         }
         .await;
-        let (setup, prompt_file, (mcp_config, programs)) = match prepared {
+        let (setup, prompt_file, (mcp_config, programs), place) = match prepared {
             Ok(p) => p,
             Err(e) => {
                 let rid = run_id.clone();
@@ -435,7 +467,11 @@ impl Scheduler {
             settings_file: Some(setup.settings_file.clone()),
             chat: true,
             resume: None,
-            sandbox: self.sandbox_plan(&setup, &dir, &dir, Vec::new()),
+            sandbox: if remote.is_some() {
+                None
+            } else {
+                self.sandbox_plan(&setup, &dir, &dir, Vec::new())
+            },
             skills_dir: setup.skills_dir.clone(),
         };
         self.mount_programs(&mut spec, &programs);
@@ -448,48 +484,61 @@ impl Scheduler {
         let this = self.clone();
         let (cid, rid, last2) = (chat.id.clone(), run_id.clone(), last.clone());
         let credential = setup.credential.clone();
+        // A failure here ends up in the run's report like any other: the run row gets finished.
+        let process = match &remote {
+            Some(r) => self
+                .remote_job(&run_id, "chat", &spec, &place, &setup, serde_json::Value::Null)
+                .await
+                .map(|job| self.runners.start_remote(&run_id, r, job)),
+            None => crate::run::supervisor::spawn_local(self.adapter.as_ref(), &spec),
+        };
         tokio::spawn(async move {
             let db = this.db().clone();
             let (cid2, rid2, this2) = (cid.clone(), rid.clone(), this.clone());
-            let report = supervise_with_input(
-                this.adapter.as_ref(),
-                &spec,
-                Timeouts {
-                    silence: None,
-                    max_run,
-                    sigint_grace: this.cfg.sigint_grace,
-                    sigterm_grace: this.cfg.sigterm_grace,
-                },
-                stop_rx,
-                Some(rx),
-                |_| {},
-                move |seq, line, ev| {
-                    *last2.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
-                    this2.note_progress(&rid2, line, ev);
-                    let (db, cid, rid, line) = (
-                        db.clone(),
-                        cid2.clone(),
-                        rid2.clone(),
-                        String::from_utf8_lossy(line).into_owned(),
-                    );
-                    let reply = match ev {
-                        StreamEvent::Result(r) => r.text.clone().filter(|t| !t.trim().is_empty()),
-                        _ => None,
-                    };
-                    tokio::spawn(async move {
-                        let _ = db
-                            .call(move |c| {
-                                store::insert_event(c, &rid, seq, now_ms(), &line)?;
-                                if let Some(text) = reply {
-                                    add_message(c, &cid, "agent", None, &text)?;
-                                }
-                                Ok(())
-                            })
-                            .await;
-                    });
-                },
-            )
-            .await;
+            let report = match process {
+                Err(e) => Err(e),
+                Ok(process) => {
+                    supervise_process(
+                        process,
+                        spec.briefing.clone(),
+                        Timeouts {
+                            silence: None,
+                            max_run,
+                            sigint_grace: this.cfg.sigint_grace,
+                            sigterm_grace: this.cfg.sigterm_grace,
+                        },
+                        stop_rx,
+                        Some(rx),
+                        |_| {},
+                        move |seq, line, ev| {
+                            *last2.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
+                            this2.note_progress(&rid2, line, ev);
+                            let (db, cid, rid, line) = (
+                                db.clone(),
+                                cid2.clone(),
+                                rid2.clone(),
+                                String::from_utf8_lossy(line).into_owned(),
+                            );
+                            let reply = match ev {
+                                StreamEvent::Result(r) => r.text.clone().filter(|t| !t.trim().is_empty()),
+                                _ => None,
+                            };
+                            tokio::spawn(async move {
+                                let _ = db
+                                    .call(move |c| {
+                                        store::insert_event(c, &rid, seq, now_ms(), &line)?;
+                                        if let Some(text) = reply {
+                                            add_message(c, &cid, "agent", None, &text)?;
+                                        }
+                                        Ok(())
+                                    })
+                                    .await;
+                            });
+                        },
+                    )
+                    .await
+                }
+            };
             this.drop_progress(&rid);
             {
                 let mut chats = this.chats.lock().await;

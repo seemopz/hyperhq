@@ -1673,6 +1673,7 @@ impl Scheduler {
     pub(super) async fn drop_private(&self, run_id: &str) {
         let _ = tokio::fs::remove_dir_all(self.run_private_dir(run_id)).await;
         self.hosts.release(run_id);
+        self.runners.forget(run_id);
     }
 
     /// The host labels an agent asks for and, if any, the company's hosts.
@@ -4435,5 +4436,61 @@ mod tests {
         f.s.runners.reported("mac", &["ghost".to_string()]);
         let (_, control) = f.s.runners.take("mac", Duration::ZERO).await;
         assert_eq!(control, vec![serde_json::json!({"run": "ghost", "signal": "KILL"})]);
+    }
+
+    #[tokio::test]
+    async fn a_chat_runs_on_the_runner_and_gets_input() {
+        use base64ct::{Base64, Encoding};
+        let f = fixture(Limits::default());
+        let a = doc_agent(&f.s, "---\nname: ios\nmodel: fake:success\nrun_on: mac\n---\np").await;
+        let aa = a.clone();
+        let chat =
+            f.s.db
+                .call(move |c| crate::worker::chat::create(c, &aa, "u1"))
+                .await
+                .unwrap();
+        let refused = f.s.chat_send(&chat.id, "u1", "hello").await;
+        assert!(
+            matches!(&refused, Err(crate::worker::chat::ChatError::Refused(m)) if m.contains("runner mac")),
+            "{refused:?}"
+        );
+        runner(&f.s, "mac", &[], true).await;
+        f.s.chat_send(&chat.id, "u1", "hello").await.unwrap();
+        let (run, job) = next_job(&f.s, "mac").await.expect("the chat runs on the runner");
+        assert_eq!(job["kind"], "chat");
+        assert_eq!(job["workdir"], format!("/Users/admin/hyperhq/chats/{}", chat.id));
+        assert_eq!(run_runner_of(&f.s, &run).await.as_deref(), Some("mac"));
+        let input = |control: Vec<serde_json::Value>| {
+            control
+                .iter()
+                .filter_map(|c| c["input"].as_str())
+                .map(|i| String::from_utf8(Base64::decode_vec(i).unwrap()).unwrap())
+                .collect::<String>()
+        };
+        let (_, control) = f.s.runners.take("mac", Duration::from_secs(2)).await;
+        assert!(input(control).contains("hello"));
+        f.s.chat_send(&chat.id, "u1", "again").await.unwrap();
+        let (_, control) = f.s.runners.take("mac", Duration::from_secs(2)).await;
+        assert!(input(control).contains("again"));
+        assert!(f.s.chat_close(&chat.id).await);
+        f.s.runners
+            .exit(
+                "mac",
+                &run,
+                crate::run::supervisor::Exit {
+                    code: Some(0),
+                    signal: None,
+                },
+                "",
+            )
+            .await;
+        // Chats are not in `wait_idle`: wait for the chat's run to let go of the runner.
+        for _ in 0..100 {
+            if f.s.runners.in_use("mac") == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(f.s.runners.in_use("mac"), 0);
     }
 }
