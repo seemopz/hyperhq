@@ -2463,6 +2463,9 @@ async fn task_runs(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiRes
                 if !waiting.is_empty() {
                     v["waiting_for_hosts"] = json!(waiting);
                 }
+                if let Some(label) = waiting_for_runner(c, &r.agent_id)? {
+                    v["waiting_for_runner"] = json!(label);
+                }
             }
             out.push(v);
         }
@@ -2524,6 +2527,9 @@ async fn queued_runs(State(st): S, actor: Actor) -> ApiResult<Json<Vec<serde_jso
             let waiting = waiting_for_hosts(c, sched.hosts_board(), &r.agent_id, r.task_id.as_deref())?;
             if !waiting.is_empty() {
                 v["waiting_for_hosts"] = json!(waiting);
+            }
+            if let Some(label) = waiting_for_runner(c, &r.agent_id)? {
+                v["waiting_for_runner"] = json!(label);
             }
             out.push(v);
         }
@@ -3986,6 +3992,11 @@ async fn runner_poll(
     })
     .await?;
     Ok(Json(json!({"jobs": [], "control": []})))
+}
+
+/// The runner label a queued run of `agent` waits for (`run_on`).
+fn waiting_for_runner(c: &Connection, agent: &str) -> anyhow::Result<Option<String>> {
+    Ok(agents::doc_of(c, agent)?.and_then(|d| d.front.run_on))
 }
 
 async fn list_hosts(State(st): S, actor: Actor) -> ApiResult<Json<Vec<serde_json::Value>>> {
@@ -7179,6 +7190,30 @@ mod tests {
         assert_eq!(q[0]["waiting_for_hosts"], json!(["xcode"]), "{q}");
         let (_, rs) = call(&app, "GET", &format!("/tasks/{t}/runs"), json!(null)).await;
         assert_eq!(rs[0]["waiting_for_hosts"], json!(["xcode"]), "{rs}");
+    }
+
+    #[tokio::test]
+    async fn queued_run_says_which_runner_it_waits_for() {
+        let (app, st, _d) = app();
+        let (a, t) = st
+            .sched
+            .db()
+            .call(|c| {
+                let doc =
+                    agents::parse("---\nname: ios\nmodel: m\nrun_on: mac\n---\njob").map_err(|e| anyhow::anyhow!(e))?;
+                let a = agents::save(c, None, &doc, audit::Who::SYSTEM)
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?
+                    .id;
+                let t = store::insert_simple_task(c, "t", "d", Some(&a))?.id;
+                Ok((a, t))
+            })
+            .await
+            .unwrap();
+        st.sched.enqueue(&a, &t, "assignment").await.unwrap();
+        let (_, q) = call(&app, "GET", "/queue", json!(null)).await;
+        assert_eq!(q[0]["waiting_for_runner"], "mac", "{q}");
+        let (_, rs) = call(&app, "GET", &format!("/tasks/{t}/runs"), json!(null)).await;
+        assert_eq!(rs[0]["waiting_for_runner"], "mac", "{rs}");
     }
 
     #[tokio::test]

@@ -51,6 +51,7 @@ export const queuedNote = (r: Run, now: number) =>
   r.status !== "queued" ? null
     : r.not_before_ms > now ? `retry at ${when(r.not_before_ms)}`
     : r.waiting_for_hosts?.length ? `waiting for host ${r.waiting_for_hosts.join(", ")}`
+    : r.waiting_for_runner ? `waiting for runner ${r.waiting_for_runner}`
     : "waiting to start";
 const runTone = (r: Run) => (r.status === "running" ? "sky" : failed(r) ? "warn" : "muted");
 const PRIO: Record<string, [string, string]> = { urgent: ["!!", "warn"], high: ["!", "vio"], low: ["↓", "muted"] };

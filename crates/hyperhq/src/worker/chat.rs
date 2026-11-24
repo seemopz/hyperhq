@@ -300,6 +300,17 @@ impl Scheduler {
         };
         // An agent tied to remote hosts chats only while one per label is usable (`hosts`). The
         // claim itself is the check: a task run taking the last slot meanwhile means a refusal.
+        let aid = chat.agent_id.clone();
+        let runner = self
+            .db()
+            .call(move |c| Ok(super::agents::doc_of(c, &aid)?.and_then(|d| d.front.run_on)))
+            .await?;
+        if let Some(label) = runner {
+            // shortcut: chats on a runner come with remote runs (slice S2b).
+            return Err(ChatError::Refused(format!(
+                "this agent runs on runner {label}, which takes no chats yet"
+            )));
+        }
         let run_id = new_id();
         let (labels, hosts) = self.host_wants(&chat.agent_id).await?;
         if !labels.is_empty() && self.hosts_board().claim(&run_id, &hosts, &labels, &[]).is_none() {

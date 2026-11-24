@@ -41,6 +41,7 @@ describe("task page", () => {
   it("says which remote host a due run waits for", () => {
     const run = { status: "queued", not_before_ms: 0, waiting_for_hosts: ["xcode"] } as Run;
     expect(queuedNote(run, 1)).toBe("waiting for host xcode");
+    expect(queuedNote({ ...run, waiting_for_hosts: undefined, waiting_for_runner: "mac" }, 1)).toBe("waiting for runner mac");
   });
 
   it("renders bubbles, events and the typing line as text", () => {

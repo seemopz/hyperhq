@@ -753,17 +753,21 @@ impl Scheduler {
         let (queued, running, hosts, wants, mut bound) = self
             .db
             .call(move |c| {
-                let queued = store::queued_runs(c, now)?;
-                // Remote hosts (`hosts`): the labels each waiting agent asks for.
+                let mut queued = store::queued_runs(c, now)?;
+                // Remote hosts (`hosts`): the labels each waiting agent asks for. An agent that
+                // runs on a remote runner (`run_on`) never starts here: it waits for its runner.
                 let mut wants: HashMap<String, Vec<String>> = HashMap::new();
+                let mut on_runner = std::collections::HashSet::new();
                 for r in &queued {
                     if !wants.contains_key(&r.agent_id) {
-                        let labels = super::agents::doc_of(c, &r.agent_id)?
-                            .map(|d| d.front.hosts)
-                            .unwrap_or_default();
-                        wants.insert(r.agent_id.clone(), labels);
+                        let front = super::agents::doc_of(c, &r.agent_id)?.map(|d| d.front);
+                        if front.as_ref().is_some_and(|f| f.run_on.is_some()) {
+                            on_runner.insert(r.agent_id.clone());
+                        }
+                        wants.insert(r.agent_id.clone(), front.map(|f| f.hosts).unwrap_or_default());
                     }
                 }
+                queued.retain(|r| !on_runner.contains(&r.agent_id));
                 let hosts = if wants.values().any(|l| !l.is_empty()) {
                     super::hosts::list(c)?
                 } else {
@@ -3932,5 +3936,28 @@ mod tests {
         assert_eq!(cfg["mcpServers"]["hyperhq"]["command"], exe.display().to_string());
         assert!(cfg["mcpServers"]["gh"].is_object());
         f.s.drop_private(&r).await;
+    }
+
+    #[tokio::test]
+    async fn a_run_on_agent_waits_and_never_starts_here() {
+        let f = fixture(Limits::default());
+        let a = doc_agent(&f.s, "---\nname: ios\nmodel: fake:success\nrun_on: mac\n---\np").await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 0);
+        assert_eq!(f.s.tick().await.unwrap(), 0);
+        wait_idle(&f.s).await;
+        assert_eq!(runs(&f.s, &t).await[0].status, "queued");
+        assert!(!f.s.cfg.tasks_dir.join(&t).join(".fake-claude").exists());
+        let chat =
+            f.s.db
+                .call(move |c| crate::worker::chat::create(c, &a, "u1"))
+                .await
+                .unwrap();
+        let refused = f.s.chat_send(&chat.id, "u1", "hello").await;
+        assert!(
+            matches!(&refused, Err(crate::worker::chat::ChatError::Refused(m)) if m.contains("runner mac")),
+            "{refused:?}"
+        );
     }
 }
