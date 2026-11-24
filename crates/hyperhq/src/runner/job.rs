@@ -12,14 +12,15 @@ use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
 
-use super::Runner;
+use super::{Input, Runner};
 use crate::worker::place::{RUNNER_EXE, SERVER_PLACEHOLDER};
 
 /// Upload parts stay well below the front's 16 MiB body limit.
 const PART: usize = 8 << 20;
 const STDERR_TAIL: usize = 16 * 1024;
+const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn private_dir(p: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(p)
@@ -32,8 +33,13 @@ fn write_private(p: &Path, data: &[u8]) -> std::io::Result<()> {
         .create(true)
         .truncate(true)
         .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
         .open(p)?
         .write_all(data)
+}
+
+fn decode(v: &Value) -> anyhow::Result<Vec<u8>> {
+    Base64::decode_vec(v.as_str().unwrap_or("")).map_err(|e| anyhow::anyhow!("bad base64 in the job: {e}"))
 }
 
 /// A relative path from the job: plain names only.
@@ -44,7 +50,7 @@ fn rel(p: &str) -> anyhow::Result<PathBuf> {
 /// The run's private folder, as the server prepared it; `@SERVER@` and the runner's own binary are
 /// put into `mcp.json`.
 fn write_private_dir(r: &Runner, dir: &Path, job: &Value) -> anyhow::Result<()> {
-    if dir.exists() {
+    if std::fs::symlink_metadata(dir).is_ok() {
         std::fs::remove_dir_all(dir)?;
     }
     private_dir(dir)?;
@@ -52,8 +58,9 @@ fn write_private_dir(r: &Runner, dir: &Path, job: &Value) -> anyhow::Result<()> 
         private_dir(&dir.join(rel(d)?))?;
     }
     for (name, b64) in job["files"].as_object().into_iter().flatten() {
-        let mut data = Base64::decode_vec(b64.as_str().unwrap_or("")).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut data = decode(b64)?;
         if name == "mcp.json" {
+            // Both are plain paths/URLs without quotes or backslashes (checked when configured).
             let text = String::from_utf8(data)?
                 .replace(SERVER_PLACEHOLDER, &r.server)
                 .replace(RUNNER_EXE, &r.exe.display().to_string());
@@ -68,6 +75,19 @@ fn write_private_dir(r: &Runner, dir: &Path, job: &Value) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// The agent's memory from the server. Written only along plain folders: a link an earlier run
+/// planted there (to `runner.toml`, say) is skipped, never followed.
+pub(super) fn write_memory(dir: &Path, files: &Value) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for (name, b64) in files.as_object().into_iter().flatten() {
+        let data = decode(b64)?;
+        if crate::worker::remote::write_part(dir, &rel(name)?, 0, &data)?.is_err() {
+            tracing::warn!(file = %name, "memory file skipped: a link or a file is in the way");
+        }
+    }
+    Ok(())
+}
+
 /// Clones the task's repository into `workdir` (once) on the branch `task/<id>`.
 async fn clone(repo: &Value, workdir: &Path, private: &Path) -> anyhow::Result<()> {
     let (Some(url), Some(branch)) = (repo["url"].as_str(), repo["branch"].as_str()) else {
@@ -76,91 +96,127 @@ async fn clone(repo: &Value, workdir: &Path, private: &Path) -> anyhow::Result<(
     if workdir.join(".git").is_dir() {
         return Ok(());
     }
-    let mut auth = Vec::new();
-    // The run's own GITHUB_TOKEN secret opens GitHub over https; other URLs need what this user has.
+    // The run's own GITHUB_TOKEN secret opens GitHub over https; other URLs need what this user
+    // has. Through git's environment config, not argv, so `ps` does not show it.
+    let mut auth: Vec<(String, String)> = Vec::new();
     if url.starts_with("https://github.com/")
         && let Ok(token) = std::fs::read_to_string(private.join("secrets/GITHUB_TOKEN"))
     {
         let basic = Base64::encode_string(format!("x-access-token:{}", token.trim()).as_bytes());
         auth = vec![
-            "-c".to_owned(),
-            format!("http.extraHeader=Authorization: Basic {basic}"),
+            ("GIT_CONFIG_COUNT".into(), "1".into()),
+            ("GIT_CONFIG_KEY_0".into(), "http.extraHeader".into()),
+            ("GIT_CONFIG_VALUE_0".into(), format!("Authorization: Basic {basic}")),
         ];
     }
-    let git = |args: Vec<String>, cwd: Option<&Path>| {
+    let git = |args: &[&str], cwd: Option<&Path>| {
         let mut c = tokio::process::Command::new("git");
-        c.args(&auth).args(args).env("GIT_TERMINAL_PROMPT", "0");
+        c.args(args)
+            .envs(auth.iter().map(|(k, v)| (k, v)))
+            .env("GIT_TERMINAL_PROMPT", "0");
         if let Some(d) = cwd {
             c.current_dir(d);
         }
+        c.kill_on_drop(true);
         c
     };
-    let out = git(vec!["clone".into(), url.into(), workdir.display().to_string()], None)
-        .output()
-        .await?;
-    anyhow::ensure!(
-        out.status.success(),
-        "git clone failed: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    let remote = format!("origin/{branch}");
-    let has = git(
-        vec!["rev-parse".into(), "--verify".into(), "-q".into(), remote.clone()],
-        Some(workdir),
-    )
-    .output()
-    .await?
-    .status
-    .success();
-    let mut args = vec!["checkout".to_owned(), "-B".to_owned(), branch.to_owned()];
-    if has {
-        args.push(remote);
+    let work = workdir.display().to_string();
+    let fresh = async {
+        let out = git(&["clone", "--", url, &work], None).output().await?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git clone failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        let remote = format!("origin/{branch}");
+        let has = git(&["rev-parse", "--verify", "-q", &remote], Some(workdir))
+            .output()
+            .await?
+            .status
+            .success();
+        let mut args = vec!["checkout", "-B", branch];
+        if has {
+            args.push(&remote);
+        }
+        let out = git(&args, Some(workdir)).output().await?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git checkout failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        anyhow::Ok(())
+    };
+    let done = tokio::time::timeout(CLONE_TIMEOUT, fresh)
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("git clone took longer than {CLONE_TIMEOUT:?}")));
+    if done.is_err() {
+        // A half-made clone would be taken as done by the next run.
+        let _ = std::fs::remove_dir_all(workdir);
     }
-    let out = git(args, Some(workdir)).output().await?;
-    anyhow::ensure!(
-        out.status.success(),
-        "git checkout failed: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    Ok(())
+    done
 }
 
-/// Sends every file below `dir` as `kind` (`results` or `memory`), in parts.
-async fn upload(r: &Runner, run: &str, kind: &str, dir: &Path) -> anyhow::Result<()> {
-    // shortcut: every file goes up after every run; send only changed files if that gets slow.
+/// The regular files below `dir` to send, by relative path. Links are never followed (an agent
+/// could point one at the runner's token), and `.claude` is never sent.
+pub(super) fn files_to_upload(dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return out;
+    }
     let mut todo = vec![dir.to_owned()];
     while let Some(d) = todo.pop() {
-        let Ok(mut rd) = tokio::fs::read_dir(&d).await else {
-            continue;
-        };
-        while let Some(e) = rd.next_entry().await? {
-            let t = e.file_type().await?;
-            if t.is_dir() {
-                if e.file_name() != ".claude" {
-                    todo.push(e.path());
-                }
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            if e.file_name() == ".claude" {
                 continue;
             }
-            if !t.is_file() {
-                continue;
-            }
+            let Ok(t) = e.file_type() else { continue };
             let path = e.path();
-            let rel = path.strip_prefix(dir)?.to_string_lossy().into_owned();
-            let data = tokio::fs::read(&path).await?;
-            let mut offset = 0;
-            loop {
-                let part = data[offset..].iter().take(PART).copied().collect::<Vec<u8>>();
-                let url = format!(
-                    "{}/api/company/runner/runs/{run}/files/{kind}/{}?offset={offset}",
-                    r.server,
-                    rel.split('/').map(percent).collect::<Vec<_>>().join("/")
-                );
-                let resp = r.http.put(url).bearer_auth(&r.token).body(part.clone()).send().await?;
-                anyhow::ensure!(resp.status().is_success(), "upload of {rel}: {}", resp.status());
-                offset += part.len();
-                if offset >= data.len() {
-                    break;
-                }
+            if t.is_dir() {
+                todo.push(path);
+            } else if t.is_file()
+                && let Ok(rel) = path.strip_prefix(dir)
+            {
+                out.push((rel.to_string_lossy().into_owned(), path));
+            }
+        }
+    }
+    out
+}
+
+/// Sends every file below `dir` as `kind` (`results` or `memory`), in parts. A file the server
+/// refuses (4xx: a name it does not take, a link in the way there) is skipped; only an unreachable
+/// or failing server is an error worth retrying.
+async fn upload(r: &Runner, run: &str, kind: &str, dir: &Path) -> anyhow::Result<()> {
+    // shortcut: every file goes up after every run; send only changed files if that gets slow.
+    let dir = dir.to_owned();
+    let files = tokio::task::spawn_blocking(move || files_to_upload(&dir)).await?;
+    'files: for (rel, path) in files {
+        let data = tokio::fs::read(&path).await?;
+        let mut offset = 0;
+        loop {
+            let end = (offset + PART).min(data.len());
+            let url = format!(
+                "{}/api/company/runner/runs/{run}/files/{kind}/{}?offset={offset}",
+                r.server,
+                rel.split('/').map(percent).collect::<Vec<_>>().join("/")
+            );
+            let resp = r
+                .http
+                .put(url)
+                .bearer_auth(&r.token)
+                .body(data[offset..end].to_vec())
+                .timeout(UPLOAD_TIMEOUT)
+                .send()
+                .await?;
+            if resp.status().is_client_error() {
+                tracing::warn!(run = %run, file = %rel, status = %resp.status(), "the server refused a file; skipped");
+                continue 'files;
+            }
+            anyhow::ensure!(resp.status().is_success(), "upload of {rel}: {}", resp.status());
+            offset = end;
+            if offset >= data.len() {
+                break;
             }
         }
     }
@@ -192,9 +248,9 @@ async fn report(r: &Runner, run: &str, job: &Value, exit: &Value) {
             let resp = r
                 .post(&format!("runs/{run}/exit"), exit, Duration::from_secs(30))
                 .await?;
-            // 404: the server gave the run up meanwhile (it was requeued); nothing more to say.
+            // 4xx: the server gave the run up meanwhile (it was requeued); nothing more to say.
             anyhow::ensure!(
-                resp.status().is_success() || resp.status() == reqwest::StatusCode::NOT_FOUND,
+                resp.status().is_success() || resp.status().is_client_error(),
                 "exit report: {}",
                 resp.status()
             );
@@ -218,32 +274,32 @@ async fn report(r: &Runner, run: &str, job: &Value, exit: &Value) {
     }
 }
 
-pub(super) async fn run(
-    r: &Runner,
-    id: &str,
-    mut input: mpsc::UnboundedReceiver<Option<Vec<u8>>>,
-) -> anyhow::Result<()> {
-    let resp = r
-        .post(&format!("jobs/{id}"), &Value::Null, Duration::from_secs(60))
-        .await?;
-    anyhow::ensure!(resp.status().is_success(), "fetching the job: {}", resp.status());
-    let job: Value = resp.json().await?;
+/// Removes the run's private folder (token, secrets, credential), then reports.
+async fn finish(r: &Runner, run: &str, job: &Value, private: &Path, exit: Value) {
+    let _ = std::fs::remove_dir_all(private);
+    report(r, run, job, &exit).await;
+}
+
+/// Fetches and runs job `id`. `Err` only when the fetch failed: the job is offered again, and its
+/// input goes back to wait for it.
+pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (anyhow::Error, Input)> {
+    let fetched = async {
+        let resp = r
+            .post(&format!("jobs/{id}"), &Value::Null, Duration::from_secs(60))
+            .await?;
+        anyhow::ensure!(resp.status().is_success(), "fetching the job: {}", resp.status());
+        anyhow::Ok(resp.json::<Value>().await?)
+    }
+    .await;
+    let job = match fetched {
+        Ok(j) => j,
+        Err(e) => return Err((e, input)),
+    };
     let private = r.data.join("runs").join(id);
     let prepared = async {
         write_private_dir(r, &private, &job)?;
         if let Some(dir) = job["memory"]["dir"].as_str() {
-            let dir = Path::new(dir);
-            std::fs::create_dir_all(dir)?;
-            for (name, b64) in job["memory"]["files"].as_object().into_iter().flatten() {
-                let path = dir.join(rel(name)?);
-                if let Some(p) = path.parent() {
-                    std::fs::create_dir_all(p)?;
-                }
-                std::fs::write(
-                    &path,
-                    Base64::decode_vec(b64.as_str().unwrap_or("")).map_err(|e| anyhow::anyhow!("{e}"))?,
-                )?;
-            }
+            write_memory(Path::new(dir), &job["memory"]["files"])?;
         }
         if let Some(dir) = job["task"]["dir"].as_str() {
             std::fs::create_dir_all(Path::new(dir).join("results"))?;
@@ -257,18 +313,22 @@ pub(super) async fn run(
     let workdir = match prepared {
         Ok(w) => w,
         Err(e) => {
-            let exit =
-                json!({"code": null, "signal": null, "stderr": format!("the runner could not prepare the run: {e:#}")});
-            report(r, id, &job, &exit).await;
-            let _ = std::fs::remove_dir_all(&private);
+            let stderr = format!("the runner could not prepare the run: {e:#}");
+            finish(
+                r,
+                id,
+                &job,
+                &private,
+                json!({"code": null, "signal": null, "stderr": stderr}),
+            )
+            .await;
             return Ok(());
         }
     };
     let early = r.lock().get(id).and_then(|l| l.early);
     if let Some(sig) = early {
         let exit = json!({"code": null, "signal": sig as i32, "stderr": "stopped before the CLI started"});
-        report(r, id, &job, &exit).await;
-        let _ = std::fs::remove_dir_all(&private);
+        finish(r, id, &job, &private, exit).await;
         return Ok(());
     }
     let args: Vec<String> = serde_json::from_value(job["args"].clone()).unwrap_or_default();
@@ -290,9 +350,15 @@ pub(super) async fn run(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            let exit = json!({"code": null, "signal": null, "stderr": format!("starting {}: {e}", r.claude.display())});
-            report(r, id, &job, &exit).await;
-            let _ = std::fs::remove_dir_all(&private);
+            let stderr = format!("starting {}: {e}", r.claude.display());
+            finish(
+                r,
+                id,
+                &job,
+                &private,
+                json!({"code": null, "signal": null, "stderr": stderr}),
+            )
+            .await;
             return Ok(());
         }
     };
@@ -323,17 +389,21 @@ pub(super) async fn run(
         }
         String::from_utf8_lossy(&tail).into_owned()
     });
-    // Lines go up in batches: whatever arrived within a second, sent together.
-    let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
-    let mut batch = String::new();
+    // Lines go up in batches: whatever arrived within a second, sent together. Bytes, not text: a
+    // line that is not UTF-8 must not stop the reading (the CLI would block on a full pipe).
+    let mut out = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut line = Vec::new();
+    let mut batch = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut open = true;
     let status = loop {
         tokio::select! {
-            line = lines.next_line(), if open => match line {
-                Ok(Some(l)) => {
-                    batch.push_str(&l);
-                    batch.push('\n');
+            read = out.read_until(b'\n', &mut line), if open => match read {
+                Ok(n) if n > 0 => {
+                    batch.append(&mut line);
+                    if !batch.ends_with(b"\n") {
+                        batch.push(b'\n');
+                    }
                     if batch.len() > 256 * 1024 {
                         send_events(r, id, &mut batch).await;
                     }
@@ -341,18 +411,25 @@ pub(super) async fn run(
                 _ => open = false,
             },
             _ = tick.tick() => send_events(r, id, &mut batch).await,
-            status = child.wait() => break status?,
+            status = child.wait() => break status,
         }
     };
+    if let Some(l) = r.lock().get_mut(id) {
+        // Reaped: the group id may belong to someone else soon.
+        l.pgid = None;
+        l.early = None;
+    }
     if let Some(pgid) = pgid {
         // Whatever the CLI left behind in its group goes with it.
         let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
     }
     if open {
         let drain = async {
-            while let Ok(Some(l)) = lines.next_line().await {
-                batch.push_str(&l);
-                batch.push('\n');
+            while let Ok(n) = out.read_until(b'\n', &mut line).await {
+                if n == 0 {
+                    break;
+                }
+                batch.append(&mut line);
             }
         };
         let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
@@ -364,13 +441,15 @@ pub(super) async fn run(
         .and_then(Result::ok)
         .unwrap_or_default();
     use std::os::unix::process::ExitStatusExt;
-    let exit = json!({"code": status.code(), "signal": status.signal(), "stderr": stderr});
-    report(r, id, &job, &exit).await;
-    let _ = std::fs::remove_dir_all(&private);
+    let exit = match status {
+        Ok(s) => json!({"code": s.code(), "signal": s.signal(), "stderr": stderr}),
+        Err(e) => json!({"code": null, "signal": null, "stderr": format!("waiting for the CLI: {e}")}),
+    };
+    finish(r, id, &job, &private, exit).await;
     Ok(())
 }
 
-async fn send_events(r: &Runner, run: &str, batch: &mut String) {
+async fn send_events(r: &Runner, run: &str, batch: &mut Vec<u8>) {
     if batch.is_empty() {
         return;
     }
@@ -383,8 +462,55 @@ async fn send_events(r: &Runner, run: &str, batch: &mut String) {
         .timeout(Duration::from_secs(30))
         .send()
         .await;
-    if let Err(e) = sent {
+    match sent {
+        Ok(resp) if resp.status().is_success() => {}
         // shortcut: lines lost while the server is out of reach; the run is stopped then anyway.
-        tracing::warn!(run = %run, "sending events failed: {e:#}");
+        Ok(resp) => tracing::warn!(run = %run, status = %resp.status(), "events refused"),
+        Err(e) => tracing::warn!(run = %run, "sending events failed: {e:#}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uploads_never_follow_links_and_skip_claude() {
+        let d = tempfile::tempdir().unwrap();
+        let results = d.path().join("results");
+        std::fs::create_dir_all(results.join("sub")).unwrap();
+        std::fs::write(results.join("a.txt"), "a").unwrap();
+        std::fs::write(results.join("sub/b.txt"), "b").unwrap();
+        std::fs::write(results.join(".claude"), "planted").unwrap();
+        std::fs::create_dir_all(results.join("x/.claude")).unwrap();
+        std::fs::write(results.join("x/.claude/settings.json"), "{}").unwrap();
+        let secret = d.path().join("token");
+        std::fs::write(&secret, "ghq_rk_x").unwrap();
+        std::os::unix::fs::symlink(&secret, results.join("leak")).unwrap();
+        std::os::unix::fs::symlink(d.path(), results.join("up")).unwrap();
+        let mut got: Vec<String> = files_to_upload(&results).into_iter().map(|(r, _)| r).collect();
+        got.sort();
+        assert_eq!(got, ["a.txt", "sub/b.txt"]);
+        let linked = d.path().join("linked");
+        std::os::unix::fs::symlink(&results, &linked).unwrap();
+        assert!(
+            files_to_upload(&linked).is_empty(),
+            "a results folder that is a link sends nothing"
+        );
+    }
+
+    #[test]
+    fn memory_files_never_write_through_a_link() {
+        let d = tempfile::tempdir().unwrap();
+        let memory = d.path().join("memory/a1");
+        std::fs::create_dir_all(&memory).unwrap();
+        let target = d.path().join("runner.toml");
+        std::fs::write(&target, "server = 1").unwrap();
+        std::os::unix::fs::symlink(&target, memory.join("MEMORY.md")).unwrap();
+        let files =
+            json!({"MEMORY.md": Base64::encode_string(b"server = 2"), "notes/n.md": Base64::encode_string(b"n")});
+        write_memory(&memory, &files).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "server = 1");
+        assert_eq!(std::fs::read_to_string(memory.join("notes/n.md")).unwrap(), "n");
     }
 }

@@ -1,0 +1,4 @@
+{"emit":{"type":"system","subtype":"init","session_id":"fake-session","model":"fake"}}
+{"write_file":{"path":"results/.claude","content":"planted\n"}}
+{"write_file":{"path":"results/ok.txt","content":"fine\n"}}
+{"emit":{"type":"result","subtype":"success","is_error":false,"result":"Done.","num_turns":1,"session_id":"fake-session"}}

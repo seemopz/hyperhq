@@ -45,11 +45,18 @@ struct RunnerToml {
     lost_after_secs: u64,
 }
 
-/// What the runner knows about a run it took, from the fetch until its exit was reported.
+pub(super) type Input = mpsc::UnboundedReceiver<Option<Vec<u8>>>;
+
+/// What the runner knows about a run, from the poll that offered it until its exit was reported.
 struct Live {
-    /// Chat input and the briefing for the CLI's stdin; `None` closes it.
+    /// Chat input and the briefing for the CLI's stdin; `None` closes it. Kept from the offer
+    /// on: the server sends each message once.
     input: mpsc::UnboundedSender<Option<Vec<u8>>>,
-    /// The CLI's process group once it runs.
+    /// The receiving end until a job task takes it.
+    waiting: Option<Input>,
+    /// A job task works on it (fetching, preparing, running or reporting).
+    started: bool,
+    /// The CLI's process group while it runs.
     pgid: Option<i32>,
     /// A signal that came before the CLI started: it never starts.
     early: Option<Signal>,
@@ -106,7 +113,61 @@ impl Runner {
             Some(pgid) => {
                 let _ = killpg(Pid::from_raw(pgid), sig);
             }
+            // A kill for a job nobody started: the server gave it up.
+            None if !l.started && sig == Signal::SIGKILL => {
+                g.remove(run);
+            }
             None => l.early = Some(sig),
+        }
+    }
+
+    /// One poll answer: registers offered jobs (so input sent with them is kept), applies the
+    /// control messages (before any job starts: a KILL for an old run of the same task comes
+    /// along) and returns the jobs to start now; none while results still wait to go up.
+    fn handle(&self, answer: &Value) -> Vec<(String, Input)> {
+        let jobs: Vec<&str> = answer["jobs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        {
+            let mut g = self.lock();
+            for id in &jobs {
+                g.entry((*id).to_owned()).or_insert_with(|| {
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    Live {
+                        input: tx,
+                        waiting: Some(rx),
+                        started: false,
+                        pgid: None,
+                        early: None,
+                    }
+                });
+            }
+        }
+        for msg in answer["control"].as_array().into_iter().flatten() {
+            self.apply(msg);
+        }
+        if self.pending.load(Ordering::SeqCst) > 0 {
+            return Vec::new();
+        }
+        let mut g = self.lock();
+        jobs.iter()
+            .filter_map(|id| {
+                let l = g.get_mut(*id).filter(|l| !l.started)?;
+                let rx = l.waiting.take()?;
+                l.started = true;
+                Some(((*id).to_owned(), rx))
+            })
+            .collect()
+    }
+
+    /// The fetch failed: the job waits for its next offer, with its input.
+    fn release(&self, id: &str, rx: Input) {
+        if let Some(l) = self.lock().get_mut(id) {
+            l.waiting = Some(rx);
+            l.started = false;
         }
     }
 
@@ -158,6 +219,7 @@ impl Runner {
         let mut last_ok = Instant::now();
         let mut stopped = false;
         loop {
+            let asked = Instant::now();
             let answer = match self.post("poll", &self.state(), Duration::from_secs(40)).await {
                 Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
                 Ok(r) => {
@@ -180,43 +242,23 @@ impl Runner {
             };
             last_ok = Instant::now();
             stopped = false;
-            // New jobs are registered first, so input sent with them is not lost; control is applied
-            // before any of them starts (a KILL for an old run of the same task comes along).
-            let mut fresh = Vec::new();
-            if self.pending.load(Ordering::SeqCst) == 0 {
-                for id in answer["jobs"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    let mut g = self.lock();
-                    if g.contains_key(id) {
-                        continue;
-                    }
-                    let (tx, rx) = mpsc::unbounded_channel();
-                    g.insert(
-                        id.to_owned(),
-                        Live {
-                            input: tx,
-                            pgid: None,
-                            early: None,
-                        },
-                    );
-                    fresh.push((id.to_owned(), rx));
-                }
-            }
-            for msg in answer["control"].as_array().into_iter().flatten() {
-                self.apply(msg);
-            }
-            for (id, rx) in fresh {
+            for (id, rx) in self.handle(&answer) {
                 let me = self.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = job::run(&me, &id, rx).await {
-                        tracing::error!(run = %id, "run failed: {e:#}");
+                    match job::run(&me, &id, rx).await {
+                        Ok(()) => {
+                            me.lock().remove(&id);
+                        }
+                        Err((e, rx)) => {
+                            tracing::warn!(run = %id, "fetching the job failed: {e:#}");
+                            me.release(&id, rx);
+                        }
                     }
-                    me.lock().remove(&id);
                 });
+            }
+            // An answer that came at once (work waiting, a kill) must not turn into a busy loop.
+            if asked.elapsed() < Duration::from_millis(500) {
+                tokio::time::sleep(Duration::from_millis(300)).await;
             }
         }
     }
@@ -261,4 +303,66 @@ pub async fn run(home: &Path, no_sandbox: bool) -> anyhow::Result<()> {
     });
     runner.poll_loop().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runner() -> Runner {
+        Runner {
+            server: "http://x".into(),
+            token: "t".into(),
+            data: "/nowhere".into(),
+            home: "/nowhere".into(),
+            claude: "claude".into(),
+            exe: "/bin/hyperhq".into(),
+            lost_after: Duration::from_secs(120),
+            http: reqwest::Client::new(),
+            runs: Mutex::new(HashMap::new()),
+            pending: AtomicUsize::new(0),
+        }
+    }
+
+    #[test]
+    fn input_for_a_job_waiting_behind_uploads_is_kept() {
+        let r = runner();
+        r.pending.store(1, Ordering::SeqCst);
+        let brief = Base64::encode_string(b"brief");
+        let answer = json!({"jobs": ["r1"], "control": [{"run": "r1", "input": brief}, {"run": "r1", "eof": true}]});
+        assert!(r.handle(&answer).is_empty(), "no new work while results wait to go up");
+        assert!(
+            r.state()["runs"].as_array().unwrap().contains(&json!("r1")),
+            "listed from the offer on"
+        );
+        r.pending.store(0, Ordering::SeqCst);
+        let mut started = r.handle(&json!({"jobs": ["r1"], "control": []}));
+        assert_eq!(started.len(), 1);
+        let (id, mut rx) = started.remove(0);
+        assert_eq!(id, "r1");
+        assert_eq!(rx.try_recv().unwrap(), Some(b"brief".to_vec()));
+        assert_eq!(rx.try_recv().unwrap(), None, "then the end of stdin");
+        assert!(
+            r.handle(&json!({"jobs": ["r1"], "control": []})).is_empty(),
+            "started once"
+        );
+        r.release("r1", rx);
+        assert_eq!(
+            r.handle(&json!({"jobs": ["r1"], "control": []})).len(),
+            1,
+            "a failed fetch starts again"
+        );
+    }
+
+    #[test]
+    fn a_kill_for_a_job_not_started_drops_it() {
+        let r = runner();
+        r.pending.store(1, Ordering::SeqCst);
+        r.handle(&json!({"jobs": ["r1"], "control": []}));
+        r.handle(&json!({"jobs": [], "control": [{"run": "r1", "signal": "KILL"}]}));
+        assert!(
+            r.state()["runs"].as_array().unwrap().is_empty(),
+            "the server gave it up"
+        );
+    }
 }

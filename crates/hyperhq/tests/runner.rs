@@ -157,6 +157,13 @@ async fn a_runner_cut_off_from_the_server_stops_its_run_and_uploads_when_back() 
         !s.task_dir(&t).join("results/partial.txt").exists(),
         "not uploaded while cut off"
     );
+    let left = std::fs::read_dir(home.path().join("hyperhq/runs"))
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert_eq!(
+        left, 0,
+        "the stopped run's secrets are gone while the server is out of reach"
+    );
     s.front = Some(s.spawn(&["front"]));
     s.wait_healthy().await;
     let server_file = s.task_dir(&t).join("results/partial.txt");
@@ -167,6 +174,28 @@ async fn a_runner_cut_off_from_the_server_stops_its_run_and_uploads_when_back() 
     })
     .await;
     assert_eq!(std::fs::read_to_string(server_file).unwrap(), "half done\n");
+    support::terminate(&mut runner);
+}
+
+#[tokio::test]
+async fn a_file_the_server_refuses_does_not_block_the_runner() {
+    let s = Stack::start("").await;
+    let (_home, mut runner) = start_runner(&s, "mac", "").await;
+    let a = mac_agent(&s, "ios", "results_bad_name").await;
+    let t = s.task(Some(&a)).await;
+    let run = s.wait_run_outcome(&t).await;
+    assert_eq!(run["outcome"], "success", "{run}");
+    assert!(
+        s.task_dir(&t).join("results/ok.txt").exists(),
+        "the good file still arrives"
+    );
+    assert!(!s.task_dir(&t).join("results/.claude").exists());
+    let t2 = s.task(Some(&a)).await;
+    assert_eq!(
+        s.wait_run_outcome(&t2).await["outcome"],
+        "success",
+        "the runner takes the next run"
+    );
     support::terminate(&mut runner);
 }
 
