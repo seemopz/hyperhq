@@ -220,7 +220,7 @@ pub fn in_window(reported: u32) -> bool {
 /// Whether runs may go to `r` now; `Err` says why not (shown as the queue reason).
 /// `allow_unsandboxed`: the worker runs with `dev = true`, where a runner without its sandbox is
 /// fine (tests, a developer's machine); otherwise such a runner never gets work.
-pub fn usable(r: &Runner, now: i64, allow_unsandboxed: bool) -> Result<(), String> {
+pub fn usable(r: &Runner, now: i64, allow_unsandboxed: bool, pinned: Option<&str>) -> Result<(), String> {
     if !r.paired {
         return Err(format!("runner {} is not paired yet", r.name));
     }
@@ -244,6 +244,18 @@ pub fn usable(r: &Runner, now: i64, allow_unsandboxed: bool) -> Result<(), Strin
     }
     if state["sandbox"]["ok"] != Value::Bool(true) && !allow_unsandboxed {
         return Err(format!("runner {} has no working sandbox", r.name));
+    }
+    // The runner does not install CLIs itself (a run could change what later runs execute).
+    if let Some(v) = pinned
+        && state["cli_fixed"] != Value::Bool(true)
+        && !state["cli_versions"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|x| x == v))
+    {
+        return Err(format!(
+            "runner {} lacks CLI {v}: hyperhq mac upgrade installs it",
+            r.name
+        ));
     }
     Ok(())
 }
@@ -369,11 +381,11 @@ pub(crate) mod tests {
     fn usable_says_why_not() {
         let now = now_ms();
         let ok = ready("mac", &[], now);
-        assert_eq!(usable(&ok, now, false), Ok(()));
+        assert_eq!(usable(&ok, now, false, None), Ok(()));
         let why = |f: &dyn Fn(&mut Runner), allow: bool| {
             let mut r = ok.clone();
             f(&mut r);
-            usable(&r, now, allow).unwrap_err()
+            usable(&r, now, allow, None).unwrap_err()
         };
         assert!(why(&|r| r.paired = false, false).contains("not paired"));
         assert!(why(&|r| r.paused = true, false).contains("paused"));
@@ -390,6 +402,33 @@ pub(crate) mod tests {
         assert!(why(&unsandboxed, false).contains("sandbox"));
         let mut r = ok.clone();
         unsandboxed(&mut r);
-        assert_eq!(usable(&r, now, true), Ok(()), "dev workers take unsandboxed runners");
+        assert_eq!(
+            usable(&r, now, true, None),
+            Ok(()),
+            "dev workers take unsandboxed runners"
+        );
+    }
+
+    #[test]
+    fn usable_waits_for_the_pinned_cli() {
+        let now = now_ms();
+        let mut r = ready("mac", &[], now);
+        r.state.as_mut().unwrap()["cli_versions"] = serde_json::json!(["2.1.311"]);
+        let why = usable(&r, now, false, Some("2.1.312")).unwrap_err();
+        assert!(why.contains("lacks CLI 2.1.312"), "{why}");
+        r.state.as_mut().unwrap()["cli_versions"] = serde_json::json!(["2.1.311", "2.1.312"]);
+        assert_eq!(usable(&r, now, false, Some("2.1.312")), Ok(()));
+        r.state.as_mut().unwrap()["cli_versions"] = serde_json::json!([]);
+        r.state.as_mut().unwrap()["cli_fixed"] = serde_json::json!(true);
+        assert_eq!(
+            usable(&r, now, false, Some("2.1.312")),
+            Ok(()),
+            "a runner told which CLI to use"
+        );
+        assert_eq!(
+            usable(&ready("mac", &[], now), now, false, None),
+            Ok(()),
+            "nothing pinned"
+        );
     }
 }

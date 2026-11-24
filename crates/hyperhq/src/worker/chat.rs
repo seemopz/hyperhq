@@ -318,16 +318,18 @@ impl Scheduler {
         // Before the runner claim: an error here must not leave the claim behind.
         let (labels, hosts) = self.host_wants(&chat.agent_id).await?;
         if let Some(label) = &label {
-            let (now, allow) = (now_ms(), self.cfg.allow_unsandboxed_runners);
+            let (now, allow, pinned) = (now_ms(), self.cfg.allow_unsandboxed_runners, self.adapter.version());
             if self
                 .runners
-                .claim(&run_id, &runners, Some(label), None, now, allow)
+                .claim(&run_id, &runners, Some(label), None, &|r| {
+                    super::runners::usable(r, now, allow, pinned.as_deref()).is_ok()
+                })
                 .is_none()
             {
                 let why = runners
                     .iter()
                     .filter(|r| r.has_label(label))
-                    .find_map(|r| super::runners::usable(r, now, allow).err())
+                    .find_map(|r| super::runners::usable(r, now, allow, pinned.as_deref()).err())
                     .unwrap_or_else(|| format!("runner {label} is busy or not set up"));
                 return Err(ChatError::Refused(format!("{why}; try again later")));
             }
@@ -488,7 +490,7 @@ impl Scheduler {
         // A failure here ends up in the run's report like any other: the run row gets finished.
         let process = match &remote {
             Some(r) => self
-                .remote_job(&run_id, "chat", &spec, &place, &setup, serde_json::Value::Null)
+                .remote_job("chat", &spec, &place, &setup, &dir, serde_json::Value::Null)
                 .await
                 .map(|job| self.runners.start_remote(&run_id, r, job)),
             None => crate::run::supervisor::spawn_local(self.adapter.as_ref(), &spec),
