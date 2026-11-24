@@ -232,8 +232,8 @@ async fn authenticate(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Run "))
     {
-        // Run tokens are hex (`auth::new_token`); the worker checks whether the run is live.
-        return if !token.is_empty() && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        // Run tokens are 64 hex digits (`auth::new_token`); the worker checks whether the run is live.
+        return if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
             Ok(Caller::Run(token.to_owned()))
         } else {
             Err(Box::new(error(StatusCode::UNAUTHORIZED, "malformed run token")))
@@ -265,7 +265,11 @@ pub(crate) fn identity_headers(st: &FrontState, caller: &Caller) -> Vec<(&'stati
             ),
         ],
         Caller::ServiceKey(k) => vec![("authorization", format!("Bearer {k}"))],
-        Caller::Run(t) => vec![("authorization", format!("Run {t}"))],
+        // The front's secret marks the call as coming from outside: only runner runs may.
+        Caller::Run(t) => vec![
+            ("authorization", format!("Run {t}")),
+            ("x-hyperhq-front", st.secret.clone()),
+        ],
         Caller::Runner(t) => vec![("authorization", format!("Runner {t}"))],
     }
 }

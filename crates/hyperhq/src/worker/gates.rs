@@ -79,7 +79,8 @@ pub fn validate(g: &Gate) -> anyhow::Result<()> {
     );
     ensure!(
         !super::secrets::WORKER_ONLY_SECRETS.contains(&g.token_secret.as_str())
-            && !super::hosts::is_key_secret(&g.token_secret),
+            && !super::hosts::is_key_secret(&g.token_secret)
+            && !super::runners::is_password_secret(&g.token_secret),
         "that secret is reserved for another purpose"
     );
     Ok(())
@@ -551,5 +552,16 @@ pub(crate) mod tests {
             .is_err(),
             "a remote host's key is no gate token"
         );
+    }
+
+    #[test]
+    fn a_runner_password_is_no_gate_token() {
+        let mut g: Gate = serde_json::from_value(serde_json::json!({
+            "name": "ci", "url": "https://ci.example.org/check", "token_secret": "RUNNER_PASSWORD_MAC"
+        }))
+        .unwrap();
+        assert!(validate(&g).unwrap_err().to_string().contains("reserved"));
+        g.token_secret = "CI_TOKEN".into();
+        assert!(validate(&g).is_ok());
     }
 }

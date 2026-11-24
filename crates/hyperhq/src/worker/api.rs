@@ -48,7 +48,7 @@ impl WorkerState {
 
     /// True if `secret` is the front's. Agents share the worker's OS user and can reach this
     /// socket, so a bare `x-hyperhq-user-id` header proves nothing.
-    fn is_front_secret(&self, secret: Option<&str>) -> bool {
+    pub(crate) fn is_front_secret(&self, secret: Option<&str>) -> bool {
         let expected = self.front_hash.read().unwrap_or_else(|p| p.into_inner()).clone();
         match (expected, secret) {
             (Some(h), Some(s)) => crate::auth::sha256_hex(s) == h,
@@ -3999,6 +3999,7 @@ async fn runner_pair(State(st): S, parts: Parts, Json(b): Json<PairBody>) -> Api
 
 /// The longest a poll waits for work; the runner's heartbeat is at least this frequent.
 const POLL_WAIT_MAX_MS: u64 = 30_000;
+const POLL_STATE_MAX: usize = 64 * 1024;
 
 /// Every poll is the runner's heartbeat and carries its state. It answers with new jobs and
 /// control messages, waiting up to `wait_ms` (≤ 30 s) for some to arrive.
@@ -4007,6 +4008,10 @@ async fn runner_poll(
     runner: RunnerCaller,
     Json(state): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    // Every member can read the state (`GET /runners`): a runner gets no room to park data there.
+    if state.to_string().len() > POLL_STATE_MAX {
+        return Err(bad("the runner's state is limited to 64 KiB"));
+    }
     let wait = state["wait_ms"].as_u64().unwrap_or(0).min(POLL_WAIT_MAX_MS);
     // The runs the runner is running, when it says (absent: it does not know yet, e.g. a test).
     let runs: Option<Vec<String>> = state.get("runs").and_then(|r| serde_json::from_value(r.clone()).ok());
@@ -5483,6 +5488,11 @@ async fn put_secret(
             "a remote host's key is made on the server when the host is added under Company → Remote hosts",
         ));
     }
+    if runners::is_password_secret(&name) {
+        return Err(bad(
+            "a runner's password is set when the runner pairs (hyperhq mac setup)",
+        ));
+    }
     let v = vault(&st)?;
     db(&st, move |c| {
         check(c, &actor, Permission::ManageCompany, None)?;
@@ -5502,6 +5512,9 @@ async fn delete_secret(State(st): S, actor: Actor, Path(name): Path<String>) -> 
         return Err(bad(
             "a remote host's key goes with its host under Company → Remote hosts",
         ));
+    }
+    if runners::is_password_secret(&name) {
+        return Err(bad("a runner's password goes with its runner under Company → Runners"));
     }
     db(&st, move |c| {
         check(c, &actor, Permission::ManageCompany, None)?;
@@ -7122,6 +7135,14 @@ mod tests {
         let (s, b) = call_auth(&app, &format!("Runner {token}"), "POST", "/runner/poll", state.clone()).await;
         assert_eq!(s, StatusCode::OK, "{b}");
         assert_eq!(b, json!({"jobs": [], "control": []}));
+        let huge = json!({"protocol": 1, "junk": "x".repeat(70_000)});
+        assert_eq!(
+            call_auth(&app, &format!("Runner {token}"), "POST", "/runner/poll", huge)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST,
+            "the state every member can read stays small"
+        );
         let (_, list) = call(&app, "GET", "/runners", json!(null)).await;
         assert_eq!(
             (list[0]["online"].clone(), list[0]["state"]["vm_ip"].clone()),
@@ -7364,6 +7385,15 @@ mod tests {
             "never through a link"
         );
         assert!(!outside.join("x").exists());
+    }
+
+    #[tokio::test]
+    async fn a_runner_password_is_set_only_by_pairing() {
+        let (app, _st, _d) = app();
+        let (s, b) = call(&app, "PUT", "/secrets/RUNNER_PASSWORD_MAC", json!({"value": "x"})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+        let (s, b) = call(&app, "DELETE", "/secrets/RUNNER_PASSWORD_MAC", json!(null)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
     }
 
     #[tokio::test]

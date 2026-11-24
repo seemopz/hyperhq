@@ -65,11 +65,15 @@ impl FromRequestParts<Arc<WorkerState>> for RunCaller {
             .and_then(|v| v.strip_prefix("Run "))
             .ok_or(ApiError::Unauthorized)?;
         let hash = crate::auth::sha256_hex(token);
+        // Through the front (from outside) only a remote runner's run may use its token: a token
+        // leaked from a run on the server is worth nothing beyond the server.
+        let via_front = st.is_front_secret(parts.headers.get("x-hyperhq-front").and_then(|v| v.to_str().ok()));
         let caller = db(st, move |c| {
             Ok(c.query_row(
                 "SELECT r.id, r.agent_id, a.name, r.task_id, r.trigger, r.kind FROM runs r JOIN agents a ON a.id=r.agent_id
-                 WHERE r.token_hash=?1 AND r.status='running' AND (r.task_id IS NOT NULL OR r.kind='chat')",
-                [hash],
+                 WHERE r.token_hash=?1 AND r.status='running' AND (r.task_id IS NOT NULL OR r.kind='chat')
+                   AND (?2 = 0 OR r.runner IS NOT NULL)",
+                params![hash, via_front],
                 |r| {
                     Ok(RunCaller {
                         run_id: r.get(0)?,
@@ -1339,6 +1343,40 @@ mod tests {
 
     fn text(v: &Value) -> String {
         v["content"][0]["text"].as_str().unwrap_or("").to_owned()
+    }
+
+    #[tokio::test]
+    async fn through_the_front_only_a_runner_runs_token_works() {
+        let fx = fx().await;
+        let via_front = |token: &str| {
+            Request::builder()
+                .method("GET")
+                .uri("/mcp/tools")
+                .header("authorization", format!("Run {token}"))
+                .header("x-hyperhq-front", "front")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let s = fx.app.clone().oneshot(via_front(&fx.token)).await.unwrap().status();
+        assert_eq!(
+            s,
+            StatusCode::UNAUTHORIZED,
+            "a run on the server is not reached from outside"
+        );
+        let run = fx.run.clone();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| Ok(c.execute("UPDATE runs SET runner='mac' WHERE id=?1", [run])?))
+            .await
+            .unwrap();
+        let s = fx.app.clone().oneshot(via_front(&fx.token)).await.unwrap().status();
+        assert_eq!(s, StatusCode::OK, "a runner's run is");
+        assert_eq!(
+            call(&fx, &fx.token, "get_task", json!({})).await.0,
+            StatusCode::OK,
+            "the socket still works"
+        );
     }
 
     #[tokio::test]
