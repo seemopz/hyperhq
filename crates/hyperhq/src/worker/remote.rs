@@ -2,23 +2,82 @@
 //! runner, what each runner still has to fetch, and the pipes of every live remote run.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64ct::{Base64, Encoding};
+use nix::sys::signal::Signal;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::sync::{Notify, oneshot};
 
 use super::runners::{Runner, usable};
+use crate::run::supervisor::{Exit, Process};
+
+/// What a runner has not fetched yet.
+#[derive(Default)]
+struct Outbox {
+    jobs: Vec<String>,
+    control: Vec<Value>,
+}
+
+/// A run handed to a runner, from its start until `forget`.
+struct Live {
+    runner: String,
+    job: Value,
+    /// The runner fetched the job (it started the CLI, or tried to).
+    fetched: bool,
+    /// The run's stdout; the events route writes into it. `None` once the exit arrived.
+    stdout: Option<Arc<tokio::sync::Mutex<DuplexStream>>>,
+    stderr: Option<DuplexStream>,
+    exit: Option<oneshot::Sender<Exit>>,
+    /// The runner stopped polling: signals cannot reach it, so the first one ends the run here.
+    lost: bool,
+}
 
 #[derive(Default)]
 struct Inner {
     /// run id → the runner it went to.
     picks: HashMap<String, String>,
+    outbox: HashMap<String, Outbox>,
+    live: HashMap<String, Live>,
+}
+
+impl Inner {
+    fn push(&mut self, runner: &str, msg: Value) {
+        self.outbox.entry(runner.to_owned()).or_default().control.push(msg);
+    }
+
+    /// Ends a live run on this side: closes its stream and hands `exit` to its supervisor.
+    fn end(&mut self, run: &str, exit: Exit) -> Option<DuplexStream> {
+        let l = self.live.get_mut(run)?;
+        l.stdout = None;
+        if let Some(tx) = l.exit.take() {
+            let _ = tx.send(exit);
+        }
+        l.stderr.take()
+    }
 }
 
 /// Shared by the scheduler, the runner routes and the API.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Board {
-    inner: std::sync::Mutex<Inner>,
+    inner: Arc<std::sync::Mutex<Inner>>,
+    /// Wakes long-polling runners when something was queued for them.
+    notify: Arc<Notify>,
+}
+
+fn signal_name(s: Signal) -> &'static str {
+    match s {
+        Signal::SIGINT => "INT",
+        Signal::SIGTERM => "TERM",
+        _ => "KILL",
+    }
 }
 
 impl Board {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        // shortcut: one lock for all runners; split per runner if many runners poll at once.
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -57,6 +116,148 @@ impl Board {
 
     pub fn runner_of(&self, run_id: &str) -> Option<String> {
         self.lock().picks.get(run_id).cloned()
+    }
+
+    /// Hands `run_id` to `runner`: the job waits in its outbox, and the returned `Process` is what
+    /// the supervisor watches. Everything the supervisor writes to stdin (the briefing, chat
+    /// input) and every signal becomes a control message for the runner.
+    pub fn start_remote(&self, run_id: &str, runner: &str, job: Value) -> Process {
+        let (stdin_w, mut stdin_r) = tokio::io::duplex(1 << 16);
+        let (stdout_w, stdout_r) = tokio::io::duplex(1 << 20);
+        let (stderr_w, stderr_r) = tokio::io::duplex(1 << 16);
+        let (exit_tx, exit_rx) = oneshot::channel();
+        {
+            let mut g = self.lock();
+            g.live.insert(
+                run_id.to_owned(),
+                Live {
+                    runner: runner.to_owned(),
+                    job,
+                    fetched: false,
+                    stdout: Some(Arc::new(tokio::sync::Mutex::new(stdout_w))),
+                    stderr: Some(stderr_w),
+                    exit: Some(exit_tx),
+                    lost: false,
+                },
+            );
+            g.outbox
+                .entry(runner.to_owned())
+                .or_default()
+                .jobs
+                .push(run_id.to_owned());
+        }
+        self.notify.notify_waiters();
+        let (me, run, to) = (self.clone(), run_id.to_owned(), runner.to_owned());
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 1 << 16];
+            while let Ok(n) = stdin_r.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                let input = Base64::encode_string(&buf[..n]);
+                me.lock().push(&to, json!({"run": run, "input": input}));
+                me.notify.notify_waiters();
+            }
+        });
+        let (me, run, to) = (self.clone(), run_id.to_owned(), runner.to_owned());
+        Process {
+            pid: None,
+            stdin: Box::new(stdin_w),
+            stdout: Box::new(stdout_r),
+            stderr: Box::new(stderr_r),
+            signal: Box::new(move |sig| {
+                let mut g = me.lock();
+                if g.live.get(&run).is_some_and(|l| l.lost) {
+                    g.end(
+                        &run,
+                        Exit {
+                            code: None,
+                            signal: Some(sig as i32),
+                        },
+                    );
+                    return;
+                }
+                g.push(&to, json!({"run": run, "signal": signal_name(sig)}));
+                drop(g);
+                me.notify.notify_waiters();
+            }),
+            // A dropped sender (the run was forgotten) ends it like a crash.
+            exit: Box::pin(async move { Ok(exit_rx.await.unwrap_or_default()) }),
+        }
+    }
+
+    /// Takes what waits for `runner`, waiting up to `wait` for something to arrive.
+    pub async fn take(&self, runner: &str, wait: Duration) -> (Vec<String>, Vec<Value>) {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut g = self.lock();
+                if let Some(o) = g.outbox.get_mut(runner)
+                    && (!o.jobs.is_empty() || !o.control.is_empty())
+                {
+                    return (std::mem::take(&mut o.jobs), std::mem::take(&mut o.control));
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return (Vec::new(), Vec::new());
+            }
+        }
+    }
+
+    /// The job of a live run of `runner`; fetching it means the runner starts it.
+    pub fn bundle(&self, runner: &str, run: &str) -> Option<Value> {
+        let mut g = self.lock();
+        let l = g.live.get_mut(run).filter(|l| l.runner == runner)?;
+        l.fetched = true;
+        Some(l.job.clone())
+    }
+
+    /// Stream lines from the runner into the run's stdout. False: not this runner's live run.
+    pub async fn events(&self, runner: &str, run: &str, body: &[u8]) -> bool {
+        let out = {
+            let g = self.lock();
+            match g.live.get(run).filter(|l| l.runner == runner) {
+                Some(l) => l.stdout.clone(),
+                None => None,
+            }
+        };
+        let Some(out) = out else { return false };
+        let mut w = out.lock().await;
+        let ok = w.write_all(body).await.is_ok();
+        if ok && !body.ends_with(b"\n") && !body.is_empty() {
+            let _ = w.write_all(b"\n").await;
+        }
+        ok
+    }
+
+    /// The runner reports the run's end. False: not this runner's run, or it already ended.
+    pub async fn exit(&self, runner: &str, run: &str, exit: Exit, stderr: &str) -> bool {
+        let err = {
+            let mut g = self.lock();
+            if !g.live.get(run).is_some_and(|l| l.runner == runner && l.exit.is_some()) {
+                return false;
+            }
+            g.end(run, exit)
+        };
+        if let Some(mut e) = err {
+            let _ = e.write_all(stderr.as_bytes()).await;
+        }
+        true
+    }
+
+    /// Drops a finished run: its pick, its pipes and anything still queued for it.
+    pub fn forget(&self, run_id: &str) {
+        let mut g = self.lock();
+        g.picks.remove(run_id);
+        if let Some(l) = g.live.remove(run_id)
+            && let Some(o) = g.outbox.get_mut(&l.runner)
+        {
+            o.jobs.retain(|j| j != run_id);
+            o.control.retain(|c| c["run"] != run_id);
+        }
     }
 
     /// How many runs use the runner now.

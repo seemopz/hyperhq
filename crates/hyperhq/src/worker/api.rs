@@ -426,6 +426,9 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/runners/{name}/code", post(runner_code))
         .route("/runner/pair", post(runner_pair))
         .route("/runner/poll", post(runner_poll))
+        .route("/runner/jobs/{run}", post(runner_job))
+        .route("/runner/runs/{run}/events", post(runner_events))
+        .route("/runner/runs/{run}/exit", post(runner_exit))
         .route("/secrets", get(list_secrets))
         .route("/secrets/{name}", put(put_secret).delete(delete_secret))
         .route("/service-keys", get(list_keys).post(create_key))
@@ -3993,18 +3996,76 @@ async fn runner_pair(State(st): S, parts: Parts, Json(b): Json<PairBody>) -> Api
     .await
 }
 
-/// Every poll is the runner's heartbeat and carries its state.
+/// The longest a poll waits for work; the runner's heartbeat is at least this frequent.
+const POLL_WAIT_MAX_MS: u64 = 30_000;
+
+/// Every poll is the runner's heartbeat and carries its state. It answers with new jobs and
+/// control messages, waiting up to `wait_ms` (≤ 30 s) for some to arrive.
 async fn runner_poll(
     State(st): S,
     runner: RunnerCaller,
     Json(state): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let wait = state["wait_ms"].as_u64().unwrap_or(0).min(POLL_WAIT_MAX_MS);
+    let name = runner.name.clone();
     db(&st, move |c| {
-        runners::record_poll(c, &runner.name, &state, now_ms())?;
+        runners::record_poll(c, &name, &state, now_ms())?;
         Ok(())
     })
     .await?;
-    Ok(Json(json!({"jobs": [], "control": []})))
+    st.sched.poke();
+    let (jobs, control) = st
+        .sched
+        .runners
+        .take(&runner.name, std::time::Duration::from_millis(wait))
+        .await;
+    Ok(Json(json!({"jobs": jobs, "control": control})))
+}
+
+async fn runner_job(State(st): S, runner: RunnerCaller, Path(run): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+    st.sched
+        .runners
+        .bundle(&runner.name, &run)
+        .map(Json)
+        .ok_or_else(|| ApiError::NotFound(format!("run {run}")))
+}
+
+async fn runner_events(
+    State(st): S,
+    runner: RunnerCaller,
+    Path(run): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<StatusCode> {
+    if st.sched.runners.events(&runner.name, &run, &body).await {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound(format!("run {run}")))
+    }
+}
+
+#[derive(Deserialize)]
+struct ExitBody {
+    code: Option<i32>,
+    signal: Option<i32>,
+    #[serde(default)]
+    stderr: String,
+}
+
+async fn runner_exit(
+    State(st): S,
+    runner: RunnerCaller,
+    Path(run): Path<String>,
+    Json(b): Json<ExitBody>,
+) -> ApiResult<StatusCode> {
+    let exit = crate::run::supervisor::Exit {
+        code: b.code,
+        signal: b.signal,
+    };
+    if st.sched.runners.exit(&runner.name, &run, exit, &b.stderr).await {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound(format!("run {run}")))
+    }
 }
 
 /// The runner label a queued run of `agent` waits for (`run_on`).
@@ -7033,6 +7094,122 @@ mod tests {
             call(&app, "POST", "/runner/poll", state).await.0,
             StatusCode::UNAUTHORIZED,
             "a person is no runner"
+        );
+    }
+
+    /// A runner `name` that paired; returns its token.
+    async fn paired(app: &Router, name: &str) -> String {
+        let code = call(app, "POST", "/runners", json!({"name": name})).await.1["code"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (_, b) = call_auth(
+            app,
+            &format!("Runner {code}"),
+            "POST",
+            "/runner/pair",
+            json!({"password": "pw"}),
+        )
+        .await;
+        b["token"].as_str().unwrap().to_owned()
+    }
+
+    async fn call_raw(app: &Router, auth: &str, uri: &str, body: &'static str) -> StatusCode {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("authorization", auth)
+            .body(Body::from(body))
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn a_remote_process_streams_and_exits() {
+        use base64ct::{Base64, Encoding};
+        let (app, st, _d) = app();
+        let mac = format!("Runner {}", paired(&app, "mac").await);
+        let other = format!("Runner {}", paired(&app, "other").await);
+        let p = st
+            .sched
+            .runners
+            .start_remote("r1", "mac", json!({"run": "r1", "args": ["-p"]}));
+        let (stop, stop_rx) = tokio::sync::watch::channel(None);
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = lines.clone();
+        let t = crate::run::supervisor::Timeouts {
+            silence: None,
+            max_run: None,
+            sigint_grace: Duration::from_millis(50),
+            sigterm_grace: Duration::from_millis(50),
+        };
+        let run = tokio::spawn(crate::run::supervisor::supervise_process(
+            p,
+            b"brief".to_vec(),
+            t,
+            stop_rx,
+            None,
+            |_| {},
+            move |_, line, _| seen.lock().unwrap().push(String::from_utf8_lossy(line).into_owned()),
+        ));
+        let (s, b) = call_auth(&app, &mac, "POST", "/runner/poll", json!({"wait_ms": 2000})).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(b["jobs"], json!(["r1"]));
+        let mut control = b["control"].as_array().unwrap().clone();
+        if control.is_empty() {
+            control = call_auth(&app, &mac, "POST", "/runner/poll", json!({"wait_ms": 2000}))
+                .await
+                .1["control"]
+                .as_array()
+                .unwrap()
+                .clone();
+        }
+        assert_eq!(control[0]["run"], "r1");
+        assert_eq!(
+            Base64::decode_vec(control[0]["input"].as_str().unwrap()).unwrap(),
+            b"brief"
+        );
+        assert_eq!(
+            call_auth(&app, &other, "POST", "/runner/jobs/r1", json!(null)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let (s, job) = call_auth(&app, &mac, "POST", "/runner/jobs/r1", json!(null)).await;
+        assert_eq!((s, job["args"].clone()), (StatusCode::OK, json!(["-p"])));
+        let stream = "{\"type\":\"assistant\",\"message\":{\"content\":[]}}\n{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}\n";
+        assert_eq!(
+            call_raw(&app, &other, "/runner/runs/r1/events", stream).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call_raw(&app, &mac, "/runner/runs/r1/events", stream).await,
+            StatusCode::NO_CONTENT
+        );
+        // Signals and input reach the runner as control messages.
+        stop.send(Some(StopReason::User)).unwrap();
+        let (_, b) = call_auth(&app, &mac, "POST", "/runner/poll", json!({"wait_ms": 2000})).await;
+        assert_eq!(b["control"][0], json!({"run": "r1", "signal": "INT"}), "{b}");
+        let (s, _) = call_auth(
+            &app,
+            &mac,
+            "POST",
+            "/runner/runs/r1/exit",
+            json!({"code": 0, "stderr": "bye"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let r = run.await.unwrap().unwrap();
+        assert_eq!((r.exit_code, r.stderr_tail.as_str()), (Some(0), "bye"));
+        assert!(r.result.is_some());
+        assert_eq!(lines.lock().unwrap().len(), 2);
+        assert_eq!(
+            call_raw(&app, &mac, "/runner/runs/r1/events", stream).await,
+            StatusCode::NOT_FOUND,
+            "nothing after the exit"
+        );
+        st.sched.runners.forget("r1");
+        assert_eq!(
+            call_auth(&app, &mac, "POST", "/runner/jobs/r1", json!(null)).await.0,
+            StatusCode::NOT_FOUND
         );
     }
 
