@@ -32,6 +32,15 @@ enum Cmd {
         #[arg(long)]
         token_file: PathBuf,
     },
+    /// The runner on a remote machine (a macOS VM): polls HyperHQ and runs agents' CLIs here.
+    Runner {
+        /// The home folder whose `hyperhq/` holds runner.toml, the token and the runs ($HOME).
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// Run without a sandbox (tests; a server only gives such a runner work with `dev = true`).
+        #[arg(long)]
+        no_sandbox: bool,
+    },
     /// First-run wizard on a fresh host (as root): company, account, admin, agent token, first agent.
     Setup,
     /// Administrative commands (accounts, companies, users, CLI versions, updates, snapshots).
@@ -157,6 +166,16 @@ async fn main() -> anyhow::Result<()> {
         };
         return hyperhq::mcp_stdio::run(transport, token_file).await;
     }
+    // The runner lives on another machine: it has no server config either.
+    if let Cmd::Runner { home, no_sandbox } = &cli.cmd {
+        let home = match home {
+            Some(h) => h.clone(),
+            None => std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .ok_or_else(|| anyhow::anyhow!("no --home and no $HOME"))?,
+        };
+        return hyperhq::runner::run(&home, *no_sandbox).await;
+    }
     let cfg = Config::load(&cli.config).unwrap_or_else(|e| hyperhq::config::exit(e));
     match cli.cmd {
         Cmd::Front => {
@@ -165,7 +184,7 @@ async fn main() -> anyhow::Result<()> {
             hyperhq::front::serve(Arc::new(hyperhq::front::FrontState::new(cfg, db)?), shutdown_signal()).await
         }
         Cmd::Worker { company } => hyperhq::worker::run(cfg, company, shutdown_signal()).await,
-        Cmd::McpStdio { .. } => unreachable!("handled above"),
+        Cmd::McpStdio { .. } | Cmd::Runner { .. } => unreachable!("handled above"),
         Cmd::Setup => hyperhq::setup::run(&cfg, &cli.config).await,
         Cmd::Admin {
             cmd: AdminCmd::CliInstall { version },

@@ -11,6 +11,7 @@ pub mod notify;
 pub mod notify_settings;
 pub mod ops;
 pub mod run;
+pub mod runner;
 pub mod sdnotify;
 pub mod setup;
 pub mod stream;
