@@ -429,7 +429,12 @@ impl Scheduler {
             };
             let setup = self.process_setup(&run_id, &agent.id, &place).await?;
             let prompt_file = setup.private.join("prompt.md");
-            tokio::fs::write(&prompt_file, format!("{}{}", agent.prompt, setup.prompt_note)).await?;
+            let mac = if remote.is_some() {
+                crate::run::briefing::MAC_NOTE
+            } else {
+                ""
+            };
+            tokio::fs::write(&prompt_file, format!("{}{}{mac}", agent.prompt, setup.prompt_note)).await?;
             // HyperHQ's tools as in every run (spec §8), limited to reading in a chat (see `mcp`).
             let mcp = self.write_mcp_config(&setup, &run_id, &agent.id, None, &place).await?;
             anyhow::Ok((setup, prompt_file, mcp, place))

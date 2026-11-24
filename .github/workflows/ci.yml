@@ -1,4 +1,5 @@
-# Tests on Linux, the platform HyperHQ runs on (development happens on macOS).
+# Tests on Linux, the platform HyperHQ runs on (development happens on macOS); the remote
+# runner's sandbox is tested on macOS.
 name: ci
 
 on:
@@ -49,6 +50,22 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo build --release -p hyperhq
+
+  # The remote runner's Seatbelt sandbox for real: `sandbox-exec` exists on macOS only.
+  macos:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true') }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The runner tests start fake-claude and the real front and worker.
+      - run: cargo build -p fake-claude -p hyperhq
+      - run: "cargo test -p hyperhq --lib sandbox::"
+      - run: cargo test -p hyperhq --test runner
 
   audit:
     # Known advisories in Rust dependencies; accepted ones are listed in .cargo/audit.toml.

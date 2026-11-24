@@ -12,6 +12,10 @@ use support::{Stack, wait_for};
 
 /// A paired runner `name` with its own home folder; returns the home and the running runner.
 async fn start_runner(s: &Stack, name: &str, extra: &str) -> (tempfile::TempDir, Child) {
+    start_runner_with(s, name, extra, &["--no-sandbox"]).await
+}
+
+async fn start_runner_with(s: &Stack, name: &str, extra: &str, flags: &[&str]) -> (tempfile::TempDir, Child) {
     let code = s.api("POST", "/runners", json!({"name": name})).await["code"]
         .as_str()
         .unwrap()
@@ -36,7 +40,9 @@ async fn start_runner(s: &Stack, name: &str, extra: &str) -> (tempfile::TempDir,
     )
     .unwrap();
     let child = Command::new(support::hyperhq_bin())
-        .args(["runner", "--no-sandbox", "--home"])
+        .arg("runner")
+        .args(flags)
+        .arg("--home")
         .arg(home.path())
         .env("PATH", "/usr/bin:/bin")
         .env("RUST_LOG", "warn")
@@ -85,7 +91,15 @@ async fn a_run_on_agent_runs_on_the_runner_and_its_results_arrive() {
     assert_eq!(rec.len(), 1, "the CLI ran on the runner, in the runner's task folder");
     let env_home = rec[0]["env"]["HOME"].as_str().unwrap().to_owned();
     assert!(
-        env_home.starts_with(&home.path().join("hyperhq/runs").display().to_string()),
+        env_home.starts_with(
+            &home
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("hyperhq/runs")
+                .display()
+                .to_string()
+        ),
         "{env_home}"
     );
     assert!(
@@ -199,15 +213,29 @@ async fn a_file_the_server_refuses_does_not_block_the_runner() {
     support::terminate(&mut runner);
 }
 
-#[test]
-fn without_a_sandbox_the_runner_refuses_to_start_unless_told() {
-    let home = tempfile::tempdir().unwrap();
-    let out = Command::new(support::hyperhq_bin())
-        .args(["runner", "--home"])
-        .arg(home.path())
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("--no-sandbox"), "{err}");
+/// The real Seatbelt sandbox (macOS): a run works in its folders, and a write to the runner's
+/// token fails.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_sandboxed_runner_runs_and_refuses_escapes() {
+    let s = Stack::start("").await;
+    let (home, mut runner) = start_runner_with(&s, "mac", "", &[]).await;
+    let (_, list) = s.front_get("/api/company/runners").await;
+    assert_eq!(list[0]["state"]["sandbox"]["ok"], true, "the self-check passed: {list}");
+    let a = mac_agent(&s, "ios", "attachments").await;
+    let t = s.task(Some(&a)).await;
+    assert_eq!(s.wait_run_outcome(&t).await["outcome"], "success");
+    assert!(s.task_dir(&t).join("results/answer.txt").exists());
+    let token = home.path().join("hyperhq/token");
+    let before = std::fs::read_to_string(&token).unwrap();
+    let b = mac_agent(&s, "thief", "escape_write").await;
+    let t = s.task(Some(&b)).await;
+    let run = s.wait_run_outcome(&t).await;
+    assert_ne!(run["outcome"], "success", "{run}");
+    assert_eq!(
+        std::fs::read_to_string(&token).unwrap(),
+        before,
+        "the token is untouched"
+    );
+    support::terminate(&mut runner);
 }

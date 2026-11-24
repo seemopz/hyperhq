@@ -48,6 +48,7 @@ scenarios!(
     "ask_then_finish",
     "results_then_hang",
     "results_bad_name",
+    "escape_write",
     "approval_then_finish",
     "attachments",
 );

@@ -332,7 +332,56 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
         return Ok(());
     }
     let args: Vec<String> = serde_json::from_value(job["args"].clone()).unwrap_or_default();
-    let mut cmd = tokio::process::Command::new(&r.claude);
+    // The pinned version from the root-owned install, unless runner.toml names a CLI.
+    let program = match job["cli_version"].as_str().filter(|_| !r.cli_fixed) {
+        Some(v) => Path::new(super::CLI_ROOT).join(v).join("bin/claude"),
+        None => r.claude.clone(),
+    };
+    // `.claude` where the agent writes starts empty: no run loads settings another planted there.
+    let mut masks = vec![workdir.join(".claude")];
+    if let Some(dir) = job["task"]["dir"].as_str() {
+        masks.push(Path::new(dir).join(".claude"));
+    }
+    for m in &masks {
+        let _ = std::fs::remove_dir_all(m).or_else(|_| std::fs::remove_file(m));
+        let _ = std::fs::create_dir_all(m);
+    }
+    let mut cmd = match &r.sandbox {
+        Some((tmp, cache)) => {
+            let profile = private.join("profile.sb");
+            if !profile.is_file() {
+                let stderr = "the job came without its Seatbelt profile";
+                finish(
+                    r,
+                    id,
+                    &job,
+                    &private,
+                    json!({"code": null, "signal": null, "stderr": stderr}),
+                )
+                .await;
+                return Ok(());
+            }
+            let mut c = tokio::process::Command::new(super::SANDBOX_EXEC);
+            c.arg("-f").arg(&profile);
+            c.arg("-D").arg(format!("TMP={}", tmp.display()));
+            c.arg("-D").arg(format!("CACHE={}", cache.display()));
+            c.arg(&program);
+            c
+        }
+        None if !r.no_sandbox => {
+            let stderr = format!("this runner's sandbox does not work: {}", r.sandbox_detail);
+            finish(
+                r,
+                id,
+                &job,
+                &private,
+                json!({"code": null, "signal": null, "stderr": stderr}),
+            )
+            .await;
+            return Ok(());
+        }
+        None => tokio::process::Command::new(&program),
+    };
     cmd.args(&args)
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()));
@@ -350,7 +399,7 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            let stderr = format!("starting {}: {e}", r.claude.display());
+            let stderr = format!("starting {}: {e}", program.display());
             finish(
                 r,
                 id,

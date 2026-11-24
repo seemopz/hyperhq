@@ -1322,6 +1322,9 @@ impl Scheduler {
         let env = setup.env.clone();
         let mut prompt = agent.prompt.clone();
         prompt.push_str(&setup.prompt_note);
+        if remote.is_some() {
+            prompt.push_str(briefing::MAC_NOTE);
+        }
         let pid = task.project_id.clone();
         let language = self
             .db
@@ -4309,6 +4312,12 @@ mod tests {
             "the run's Seatbelt profile"
         );
         assert!(file("xcode.xcconfig").contains("ENABLE_USER_SCRIPT_SANDBOXING = NO"));
+        let prompt = file("prompt.md");
+        assert!(
+            prompt.contains("swift build --disable-sandbox"),
+            "the Xcode note: {prompt}"
+        );
+        assert!(prompt.contains("screencapture"), "the screen note: {prompt}");
         let env = |k: &str| {
             job["env"]
                 .as_array()
