@@ -502,18 +502,12 @@ Branched from `fix/runner-after-spike`. Not pushed before S4b-1 is merged.
   on each release and on a manual run, and about how long it takes.
 - Commit `ci(release): macOS package with runner and launcher`
 
-### Task 4b2.5: On the VM
-- Installing the new launcher as root replaces the spike's and loses both grants, so the owner
-  clicks them again. **Ask first** and do it once, when everything else is ready. The root-owned
-  binary, `hyperhq-procs` and the LaunchAgent go in the same step. Keep a copy of the spike's launcher.
-- Before any run with `cleanup = true` there, tell the owner: using the VM's window meanwhile needs
-  the marker.
-- Check: the real runner under the launcher, a clean stop (`launchctl bootout`), killing the
-  launcher and the runner, a cleanup with and without the marker, the reopened app, a new Screen
-  Recording grant without a restart, and `--status` and `--request` through `open`. Also that the
-  grants still reach sandboxed runs with the hardened runtime, and that planted libraries stay out
-  with SIP off. Run Xcode builds and see whether a service not on the list blocks the runner. A
-  connected Screen Sharing session and synthetic input no longer need a test, because they are not used as signals.
+### Task 4b2.5: On the VM – done (2026-11-29)
+- The owner approved the install as root and added both grants twice, because the launcher changed
+  once more. Results, also what was not tested: `docs/spikes/mac-runner-vm.md`.
+- It led to two fixes: the launcher has a `__RESTRICT` section (with SIP off, the hardened runtime
+  does not keep injected libraries out), and the worker takes runner uploads and events up to
+  16 MiB. Axum's default of 2 MB had lost larger results since S2b/S3.
 
 ## S5: sudo (`feat/runner-sudo`) – outline
 
@@ -535,7 +529,17 @@ From S4b-2: setup writes `cleanup = true` into `runner.toml`, makes sure `/usr/l
 to root, and `open` sets the marker `/usr/local/hyperhq/in-use` (as root, `touch`) before it opens
 the screen. If it cannot set the marker, it says so and does not open the screen. It installs
 `hyperhq-procs` next to the runner (root-owned) and limits the size of `runner.log` (`newsyslog`;
-during an outage it grows by about a line per second).
+during an outage it grows by about a line per second). Also, from the VM:
+- **Privacy entries:** after the launcher changes, the old entries still look switched on but do
+  not count. Setup and `upgrade` check `--status` through `open` (never from a shell) and guide the
+  owner through removing (−) and adding each entry again. Switching it off and on is not enough to
+  rely on.
+- **`stop` shuts the VM down from inside** (`sudo /sbin/shutdown -h now`). After a `tart stop`, the last
+  writes were missing.
+- **Xcode's "External Agent Access":** setup guides the owner to "Never" (Xcode runs outside the
+  sandbox; "Always" is preselected). Check whether it can be set without the dialog.
+- **SIP is off in the image.** The launcher copes with injected libraries there. Decide whether setup
+  should require SIP.
 
 From the spike:
 - **Guest agent:** install a root-owned copy of `tart-guest-agent` outside Homebrew, point the root

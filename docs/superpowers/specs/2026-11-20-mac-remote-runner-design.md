@@ -285,7 +285,8 @@ downloaded with `curl`, so no quarantine flag). Subcommands:
   to Screen Sharing so it can remember it in the keychain; `hyperhq mac password` prints it, and
   the runners page shows it to admins for the browser's "Open screen" link. `--window` restarts the VM with Tart's window instead
   (`--display-refit` only matters there).
-- `start`, `stop`, `pause` (`tart suspend`; spike: with a run going), `status` (VM state, IP,
+- `start`, `stop` (shuts the VM down from inside; after a `tart stop`, the last writes were missing),
+  `pause` (`tart suspend`; spike: with a run going), `status` (VM state, IP,
   runner state, current run).
 - `reset` – recreate the VM from the pulled image, then steps 7–9. First it asks the runner to
   upload pending results and memory, lists task folders with unpushed commits or uncommitted
@@ -301,7 +302,9 @@ client shows the VM's screen, opens the exact pane inside the VM
 (`x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture`, then
 `?Privacy_Accessibility`), reveals `HyperHQ Runner.app` in a Finder window next to it, and says in
 one line per step "drag it into the list, switch it on". It polls until the grant is seen, then
-goes on. macOS may also show "… requesting to bypass the system private window picker" once
+goes on. It asks `launcher --status` through `open`; from a shell, that shows the shell's grants.
+After the launcher changed, the old entry still looks switched on but does not count (seen on the
+VM): the client has the owner remove it (−) and add the app again. macOS may also show "… requesting to bypass the system private window picker" once
 (tested); the client tells the owner to click Allow. Whether macOS asks this again periodically,
 and whether a PPPC profile could pre-grant any of it without MDM, is unverified – spike.
 
@@ -342,8 +345,9 @@ not ready: CLI <v> missing", and `hyperhq mac upgrade` installs it.
 `HyperHQ Runner.app` runs as a LaunchAgent in `admin`'s GUI session (auto-login), so the
 Simulator, LaunchServices (`open`), `screencapture` and the Accessibility API work. It starts
 `hyperhq runner` as a child, with a fixed environment, restarts it on exit and stops it when it is
-stopped itself. It is signed with the hardened runtime, so that nothing can load code into the app
-that has the grants. If the launcher goes away, the runner stops.
+stopped itself. The hardened runtime and a `__RESTRICT` section keep libraries named in
+`DYLD_INSERT_LIBRARIES` out of the app that has the grants; with SIP off, as in the image, only the
+section does. If the launcher goes away, the runner stops.
 
 **Clicking and typing.** System Events (`osascript`) refuses every sandboxed caller we tried
 (error -10004, even under `(allow default)`). The Accessibility API works there. A `hyperhq`
