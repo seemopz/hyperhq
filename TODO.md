@@ -50,7 +50,7 @@
    - [x] S3 `hyperhq runner --no-sandbox`: polls, fetches jobs, writes the run folder, clones the task's repository, runs the CLI, streams back, applies stops and input, uploads results and memory, reports the exit; stops its runs after 120 s without the server and uploads when back.
    - [x] S4a Seatbelt: each run on a runner goes through `sandbox-exec` with a profile rendered on the server (own folders writable, other runs, the token and `.ssh` closed, `.claude` unwritable, signals inside); the runner self-checks the sandbox at start and takes no work if it fails; pinned CLI versions from `/usr/local/hyperhq/cli`, a runner without the pinned one waits; Xcode and screen notes in the briefing; a macOS CI job runs the real sandbox
    - [x] Spike on hq-ios (`docs/spikes/mac-runner-vm.md`, 2026-11-29): the launcher concept works. Four results contradicted the spec; the owner decided and the spec is updated
-   - [ ] S4b-1 fixes from the spike (profile, fixed tool paths, PATH and caches of runs, one runner, leftover CLIs, agent note)
+   - [x] S4b-1 fixes from the spike (profile, fixed tool paths, PATH and caches of runs, one runner, leftover CLIs, agent note)
    - [ ] S4b-2 launcher app, cleanup after a run, macOS release asset
    - [ ] S5 sudo approvals · S5b click command for agents · S6 `hyperhq mac` · S7 runners page and docs
 
