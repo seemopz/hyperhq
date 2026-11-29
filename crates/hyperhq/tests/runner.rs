@@ -277,6 +277,8 @@ async fn a_second_runner_refuses_to_start_and_leaves_the_first_alone() {
     assert!(alive(pid), "the first runner's CLI goes on");
     assert_eq!(runs(), 1, "and keeps its files");
     support::terminate(&mut runner);
+    // A stopped runner does not end its CLI yet (slice S4b-2).
+    let _ = Command::new("/bin/kill").args(["-9", &pid.to_string()]).status();
 }
 
 #[tokio::test]
