@@ -200,7 +200,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `instance_audit` | 002 | Append-only (triggers abort UPDATE/DELETE) log of instance actions. |
 | `cli_versions` | 003 | Installed CLI versions: `candidate` / `active` / `previous` / `failed`. |
 | `user_channels` | 004 | Each person's notification channels, one JSON config per kind. |
-| `telegram_sent` | 011, 012 | Every Telegram message sent: `(bot_id, chat_id, message_id)` → company, task, kind, person, and the approval/plan/mail its buttons decide (`ref_id`). Maps a reply to its task and a press to its item; rows older than 30 days are deleted on insert. |
+| `telegram_sent` | 011, 012 | Every Telegram message sent: `(bot_id, chat_id, message_id)` → company, task, kind, person, and the item its buttons decide (`ref_id`: approval, plan, mail, gate request, proposal or held task). Maps a reply to its task and a press to its item; rows older than 30 days are deleted on insert. |
 | `system_notices` | 007 | System inbox: one row per subject (`key`, e.g. `cli_update:<v>`), open until dismissed, installed or superseded. |
 
 ### Company database (`companies/<slug>/company.db`, owned by its worker)
@@ -233,7 +233,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `documents`, `document_revisions`, `document_comments`, `task_documents` | 014 | Wiki pages with full revisions, passage comments, task attachments. |
 | `plans` | 015 | A manager agent's proposed sub-tasks awaiting approval. |
 | `template_sources`, `template_approvals` | 016 | Git sources of agent templates pinned to a commit; templates approved for personal agents. |
-| `notifications` | 017, 032 | Outbox of messages to people (written with the inbox item); `ref_id` names the approval, plan or mail it is about. |
+| `notifications` | 017, 032 | Outbox of messages to people (written with the inbox item); `ref_id` names the item it is about (approval, plan, mail, gate request, harmless proposal or held task), so Telegram can offer buttons. |
 | `connectors` | 018 | Connector library (MCP servers) as JSON. |
 | `grants` | 018 | What a department or project may use: `(scope, scope_id, kind, name)` with scope `department`/`project` and kind `secret`/`connector`. |
 | `mails` | 019 | Agent mail drafts and their fate (`draft`/`sending`/`sent`/`discarded`). |

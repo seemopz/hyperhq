@@ -58,7 +58,7 @@
 - [ ] **Chat with agents over Telegram (later Slack/Discord)**: reply to a notification to answer a question or decide an approval, or start a chat. Today Telegram only notifies. ~2–3 days.
   - [x] Replying to a notification posts a comment as the person, which also answers an open question (slice 1, `docs/telegram-chat.md`)
   - [x] Approvals over Telegram: inline buttons decide approvals, plans and mail drafts through the `…/decide` routes; the notification carries the id (slice 2, `docs/telegram-chat.md`)
-  - [ ] Buttons for gate requests, agent changes and delivery reviews (they still link to HyperHQ)
+  - [x] Buttons for gate requests, agent changes and delivery reviews (slice 3, `docs/telegram-chat.md`); an agent change only when it widens nothing
   - [ ] Messages without a reply: answer the person's single open question, or ask which one
   - [ ] Chat with an agent from Telegram (`chat_send`), one chat per Telegram conversation
   - [ ] Persist the poll offset, if duplicates after a crash show up in practice
