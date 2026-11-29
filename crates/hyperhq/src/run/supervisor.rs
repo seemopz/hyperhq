@@ -362,7 +362,9 @@ pub async fn supervise_process(
         e.abort();
     }
     if status.runner_stopped {
-        report.stop.get_or_insert(StopReason::HostLost);
+        // A stop that came at the same time may not have been seen yet; it has a reason of its own.
+        let pending = *stop_rx.borrow();
+        report.stop.get_or_insert(pending.unwrap_or(StopReason::HostLost));
     }
     // Leftovers (backgrounded tools) would otherwise keep the pipe open and keep running.
     signal(Signal::SIGKILL);
@@ -745,6 +747,26 @@ pub(crate) mod tests {
         assert_eq!(decide(&runner_stopped(done, false).await), Outcome::Success);
         let r = runner_stopped("", true).await;
         assert_eq!(decide(&r), Outcome::Stopped, "a person stopped it first");
+    }
+
+    #[tokio::test]
+    async fn a_person_s_stop_counts_even_if_the_exit_is_seen_first() {
+        // `select!` may take either when both are there: often enough to see both orders.
+        for _ in 0..50 {
+            let (p, s) = scripted();
+            let (tx, rx) = watch::channel(None);
+            tx.send(Some(StopReason::User)).unwrap();
+            s.exit
+                .send(Exit {
+                    code: None,
+                    signal: Some(15),
+                    runner_stopped: true,
+                })
+                .unwrap();
+            drop(s.stdout);
+            let r = supervise_process(p, Vec::new(), fast(None, None), rx, None, |_| {}, |_, _, _| {}).await;
+            assert_eq!(r.unwrap().stop, Some(StopReason::User));
+        }
     }
 
     #[tokio::test]

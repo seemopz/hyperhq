@@ -753,6 +753,26 @@ pub const FAILURE_OUTCOMES: &[&str] = &["error", "crashed", "timeout_silence", "
 /// Runs that neither failed nor succeeded (stops, shutdowns, rate limits) do not break the streak.
 /// A run a person caused (assignment, comment, mention, reopening) starts a new streak.
 pub fn consecutive_failures(c: &Connection, agent_id: &str, task_id: &str) -> anyhow::Result<u32> {
+    streak(c, agent_id, task_id, |outcome| match outcome {
+        o if FAILURE_OUTCOMES.contains(&o) => Some(true),
+        // Neither success nor failure: they neither count nor end the streak.
+        "stopped" | "interrupted" | "rate_limited" | "credit_exhausted" | "resume_failed" | "waiting_human" => {
+            Some(false)
+        }
+        _ => None,
+    })
+}
+
+/// Interrupted runs in a row, counted back like `consecutive_failures`. Any other outcome ends it.
+pub fn consecutive_interruptions(c: &Connection, agent_id: &str, task_id: &str) -> anyhow::Result<u32> {
+    streak(c, agent_id, task_id, |outcome| {
+        (outcome == "interrupted").then_some(true)
+    })
+}
+
+/// Counts back from the newest finished run. `counts` says whether an outcome counts; `None` ends
+/// the streak.
+fn streak(c: &Connection, agent_id: &str, task_id: &str, counts: impl Fn(&str) -> Option<bool>) -> anyhow::Result<u32> {
     let mut st = c.prepare(
         "SELECT outcome, trigger FROM runs WHERE agent_id=?1 AND task_id=?2 AND status='finished'
          ORDER BY ended_ms DESC, id DESC",
@@ -763,13 +783,10 @@ pub fn consecutive_failures(c: &Connection, agent_id: &str, task_id: &str) -> an
     let mut n = 0;
     for row in rows {
         let (outcome, trigger) = row?;
-        match outcome.as_deref() {
-            Some(o) if FAILURE_OUTCOMES.contains(&o) => n += 1,
-            // Neither success nor failure: they neither count nor end the streak.
-            Some(
-                "stopped" | "interrupted" | "rate_limited" | "credit_exhausted" | "resume_failed" | "waiting_human",
-            ) => {}
-            _ => break,
+        match outcome.as_deref().and_then(&counts) {
+            Some(true) => n += 1,
+            Some(false) => {}
+            None => break,
         }
         if matches!(
             trigger.as_str(),
@@ -1021,6 +1038,32 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert_eq!(consecutive_failures(&c, &a.id, &t.id).unwrap(), 2);
+    }
+
+    #[test]
+    fn interruptions_in_a_row_are_counted() {
+        let (c, a, t) = setup();
+        let run = |trigger: &str, outcome| {
+            let id = enqueue_run(&c, &a.id, &t.id, trigger, 1, 0).unwrap().unwrap();
+            mark_running(&c, &id).unwrap();
+            let f = Finish {
+                outcome,
+                detail: None,
+                exit_code: None,
+                signal: None,
+                usage: None,
+                report: None,
+            };
+            finish_run(&c, &id, &f).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            consecutive_interruptions(&c, &a.id, &t.id).unwrap()
+        };
+        assert_eq!(run("x", "interrupted"), 1);
+        assert_eq!(run("x", "crashed"), 0, "anything else ends the row");
+        assert_eq!(run("x", "interrupted"), 1);
+        assert_eq!(run("x", "interrupted"), 2);
+        assert_eq!(run("comment", "interrupted"), 1, "a person starts a new one");
+        assert_eq!(run("x", "interrupted"), 2);
     }
 
     #[test]
