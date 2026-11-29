@@ -223,20 +223,62 @@ Decisions (rulings, also in the ledger):
 - [ ] **Step 1: Failing tests:** `agents.rs` `run_on_parses_validates_and_is_guarded` (parse `run_on: mac`; `run_on: Mac` → Err; with `hosts: [x]` → Err; `grants_beyond` true for a lead without it, false when the agent had it); `scheduler.rs` `a_run_on_agent_waits_and_never_starts_here` (enqueue, tick twice → run still `queued`, no `.fake-claude` record); `api.rs` `queued_run_says_which_runner_it_waits_for`; `chat.rs`/scheduler `chat_refused_for_a_run_on_agent`; `Dashboard.test.ts` reason text "waiting for runner mac".
 - [ ] **Step 2–4:** FAIL → implement → PASS. **Step 5: Commit** `feat(runner): run_on waits for a runner`
 
-## S2b: Remote runs (`feat/runner-remote-runs`) – outline
+## S2b: Remote runs (`feat/runner-remote-runs`) – detailed
 
-- Board: runner picks like `hosts::Board` (`max_runs`, least busy, bound task first).
-- `execute`/`start_chat` for a runner run: `Place::runner(home).dir(private, "runs/<run>").dir(task_dir, "tasks/<task>").dir(memory, "memory/<agent>")`; argv from `adapter.command(spec)` with the runner's CLI path; job = JSON `{run, kind, argv, env, workdir, files: {rel: base64}, repo: {url, branch, git_config}, task_files, memory_files, briefing}` kept in memory until fetched; `RemoteProcess` = `Process` whose stdout is a duplex fed by `POST runner/runs/{run}/events`, stdin forwarded as `input` control messages, `signal` queued as `{run, signal}`, `exit` resolved by `POST …/exit` (carrying stderr tail).
-- Routes: `GET runner/jobs/{run}/bundle`, `POST runner/runs/{run}/events`, `POST runner/runs/{run}/exit`, `PUT runner/runs/{run}/files/{results|memory}/{path}?offset=`, all checked against the caller's runner and the run's current claim.
-- Lost: a sweep every 10 s; no poll for 60 s with runs → `StopReason::HostLost` for its runs. A remote session ending without exit on a healthy runner → `Crashed`.
-- Binding: `task_runners` set on the first runner run; every later run of that task (reviewer, mention, lead) goes there whatever its `run_on`; unbound when the task closes or the runner is revoked (inbox item).
-- From the S1 review: a run token that comes through the front is valid only for a runner run (the front marks the request, the worker's `RunCaller` checks it), run tokens are exactly 64 hex characters, the bridge sends no redirects (`redirect::Policy::none()`) and maps 401 the same for `tools/list` and `tools/call`, `--url` is parsed at start (https except loopback), a remote run stores no pid (decide what marks "CLI started"), `Place::see` warns when a runner place leaves a path under the data dir unmapped.
-- From the S2a review: dispatching a runner run goes through `execute`, so `not_runnable` finishes queued runs of closed or reassigned tasks (in S2a they wait as "waiting for runner"); `waiting_for_runner` says whether the runner is unknown, unpaired, offline or paused; the poll body is checked (`protocol` within the window, bounded size); a live chat ends when its agent gets `run_on`; pairing after a reset unbinds the runner's tasks; `RUNNER_PASSWORD_*` is refused as a gate `token_secret` and on `PUT/DELETE /secrets` like `HOST_KEY_*`; e2e also tries a service key and a run token on `runner/*`.
-- Restart: runs requeue as today; a poll that reports a run the server no longer runs gets a stop for it.
-- Refusals: folder project → setup fails with an inbox item; protocol two versions behind or missing CLI → runner not usable (waits with reason).
-- Tests with a scripted runner client in `scheduler.rs` tests (calls the router in-process): streams/stops/uploads; silent runner requeues without attempt; exit missing → `Crashed`; version window; reviewer on bound task; folder project refused; review-focus items 2–4; bundle contents (no other run's secrets, token file present, `@SERVER@` in mcp.json); unsandboxed runner gets nothing without `dev`.
+Stacked on S2a. After it a scripted client can do everything the runner binary (S3) will do.
+
+Decisions:
+- `worker/remote.rs` holds the in-memory side: which run went to which runner (`claim`, `max_runs`, least busy, a bound task's runner only), each runner's outbox (job ids, control messages, a `Notify` for the long-poll) and every live remote run (`Process` pipes, exit sender, fetched, lost).
+- A remote `Process`: stdout is a `tokio::io::duplex` the events route writes into; stdin is read by a task that turns every chunk (briefing, chat input) into `{"run", "input": <base64>}`; `signal` queues `{"run", "signal": "INT"|"TERM"|"KILL"}` and, once the runner is lost, resolves the exit at once (the stop reason `HostLost` is already set by then); exit comes from the exit route with the stderr tail.
+- Migration `034_run_runner.sql`: `runs.runner` (which runner a run went to; uploads and late reports are checked against it). Sudo takes 035.
+- Job (JSON from `GET runner/jobs/{run}`): `{run, kind, args, env, workdir, files: {rel: base64}, dirs: [rel], task: {id, repo: {url, branch} | null}, memory: {files}}`. `files` are the server's private dir (prompt, settings, mcp.json with `@SERVER@`, token, secrets, skills); paths in `args`, `env` and files are runner paths (`Place`). `args` are the CLI's arguments; the runner picks the program (S3: its configured CLI; S4: the pinned version). `PATH` is the runner's own.
+- Results and memory go up before the exit report: `PUT runner/runs/{run}/files/{results|memory}/{*path}?offset=` (0 = new file, else append at exactly the current length), allowed for runs with `runs.runner` = caller, also after the run ended (a reconnecting runner).
+- Usable runner: paired, not paused, polled within `ONLINE_MS`, reported `home`, protocol in window (own or previous), sandbox self-check ok or the worker runs with `dev = true`. The CLI version check moves to S4 (the worker learns only the CLI's path today).
+- Lost: `tick` finds runners with live runs that have not polled for `ONLINE_MS` → `StopReason::HostLost`. A poll whose `runs` lacks a fetched live run → that run's exit resolves without a report (`Crashed`). A poll naming a run the server does not run → `KILL` for it.
+
+### Task 2b.1: Runner board and usable
+Files: create `worker/remote.rs`, `033…`→ add `034_run_runner.sql`; modify `runners.rs` (`usable(&Runner, now, allow_unsandboxed) -> Result<(), String>`, `in_window(reported: u32) -> bool`).
+Tests (`remote.rs`, `runners.rs`): `claim_respects_label_bound_max_runs_and_usable`; `in_window_takes_own_and_previous_only`; `usable_says_why_not` (unpaired, paused, offline, no home, sandbox off without dev, protocol too old).
+Commit `feat(runner): runner board and usability`
+
+### Task 2b.2: Remote process and runner routes
+Files: `remote.rs` (`start_remote`, `take`, `bundle`, `events`, `exit`), `api.rs` (poll long-poll ≤ 30 s with `wait_ms`, bundle, events, exit routes).
+Tests (`api.rs`, scripted runner): `a_remote_process_streams_and_exits` (supervise_process over `start_remote`; events posted → `on_event`; exit → report); `signals_and_input_reach_the_runner_as_control`; `another_runners_token_gets_404_for_a_run`; `events_after_exit_are_refused`.
+Commit `feat(runner): remote runs over the runner routes`
+
+### Task 2b.3: Dispatch from the scheduler
+Files: `scheduler.rs` (`tick` claims a runner for `run_on` agents and for any run of a task bound to a runner; `execute` builds the job with `Place::runner`, maps `RunSpec` paths, skips `Layout::prepare`'s clone, refuses folder projects), `chat.rs` unchanged here.
+Tests (`scheduler.rs`, scripted runner via the board): `a_run_on_task_run_goes_to_its_runner_and_succeeds`; `bundle_has_runner_paths_and_no_server_paths`; `a_reviewer_without_run_on_follows_the_bound_task`; `a_folder_project_task_is_refused_on_a_runner`; `an_unsandboxed_runner_gets_nothing_without_dev`; `queued_run_on_a_closed_task_finishes_stopped`.
+Commit `feat(runner): the scheduler sends runs to runners`
+
+### Task 2b.4: Uploads
+Files: `api.rs` (`PUT …/files/…`), `remote.rs` (`safe_rel(path) -> Option<PathBuf>`).
+Tests: `results_and_memory_upload_in_parts`; `upload_paths_are_checked` (`..`, absolute, `.claude`, a link already in place, another runner's run → refused).
+Commit `feat(runner): results and memory uploads`
+
+### Task 2b.5: Lost, crashed, restarted
+Files: `scheduler.rs` (`tick` loss check), `remote.rs` (`lose`, `reported`).
+Tests: `a_silent_runner_requeues_without_an_attempt_and_the_task_waits`; `a_run_missing_from_a_healthy_poll_is_crashed`; `an_unknown_run_in_a_poll_gets_killed`.
+Commit `fix(runner): lost and crashed remote runs`
+
+### Task 2b.6: Chats on a runner
+Files: `chat.rs` (`chat_send` claims a runner for `run_on`; `start_chat` launches remotely; chat dir `chats/<chat>`).
+Test: `a_chat_runs_on_the_runner_and_gets_input`.
+Commit `feat(runner): chats on a runner`
+
+### Task 2b.7: Review leftovers from S1/S2a
+Run tokens through the front only for runner runs (`runs.runner` set; the front adds `x-hyperhq-via-front`), run tokens exactly 64 hex, `RUNNER_PASSWORD_*` refused for gates and `PUT/DELETE /secrets`, `waiting_for_runner` names why (unknown/offline/paused), poll body bounded and `protocol` checked. Tests for each next to the existing ones.
+Commit `fix(runner): S1/S2a review leftovers`
 
 ## S3: Runner binary (`feat/runner-binary`) – outline
+
+Contract from S2b (the server relies on it):
+- A job id stays in every poll answer until `POST runner/jobs/{run}` fetched it; a fetched job not run (already running) is ignored.
+- Apply control messages before taking new jobs from the same answer (a KILL for an old run comes with its requeued job).
+- List a run in `runs` of every poll from the fetch until its exit report was answered 204; one poll without it is tolerated, two crash it.
+- `{"run", "input"}` goes to the CLI's stdin, `{"run", "eof": true}` closes it; `signal` INT/TERM/KILL goes to the run's process group.
+- Upload results and memory before the exit report.
+- Deferred from the S2b review: upload size cap, indexing results that arrive after the run finished, outbox of deleted runners, a reused runner name inheriting old runs' uploads, a test for late events/exit after a requeue.
 
 - `hyperhq runner [--config ~/hyperhq/runner.toml] [--no-sandbox]` in `crates/hyperhq/src/runner/` (`mod.rs` loop, `job.rs` run dir + clone + spawn, `upload.rs`).
 - Startup: delete leftover `runs/*`; upload pending results/memory of task folders marked `pending-upload`; then poll.

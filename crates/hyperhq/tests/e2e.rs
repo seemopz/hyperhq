@@ -1001,14 +1001,14 @@ async fn mcp_over_the_front_takes_run_tokens_only() {
     let base = format!("http://127.0.0.1:{}/api/company", s.port);
 
     // The bridge as a runner starts it: over the front's public port.
-    let mut bridge = std::process::Command::new(support::hyperhq_bin())
-        .args(["mcp-stdio", "--url", &format!("{base}/mcp"), "--token-file"])
-        .arg(&token_file)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
+    let tools_list = || {
+        let mut bridge = std::process::Command::new(support::hyperhq_bin())
+            .args(["mcp-stdio", "--url", &format!("{base}/mcp"), "--token-file"])
+            .arg(&token_file)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
         use std::io::{BufRead, Write};
         let mut stdin = bridge.stdin.take().unwrap();
         writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list"}}"#).unwrap();
@@ -1016,17 +1016,32 @@ async fn mcp_over_the_front_takes_run_tokens_only() {
         std::io::BufReader::new(bridge.stdout.take().unwrap())
             .read_line(&mut line)
             .unwrap();
-        let reply: Value = serde_json::from_str(&line).unwrap();
-        let names: Vec<&str> = reply["result"]["tools"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{reply}"))
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
-        assert!(names.contains(&"create_subtask"), "{names:?}");
-    }
-    let _ = bridge.kill();
-    let _ = bridge.wait();
+        let _ = bridge.kill();
+        let _ = bridge.wait();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    // This run runs on the server: its token is worth nothing from outside.
+    let refused = tools_list();
+    assert_eq!(refused["error"]["code"], -32000, "{refused}");
+    // A runner's run reaches its tools through the front.
+    let db = rusqlite::Connection::open(
+        s.dir
+            .path()
+            .join("data/companies")
+            .join(support::COMPANY)
+            .join("company.db"),
+    )
+    .unwrap();
+    db.execute("UPDATE runs SET runner='mac' WHERE id=?1", [&run_id])
+        .unwrap();
+    let reply = tools_list();
+    let names: Vec<&str> = reply["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"))
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"create_subtask"), "{names:?}");
 
     let http = reqwest::Client::new();
     let status = |r: reqwest::Response| r.status().as_u16();

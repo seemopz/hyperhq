@@ -21,7 +21,7 @@ use crate::db::{Db, now_ms};
 use crate::run::briefing::{self, BRIEFING_CAP, CommentView, LAST_COMMENTS, TaskView};
 use crate::run::outcome::{Outcome, RunReport, StopReason, decide};
 use crate::run::retry::{self, Next};
-use crate::run::supervisor::{Timeouts, supervise};
+use crate::run::supervisor::Timeouts;
 use crate::stream::{Progress, StreamEvent};
 
 /// How the briefing names a comment's author: `you` for the agent's own, else by name.
@@ -51,6 +51,8 @@ pub struct SchedulerConfig {
     pub secrets: Option<SecretSetup>,
     /// bubblewrap per run (Linux); `None` runs agents unisolated, which `/health` reports.
     pub sandbox: Option<SandboxSetup>,
+    /// A `dev` worker also sends runs to a runner without its sandbox (tests, `--no-sandbox`).
+    pub allow_unsandboxed_runners: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +118,8 @@ pub struct Scheduler {
     hosts: super::hosts::Board,
     /// Fired when a host was saved: the probe loop checks at once.
     pub hosts_changed: Notify,
+    /// Remote runners: which run went where, their outboxes and live remote runs.
+    pub(super) runners: super::remote::Board,
 }
 
 impl Scheduler {
@@ -132,6 +136,7 @@ impl Scheduler {
             shutting_down: AtomicBool::new(false),
             last_tick_ms: AtomicI64::new(0),
             hosts: super::hosts::Board::default(),
+            runners: super::remote::Board::default(),
             hosts_changed: Notify::new(),
         })
     }
@@ -572,6 +577,113 @@ impl Scheduler {
         }
     }
 
+    /// A runner with live runs that stopped polling is lost: its runs stop as `HostLost`, so they
+    /// are requeued without an attempt and wait for it (their tasks stay bound to it).
+    async fn check_runners(&self) -> anyhow::Result<()> {
+        self.check_runners_at(now_ms()).await
+    }
+
+    /// `check_runners` as of `now`. A job no runner fetched within `ONLINE_MS` counts as lost
+    /// too: the poll answer that carried it went nowhere, or the runner restarted before fetching.
+    pub(super) async fn check_runners_at(&self, now: i64) -> anyhow::Result<()> {
+        let busy = self.runners.busy_runners();
+        if busy.is_empty() {
+            return Ok(());
+        }
+        let list = self.db.call(|c| super::runners::list(c)).await?;
+        let mut lost = self.runners.lose_unfetched(now - super::runners::ONLINE_MS);
+        for name in busy {
+            if !list.iter().any(|r| r.name == name && r.online(now)) {
+                lost.extend(self.runners.lose(&name));
+            }
+        }
+        for run in lost {
+            tracing::warn!(run = %run, "the run's runner went quiet; it waits for the runner");
+            self.stop_any(&run, StopReason::HostLost).await;
+        }
+        Ok(())
+    }
+
+    /// Stops a task run or a live chat's run.
+    async fn stop_any(&self, run_id: &str, why: StopReason) -> bool {
+        if self.stop_run(run_id, why).await {
+            return true;
+        }
+        self.chats
+            .lock()
+            .await
+            .values()
+            .find(|c| c.is_run(run_id))
+            .is_some_and(|c| c.stop(why))
+    }
+
+    /// The home folder a runner reported in its last poll.
+    pub(super) async fn runner_home(&self, runner: &str) -> anyhow::Result<PathBuf> {
+        let name = runner.to_owned();
+        let state = self
+            .db
+            .call(move |c| Ok(super::runners::get(c, &name)?.and_then(|r| r.state)))
+            .await?;
+        state
+            .as_ref()
+            .and_then(|s| s["home"].as_str())
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+            .with_context(|| format!("runner {runner} did not report its home folder"))
+    }
+
+    /// The job a runner fetches: the CLI's arguments and environment and the run's private
+    /// files, all naming the runner's paths (`place`), plus the agent's memory.
+    pub(super) async fn remote_job(
+        &self,
+        run_id: &str,
+        kind: &str,
+        spec: &RunSpec,
+        place: &super::place::Place,
+        setup: &ProcessSetup,
+        task: serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        let seen = |p: &std::path::Path| place.see(p);
+        let there = RunSpec {
+            workdir: seen(&spec.workdir),
+            prompt_file: seen(&spec.prompt_file),
+            mcp_config: spec.mcp_config.as_deref().map(seen),
+            settings_file: spec.settings_file.as_deref().map(seen),
+            skills_dir: spec.skills_dir.as_deref().map(seen),
+            sandbox: None,
+            ..spec.clone()
+        };
+        let cmd = self.adapter.command(&there);
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        // The runner keeps its own PATH: the server's means nothing there.
+        let env: Vec<[&str; 2]> = spec
+            .env
+            .iter()
+            .filter(|(k, _)| k != "PATH")
+            .map(|(k, v)| [k.as_str(), v.as_str()])
+            .collect();
+        let (private, memory) = (setup.private.clone(), setup.memory.clone());
+        let ((files, dirs), (memory_files, _)) = tokio::task::spawn_blocking(move || {
+            anyhow::Ok((super::remote::pack(&private)?, super::remote::pack(&memory)?))
+        })
+        .await??;
+        Ok(serde_json::json!({
+            "run": run_id,
+            "kind": kind,
+            "args": args,
+            "env": env,
+            "workdir": there.workdir,
+            "files": files,
+            "dirs": dirs,
+            "task": task,
+            "memory": {"files": memory_files},
+        }))
+    }
+
     /// The bubblewrap plan for one process, if the company runs sandboxed.
     pub(super) fn sandbox_plan(
         &self,
@@ -749,25 +861,44 @@ impl Scheduler {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Ok(0);
         }
+        self.check_runners().await?;
         let now = now_ms();
-        let (queued, running, hosts, wants, mut bound) = self
+        let (queued, running, hosts, wants, mut bound, run_on, mut on_runner, runners) = self
             .db
             .call(move |c| {
-                let mut queued = store::queued_runs(c, now)?;
-                // Remote hosts (`hosts`): the labels each waiting agent asks for. An agent that
-                // runs on a remote runner (`run_on`) never starts here: it waits for its runner.
+                let queued = store::queued_runs(c, now)?;
+                // Remote hosts (`hosts`): the labels each waiting agent asks for. Remote runners
+                // (`run_on`): the label an agent's runs go to; it never starts here.
                 let mut wants: HashMap<String, Vec<String>> = HashMap::new();
-                let mut on_runner = std::collections::HashSet::new();
+                let mut run_on: HashMap<String, String> = HashMap::new();
                 for r in &queued {
                     if !wants.contains_key(&r.agent_id) {
                         let front = super::agents::doc_of(c, &r.agent_id)?.map(|d| d.front);
-                        if front.as_ref().is_some_and(|f| f.run_on.is_some()) {
-                            on_runner.insert(r.agent_id.clone());
+                        if let Some(l) = front.as_ref().and_then(|f| f.run_on.clone()) {
+                            run_on.insert(r.agent_id.clone(), l);
                         }
                         wants.insert(r.agent_id.clone(), front.map(|f| f.hosts).unwrap_or_default());
                     }
                 }
-                queued.retain(|r| !on_runner.contains(&r.agent_id));
+                // A task worked on a runner keeps going there, whoever runs on it next.
+                let mut on_runner: HashMap<String, String> = HashMap::new();
+                for r in &queued {
+                    if let Some(t) = &r.task_id
+                        && !on_runner.contains_key(t)
+                        && let Some(name) = rusqlite::OptionalExtension::optional(c.query_row(
+                            "SELECT runner FROM task_runners WHERE task_id=?1",
+                            [t],
+                            |r| r.get::<_, String>(0),
+                        ))?
+                    {
+                        on_runner.insert(t.clone(), name);
+                    }
+                }
+                let runners = if run_on.is_empty() && on_runner.is_empty() {
+                    Vec::new()
+                } else {
+                    super::runners::list(c)?
+                };
                 let hosts = if wants.values().any(|l| !l.is_empty()) {
                     super::hosts::list(c)?
                 } else {
@@ -783,7 +914,16 @@ impl Scheduler {
                         bound.insert(t.clone(), super::hosts::bound(c, t)?);
                     }
                 }
-                Ok((queued, store::running_runs(c)?, hosts, wants, bound))
+                Ok((
+                    queued,
+                    store::running_runs(c)?,
+                    hosts,
+                    wants,
+                    bound,
+                    run_on,
+                    on_runner,
+                    runners,
+                ))
             })
             .await?;
         let mut per_agent: HashMap<String, u32> = HashMap::new();
@@ -807,10 +947,26 @@ impl Scheduler {
             {
                 continue;
             }
+            // A run for a remote runner waits until one is usable and has room: the task's own
+            // runner, else one with the agent's `run_on` label.
+            let label = run_on.get(&run.agent_id).map(String::as_str);
+            let tied_runner = run.task_id.as_ref().and_then(|t| on_runner.get(t)).map(String::as_str);
+            let mut remote = None;
+            if label.is_some() || tied_runner.is_some() {
+                let allow = self.cfg.allow_unsandboxed_runners;
+                match self
+                    .runners
+                    .claim(&run.id, &runners, label, tied_runner, now_ms(), allow)
+                {
+                    Some(r) => remote = Some(r),
+                    None => continue,
+                }
+            }
             // An agent tied to remote hosts waits until one per label is reachable and has room
-            // (the one its task used before, if any).
+            // (the one its task used before, if any). A runner run has none: its ssh config
+            // would name files on the server.
             let mut picks = Vec::new();
-            if let Some(labels) = wants.get(&run.agent_id).filter(|l| !l.is_empty()) {
+            if let Some(labels) = wants.get(&run.agent_id).filter(|l| !l.is_empty() && remote.is_none()) {
                 let tied = run.task_id.as_ref().and_then(|t| bound.get(t)).map_or(&[][..], |b| b);
                 match self.hosts.claim(&run.id, &hosts, labels, tied) {
                     Some(p) => picks = p,
@@ -820,6 +976,7 @@ impl Scheduler {
             let id = run.id.clone();
             // A used-up budget keeps the run queued (not failed) until the month or the budget changes.
             let (agent, task, picked) = (run.agent_id.clone(), run.task_id.clone(), picks.clone());
+            let runner = remote.clone();
             let claimed = self
                 .db
                 .call(move |c| {
@@ -846,6 +1003,9 @@ impl Scheduler {
                         // The run goes on without it; only a later retry may land elsewhere.
                         tracing::warn!(task = %t, "binding the task to its hosts: {e:#}");
                     }
+                    if started && let Some(r) = &runner {
+                        c.execute("UPDATE runs SET runner=?2 WHERE id=?1", rusqlite::params![id, r])?;
+                    }
                     Ok(started)
                 })
                 .await;
@@ -854,12 +1014,17 @@ impl Scheduler {
                 Ok(c) => c,
                 Err(e) => {
                     self.hosts.release(&run.id);
+                    self.runners.release(&run.id);
                     return Err(e);
                 }
             };
             if !claimed {
                 self.hosts.release(&run.id);
+                self.runners.release(&run.id);
                 continue;
+            }
+            if let (Some(t), Some(r)) = (&run.task_id, &remote) {
+                on_runner.insert(t.clone(), r.clone());
             }
             // Another queued run of the same task later in this tick goes to the same hosts.
             if let Some(t) = &run.task_id
@@ -916,6 +1081,7 @@ impl Scheduler {
             this.running.lock().await.remove(&id);
             // Every way a task run ends passes here, also those before its private dir exists.
             this.hosts.release(&id);
+            this.runners.forget(&id);
             this.poke();
         });
         let (id, agent_id, task_id, trigger) = entry_ids;
@@ -1037,7 +1203,53 @@ impl Scheduler {
             Some(pid) => self.db.call(move |c| domain::get_project(c, &pid)).await?,
             None => None,
         };
-        let workdir = self.layout().prepare(&task.id, project.as_ref()).await?;
+        // A run on a remote runner works in the runner's copy of the task folder: nothing is
+        // cloned here, the runner clones the repository itself.
+        let remote = self.runners.runner_of(&run.id);
+        let (workdir, place, repo) = match &remote {
+            Some(r) => {
+                if project
+                    .as_ref()
+                    .is_some_and(|p| p.folder.as_deref().is_some_and(|f| !f.is_empty()))
+                {
+                    anyhow::bail!(
+                        "tasks of a folder project do not run on a remote runner: the folder lives on the server"
+                    );
+                }
+                tokio::fs::create_dir_all(task_dir.join("results")).await?;
+                let home = self.runner_home(r).await?;
+                // The working copy lives on the runner from now on: the task's runs go there.
+                let (tid, name) = (task.id.clone(), r.clone());
+                self.db
+                    .call(move |c| {
+                        Ok(c.execute(
+                            "INSERT INTO task_runners(task_id, runner) VALUES(?1, ?2)
+                             ON CONFLICT(task_id) DO UPDATE SET runner=?2",
+                            rusqlite::params![tid, name],
+                        )?)
+                    })
+                    .await?;
+                let place = super::place::Place::runner(&home)
+                    .dir(&task_dir, &format!("tasks/{}", task.id))
+                    .dir(&self.run_private_dir(&run.id), &format!("runs/{}", run.id))
+                    .dir(&self.agent_memory_dir(&agent.id), &format!("memory/{}", agent.id));
+                let repo = project
+                    .as_ref()
+                    .and_then(|p| p.repo_url.clone())
+                    .filter(|u| !u.is_empty());
+                let work = if repo.is_some() {
+                    task_dir.join("repo")
+                } else {
+                    task_dir.clone()
+                };
+                (work, place, repo)
+            }
+            None => (
+                self.layout().prepare(&task.id, project.as_ref()).await?,
+                super::place::Place::local(),
+                None,
+            ),
+        };
         let views: Vec<CommentView> = comments
             .iter()
             .map(|c| CommentView {
@@ -1061,7 +1273,6 @@ impl Scheduler {
         ]
         .concat();
         let brief = me.clone() + &briefing::build(&tv, &views, BRIEFING_CAP - me.len() - note.len()) + &note;
-        let place = super::place::Place::local();
         let setup = self.process_setup(&run.id, &agent.id, &place).await?;
         let credential = setup.credential.clone();
         let private = setup.private.clone();
@@ -1094,9 +1305,9 @@ impl Scheduler {
         }
         prompt.push_str(&format!(
             "\n\nPut files meant for people (reports, exports) into {}; they are kept after the task folder is cleaned up.",
-            task_dir.join("results").display()
+            place.see(&task_dir.join("results")).display()
         ));
-        if workdir.join(".git").exists() {
+        if workdir.join(".git").exists() || repo.is_some() {
             prompt.push_str(&format!(
                 "\n\nYou work in your own clone on the branch task/{}, started from the repository's default branch. The remote's branches are origin/<name> as of the task's start (there is no local main); `git push` publishes your branch; never push the default one.",
                 task.id
@@ -1123,15 +1334,20 @@ impl Scheduler {
             chat: false,
             resume,
             skills_dir: setup.skills_dir.clone(),
-            sandbox: self.sandbox_plan(
-                &setup,
-                &task_dir,
-                &workdir,
-                project
-                    .as_ref()
-                    .map(|p| self.layout().project_paths(p))
-                    .unwrap_or_default(),
-            ),
+            // A runner sandboxes its runs itself (Seatbelt, slice S4).
+            sandbox: if remote.is_some() {
+                None
+            } else {
+                self.sandbox_plan(
+                    &setup,
+                    &task_dir,
+                    &workdir,
+                    project
+                        .as_ref()
+                        .map(|p| self.layout().project_paths(p))
+                        .unwrap_or_default(),
+                )
+            },
         };
         self.mount_programs(&mut spec, &connector_programs);
         if let (Some(plan), Some(p)) = (spec.sandbox.as_mut(), project.as_ref()) {
@@ -1172,22 +1388,38 @@ impl Scheduler {
             }
         });
         let (db, rid, blen) = (self.db.clone(), run.id.clone(), spec.briefing.len());
-        let report = supervise(
-            self.adapter.as_ref(),
-            &spec,
-            timeouts,
-            stop_rx,
-            move |pid| {
-                tokio::spawn(async move {
-                    let _ = db.call(move |c| store::set_run_pid(c, &rid, pid, blen)).await;
-                });
-            },
-            |seq, line, ev| {
-                self.note_progress(&run.id, line, ev);
-                let _ = ev_tx.send((seq, now_ms(), String::from_utf8_lossy(line).into_owned()));
-            },
-        )
-        .await;
+        let process = match &remote {
+            Some(r) => {
+                let repo = repo.map(|url| serde_json::json!({"url": url, "branch": format!("task/{}", task.id)}));
+                let task = serde_json::json!({"id": task.id, "repo": repo});
+                self.remote_job(&run.id, "task", &spec, &place, &setup, task)
+                    .await
+                    .map(|job| self.runners.start_remote(&run.id, r, job))
+            }
+            None => crate::run::supervisor::spawn_local(self.adapter.as_ref(), &spec),
+        };
+        let report = match process {
+            Err(e) => Err(e),
+            Ok(p) => {
+                crate::run::supervisor::supervise_process(
+                    p,
+                    spec.briefing.clone(),
+                    timeouts,
+                    stop_rx,
+                    None,
+                    move |pid| {
+                        tokio::spawn(async move {
+                            let _ = db.call(move |c| store::set_run_pid(c, &rid, pid, blen)).await;
+                        });
+                    },
+                    |seq, line, ev| {
+                        self.note_progress(&run.id, line, ev);
+                        let _ = ev_tx.send((seq, now_ms(), String::from_utf8_lossy(line).into_owned()));
+                    },
+                )
+                .await
+            }
+        };
         self.drop_progress(&run.id);
         drop(ev_tx);
         let _ = writer.await;
@@ -1464,6 +1696,7 @@ impl Scheduler {
     pub(super) async fn drop_private(&self, run_id: &str) {
         let _ = tokio::fs::remove_dir_all(self.run_private_dir(run_id)).await;
         self.hosts.release(run_id);
+        self.runners.forget(run_id);
     }
 
     /// The host labels an agent asks for and, if any, the company's hosts.
@@ -1576,6 +1809,8 @@ impl Scheduler {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+        // Remote runs end here at their first signal, whatever their runners do.
+        self.runners.shutdown();
         let handles: Vec<JoinHandle<()>> = {
             let mut map = self.running.lock().await;
             for r in map.values() {
@@ -1964,6 +2199,7 @@ mod tests {
             chat_idle: Duration::from_millis(800),
             mcp: None,
             sandbox: None,
+            allow_unsandboxed_runners: true,
             secrets: Some(SecretSetup {
                 vault: Arc::new(crate::worker::secrets::Vault::open(&dir.path().join("secret.key")).unwrap()),
                 root: dir.path().join("run-secrets"),
@@ -3959,5 +4195,428 @@ mod tests {
             matches!(&refused, Err(crate::worker::chat::ChatError::Refused(m)) if m.contains("runner mac")),
             "{refused:?}"
         );
+    }
+
+    /// A paired runner `name` that just polled: home `/Users/admin`, sandbox `ok`.
+    async fn runner(s: &Scheduler, name: &str, labels: &[&str], sandbox_ok: bool) {
+        let (vault, name) = (s.vault().unwrap().clone(), name.to_owned());
+        let labels: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
+        s.db.call(move |c| {
+            let st = crate::worker::runners::Settings {
+                labels,
+                max_runs: 1,
+                paused: false,
+            };
+            let code = crate::worker::runners::create(c, &name, &st, "lab")?;
+            crate::worker::runners::pair(c, &vault, &code, "pw", "lab", now_ms())?;
+            let state = serde_json::json!({"protocol": crate::worker::runners::PROTOCOL,
+                "home": "/Users/admin", "sandbox": {"ok": sandbox_ok}});
+            crate::worker::runners::record_poll(c, &name, &state, now_ms())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The scripted runner: takes the next job of `runner` and fetches it.
+    async fn next_job(s: &Scheduler, runner: &str) -> Option<(String, serde_json::Value)> {
+        let (jobs, _) = s.runners.take(runner, Duration::from_secs(3)).await;
+        let run = jobs.into_iter().next()?;
+        let job = s.runners.bundle(runner, &run).unwrap();
+        Some((run, job))
+    }
+
+    const SUCCESS_STREAM: &[u8] =
+        b"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}\n";
+
+    async fn run_runner_of(s: &Scheduler, run: &str) -> Option<String> {
+        let run = run.to_owned();
+        s.db.call(move |c| Ok(c.query_row("SELECT runner FROM runs WHERE id=?1", [run], |r| r.get(0))?))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_run_on_task_run_goes_to_its_runner_and_succeeds() {
+        let f = fixture(Limits::default());
+        runner(&f.s, "mac", &["xcode"], true).await;
+        let a = doc_agent(&f.s, "---\nname: ios\nmodel: fake:success\nrun_on: xcode\n---\np").await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        let (run, job) = next_job(&f.s, "mac").await.expect("a job for the runner");
+        assert_eq!(job["workdir"], format!("/Users/admin/hyperhq/tasks/{t}"));
+        let args: Vec<String> = serde_json::from_value(job["args"].clone()).unwrap();
+        let at = |flag: &str| args[args.iter().position(|a| a == flag).unwrap() + 1].clone();
+        assert_eq!(
+            at("--settings"),
+            format!("/Users/admin/hyperhq/runs/{run}/settings.json")
+        );
+        assert_eq!(
+            at("--append-system-prompt-file"),
+            format!("/Users/admin/hyperhq/runs/{run}/prompt.md")
+        );
+        assert!(
+            job["files"]["settings.json"].is_string() && job["files"]["prompt.md"].is_string(),
+            "{job}"
+        );
+        assert_eq!(job["task"]["id"], t.as_str());
+        let server = f._dir.path().to_string_lossy().into_owned();
+        assert!(
+            !job.to_string().contains(&server),
+            "no server path reaches the runner: {job}"
+        );
+        assert!(
+            !job["env"].as_array().unwrap().iter().any(|kv| kv[0] == "PATH"),
+            "the runner's own PATH"
+        );
+        assert!(f.s.runners.events("mac", &run, SUCCESS_STREAM).await);
+        assert!(
+            f.s.runners
+                .exit(
+                    "mac",
+                    &run,
+                    crate::run::supervisor::Exit {
+                        code: Some(0),
+                        signal: None
+                    },
+                    ""
+                )
+                .await
+        );
+        wait_idle(&f.s).await;
+        assert_eq!(runs(&f.s, &t).await[0].outcome.as_deref(), Some("success"));
+        assert_eq!(run_runner_of(&f.s, &run).await.as_deref(), Some("mac"));
+        let tt = t.clone();
+        let bound: Option<String> =
+            f.s.db
+                .call(move |c| {
+                    Ok(rusqlite::OptionalExtension::optional(c.query_row(
+                        "SELECT runner FROM task_runners WHERE task_id=?1",
+                        [tt],
+                        |r| r.get(0),
+                    ))?)
+                })
+                .await
+                .unwrap();
+        assert_eq!(bound.as_deref(), Some("mac"));
+        assert_eq!(f.s.runners.in_use("mac"), 0, "released");
+    }
+
+    #[tokio::test]
+    async fn a_reviewer_without_run_on_follows_the_bound_task() {
+        let f = fixture(Limits::default());
+        runner(&f.s, "mac", &[], true).await;
+        let a = agent(&f.s, "rev", "fake:success", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        let tt = t.clone();
+        f.s.db
+            .call(move |c| Ok(c.execute("INSERT INTO task_runners(task_id, runner) VALUES(?1, 'mac')", [tt])?))
+            .await
+            .unwrap();
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        let (run, _) = next_job(&f.s, "mac")
+            .await
+            .expect("the bound task's run goes to its runner");
+        f.s.stop_run(&run, StopReason::User).await;
+        f.s.runners
+            .exit("mac", &run, crate::run::supervisor::Exit::default(), "")
+            .await;
+        wait_idle(&f.s).await;
+        assert!(
+            !f.s.cfg.tasks_dir.join(&t).join(".fake-claude").exists(),
+            "never on the server"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_folder_project_task_is_refused_on_a_runner() {
+        let f = fixture(Limits::default());
+        runner(&f.s, "mac", &[], true).await;
+        let folder = f._dir.path().join("shared");
+        std::fs::create_dir_all(&folder).unwrap();
+        let a = doc_agent(&f.s, "---\nname: ios\nmodel: fake:success\nrun_on: mac\n---\np").await;
+        let (aa, fd) = (a.clone(), folder.display().to_string());
+        let t =
+            f.s.db
+                .call(move |c| {
+                    let p = domain::insert_project(
+                        c,
+                        &domain::ProjectFields {
+                            name: Some("p".into()),
+                            folder: Some(fd),
+                            ..Default::default()
+                        },
+                    )?;
+                    let t = store::insert_simple_task(c, "t", "d", Some(&aa))?.id;
+                    c.execute("UPDATE tasks SET project_id=?2 WHERE id=?1", [&t, &p.id])?;
+                    Ok(t)
+                })
+                .await
+                .unwrap();
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let r = &runs(&f.s, &t).await[0];
+        assert_eq!(r.outcome.as_deref(), Some("crashed"), "{r:?}");
+        assert!(r.outcome_detail.as_deref().unwrap_or("").contains("folder"), "{r:?}");
+        assert!(f.s.runners.take("mac", Duration::ZERO).await.0.is_empty());
+        let tt = t.clone();
+        let bound: i64 = f
+            .s
+            .db
+            .call(move |c| Ok(c.query_row("SELECT COUNT(*) FROM task_runners WHERE task_id=?1", [tt], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!(bound, 0, "a run that never started there binds nothing");
+    }
+
+    #[tokio::test]
+    async fn an_unsandboxed_runner_gets_nothing_without_dev() {
+        let mut f = fixture(Limits::default());
+        Arc::get_mut(&mut f.s).unwrap().cfg.allow_unsandboxed_runners = false;
+        runner(&f.s, "mac", &[], false).await;
+        let a = doc_agent(&f.s, "---\nname: ios\nmodel: fake:success\nrun_on: mac\n---\np").await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 0);
+        assert_eq!(runs(&f.s, &t).await[0].status, "queued");
+    }
+
+    #[tokio::test]
+    async fn queued_run_on_a_closed_task_finishes_stopped() {
+        let f = fixture(Limits::default());
+        runner(&f.s, "mac", &[], true).await;
+        let a = doc_agent(&f.s, "---\nname: ios\nmodel: fake:success\nrun_on: mac\n---\np").await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        set_task(&f.s, &t, "UPDATE tasks SET status='cancelled' WHERE id=?1").await;
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        assert_eq!(runs(&f.s, &t).await[0].outcome.as_deref(), Some("stopped"));
+        assert!(
+            f.s.runners.take("mac", Duration::ZERO).await.0.is_empty(),
+            "no job sent"
+        );
+    }
+
+    async fn set_last_poll(s: &Scheduler, runner: &str, ms: i64) {
+        let r = runner.to_owned();
+        s.db.call(move |c| {
+            Ok(c.execute(
+                "UPDATE runners SET last_poll_ms=?2 WHERE name=?1",
+                rusqlite::params![r, ms],
+            )?)
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_silent_runner_requeues_without_an_attempt_and_the_task_waits() {
+        let f = fixture(Limits::default());
+        runner(&f.s, "mac", &[], true).await;
+        let a = doc_agent(&f.s, "---\nname: ios\nmodel: fake:success\nrun_on: mac\n---\np").await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        let (run, _) = next_job(&f.s, "mac").await.unwrap();
+        set_last_poll(&f.s, "mac", now_ms() - crate::worker::runners::ONLINE_MS - 1_000).await;
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let rs = runs(&f.s, &t).await;
+        assert_eq!(rs[0].id, run);
+        assert_eq!(rs[0].outcome.as_deref(), Some("interrupted"), "{rs:?}");
+        assert_eq!(
+            (rs[1].status.as_str(), rs[1].trigger.as_str(), rs[1].attempt),
+            ("queued", "resume_after_host_lost", rs[0].attempt),
+            "requeued without an attempt"
+        );
+        f.s.tick().await.unwrap();
+        assert_eq!(
+            runs(&f.s, &t).await[1].status,
+            "queued",
+            "the task waits for its runner"
+        );
+        set_last_poll(&f.s, "mac", now_ms()).await;
+        f.s.tick().await.unwrap();
+        assert!(next_job(&f.s, "mac").await.is_some(), "back: the task goes on there");
+    }
+
+    #[tokio::test]
+    async fn a_run_missing_from_a_healthy_poll_is_crashed() {
+        let f = fixture(Limits::default());
+        runner(&f.s, "mac", &[], true).await;
+        let a = doc_agent(&f.s, "---\nname: ios\nmodel: fake:success\nrun_on: mac\n---\np").await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        let (run, _) = next_job(&f.s, "mac").await.unwrap();
+        f.s.runners.reported("mac", std::slice::from_ref(&run));
+        assert_eq!(
+            runs(&f.s, &t).await[0].status,
+            "running",
+            "still reported: still running"
+        );
+        f.s.runners.reported("mac", &[]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(runs(&f.s, &t).await[0].status, "running", "one poll may race the fetch");
+        f.s.runners.reported("mac", &[]);
+        wait_idle(&f.s).await;
+        assert_eq!(runs(&f.s, &t).await[0].outcome.as_deref(), Some("crashed"));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_run_in_a_poll_gets_killed() {
+        let f = fixture(Limits::default());
+        f.s.runners.reported("mac", &["ghost".to_string()]);
+        let (_, control) = f.s.runners.take("mac", Duration::ZERO).await;
+        assert_eq!(control, vec![serde_json::json!({"run": "ghost", "signal": "KILL"})]);
+    }
+
+    #[tokio::test]
+    async fn a_chat_runs_on_the_runner_and_gets_input() {
+        use base64ct::{Base64, Encoding};
+        let f = fixture(Limits::default());
+        let a = doc_agent(&f.s, "---\nname: ios\nmodel: fake:success\nrun_on: mac\n---\np").await;
+        let aa = a.clone();
+        let chat =
+            f.s.db
+                .call(move |c| crate::worker::chat::create(c, &aa, "u1"))
+                .await
+                .unwrap();
+        let refused = f.s.chat_send(&chat.id, "u1", "hello").await;
+        assert!(
+            matches!(&refused, Err(crate::worker::chat::ChatError::Refused(m)) if m.contains("runner mac")),
+            "{refused:?}"
+        );
+        runner(&f.s, "mac", &[], true).await;
+        f.s.chat_send(&chat.id, "u1", "hello").await.unwrap();
+        let (run, job) = next_job(&f.s, "mac").await.expect("the chat runs on the runner");
+        assert_eq!(job["kind"], "chat");
+        assert_eq!(job["workdir"], format!("/Users/admin/hyperhq/chats/{}", chat.id));
+        assert_eq!(run_runner_of(&f.s, &run).await.as_deref(), Some("mac"));
+        let input = |control: Vec<serde_json::Value>| {
+            control
+                .iter()
+                .filter_map(|c| c["input"].as_str())
+                .map(|i| String::from_utf8(Base64::decode_vec(i).unwrap()).unwrap())
+                .collect::<String>()
+        };
+        let (_, control) = f.s.runners.take("mac", Duration::from_secs(2)).await;
+        assert!(input(control).contains("hello"));
+        f.s.chat_send(&chat.id, "u1", "again").await.unwrap();
+        let (_, control) = f.s.runners.take("mac", Duration::from_secs(2)).await;
+        assert!(input(control).contains("again"));
+        assert!(f.s.chat_close(&chat.id).await);
+        let (_, control) = f.s.runners.take("mac", Duration::from_secs(2)).await;
+        assert!(
+            control.iter().any(|c| c["eof"] == true),
+            "closing the chat closes its stdin there: {control:?}"
+        );
+        f.s.runners
+            .exit(
+                "mac",
+                &run,
+                crate::run::supervisor::Exit {
+                    code: Some(0),
+                    signal: None,
+                },
+                "",
+            )
+            .await;
+        // Chats are not in `wait_idle`: wait for the chat's run to let go of the runner.
+        for _ in 0..100 {
+            if f.s.runners.in_use("mac") == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(f.s.runners.in_use("mac"), 0);
+    }
+
+    async fn started_on(f: &Fixture, runner_name: &str) -> (String, String) {
+        runner(&f.s, runner_name, &[], true).await;
+        let a = doc_agent(
+            &f.s,
+            &format!("---\nname: ios\nmodel: fake:success\nrun_on: {runner_name}\n---\np"),
+        )
+        .await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        (a, t)
+    }
+
+    #[tokio::test]
+    async fn a_job_never_fetched_requeues() {
+        let f = fixture(Limits::default());
+        let (_, t) = started_on(&f, "mac").await;
+        let (offered, _) = f.s.runners.take("mac", Duration::from_secs(3)).await;
+        assert_eq!(offered.len(), 1, "the job is offered; the runner never fetches it");
+        let later = now_ms() + crate::worker::runners::ONLINE_MS + 1_000;
+        set_last_poll(&f.s, "mac", later).await;
+        f.s.check_runners_at(later).await.unwrap();
+        wait_idle(&f.s).await;
+        let rs = runs(&f.s, &t).await;
+        assert_eq!(rs[0].outcome.as_deref(), Some("interrupted"), "{rs:?}");
+        assert_eq!(
+            (rs[1].trigger.as_str(), rs[1].attempt),
+            ("resume_after_host_lost", rs[0].attempt)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_run_ends_when_its_runner_is_lost() {
+        let f = fixture(Limits::default());
+        let (_, t) = started_on(&f, "mac").await;
+        let (run, _) = next_job(&f.s, "mac").await.unwrap();
+        assert!(f.s.stop_run(&run, StopReason::User).await);
+        let (_, control) = f.s.runners.take("mac", Duration::from_secs(2)).await;
+        assert!(control.iter().any(|c| c["signal"] == "INT"), "{control:?}");
+        set_last_poll(&f.s, "mac", now_ms() - crate::worker::runners::ONLINE_MS - 1_000).await;
+        f.s.tick().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), wait_idle(&f.s))
+            .await
+            .expect("the run ends");
+        assert_eq!(runs(&f.s, &t).await[0].outcome.as_deref(), Some("stopped"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_wait_for_a_runner() {
+        let f = fixture(Limits::default());
+        started_on(&f, "mac").await;
+        let (run, _) = next_job(&f.s, "mac").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), f.s.shutdown(Duration::from_millis(100)))
+            .await
+            .expect("shutdown returns while the runner says nothing");
+        let (_, control) = f.s.runners.take("mac", Duration::ZERO).await;
+        assert!(
+            control.contains(&serde_json::json!({"run": run, "signal": "KILL"})),
+            "{control:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chat_on_a_lost_runner_is_stopped() {
+        let f = fixture(Limits::default());
+        runner(&f.s, "mac", &[], true).await;
+        let a = doc_agent(&f.s, "---\nname: ios\nmodel: fake:success\nrun_on: mac\n---\np").await;
+        let chat =
+            f.s.db
+                .call(move |c| crate::worker::chat::create(c, &a, "u1"))
+                .await
+                .unwrap();
+        f.s.chat_send(&chat.id, "u1", "hello").await.unwrap();
+        next_job(&f.s, "mac").await.unwrap();
+        set_last_poll(&f.s, "mac", now_ms() - crate::worker::runners::ONLINE_MS - 1_000).await;
+        f.s.tick().await.unwrap();
+        for _ in 0..100 {
+            if f.s.runners.in_use("mac") == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(f.s.runners.in_use("mac"), 0, "the chat let go of the lost runner");
     }
 }

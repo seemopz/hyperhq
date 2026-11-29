@@ -48,7 +48,7 @@ impl WorkerState {
 
     /// True if `secret` is the front's. Agents share the worker's OS user and can reach this
     /// socket, so a bare `x-hyperhq-user-id` header proves nothing.
-    fn is_front_secret(&self, secret: Option<&str>) -> bool {
+    pub(crate) fn is_front_secret(&self, secret: Option<&str>) -> bool {
         let expected = self.front_hash.read().unwrap_or_else(|p| p.into_inner()).clone();
         match (expected, secret) {
             (Some(h), Some(s)) => crate::auth::sha256_hex(s) == h,
@@ -426,6 +426,10 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/runners/{name}/code", post(runner_code))
         .route("/runner/pair", post(runner_pair))
         .route("/runner/poll", post(runner_poll))
+        .route("/runner/jobs/{run}", post(runner_job))
+        .route("/runner/runs/{run}/events", post(runner_events))
+        .route("/runner/runs/{run}/exit", post(runner_exit))
+        .route("/runner/runs/{run}/files/{kind}/{*path}", put(runner_upload))
         .route("/secrets", get(list_secrets))
         .route("/secrets/{name}", put(put_secret).delete(delete_secret))
         .route("/service-keys", get(list_keys).post(create_key))
@@ -3993,18 +3997,131 @@ async fn runner_pair(State(st): S, parts: Parts, Json(b): Json<PairBody>) -> Api
     .await
 }
 
-/// Every poll is the runner's heartbeat and carries its state.
+/// The longest a poll waits for work; the runner's heartbeat is at least this frequent.
+const POLL_WAIT_MAX_MS: u64 = 30_000;
+const POLL_STATE_MAX: usize = 64 * 1024;
+
+/// Every poll is the runner's heartbeat and carries its state. It answers with new jobs and
+/// control messages, waiting up to `wait_ms` (≤ 30 s) for some to arrive.
 async fn runner_poll(
     State(st): S,
     runner: RunnerCaller,
     Json(state): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    // Every member can read the state (`GET /runners`): a runner gets no room to park data there.
+    if state.to_string().len() > POLL_STATE_MAX {
+        return Err(bad("the runner's state is limited to 64 KiB"));
+    }
+    let wait = state["wait_ms"].as_u64().unwrap_or(0).min(POLL_WAIT_MAX_MS);
+    // The runs the runner is running, when it says (absent: it does not know yet, e.g. a test).
+    let runs: Option<Vec<String>> = state.get("runs").and_then(|r| serde_json::from_value(r.clone()).ok());
+    let name = runner.name.clone();
     db(&st, move |c| {
-        runners::record_poll(c, &runner.name, &state, now_ms())?;
+        runners::record_poll(c, &name, &state, now_ms())?;
         Ok(())
     })
     .await?;
-    Ok(Json(json!({"jobs": [], "control": []})))
+    if let Some(runs) = runs {
+        st.sched.runners.reported(&runner.name, &runs);
+    }
+    st.sched.poke();
+    let (jobs, control) = st
+        .sched
+        .runners
+        .take(&runner.name, std::time::Duration::from_millis(wait))
+        .await;
+    Ok(Json(json!({"jobs": jobs, "control": control})))
+}
+
+#[derive(Deserialize)]
+struct OffsetQuery {
+    #[serde(default)]
+    offset: u64,
+}
+
+/// One part of a result file or a memory file of the caller's run, also after the run ended (a
+/// runner that lost its connection uploads when it is back).
+async fn runner_upload(
+    State(st): S,
+    runner: RunnerCaller,
+    Path((run, kind, path)): Path<(String, String, String)>,
+    Query(q): Query<OffsetQuery>,
+    body: axum::body::Bytes,
+) -> ApiResult<StatusCode> {
+    let rel = super::remote::safe_rel(&path).ok_or_else(|| bad("a plain relative path is required"))?;
+    let name = runner.name.clone();
+    let rid = run.clone();
+    let owner: Option<(String, Option<String>)> = db(&st, move |c| {
+        Ok(c.query_row(
+            "SELECT agent_id, task_id FROM runs WHERE id=?1 AND runner=?2",
+            params![rid, name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+    })
+    .await?;
+    let (agent, task) = owner.ok_or_else(|| ApiError::NotFound(format!("run {run}")))?;
+    let base = match (kind.as_str(), task) {
+        ("results", Some(t)) => st.sched.layout().task_dir(&t).join("results"),
+        ("memory", _) => st.sched.agent_memory_dir(&agent),
+        _ => return Err(ApiError::NotFound(format!("{kind} of run {run}"))),
+    };
+    let written = tokio::task::spawn_blocking(move || super::remote::write_part(&base, &rel, q.offset, &body))
+        .await
+        .map_err(anyhow::Error::from)??;
+    match written {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(super::remote::PartError::Gap) => {
+            Err(ApiError::Conflict("the part must start at the end of the file".into()))
+        }
+        Err(super::remote::PartError::NotPlain) => Err(bad("the path runs through a link or a file")),
+    }
+}
+
+async fn runner_job(State(st): S, runner: RunnerCaller, Path(run): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+    st.sched
+        .runners
+        .bundle(&runner.name, &run)
+        .map(Json)
+        .ok_or_else(|| ApiError::NotFound(format!("run {run}")))
+}
+
+async fn runner_events(
+    State(st): S,
+    runner: RunnerCaller,
+    Path(run): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<StatusCode> {
+    if st.sched.runners.events(&runner.name, &run, &body).await {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound(format!("run {run}")))
+    }
+}
+
+#[derive(Deserialize)]
+struct ExitBody {
+    code: Option<i32>,
+    signal: Option<i32>,
+    #[serde(default)]
+    stderr: String,
+}
+
+async fn runner_exit(
+    State(st): S,
+    runner: RunnerCaller,
+    Path(run): Path<String>,
+    Json(b): Json<ExitBody>,
+) -> ApiResult<StatusCode> {
+    let exit = crate::run::supervisor::Exit {
+        code: b.code,
+        signal: b.signal,
+    };
+    if st.sched.runners.exit(&runner.name, &run, exit, &b.stderr).await {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound(format!("run {run}")))
+    }
 }
 
 /// The runner label a queued run of `agent` waits for (`run_on`).
@@ -5371,6 +5488,11 @@ async fn put_secret(
             "a remote host's key is made on the server when the host is added under Company → Remote hosts",
         ));
     }
+    if runners::is_password_secret(&name) {
+        return Err(bad(
+            "a runner's password is set when the runner pairs (hyperhq mac setup)",
+        ));
+    }
     let v = vault(&st)?;
     db(&st, move |c| {
         check(c, &actor, Permission::ManageCompany, None)?;
@@ -5390,6 +5512,9 @@ async fn delete_secret(State(st): S, actor: Actor, Path(name): Path<String>) -> 
         return Err(bad(
             "a remote host's key goes with its host under Company → Remote hosts",
         ));
+    }
+    if runners::is_password_secret(&name) {
+        return Err(bad("a runner's password goes with its runner under Company → Runners"));
     }
     db(&st, move |c| {
         check(c, &actor, Permission::ManageCompany, None)?;
@@ -5686,6 +5811,7 @@ mod tests {
             chat_idle: Duration::from_secs(600),
             mcp: None,
             sandbox: None,
+            allow_unsandboxed_runners: true,
             secrets,
         };
         let sched = Scheduler::new(
@@ -7009,6 +7135,14 @@ mod tests {
         let (s, b) = call_auth(&app, &format!("Runner {token}"), "POST", "/runner/poll", state.clone()).await;
         assert_eq!(s, StatusCode::OK, "{b}");
         assert_eq!(b, json!({"jobs": [], "control": []}));
+        let huge = json!({"protocol": 1, "junk": "x".repeat(70_000)});
+        assert_eq!(
+            call_auth(&app, &format!("Runner {token}"), "POST", "/runner/poll", huge)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST,
+            "the state every member can read stays small"
+        );
         let (_, list) = call(&app, "GET", "/runners", json!(null)).await;
         assert_eq!(
             (list[0]["online"].clone(), list[0]["state"]["vm_ip"].clone()),
@@ -7033,6 +7167,242 @@ mod tests {
             StatusCode::UNAUTHORIZED,
             "a person is no runner"
         );
+    }
+
+    /// A runner `name` that paired; returns its token.
+    async fn paired(app: &Router, name: &str) -> String {
+        let code = call(app, "POST", "/runners", json!({"name": name})).await.1["code"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (_, b) = call_auth(
+            app,
+            &format!("Runner {code}"),
+            "POST",
+            "/runner/pair",
+            json!({"password": "pw"}),
+        )
+        .await;
+        b["token"].as_str().unwrap().to_owned()
+    }
+
+    async fn call_raw(app: &Router, auth: &str, uri: &str, body: &'static str) -> StatusCode {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("authorization", auth)
+            .body(Body::from(body))
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn a_remote_process_streams_and_exits() {
+        use base64ct::{Base64, Encoding};
+        let (app, st, _d) = app();
+        let mac = format!("Runner {}", paired(&app, "mac").await);
+        let other = format!("Runner {}", paired(&app, "other").await);
+        let p = st
+            .sched
+            .runners
+            .start_remote("r1", "mac", json!({"run": "r1", "args": ["-p"]}));
+        let (stop, stop_rx) = tokio::sync::watch::channel(None);
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = lines.clone();
+        let t = crate::run::supervisor::Timeouts {
+            silence: None,
+            max_run: None,
+            sigint_grace: Duration::from_millis(50),
+            sigterm_grace: Duration::from_millis(50),
+        };
+        let run = tokio::spawn(crate::run::supervisor::supervise_process(
+            p,
+            b"brief".to_vec(),
+            t,
+            stop_rx,
+            None,
+            |_| {},
+            move |_, line, _| seen.lock().unwrap().push(String::from_utf8_lossy(line).into_owned()),
+        ));
+        let (s, b) = call_auth(&app, &mac, "POST", "/runner/poll", json!({"wait_ms": 2000})).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(b["jobs"], json!(["r1"]));
+        let mut control = b["control"].as_array().unwrap().clone();
+        if control.is_empty() {
+            control = call_auth(&app, &mac, "POST", "/runner/poll", json!({"wait_ms": 2000}))
+                .await
+                .1["control"]
+                .as_array()
+                .unwrap()
+                .clone();
+        }
+        assert_eq!(control[0]["run"], "r1");
+        assert_eq!(
+            Base64::decode_vec(control[0]["input"].as_str().unwrap()).unwrap(),
+            b"brief"
+        );
+        assert_eq!(
+            call_auth(&app, &other, "POST", "/runner/jobs/r1", json!(null)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let (s, job) = call_auth(&app, &mac, "POST", "/runner/jobs/r1", json!(null)).await;
+        assert_eq!((s, job["args"].clone()), (StatusCode::OK, json!(["-p"])));
+        let stream = "{\"type\":\"assistant\",\"message\":{\"content\":[]}}\n{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}\n";
+        assert_eq!(
+            call_raw(&app, &other, "/runner/runs/r1/events", stream).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call_raw(&app, &mac, "/runner/runs/r1/events", stream).await,
+            StatusCode::NO_CONTENT
+        );
+        // Signals and input reach the runner as control messages.
+        stop.send(Some(StopReason::User)).unwrap();
+        let (_, b) = call_auth(&app, &mac, "POST", "/runner/poll", json!({"wait_ms": 2000})).await;
+        assert_eq!(b["control"][0], json!({"run": "r1", "signal": "INT"}), "{b}");
+        let (s, _) = call_auth(
+            &app,
+            &mac,
+            "POST",
+            "/runner/runs/r1/exit",
+            json!({"code": 0, "stderr": "bye"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let r = run.await.unwrap().unwrap();
+        assert_eq!((r.exit_code, r.stderr_tail.as_str()), (Some(0), "bye"));
+        assert!(r.result.is_some());
+        assert_eq!(lines.lock().unwrap().len(), 2);
+        assert_eq!(
+            call_raw(&app, &mac, "/runner/runs/r1/events", stream).await,
+            StatusCode::NOT_FOUND,
+            "nothing after the exit"
+        );
+        st.sched.runners.forget("r1");
+        assert_eq!(
+            call_auth(&app, &mac, "POST", "/runner/jobs/r1", json!(null)).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    /// A finished run of a fresh task that went to runner `runner`: (task, agent, run).
+    async fn runner_run(st: &Arc<WorkerState>, runner: &str) -> (String, String, String) {
+        let runner = runner.to_owned();
+        st.sched
+            .db()
+            .call(move |c| {
+                let a = store::insert_agent(c, "mac-agent", "m", "medium", "p", &AgentConfig::default())?.id;
+                let t = store::insert_simple_task(c, "t", "d", Some(&a))?.id;
+                let r = crate::db::new_id();
+                c.execute(
+                    "INSERT INTO runs(id, agent_id, task_id, kind, trigger, status, attempt, not_before_ms, created_ms, runner)
+                     VALUES(?1, ?2, ?3, 'task', 'assignment', 'finished', 1, 0, 0, ?4)",
+                    params![r, a, t, runner],
+                )?;
+                Ok((t, a, r))
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn put_bytes(app: &Router, auth: &str, uri: &str, body: &'static [u8]) -> StatusCode {
+        let req = Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .header("authorization", auth)
+            .body(Body::from(body))
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn results_and_memory_upload_in_parts() {
+        let (app, st, _d) = app();
+        let mac = format!("Runner {}", paired(&app, "mac").await);
+        let (t, a, r) = runner_run(&st, "mac").await;
+        let base = format!("/runner/runs/{r}/files");
+        assert_eq!(
+            put_bytes(&app, &mac, &format!("{base}/results/out/report.md?offset=0"), b"hello ").await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            put_bytes(&app, &mac, &format!("{base}/results/out/report.md?offset=6"), b"world").await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            put_bytes(&app, &mac, &format!("{base}/results/out/report.md?offset=3"), b"x").await,
+            StatusCode::CONFLICT,
+            "a part goes exactly at the end"
+        );
+        let file = st.sched.layout().task_dir(&t).join("results/out/report.md");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "hello world");
+        assert_eq!(
+            put_bytes(&app, &mac, &format!("{base}/memory/MEMORY.md?offset=0"), b"- learned").await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            std::fs::read_to_string(st.sched.agent_memory_dir(&a).join("MEMORY.md")).unwrap(),
+            "- learned"
+        );
+        assert_eq!(
+            put_bytes(&app, &mac, &format!("{base}/results/out/report.md?offset=0"), b"new").await,
+            StatusCode::NO_CONTENT,
+            "offset 0 starts over"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_paths_are_checked() {
+        let (app, st, _d) = app();
+        let mac = format!("Runner {}", paired(&app, "mac").await);
+        let other = format!("Runner {}", paired(&app, "other").await);
+        let (t, _, r) = runner_run(&st, "mac").await;
+        let base = format!("/runner/runs/{r}/files");
+        for bad in [
+            "results/../x",
+            "results/a/../../x",
+            "results/.claude/settings.json",
+            "results/%2Fetc%2Fpasswd",
+            "tmp/x",
+            "results/",
+        ] {
+            let s = put_bytes(&app, &mac, &format!("{base}/{bad}?offset=0"), b"x").await;
+            assert!(s == StatusCode::BAD_REQUEST || s == StatusCode::NOT_FOUND, "{bad}: {s}");
+        }
+        assert_eq!(
+            put_bytes(&app, &other, &format!("{base}/results/x?offset=0"), b"x").await,
+            StatusCode::NOT_FOUND,
+            "another runner's run"
+        );
+        let results = st.sched.layout().task_dir(&t).join("results");
+        std::fs::create_dir_all(&results).unwrap();
+        let outside = _d.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, results.join("link")).unwrap();
+        assert_eq!(
+            put_bytes(&app, &mac, &format!("{base}/results/link/x?offset=0"), b"x").await,
+            StatusCode::BAD_REQUEST,
+            "never through a link"
+        );
+        assert!(!outside.join("x").exists());
+        // Nor when `results` itself is the link.
+        std::fs::remove_file(results.join("link")).unwrap();
+        std::fs::remove_dir(&results).unwrap();
+        std::os::unix::fs::symlink(&outside, &results).unwrap();
+        assert_eq!(
+            put_bytes(&app, &mac, &format!("{base}/results/y?offset=0"), b"x").await,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(!outside.join("y").exists());
+    }
+
+    #[tokio::test]
+    async fn a_runner_password_is_set_only_by_pairing() {
+        let (app, _st, _d) = app();
+        let (s, b) = call(&app, "PUT", "/secrets/RUNNER_PASSWORD_MAC", json!({"value": "x"})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+        let (s, b) = call(&app, "DELETE", "/secrets/RUNNER_PASSWORD_MAC", json!(null)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
     }
 
     #[tokio::test]

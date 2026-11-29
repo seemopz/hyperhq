@@ -21,6 +21,7 @@ pub mod notes;
 pub mod notify;
 pub mod place;
 pub mod ratelimit;
+pub mod remote;
 pub mod routines;
 pub mod runners;
 pub mod scheduler;
@@ -98,6 +99,7 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
                 exe: exe.clone(),
                 socket: cfg.worker_mcp_socket(&slug),
             }),
+            allow_unsandboxed_runners: cfg.dev,
             sandbox: match cfg.sandbox {
                 SandboxMode::Off => {
                     tracing::warn!(company = %slug, "sandbox is off: agents of this company are not isolated from each other");
