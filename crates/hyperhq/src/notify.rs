@@ -824,7 +824,7 @@ pub(crate) async fn deliver(st: &FrontState, user_id: &str, m: &Message) -> (boo
 }
 
 /// Remembers which Telegram message carried `m`, and drops rows older than 30 days.
-async fn record_sent(st: &FrontState, bot: String, chat: String, id: i64, user_id: &str, m: &Message) {
+pub(crate) async fn record_sent(st: &FrontState, bot: String, chat: String, id: i64, user_id: &str, m: &Message) {
     let (uid, m) = (user_id.to_owned(), m.clone());
     let now = crate::db::now_ms();
     let res = st

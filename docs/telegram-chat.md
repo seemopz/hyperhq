@@ -283,7 +283,8 @@ of a chat in HyperHQ. Not included: `/task`, group chats, formatted answers.
 - While a chat is open, a message without a reply goes to the agent (`POST /chats/{id}/messages`,
   after the directory re-check), even when a question is open. So does a reply to one of the
   open chat's answers; a reply to an older chat's answer is refused. Replies to notifications
-  still go to their task. Other commands are never sent.
+  still go to their task. `/chat` and `/stop` work as a reply too. Other commands are never sent
+  to the agent.
 - The bot stays silent when the message was accepted. A refusal (paused agent, budget used up, no
   free chat slot or credential) is passed on as "Not sent: …". After a timeout, the message may
   still arrive, and the bot says so. HyperHQ does not send it again. As with comments, an update
@@ -305,19 +306,21 @@ of a chat in HyperHQ. Not included: `/task`, group chats, formatted answers.
   worker refuses it. `relay_loop` (2 s) follows the chat until its process has ended, not just
   until the first answer: several messages can get one answer or several. It thus also passes on
   answers to what the person writes in the same chat in HyperHQ meanwhile.
-- A closed chat may still finish its answer (30 s), so the loop follows it for another 45 s. If
+- A closed chat may still finish its answer (30 s), so the loop follows it for another 60 s. If
   the last message is then still the person's, the bot says the agent stopped without answering.
   Following ends only if no newer message was sent meanwhile (`follow_ms` is unchanged).
 - Each round checks that the chat is still linked to the person. After the read and before
-  sending, it checks that the HyperHQ chat is still the open one.
+  sending, it checks that the HyperHQ chat is still the open one and no newer message was sent.
+  Following ends when the link is gone or the worker answers 403 or 404. Each chat is handled on
+  its own, so trouble or a panic in one does not stop the others; trouble is logged once.
 - An answer is sent as plain text, starting with the agent's name and split at 4000 bytes
   (Telegram takes 4096 characters), at a line break where possible. Each round sends one part per
   chat. `telegram_sent` records it as kind `chat`, with the HyperHQ chat as `ref_id`, so replies
   find it.
 - `last_id` moves on after the last part. After a network error, 429 (`retry_after`) or 5xx, the
   part is tried again with a growing pause (up to 60 s). The parts already sent are kept in
-  memory, so only a restart sends them twice. Telegram's other refusals (4xx) are logged and the
-  part is skipped, so one bad message can't block the rest.
+  memory, so only a restart, or a lost answer from Telegram, sends one twice. A 400 or 403 from
+  Telegram is logged and the part is skipped, so one bad message can't block the rest.
 
 ## Later slices (into `TODO.md`)
 

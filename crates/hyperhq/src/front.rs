@@ -731,6 +731,7 @@ pub async fn serve(st: Arc<FrontState>, shutdown: impl Future<Output = ()> + Sen
     ));
     tokio::spawn(crate::system::check_loop(st.clone()));
     tokio::spawn(crate::telegram::poll_loop(st.clone()));
+    tokio::spawn(crate::telegram::agent_chat::relay_loop(st.clone()));
     if st.cfg.ldap.is_some() {
         tokio::spawn(crate::directory::sync_loop(st.clone()));
     }
