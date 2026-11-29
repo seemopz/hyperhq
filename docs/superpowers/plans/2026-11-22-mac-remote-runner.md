@@ -397,8 +397,10 @@ Branched from `fix/runner-after-spike`. Not pushed before S4b-1 is merged.
   exec), waits 2 s and starts it again when it exits. On SIGTERM it passes the signal on, waits up
   to 20 s, then sends SIGKILL and exits. Only a test build (`-D TEST_CHILD`) takes another child path.
 - `--status` prints both grants. `--request screen|accessibility` asks for exactly one. Nothing
-  asks on a normal start. Whether a call from a shell reports the app's own grants or the shell's
-  has to be checked on the VM; if it is the shell's, S6 starts the app through launchd for this.
+  asks on a normal start. **Started from a shell, `--status` reports the grants of the app the
+  shell belongs to** (seen on the developer's Mac: `screen` was true for a new build that never had
+  the grant). So S6 has to start it through macOS, for example with `open -W -n --stdout <file>
+  --args --status`, and the same for `--request`. Check that on the VM.
 - LaunchAgent: `KeepAlive`, `LimitLoadToSessionType` Aqua, `ProcessType` Interactive, `ExitTimeOut` 30.
 - Tests (macOS only, with a test build in a temp folder and a shell script as the child): the child
   is restarted, SIGTERM reaches it, and one that ignores SIGTERM is killed. `plutil -lint` checks
@@ -466,7 +468,7 @@ Branched from `fix/runner-after-spike`. Not pushed before S4b-1 is merged.
   the marker.
 - Check: the real runner under the launcher, a clean stop (`launchctl bootout`), killing the
   launcher and the runner, a cleanup with and without the marker, the reopened app, a new Screen
-  Recording grant without a restart, and `--status` from a shell. A connected Screen Sharing
+  Recording grant without a restart, and `--status` and `--request` through `open`. A connected Screen Sharing
   session and synthetic input no longer need a test, because they are not used as signals.
 
 ## S5: sudo (`feat/runner-sudo`) – outline

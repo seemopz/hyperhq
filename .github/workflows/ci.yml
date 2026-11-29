@@ -39,7 +39,8 @@ jobs:
             -e '^crates/hyperhq/src/run/sandbox\.rs$' \
             -e '^crates/hyperhq/src/runner/' \
             -e '^crates/hyperhq/src/worker/(runners|place|scheduler)\.rs$' \
-            -e '^crates/hyperhq/tests/runner\.rs$' \
+            -e '^crates/hyperhq/tests/(runner|launcher)\.rs$' \
+            -e '^mac/' \
             -e '^(crates/[^/]+/)?Cargo\.toml$' \
             -e '^(Cargo\.lock|rust-toolchain\.toml|\.github/workflows/ci\.yml)$'
           then echo macos=true; else echo macos=false; fi >> "$GITHUB_OUTPUT"
@@ -79,7 +80,7 @@ jobs:
       # The runner tests start fake-claude and the real front and worker.
       - run: cargo build -p fake-claude -p hyperhq
       - run: "cargo test -p hyperhq --lib -- sandbox:: runner::"
-      - run: cargo test -p hyperhq --test runner
+      - run: cargo test -p hyperhq --test runner --test launcher
 
   audit:
     # Known advisories in Rust dependencies; accepted ones are listed in .cargo/audit.toml.

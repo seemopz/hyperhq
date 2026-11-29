@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- /Library/LaunchAgents/dev.hyperhq.runner.plist in the VM, root-owned: runs in admin's GUI session. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.hyperhq.runner</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Library/HyperHQ/HyperHQ Runner.app/Contents/MacOS/launcher</string>
+	</array>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<!-- Longer than the launcher waits for the runner (20 s). -->
+	<key>ExitTimeOut</key>
+	<integer>30</integer>
+	<key>StandardOutPath</key>
+	<string>/Users/admin/hyperhq/runner.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/admin/hyperhq/runner.log</string>
+</dict>
+</plist>
