@@ -138,7 +138,8 @@ can do anything inside the VM. The VM stays the boundary to the owner's Mac.
   sandbox: `xcodebuild test` has to end `xctest`, which runs outside the run's sandbox, and hangs
   when the profile denies that. (The owner approved dropping the signal rules altogether on
   2026-11-29; the review found that a run could then freeze the runner with SIGSTOP, which would
-  keep its lock and stop no run any more.) So a run can still kill the runner or the launcher (an
+  keep its lock and stop no run any more. The narrower rule was enough for the spike's iOS test;
+  other Xcode flows are untried. Its cost: a run can end apps it opened only with `kill -9`.) So a run can still kill the runner or the launcher (an
   app it starts through LaunchServices should be able to as well; not tested). That must not leave
   a CLI running unwatched: the runner notes each run's process group in `pids/`, ends leftover
   groups at its next start and holds a lock, so two runners never run at once. Runs can neither

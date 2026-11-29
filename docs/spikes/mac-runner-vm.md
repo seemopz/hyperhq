@@ -37,8 +37,9 @@ repository, and the runner itself (the child was a stand-in).
    `xcodebuild` then waits forever. Same test: 70 s without a sandbox, 72 s with the profile
    without its two signal rules, killed after 240 s with them. Allowing signals would let a run kill
    the runner or the launcher.
-   **Follow-up the same day, after the review:** allowing only SIGKILL to leave the sandbox is
-   enough. The same test (with warm caches) passed twice (34 s, 20 s; 20 s without a sandbox), and
+   **Follow-up the same day, after the review:** allowing only SIGKILL to leave the sandbox was
+   enough for this test (one SwiftPM package on one simulator; other Xcode flows are untried; a
+   denied signal would show in the log as above). The same test (with warm caches) passed twice (34 s, 20 s; 20 s without a sandbox), and
    the log showed no denied signal. Right after that, the old rules still hung: killed after 100 s,
    with the same denied SIGKILL in the log.
 2. **System Events does not work from any sandbox we tried.** Error -10004, even under
@@ -99,5 +100,7 @@ Listing `tasks/`, listing or stat-ing another task and reading the token stayed 
 
 `/Library/HyperHQ` (original launcher, cdhash `694f43de…`, with both grants),
 `/usr/local/hyperhq-spike`, `~admin/hyperhq` (fake token), `~admin/hyperhq-spike` and the builds'
-DerivedData. Nothing of ours starts at boot. The VM is stopped, and nothing in it was deleted on
+DerivedData. The follow-up added its profile, scripts and logs to `~admin/hyperhq/tasks/t1/{b,d}`
+and `~admin/hyperhq-spike`. We set nothing up to start at boot, but `Counter.app` came back after a
+restart (see above) and was still running when the VM was stopped. The VM is stopped, and nothing in it was deleted on
 purpose. Its settings were not changed apart from the prompts and switches the user approved.
