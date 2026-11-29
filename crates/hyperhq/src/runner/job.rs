@@ -463,9 +463,7 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
         }
         None => tokio::process::Command::new(&program),
     };
-    cmd.args(&args)
-        .env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()));
+    cmd.args(&args).env_clear().env("PATH", &r.run_path);
     for kv in job["env"].as_array().into_iter().flatten() {
         if let (Some(k), Some(v)) = (kv[0].as_str(), kv[1].as_str()) {
             cmd.env(k, v);

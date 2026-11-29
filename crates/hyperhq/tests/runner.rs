@@ -80,7 +80,7 @@ fn runner_task_dir(home: &Path, task: &str) -> PathBuf {
 #[tokio::test]
 async fn a_run_on_agent_runs_on_the_runner_and_its_results_arrive() {
     let s = Stack::start("").await;
-    let (home, mut runner) = start_runner(&s, "mac", "").await;
+    let (home, mut runner) = start_runner(&s, "mac", "path = \"/for-runs:/usr/bin:/bin\"").await;
     let a = mac_agent(&s, "ios", "attachments").await;
     let t = s.task(Some(&a)).await;
     let run = s.wait_run_outcome(&t).await;
@@ -101,6 +101,10 @@ async fn a_run_on_agent_runs_on_the_runner_and_its_results_arrive() {
                 .to_string()
         ),
         "{env_home}"
+    );
+    assert_eq!(
+        rec[0]["env"]["PATH"], "/for-runs:/usr/bin:/bin",
+        "the PATH for runs, not the runner's"
     );
     assert!(
         !s.task_dir(&t).join(".fake-claude").exists(),

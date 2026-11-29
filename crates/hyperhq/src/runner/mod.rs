@@ -40,9 +40,25 @@ struct RunnerToml {
     /// The claude CLI to run (until the runner knows the pinned versions, slice S4).
     #[serde(default)]
     claude: Option<PathBuf>,
+    /// The PATH runs get (see `run_path` for the default); the runner's own stays out of runs.
+    #[serde(default)]
+    path: Option<String>,
     /// Without a successful poll for this long the runner stops its runs.
     #[serde(default = "default_lost_after")]
     lost_after_secs: u64,
+}
+
+/// The PATH of runs. It is their own: launchd gives the runner only the system folders, and what
+/// runs can write (`~/.cargo/bin`, `~/Library/pnpm`) must never be in the runner's PATH, because
+/// the runner starts programs outside the sandbox.
+fn run_path(home: &Path, configured: Option<String>) -> String {
+    configured.unwrap_or_else(|| {
+        let home = home.display();
+        format!(
+            "{home}/.cargo/bin:{home}/Library/pnpm:/opt/homebrew/opt/node@24/bin:/opt/homebrew/bin:\
+             /opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        )
+    })
 }
 
 pub(super) type Input = mpsc::UnboundedReceiver<Option<Vec<u8>>>;
@@ -70,6 +86,8 @@ pub struct Runner {
     home: PathBuf,
     claude: PathBuf,
     exe: PathBuf,
+    /// The PATH of runs.
+    run_path: String,
     lost_after: Duration,
     http: reqwest::Client,
     runs: Mutex<HashMap<String, Live>>,
@@ -395,6 +413,7 @@ pub async fn run(home: &Path, no_sandbox: bool) -> anyhow::Result<()> {
         cli_fixed: cfg.claude.is_some(),
         claude: cfg.claude.unwrap_or_else(|| "claude".into()),
         exe: std::env::current_exe()?,
+        run_path: run_path(home, cfg.path),
         lost_after: Duration::from_secs(cfg.lost_after_secs),
         http: reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
@@ -423,6 +442,7 @@ mod tests {
             home: "/nowhere".into(),
             claude: "claude".into(),
             exe: "/bin/hyperhq".into(),
+            run_path: "/usr/bin:/bin".into(),
             lost_after: Duration::from_secs(120),
             http: reqwest::Client::new(),
             runs: Mutex::new(HashMap::new()),
@@ -475,5 +495,20 @@ mod tests {
             r.state()["runs"].as_array().unwrap().is_empty(),
             "the server gave it up"
         );
+    }
+
+    #[test]
+    fn runs_get_a_path_of_their_own() {
+        let path = run_path(Path::new("/Users/admin"), None);
+        let dirs: Vec<&str> = path.split(':').collect();
+        assert!(
+            dirs.starts_with(&["/Users/admin/.cargo/bin", "/Users/admin/Library/pnpm"]),
+            "{path}"
+        );
+        assert!(
+            dirs.contains(&"/opt/homebrew/bin") && dirs.contains(&"/usr/bin"),
+            "{path}"
+        );
+        assert_eq!(run_path(Path::new("/Users/admin"), Some("/a:/b".into())), "/a:/b");
     }
 }
