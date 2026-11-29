@@ -286,19 +286,33 @@ Contract from S2b (the server relies on it):
 - 120 s without a successful poll → stop runs (SIGTERM, 10 s, SIGKILL), mark their folders `pending-upload`.
 - E2E tests (`tests/e2e.rs`, `Stack` + `hyperhq runner --no-sandbox` + `fake-claude`, `dev = true`): run streams and its result file arrives in the task's `results/`; Stop button stops it; a `SIGSTOP`ped runner → run requeued without attempt, task waits; after `SIGCONT` the runner uploads before it takes work; without `dev` an unsandboxed runner gets no job.
 
-## S4: Seatbelt and macOS build (`feat/runner-seatbelt`) – outline
+## S4a: Seatbelt (`feat/runner-seatbelt`) – detailed
 
-- `run/sandbox.rs`: `pub struct MacPaths { home, run_dir, task_or_chat_dir, memory_dir, rw_paths, masks, toolchains }` and `pub fn seatbelt_profile(plan: &SandboxPlan, mac: &MacPaths) -> String` in the spec's rule order; sent in the bundle as `profile.sb`.
-- Runner: `sandbox-exec -f profile.sb -D TMP=… -D CACHE=…`, env cleared to the run's env + `TMPDIR`/`CLAUDE_CODE_TMPDIR` in `runs/<run>/tmp` + `XCODE_XCCONFIG_FILE`; self-check at start (a write outside is refused, inside works) reported in `poll`; installed CLI versions reported; after the run, `admin` processes started in the run's window are ended unless a Screen Sharing session was active (then listed in the run log).
-- Briefing: Xcode note (`swift build --disable-sandbox`) and "you have a screen" note for runner runs.
-- CI: `ci.yml` macOS job (`cargo test -p hyperhq runner:: sandbox::` + a real `sandbox-exec` test, `#[cfg(target_os = "macos")]`); `release-please.yml` builds `aarch64-apple-darwin` + `HyperHQ Runner.app` with sha256.
-- Linux tests: profile rule order (own dirs writable after the deny, other runs and token denied, masks after the allows).
-- `hq-ios`: spikes 1, 2, 3, 5.
+Ruling: S4 is split. S4a is what this Mac and CI can prove. S4b (`HyperHQ Runner.app` launcher, ending the run's leftover `admin` processes, the macOS release asset) waits for the spike on `hq-ios` (spike items 1, 2, 5), because the launcher's design depends on how macOS ties the privacy grants to it.
+
+- `run/sandbox.rs`: `pub struct MacPaths { home, run_dir, work_dir /*task or chat folder*/, workdir, memory_dir, rw_paths: Vec<PathBuf> }` and `pub fn seatbelt_profile(m: &MacPaths) -> String` in the spec's rule order. `TMP`/`CACHE` come as `(param …)`. Writable toolchain folders: `~/.cargo`, `~/.rustup`, `~/.npm`, `~/Library/pnpm`, `~/.cache`, `~/.local/share/mise`; `/opt/homebrew` is read-only for runs (owner, 2026-11-29). Paths are quoted and escaped.
+- Server (`remote_job`): adds `profile.sb` to the run's files. The env gets `TMPDIR` and `CLAUDE_CODE_TMPDIR` = `<run>/tmp`, plus `XCODE_XCCONFIG_FILE` = `<run>/xcode.xcconfig` with `ENABLE_USER_SCRIPT_SANDBOXING = NO`. The job gets `cli_version`, the pinned version, which the worker reads from the CLI path (`…/<version>/bin/claude`, `RuntimeAdapter::version`).
+- Runner: without `--no-sandbox`, a self-check runs at start. It renders a profile for two temporary folders, then checks that writing inside works and writing into the other one is refused. Every CLI runs as `sandbox-exec -f <run>/profile.sb -D TMP=… -D CACHE=… <cli> <args>`. Before the run, `.claude` in the task folder and the workdir becomes an empty folder. The CLI is `/usr/local/hyperhq/cli/<cli_version>/bin/claude` unless `claude` is set in `runner.toml`. The poll reports `sandbox {ok, detail}`, `cli_versions` and `cli_fixed`.
+- Usable (`runners::usable`): a runner without the pinned CLI version, and not using a fixed `claude`, waits with "runner X lacks CLI <v>: hyperhq mac upgrade".
+- Briefing for runner runs: the Xcode note (`swift build|test --disable-sandbox`; Xcode's own sandboxes are off) and the screen note (`open`, `screencapture`, `osascript`/System Events).
+- CI: a `macos` job runs `cargo test -p hyperhq --test runner` and `sandbox::` (real `sandbox-exec`).
+- Tests:
+  - Linux: `seatbelt_profile_orders_denies_and_allows` (own folders writable after the deny; other runs, token and `.ssh` denied; masks after the allows; signals only same-sandbox)
+  - Linux: `usable_waits_for_the_pinned_cli`
+  - macOS only, real `sandbox-exec`: `the_profile_lets_a_run_write_its_folders_only` (unit)
+  - macOS only, e2e: `a_sandboxed_runner_runs_and_refuses_escapes` (the run succeeds; a `fake-claude` write to `../../token` fails, and the token stays as it was)
+
+## S4b: Launcher and release (`feat/runner-launcher`) – after the spike on hq-ios
+
+`HyperHQ Runner.app` (LaunchAgent in `admin`'s GUI session, starts `hyperhq runner` and restarts it), ending a run's leftover processes unless Screen Sharing is connected, the `aarch64-apple-darwin` release asset with sha256. Spike items 1, 2, 3, 5 decide its shape.
+
+Also check on the VM, with `/opt/homebrew` read-only for runs: do normal builds (Xcode, SwiftPM, Rust, Node) still work, and does `npm install -g` fail because Node comes from Homebrew (its global prefix would be there)? A separate Homebrew per task is out of scope: neither build nor test it.
 
 ## S5: sudo (`feat/runner-sudo`) – outline
 
 - Migration `034_runner_sudo.sql`: `sudo_requests (id, runner_id, run_id, command, reason, status, output, created_ms, decided_ms)` (approval rows reuse the inbox).
 - MCP tool `request_sudo(command, reason)` (runner runs only) → approval → on approve the root helper fetches it (`POST runner/root/poll`, own token `ghq_rr_<slug>_…`), runs it as root in the run's workdir with a timeout, posts output; the tool call waits up to the approval timeout.
+- Homebrew refuses `brew install` as root (`check-run-command-as-root` in `brew.sh`, checked in 7.0.17), and runs have it read-only. The helper therefore has to run an approved `brew` command as `admin`, outside the run's sandbox. Test: an approved `brew install` runs as `admin`, other commands as root.
 - "agents may sudo": runner setting; the root helper writes/removes `/etc/sudoers.d/admin-nopasswd`; `max_runs` forced to 1 (higher only with a warning flag).
 - Tests: approve → output returned; deny → refusal; sudo on → `max_runs` 1; root token cannot poll jobs and vice versa.
 

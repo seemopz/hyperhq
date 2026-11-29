@@ -636,11 +636,11 @@ impl Scheduler {
     /// files, all naming the runner's paths (`place`), plus the agent's memory.
     pub(super) async fn remote_job(
         &self,
-        run_id: &str,
         kind: &str,
         spec: &RunSpec,
         place: &super::place::Place,
         setup: &ProcessSetup,
+        work_dir: &std::path::Path,
         task: serde_json::Value,
     ) -> anyhow::Result<serde_json::Value> {
         let seen = |p: &std::path::Path| place.see(p);
@@ -659,12 +659,41 @@ impl Scheduler {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        // The runner keeps its own PATH: the server's means nothing there.
+        // The run's Seatbelt profile, rendered here (testable everywhere); the runner applies it.
+        let home = place.home().context("a remote job needs a runner place")?;
+        let run_dir = seen(&setup.private);
+        let profile = crate::run::sandbox::seatbelt_profile(&crate::run::sandbox::MacPaths {
+            home: home.to_owned(),
+            run_dir: run_dir.clone(),
+            work_dir: seen(work_dir),
+            workdir: there.workdir.clone(),
+            memory_dir: seen(&setup.memory),
+            rw_paths: Vec::new(),
+        });
+        let tmp = setup.private.join("tmp");
+        tokio::fs::create_dir_all(&tmp).await?;
+        write_private(&setup.private.join("profile.sb"), profile.as_bytes()).await?;
+        // Xcode's script sandbox would nest inside Seatbelt, which fails (spec, Evidence).
+        write_private(
+            &setup.private.join("xcode.xcconfig"),
+            b"ENABLE_USER_SCRIPT_SANDBOXING = NO\n",
+        )
+        .await?;
+        // The runner keeps its own PATH: the server's means nothing there. The CLI ignores TMPDIR
+        // and writes /tmp/claude-<uid> unless CLAUDE_CODE_TMPDIR says otherwise.
+        let run_tmp = run_dir.join("tmp").display().to_string();
+        let xcconfig = run_dir.join("xcode.xcconfig").display().to_string();
+        let extra = [
+            ("TMPDIR", &run_tmp),
+            ("CLAUDE_CODE_TMPDIR", &run_tmp),
+            ("XCODE_XCCONFIG_FILE", &xcconfig),
+        ];
         let env: Vec<[&str; 2]> = spec
             .env
             .iter()
-            .filter(|(k, _)| k != "PATH")
+            .filter(|(k, _)| k != "PATH" && !extra.iter().any(|(e, _)| e == k))
             .map(|(k, v)| [k.as_str(), v.as_str()])
+            .chain(extra.iter().map(|(k, v)| [*k, v.as_str()]))
             .collect();
         let (private, memory) = (setup.private.clone(), setup.memory.clone());
         let ((files, dirs), (memory_files, _)) = tokio::task::spawn_blocking(move || {
@@ -672,8 +701,9 @@ impl Scheduler {
         })
         .await??;
         Ok(serde_json::json!({
-            "run": run_id,
+            "run": spec.run_id,
             "kind": kind,
+            "cli_version": self.adapter.version(),
             "args": args,
             "env": env,
             "workdir": there.workdir,
@@ -953,11 +983,10 @@ impl Scheduler {
             let tied_runner = run.task_id.as_ref().and_then(|t| on_runner.get(t)).map(String::as_str);
             let mut remote = None;
             if label.is_some() || tied_runner.is_some() {
-                let allow = self.cfg.allow_unsandboxed_runners;
-                match self
-                    .runners
-                    .claim(&run.id, &runners, label, tied_runner, now_ms(), allow)
-                {
+                let (allow, pinned) = (self.cfg.allow_unsandboxed_runners, self.adapter.version());
+                let usable =
+                    |r: &super::runners::Runner| super::runners::usable(r, now_ms(), allow, pinned.as_deref()).is_ok();
+                match self.runners.claim(&run.id, &runners, label, tied_runner, &usable) {
                     Some(r) => remote = Some(r),
                     None => continue,
                 }
@@ -1293,6 +1322,9 @@ impl Scheduler {
         let env = setup.env.clone();
         let mut prompt = agent.prompt.clone();
         prompt.push_str(&setup.prompt_note);
+        if remote.is_some() {
+            prompt.push_str(briefing::MAC_NOTE);
+        }
         let pid = task.project_id.clone();
         let language = self
             .db
@@ -1392,7 +1424,7 @@ impl Scheduler {
             Some(r) => {
                 let repo = repo.map(|url| serde_json::json!({"url": url, "branch": format!("task/{}", task.id)}));
                 let task = serde_json::json!({"id": task.id, "dir": place.see(&task_dir), "repo": repo});
-                self.remote_job(&run.id, "task", &spec, &place, &setup, task)
+                self.remote_job("task", &spec, &place, &setup, &task_dir, task)
                     .await
                     .map(|job| self.runners.start_remote(&run.id, r, job))
             }
@@ -4262,6 +4294,49 @@ mod tests {
         assert_eq!(job["task"]["id"], t.as_str());
         assert_eq!(job["task"]["dir"], format!("/Users/admin/hyperhq/tasks/{t}"));
         assert_eq!(job["memory"]["dir"], format!("/Users/admin/hyperhq/memory/{a}"));
+        let file = |name: &str| {
+            use base64ct::{Base64, Encoding};
+            String::from_utf8(
+                Base64::decode_vec(
+                    job["files"][name]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{name} in the job")),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let run_dir = format!("/Users/admin/hyperhq/runs/{run}");
+        assert!(
+            file("profile.sb").contains(&format!("(subpath \"{run_dir}\")")),
+            "the run's Seatbelt profile"
+        );
+        assert!(file("xcode.xcconfig").contains("ENABLE_USER_SCRIPT_SANDBOXING = NO"));
+        let prompt = file("prompt.md");
+        assert!(
+            prompt.contains("swift build --disable-sandbox"),
+            "the Xcode note: {prompt}"
+        );
+        assert!(prompt.contains("screencapture"), "the screen note: {prompt}");
+        let env = |k: &str| {
+            job["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|kv| kv[0] == k)
+                .map(|kv| kv[1].clone())
+        };
+        assert_eq!(env("TMPDIR"), Some(serde_json::json!(format!("{run_dir}/tmp"))));
+        assert_eq!(
+            env("CLAUDE_CODE_TMPDIR"),
+            Some(serde_json::json!(format!("{run_dir}/tmp"))),
+            "the CLI ignores TMPDIR"
+        );
+        assert_eq!(
+            env("XCODE_XCCONFIG_FILE"),
+            Some(serde_json::json!(format!("{run_dir}/xcode.xcconfig")))
+        );
+        assert!(job["dirs"].as_array().unwrap().contains(&serde_json::json!("tmp")));
         let server = f._dir.path().to_string_lossy().into_owned();
         assert!(
             !job.to_string().contains(&server),

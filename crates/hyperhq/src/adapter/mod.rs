@@ -34,4 +34,9 @@ pub struct RunSpec {
 pub trait RuntimeAdapter: Send + Sync {
     /// The command to spawn. Stdio, environment and process group are set by the supervisor.
     fn command(&self, spec: &RunSpec) -> tokio::process::Command;
+
+    /// The CLI version runs use, when pinned (a remote runner must have the same one).
+    fn version(&self) -> Option<String> {
+        None
+    }
 }

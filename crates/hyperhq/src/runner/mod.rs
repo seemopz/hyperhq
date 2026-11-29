@@ -75,7 +75,88 @@ pub struct Runner {
     runs: Mutex<HashMap<String, Live>>,
     /// Runs whose results or exit could not be sent yet: no new work until they are.
     pending: AtomicUsize,
+    /// `Some` when runs go through Seatbelt: the `TMP` and `CACHE` profile parameters.
+    sandbox: Option<(PathBuf, PathBuf)>,
+    /// The self-check's verdict, reported in every poll.
+    sandbox_ok: bool,
+    sandbox_detail: String,
+    /// `claude` is set in runner.toml: that CLI, whatever version the server pins.
+    cli_fixed: bool,
+    /// Started with `--no-sandbox` (tests): runs go without Seatbelt.
+    no_sandbox: bool,
 }
+
+/// Where `hyperhq mac` installs the pinned CLI versions (root-owned).
+pub(super) const CLI_ROOT: &str = "/usr/local/hyperhq/cli";
+
+/// The CLI versions installed under `root` (`<version>/bin/claude`).
+fn cli_versions(root: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join("bin/claude").is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// Renders a profile for a scratch run under `data/selfcheck` and checks that `sandbox-exec`
+/// lets it write its own folder and refuses another run's. Missing or failing → no work.
+fn self_check(data: &Path, dirs: &(PathBuf, PathBuf)) -> Result<(), String> {
+    let home = data.join("selfcheck");
+    let _ = std::fs::remove_dir_all(&home);
+    let own = home.join("hyperhq/runs/check");
+    let other = home.join("hyperhq/runs/other");
+    for d in [&own, &other] {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    let token = home.join("hyperhq/token");
+    std::fs::write(&token, "secret").map_err(|e| e.to_string())?;
+    let profile = own.join("profile.sb");
+    let m = crate::run::sandbox::MacPaths {
+        home: home.clone(),
+        run_dir: own.clone(),
+        work_dir: own.clone(),
+        workdir: own.clone(),
+        memory_dir: own.clone(),
+        rw_paths: Vec::new(),
+    };
+    std::fs::write(&profile, crate::run::sandbox::seatbelt_profile(&m)).map_err(|e| e.to_string())?;
+    let script = format!(
+        "echo ok > '{}/in' && ! (echo no > '{}/out') 2>/dev/null && ! cat '{}' >/dev/null 2>&1",
+        own.display(),
+        other.display(),
+        token.display()
+    );
+    let out = std::process::Command::new(SANDBOX_EXEC)
+        .arg("-f")
+        .arg(&profile)
+        .args([
+            "-D",
+            &format!("TMP={}", dirs.0.display()),
+            "-D",
+            &format!("CACHE={}", dirs.1.display()),
+        ])
+        .args(["/bin/sh", "-c", &script])
+        .output()
+        .map_err(|e| format!("{SANDBOX_EXEC}: {e}"))?;
+    let result = if !out.status.success() {
+        Err(format!(
+            "the self-check failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    } else if other.join("out").exists() || !own.join("in").exists() {
+        Err("the self-check found the sandbox letting a run write another run's folder".into())
+    } else {
+        Ok(())
+    };
+    let _ = std::fs::remove_dir_all(&home);
+    result
+}
+
+pub(super) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 fn signal_of(name: &str) -> Signal {
     match name {
@@ -208,8 +289,9 @@ impl Runner {
             "version": env!("CARGO_PKG_VERSION"),
             "os": std::env::consts::OS,
             "home": self.home,
-            // shortcut: no sandbox until slice S4 (Seatbelt); only a `dev` server gives such a runner work.
-            "sandbox": {"ok": false, "detail": "started with --no-sandbox"},
+            "sandbox": {"ok": self.sandbox_ok, "detail": self.sandbox_detail},
+            "cli_versions": cli_versions(Path::new(CLI_ROOT)),
+            "cli_fixed": self.cli_fixed,
             "runs": runs,
             "wait_ms": 25_000,
         })
@@ -267,12 +349,30 @@ impl Runner {
 /// Loads `<home>/hyperhq/runner.toml` and the token, removes what earlier runs left in
 /// `runs/` (their secrets) and polls until killed.
 pub async fn run(home: &Path, no_sandbox: bool) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        no_sandbox,
-        "this runner has no sandbox yet (Seatbelt comes in a later release): start it with \
-         --no-sandbox only for tests, against a server with dev = true"
-    );
+    // Seatbelt matches real paths only (`/tmp` is `/private/tmp`); the server renders the
+    // profiles from the home reported here.
+    let home = &home
+        .canonicalize()
+        .with_context(|| format!("the home folder {}", home.display()))?;
     let data = home.join("hyperhq");
+    // Every run goes through Seatbelt unless told otherwise; a runner whose sandbox fails its
+    // self-check says so and gets no work (and refuses any it gets).
+    let (sandbox, sandbox_ok, sandbox_detail) = if no_sandbox {
+        (None, false, "started with --no-sandbox".to_owned())
+    } else {
+        match crate::run::sandbox::darwin_dirs()
+            .map_err(|e| format!("{e:#}"))
+            .and_then(|d| {
+                std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
+                self_check(&data, &d).map(|()| d)
+            }) {
+            Ok(d) => (Some(d), true, "seatbelt".to_owned()),
+            Err(e) => {
+                tracing::error!("the sandbox does not work here, so this runner takes no work: {e}");
+                (None, false, e)
+            }
+        }
+    };
     let cfg_path = data.join("runner.toml");
     let cfg: RunnerToml =
         toml::from_str(&std::fs::read_to_string(&cfg_path).with_context(|| format!("reading {}", cfg_path.display()))?)
@@ -291,6 +391,7 @@ pub async fn run(home: &Path, no_sandbox: bool) -> anyhow::Result<()> {
         token,
         data,
         home: home.to_owned(),
+        cli_fixed: cfg.claude.is_some(),
         claude: cfg.claude.unwrap_or_else(|| "claude".into()),
         exe: std::env::current_exe()?,
         lost_after: Duration::from_secs(cfg.lost_after_secs),
@@ -300,6 +401,10 @@ pub async fn run(home: &Path, no_sandbox: bool) -> anyhow::Result<()> {
             .build()?,
         runs: Mutex::new(HashMap::new()),
         pending: AtomicUsize::new(0),
+        sandbox,
+        sandbox_ok,
+        sandbox_detail,
+        no_sandbox,
     });
     runner.poll_loop().await;
     Ok(())
@@ -321,6 +426,11 @@ mod tests {
             http: reqwest::Client::new(),
             runs: Mutex::new(HashMap::new()),
             pending: AtomicUsize::new(0),
+            sandbox: None,
+            sandbox_ok: false,
+            sandbox_detail: String::new(),
+            cli_fixed: true,
+            no_sandbox: true,
         }
     }
 

@@ -141,6 +141,109 @@ pub fn check_program(plan: &SandboxPlan, program: &Path, path_env: &str) -> anyh
     Ok(exec)
 }
 
+/// The paths of one run on a macOS runner, for its Seatbelt profile (mac remote runner design).
+#[derive(Debug, Clone)]
+pub struct MacPaths {
+    /// The runner user's home; its `hyperhq/` holds the token and every run's folders.
+    pub home: PathBuf,
+    /// The run's private folder (prompt, settings, token, secrets, CLI config, tmp).
+    pub run_dir: PathBuf,
+    /// The task's (or chat's) folder.
+    pub work_dir: PathBuf,
+    /// Where the CLI works: the task folder or its `repo/`.
+    pub workdir: PathBuf,
+    pub memory_dir: PathBuf,
+    /// Extra writable paths.
+    pub rw_paths: Vec<PathBuf>,
+}
+
+/// Toolchains and caches below the home that runs may write (shared by all runs in the VM; spec:
+/// accepted, `reset` restores the image). Homebrew is not one of them: login shells load it.
+const MAC_TOOLCHAINS: &[&str] = &[
+    "Library/Developer",
+    "Library/Caches",
+    ".cargo",
+    ".rustup",
+    ".npm",
+    "Library/pnpm",
+    ".cache",
+    ".local/share/mise",
+];
+
+fn sbpl(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{s}\"")
+}
+
+/// The Seatbelt profile of one run: SBPL, where the last matching rule wins. Everything may be
+/// read and run (Simulator, LaunchServices and System Events need the open default) except other
+/// runs' folders, the runner token and `.ssh`; writes go only to the run's own folders, the
+/// shared toolchains and caches, the user's temp and cache dirs (`TMP`/`CACHE` parameters) and
+/// the terminals Xcode's tools open; `.claude` stays unwritable; signals stay inside.
+pub fn seatbelt_profile(m: &MacPaths) -> String {
+    let data = m.home.join("hyperhq");
+    let sub = |p: &Path| format!("(subpath {})", sbpl(p));
+    let own: Vec<String> = [&m.run_dir, &m.work_dir, &m.memory_dir]
+        .into_iter()
+        .chain(&m.rw_paths)
+        .map(|p| sub(p))
+        .collect();
+    let tools: Vec<String> = MAC_TOOLCHAINS.iter().map(|t| sub(&m.home.join(t))).collect();
+    let closed: Vec<String> = ["runs", "tasks", "chats", "memory"]
+        .iter()
+        .map(|d| sub(&data.join(d)))
+        .chain(
+            ["token", "runner.toml"]
+                .iter()
+                .map(|f| format!("(literal {})", sbpl(&data.join(f)))),
+        )
+        // The runner user's own credentials (ssh, gh, git, netrc) stay out of reach of runs.
+        .chain([sub(&m.home.join(".ssh")), sub(&m.home.join(".config/gh"))])
+        .chain(
+            [".git-credentials", ".netrc"]
+                .iter()
+                .map(|f| format!("(literal {})", sbpl(&m.home.join(f)))),
+        )
+        .collect();
+    let mut masks = vec![m.work_dir.join(".claude")];
+    if m.workdir != m.work_dir {
+        masks.push(m.workdir.join(".claude"));
+    }
+    let masks: Vec<String> = masks.iter().map(|p| sub(p)).collect();
+    let mut p = String::from("(version 1)\n(allow default)\n(deny file-write*)\n");
+    p.push_str("(allow file-write*\n");
+    for r in own.iter().chain(&tools) {
+        p.push_str(&format!("    {r}\n"));
+    }
+    p.push_str("    (subpath (param \"TMP\")) (subpath (param \"CACHE\"))\n");
+    p.push_str(
+        "    (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\") (literal \"/dev/ptmx\")\n",
+    );
+    p.push_str("    (literal \"/dev/stdout\") (literal \"/dev/stderr\") (regex #\"^/dev/fd/[0-9]+$\")\n");
+    p.push_str("    (regex #\"^/dev/ttys[0-9]+$\"))\n");
+    p.push_str(&format!(
+        "(deny file-read* file-write*\n    {})\n",
+        closed.join("\n    ")
+    ));
+    p.push_str(&format!("(allow file-read* file-write*\n    {})\n", own.join("\n    ")));
+    p.push_str(&format!("(deny file-write*\n    {})\n", masks.join("\n    ")));
+    p.push_str("(deny signal)\n(allow signal (target same-sandbox))\n");
+    p
+}
+
+/// The user's temp and cache folders as Seatbelt sees them (`/private/var/folders/…`): the values
+/// of the profile's `TMP` and `CACHE` parameters. macOS only (`getconf`).
+pub fn darwin_dirs() -> anyhow::Result<(PathBuf, PathBuf)> {
+    let get = |name: &str| -> anyhow::Result<PathBuf> {
+        let out = std::process::Command::new("getconf").arg(name).output()?;
+        anyhow::ensure!(out.status.success(), "getconf {name} failed (not macOS?)");
+        let v = String::from_utf8(out.stdout)?.trim().trim_end_matches('/').to_owned();
+        anyhow::ensure!(v.starts_with('/'), "getconf {name}: {v:?}");
+        Ok(PathBuf::from(format!("/private{v}")))
+    };
+    Ok((get("DARWIN_USER_TEMP_DIR")?, get("DARWIN_USER_CACHE_DIR")?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,5 +386,159 @@ mod tests {
             e.contains(&format!("directory {} is not mounted", real.display())),
             "{e}"
         );
+    }
+
+    fn mac() -> MacPaths {
+        MacPaths {
+            home: "/Users/admin".into(),
+            run_dir: "/Users/admin/hyperhq/runs/r1".into(),
+            work_dir: "/Users/admin/hyperhq/tasks/t1".into(),
+            workdir: "/Users/admin/hyperhq/tasks/t1/repo".into(),
+            memory_dir: "/Users/admin/hyperhq/memory/a1".into(),
+            rw_paths: vec![],
+        }
+    }
+
+    #[test]
+    fn seatbelt_profile_orders_denies_and_allows() {
+        let p = seatbelt_profile(&mac());
+        let at = |needle: &str| p.find(needle).unwrap_or_else(|| panic!("{needle} missing in\n{p}"));
+        assert!(p.starts_with("(version 1)\n(allow default)\n"), "{p}");
+        let deny_writes = at("(deny file-write*)");
+        let allow_writes = at("(allow file-write*");
+        let deny_others = at("(deny file-read* file-write*");
+        let allow_own = at("(allow file-read* file-write*");
+        let masks = at("(deny file-write*\n");
+        assert!(
+            deny_writes < allow_writes && allow_writes < deny_others && deny_others < allow_own && allow_own < masks,
+            "{p}"
+        );
+        // The last matching rule wins: other runs, tasks, chats, memory, the token and .ssh are
+        // closed, then this run's own folders are opened again.
+        for closed in [
+            "/Users/admin/hyperhq/runs\"",
+            "/Users/admin/hyperhq/tasks\"",
+            "/Users/admin/hyperhq/chats\"",
+            "/Users/admin/hyperhq/memory\"",
+            "(literal \"/Users/admin/hyperhq/token\")",
+            "/Users/admin/.ssh\"",
+            "(literal \"/Users/admin/hyperhq/runner.toml\")",
+            "/Users/admin/.config/gh\"",
+            "(literal \"/Users/admin/.git-credentials\")",
+            "(literal \"/Users/admin/.netrc\")",
+        ] {
+            let i = at(closed);
+            assert!(i > deny_others && i < allow_own, "{closed} in the deny block\n{p}");
+        }
+        for own in [
+            "/Users/admin/hyperhq/runs/r1\"",
+            "/Users/admin/hyperhq/tasks/t1\"",
+            "/Users/admin/hyperhq/memory/a1\"",
+        ] {
+            assert!(p[allow_own..masks].contains(own), "{own} reopened\n{p}");
+        }
+        assert!(p[masks..].contains("/Users/admin/hyperhq/tasks/t1/.claude"));
+        assert!(p[masks..].contains("/Users/admin/hyperhq/tasks/t1/repo/.claude"));
+        for w in [
+            "(param \"TMP\")",
+            "(param \"CACHE\")",
+            "/Users/admin/Library/Developer",
+            "/dev/ptmx",
+            "#\"^/dev/ttys[0-9]+$\"",
+            "(literal \"/dev/stdout\")",
+            "(literal \"/dev/stderr\")",
+            "#\"^/dev/fd/[0-9]+$\"",
+        ] {
+            assert!(p[allow_writes..deny_others].contains(w), "{w} writable\n{p}");
+        }
+        assert!(
+            !p.contains("/opt/homebrew"),
+            "no rule reopens Homebrew for writing\n{p}"
+        );
+        assert!(
+            p.ends_with("(deny signal)\n(allow signal (target same-sandbox))\n"),
+            "{p}"
+        );
+        let mut odd = mac();
+        odd.run_dir = "/Users/admin/hyperhq/runs/a\"b\\c".into();
+        assert!(
+            seatbelt_profile(&odd).contains(r#""/Users/admin/hyperhq/runs/a\"b\\c""#),
+            "quoted"
+        );
+    }
+
+    /// The real thing, on macOS: a profile for one run lets it write its own folders only.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_profile_lets_a_run_write_its_folders_only() {
+        // Not below $TMPDIR: the user's temp folder is writable on purpose (`TMP`).
+        let d = tempfile::Builder::new().prefix("ghsb").tempdir_in("/tmp").unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let data = home.join("hyperhq");
+        let m = MacPaths {
+            home: home.clone(),
+            run_dir: data.join("runs/r1"),
+            work_dir: data.join("tasks/t1"),
+            workdir: data.join("tasks/t1"),
+            memory_dir: data.join("memory/a1"),
+            rw_paths: vec![],
+        };
+        for dir in [
+            &m.run_dir,
+            &m.work_dir,
+            &m.memory_dir,
+            &data.join("runs/r2"),
+            &data.join("tasks/t2"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(data.join("token"), "ghq_rk_x").unwrap();
+        std::fs::write(data.join("runs/r2/token"), "other").unwrap();
+        let profile = data.join("runs/r1/profile.sb");
+        std::fs::write(&profile, seatbelt_profile(&m)).unwrap();
+        let tmp = crate::run::sandbox::darwin_dirs().unwrap();
+        let sh = |script: String| {
+            std::process::Command::new("/usr/bin/sandbox-exec")
+                .arg("-f")
+                .arg(&profile)
+                .args([
+                    "-D",
+                    &format!("TMP={}", tmp.0.display()),
+                    "-D",
+                    &format!("CACHE={}", tmp.1.display()),
+                ])
+                .args(["/bin/sh", "-c", &script])
+                .output()
+                .unwrap()
+        };
+        let ok = |p: &std::path::Path| sh(format!("echo x > '{}'", p.display())).status.success();
+        assert!(ok(&m.work_dir.join("out.txt")), "its task folder");
+        assert!(ok(&m.run_dir.join("tmp.txt")), "its run folder");
+        assert!(ok(&m.memory_dir.join("MEMORY.md")), "its memory");
+        assert!(!ok(&data.join("tasks/t2/x")), "another task");
+        assert!(!ok(&data.join("token")), "the runner token");
+        assert!(!ok(&home.join("x")), "the home folder");
+        let read = sh(format!("cat '{}'", data.join("runs/r2/token").display()));
+        assert!(!read.status.success(), "another run's token cannot be read");
+        let read = sh(format!("cat '{}'", data.join("token").display()));
+        assert!(!read.status.success(), "nor the runner's");
+        assert!(
+            sh("echo x > /dev/stderr && echo y > /dev/stdout".into())
+                .status
+                .success(),
+            "build tools write to the terminal streams"
+        );
+        assert_eq!(std::fs::read_to_string(data.join("token")).unwrap(), "ghq_rk_x");
+        // Homebrew is this machine's real one: only open an existing file for appending and write
+        // nothing. Without the sandbox that works, so a refusal comes from the profile.
+        let brew = std::path::Path::new("/opt/homebrew/bin/brew");
+        if std::fs::OpenOptions::new().append(true).open(brew).is_ok() {
+            let read = sh(format!("head -c 1 '{}'", brew.display()));
+            assert!(read.status.success(), "Homebrew stays readable");
+            let open = sh(format!(": >> '{}'", brew.display()));
+            assert!(!open.status.success(), "Homebrew is read-only for runs");
+        } else {
+            eprintln!("no writable {} here: the Homebrew check was skipped", brew.display());
+        }
     }
 }

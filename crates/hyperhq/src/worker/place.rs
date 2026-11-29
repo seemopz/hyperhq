@@ -37,6 +37,11 @@ impl Place {
         self
     }
 
+    /// The runner user's home, for a runner place.
+    pub fn home(&self) -> Option<&Path> {
+        self.home.as_deref()
+    }
+
     pub fn is_runner(&self) -> bool {
         self.home.is_some()
     }

@@ -74,6 +74,12 @@ impl RuntimeAdapter for PinnedCli {
     fn command(&self, spec: &RunSpec) -> tokio::process::Command {
         ClaudeCli { bin: self.bin() }.command(spec)
     }
+
+    /// From the active install's path, `<cli dir>/<version>/bin/claude` (`cli::install`).
+    fn version(&self) -> Option<String> {
+        let active = self.active.read().unwrap_or_else(|p| p.into_inner()).clone()?;
+        Some(active.parent()?.parent()?.file_name()?.to_string_lossy().into_owned())
+    }
 }
 
 #[cfg(test)]
@@ -122,5 +128,13 @@ mod tests {
             args.windows(2)
                 .any(|w| w == ["--permission-prompt-tool", "mcp__hyperhq__approve"])
         );
+    }
+
+    #[test]
+    fn the_pinned_version_comes_from_the_cli_path() {
+        let cli = PinnedCli::new("claude".into());
+        assert_eq!(cli.version(), None, "the fallback has no version");
+        cli.set_active(Some("/var/lib/hyperhq/cli/2.1.312/bin/claude".into()));
+        assert_eq!(cli.version().as_deref(), Some("2.1.312"));
     }
 }

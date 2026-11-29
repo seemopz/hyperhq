@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::{Notify, oneshot};
 
-use super::runners::{Runner, usable};
+use super::runners::Runner;
 use crate::run::supervisor::{Exit, Process};
 
 /// What a runner has not fetched yet.
@@ -95,8 +95,7 @@ impl Board {
         runners: &[Runner],
         label: Option<&str>,
         bound: Option<&str>,
-        now: i64,
-        allow_unsandboxed: bool,
+        usable: &dyn Fn(&Runner) -> bool,
     ) -> Option<String> {
         let mut g = self.lock();
         let busy = |g: &Inner, name: &str| g.picks.values().filter(|r| *r == name).count() as u32;
@@ -106,7 +105,7 @@ impl Board {
                 Some(b) => r.name == b,
                 None => label.is_some_and(|l| r.has_label(l)),
             })
-            .filter(|r| usable(r, now, allow_unsandboxed).is_ok())
+            .filter(|r| usable(r))
             .map(|r| (busy(&g, &r.name), r))
             .filter(|(n, r)| *n < r.max_runs)
             .min_by(|(a, x), (b, y)| a.cmp(b).then(x.name.cmp(&y.name)))
@@ -498,47 +497,42 @@ mod tests {
     #[test]
     fn claim_respects_label_bound_max_runs_and_usable() {
         let now = crate::db::now_ms();
+        let ok = |r: &Runner| crate::worker::runners::usable(r, now, false, None).is_ok();
         let b = Board::default();
         let mut a = ready("a", &["xcode"], now);
         a.max_runs = 2;
         let rs = vec![a, ready("b", &["xcode"], now), ready("c", &[], now)];
+        assert_eq!(b.claim("r1", &rs, Some("xcode"), None, &ok).as_deref(), Some("a"));
         assert_eq!(
-            b.claim("r1", &rs, Some("xcode"), None, now, false).as_deref(),
-            Some("a")
-        );
-        assert_eq!(
-            b.claim("r2", &rs, Some("xcode"), None, now, false).as_deref(),
+            b.claim("r2", &rs, Some("xcode"), None, &ok).as_deref(),
             Some("b"),
             "least busy"
         );
+        assert_eq!(b.claim("r3", &rs, Some("xcode"), None, &ok).as_deref(), Some("a"));
+        assert_eq!(b.claim("r4", &rs, Some("xcode"), None, &ok), None, "all full");
         assert_eq!(
-            b.claim("r3", &rs, Some("xcode"), None, now, false).as_deref(),
-            Some("a")
-        );
-        assert_eq!(b.claim("r4", &rs, Some("xcode"), None, now, false), None, "all full");
-        assert_eq!(
-            b.claim("r5", &rs, Some("c"), None, now, false).as_deref(),
+            b.claim("r5", &rs, Some("c"), None, &ok).as_deref(),
             Some("c"),
             "a name is a label"
         );
         b.release("r2");
         assert_eq!(b.in_use("b"), 0);
         assert_eq!(
-            b.claim("r6", &rs, None, Some("b"), now, false).as_deref(),
+            b.claim("r6", &rs, None, Some("b"), &ok).as_deref(),
             Some("b"),
             "bound, no label"
         );
         b.release("r6");
         assert_eq!(
-            b.claim("r7", &rs, Some("xcode"), Some("c"), now, false),
+            b.claim("r7", &rs, Some("xcode"), Some("c"), &ok),
             None,
             "bound wins over the label"
         );
-        assert_eq!(b.claim("r8", &rs, None, None, now, false), None);
+        assert_eq!(b.claim("r8", &rs, None, None, &ok), None);
         let mut off = rs.clone();
         off[1].paused = true;
         assert_eq!(
-            b.claim("r9", &off, Some("xcode"), None, now, false),
+            b.claim("r9", &off, Some("xcode"), None, &ok),
             None,
             "a is full, b paused"
         );

@@ -98,6 +98,13 @@ pub fn identity(name: &str, title: Option<&str>, department: &str) -> String {
 }
 
 /// `finish` posts the run's last message (or its `report`) as a comment, whatever the trigger.
+/// Appended to the prompt of a run on a macOS runner (mac remote runner design).
+pub const MAC_NOTE: &str = "\n\nYou work on a Mac (a virtual machine of your own) with Xcode and a screen. \
+Your run is sandboxed, so tools that sandbox themselves cannot nest: use `swift build --disable-sandbox` \
+and `swift test --disable-sandbox`; Xcode's own package and script sandboxes are already off. \
+To test apps, start them with `open`, take screenshots with `screencapture` and read them, \
+and click or type through `osascript` (System Events).";
+
 pub const REPORT_NOTE: &str = "\n# Your report\n\nYour final message is posted to the thread as your report; \
                                do not post the same text with the comment tool.\n";
 
