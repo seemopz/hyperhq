@@ -821,7 +821,8 @@ pub fn upsert_inbox(
     upsert_inbox_ref(c, kind, task_id, run_id, None, message)
 }
 
-/// `upsert_inbox` for an item about one approval, plan or mail, whose notification names it.
+/// `upsert_inbox` for an item about one decidable thing (an approval, plan, mail, gate request,
+/// agent change or held task), whose notification names it so Telegram can offer buttons.
 pub fn upsert_inbox_ref(
     c: &Connection,
     kind: &str,
@@ -848,7 +849,19 @@ pub fn upsert_inbox_ref(
 
 /// An inbox item for one person. One open item per (person, kind, task).
 pub fn notify_user(c: &Connection, user: &str, kind: &str, task_id: Option<&str>, message: &str) -> anyhow::Result<()> {
-    notify_user_from(c, user, kind, task_id, None, message)
+    notify_user_from(c, user, kind, task_id, None, None, message)
+}
+
+/// `notify_user` for an item about one decidable thing (see `upsert_inbox_ref`).
+pub fn notify_user_ref(
+    c: &Connection,
+    user: &str,
+    kind: &str,
+    task_id: Option<&str>,
+    ref_id: Option<&str>,
+    message: &str,
+) -> anyhow::Result<()> {
+    notify_user_from(c, user, kind, task_id, None, ref_id, message)
 }
 
 /// `notify_user` for an item a run raised: the run names its sender.
@@ -858,6 +871,7 @@ fn notify_user_from(
     kind: &str,
     task_id: Option<&str>,
     run_id: Option<&str>,
+    ref_id: Option<&str>,
     message: &str,
 ) -> anyhow::Result<()> {
     let now = now_ms();
@@ -872,7 +886,7 @@ fn notify_user_from(
             params![new_id(), kind, task_id, run_id, message, now, user],
         )?;
     }
-    super::notify::queue(c, Some(user), kind, task_id, message)?;
+    super::notify::queue_ref(c, Some(user), kind, task_id, ref_id, message)?;
     Ok(())
 }
 
@@ -887,7 +901,7 @@ pub fn notify_review(c: &Connection, task_id: &str, run_id: Option<&str>, messag
         .optional()?
         .flatten();
     match creator {
-        Some(u) => notify_user_from(c, &u, "review", Some(task_id), run_id, message),
+        Some(u) => notify_user_from(c, &u, "review", Some(task_id), run_id, None, message),
         None => upsert_inbox(c, "review", Some(task_id), run_id, message),
     }
 }

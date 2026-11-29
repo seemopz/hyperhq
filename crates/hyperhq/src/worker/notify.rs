@@ -29,8 +29,8 @@ pub fn queue(c: &Connection, user: Option<&str>, kind: &str, task: Option<&str>,
     queue_ref(c, user, kind, task, None, message)
 }
 
-/// `queue` for an item about one approval, plan or mail (`ref_id`), which Telegram offers to
-/// decide with buttons. Each one is sent: the repeat window is per item.
+/// `queue` for an item about one decidable thing (`ref_id`: an approval, plan, mail, gate
+/// request, agent change or held task), which Telegram offers to decide with buttons. Each one is sent: the repeat window is per item.
 pub fn queue_ref(
     c: &Connection,
     user: Option<&str>,
@@ -109,6 +109,7 @@ pub fn escalate(c: &Connection, now: i64) -> anyhow::Result<usize> {
             "approval" => Some("SELECT id FROM approvals WHERE task_id=?1 AND status='pending' ORDER BY created_ms"),
             "plan" => Some("SELECT id FROM plans WHERE task_id=?1 AND status='pending' ORDER BY created_ms"),
             "mail" => Some("SELECT id FROM mails WHERE task_id=?1 AND status='draft' ORDER BY created_ms"),
+            "delivery_review" => Some("SELECT id FROM tasks WHERE id=?1 AND held=1"),
             _ => None,
         };
         let ref_id: Option<String> = match open {
@@ -309,6 +310,19 @@ mod tests {
         assert_eq!(
             (sent[0].user_id.as_str(), sent[0].ref_id.as_deref()),
             ("a1", Some("ap"))
+        );
+
+        // A held task waiting a day for its review: the escalation names the task.
+        let c = routed();
+        c.execute("UPDATE tasks SET held=1 WHERE id='t1'", []).unwrap();
+        crate::worker::store::notify_user(&c, "l1", "delivery_review", Some("t1"), "for Bea").unwrap();
+        c.execute("UPDATE inbox SET created_ms=0", []).unwrap();
+        c.execute("DELETE FROM notifications", []).unwrap();
+        escalate(&c, now_ms()).unwrap();
+        let sent = pending(&c, now_ms()).unwrap();
+        assert_eq!(
+            (sent[0].user_id.as_str(), sent[0].ref_id.as_deref()),
+            ("a1", Some("t1"))
         );
     }
 
