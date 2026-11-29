@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
@@ -427,9 +427,15 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/runner/pair", post(runner_pair))
         .route("/runner/poll", post(runner_poll))
         .route("/runner/jobs/{run}", post(runner_job))
-        .route("/runner/runs/{run}/events", post(runner_events))
+        .route(
+            "/runner/runs/{run}/events",
+            post(runner_events).layer(DefaultBodyLimit::max(RUNNER_BODY)),
+        )
         .route("/runner/runs/{run}/exit", post(runner_exit))
-        .route("/runner/runs/{run}/files/{kind}/{*path}", put(runner_upload))
+        .route(
+            "/runner/runs/{run}/files/{kind}/{*path}",
+            put(runner_upload).layer(DefaultBodyLimit::max(RUNNER_BODY)),
+        )
         .route("/secrets", get(list_secrets))
         .route("/secrets/{name}", put(put_secret).delete(delete_secret))
         .route("/service-keys", get(list_keys).post(create_key))
@@ -4043,6 +4049,10 @@ struct OffsetQuery {
     offset: u64,
 }
 
+/// What the front lets through; axum takes only 2 MB by default, and the runner skips a file the
+/// server refuses.
+const RUNNER_BODY: usize = 16 << 20;
+
 /// One part of a result file or a memory file of the caller's run, also after the run ended (a
 /// runner that lost its connection uploads when it is back).
 async fn runner_upload(
@@ -4109,6 +4119,8 @@ struct ExitBody {
     signal: Option<i32>,
     #[serde(default)]
     stderr: String,
+    #[serde(default)]
+    runner_stopped: bool,
 }
 
 async fn runner_exit(
@@ -4120,6 +4132,7 @@ async fn runner_exit(
     let exit = crate::run::supervisor::Exit {
         code: b.code,
         signal: b.signal,
+        runner_stopped: b.runner_stopped,
     };
     if st.sched.runners.exit(&runner.name, &run, exit, &b.stderr).await {
         Ok(StatusCode::NO_CONTENT)
@@ -7353,6 +7366,27 @@ mod tests {
             StatusCode::NO_CONTENT,
             "offset 0 starts over"
         );
+    }
+
+    #[tokio::test]
+    async fn the_largest_parts_a_runner_sends_are_taken() {
+        let (app, st, _d) = app();
+        let mac = format!("Runner {}", paired(&app, "mac").await);
+        let (t, _, r) = runner_run(&st, "mac").await;
+        // The runner's PART, and a batch of events with the longest lines.
+        static PART: [u8; 8 << 20] = [b'x'; 8 << 20];
+        let uri = format!("/runner/runs/{r}/files/results/shot.png?offset=0");
+        assert_eq!(put_bytes(&app, &mac, &uri, &PART).await, StatusCode::NO_CONTENT);
+        let file = st.sched.layout().task_dir(&t).join("results/shot.png");
+        assert_eq!(std::fs::metadata(file).unwrap().len(), PART.len() as u64);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/runner/runs/gone/events")
+            .header("authorization", &mac)
+            .body(Body::from(&PART[..]))
+            .unwrap();
+        let status = app.clone().oneshot(req).await.unwrap().status();
+        assert_eq!(status, StatusCode::NOT_FOUND, "read, but there is no such run");
     }
 
     #[tokio::test]

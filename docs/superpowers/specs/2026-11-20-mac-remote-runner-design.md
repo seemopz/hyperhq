@@ -279,12 +279,14 @@ downloaded with `curl`, so no quarantine flag). Subcommands:
      which also replaces the stored password.
   9. Privacy step (below). Then a self-test: the runner takes a screenshot (must not be blank)
      and reads its own window through Accessibility, and reports "ready" to HyperHQ.
-- `open` – opens the VM's screen in macOS Screen Sharing (`open vnc://admin@<vm ip>`; the guest's
+- `open` – sets the marker that keeps the cleanup after a run from closing the owner's windows
+  (see "Known limit"), then opens the VM's screen in macOS Screen Sharing (`open vnc://admin@<vm ip>`; the guest's
   own Screen Sharing, enabled in Cirrus images). The first time, the client hands the password
   to Screen Sharing so it can remember it in the keychain; `hyperhq mac password` prints it, and
   the runners page shows it to admins for the browser's "Open screen" link. `--window` restarts the VM with Tart's window instead
   (`--display-refit` only matters there).
-- `start`, `stop`, `pause` (`tart suspend`; spike: with a run going), `status` (VM state, IP,
+- `start`, `stop` (shuts the VM down from inside; after a `tart stop`, the last writes were missing),
+  `pause` (`tart suspend`; spike: with a run going), `status` (VM state, IP,
   runner state, current run).
 - `reset` – recreate the VM from the pulled image, then steps 7–9. First it asks the runner to
   upload pending results and memory, lists task folders with unpushed commits or uncommitted
@@ -300,7 +302,9 @@ client shows the VM's screen, opens the exact pane inside the VM
 (`x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture`, then
 `?Privacy_Accessibility`), reveals `HyperHQ Runner.app` in a Finder window next to it, and says in
 one line per step "drag it into the list, switch it on". It polls until the grant is seen, then
-goes on. macOS may also show "… requesting to bypass the system private window picker" once
+goes on. It asks `launcher --status` through `open`; from a shell, that shows the shell's grants.
+After the launcher changed, the old entry still looks switched on but does not count (seen on the
+VM): the client has the owner remove it (−) and add the app again. macOS may also show "… requesting to bypass the system private window picker" once
 (tested); the client tells the owner to click Allow. Whether macOS asks this again periodically,
 and whether a PPPC profile could pre-grant any of it without MDM, is unverified – spike.
 
@@ -314,6 +318,8 @@ change does: stream it (`tar | ssh 'sudo tar -x'`); a `--dir` share breaks Xcode
 /Library/HyperHQ/HyperHQ Runner.app   launcher, holds the privacy grants (root-owned; not in
                                       /Applications, which admin can write)
 /usr/local/hyperhq/bin/hyperhq        runner binary (root-owned)
+/usr/local/hyperhq/bin/hyperhq-procs  lists processes for the cleanup (root-owned)
+/usr/local/hyperhq/in-use             the owner's marker (root-owned)
 /usr/local/hyperhq/cli/<version>/     pinned claude CLI versions (root-owned)
 /Library/LaunchDaemons/…root-helper   root helper for approved sudo commands (root-owned)
 ~admin/hyperhq/runner.toml            server URL, label (0600)
@@ -322,6 +328,8 @@ change does: stream it (`tar | ssh 'sudo tar -x'`); a `--dir` share breaks Xcode
 ~admin/hyperhq/chats/<chat>/          a chat's working folder
 ~admin/hyperhq/memory/<agent>/        the agent's memory (downloaded per run, uploaded after)
 ~admin/hyperhq/runner.lock            held by the one running runner
+~admin/hyperhq/runner.log             the launcher's and the runner's log
+~admin/hyperhq/baselines/<run>        what ran before the run, until the cleanup
 ~admin/hyperhq/pids/<run>             the CLI's process group while it runs
 ~admin/hyperhq/clones/<run>/          a clone being made, moved to tasks/<task>/repo
 ~admin/hyperhq/runs/<run>/            private dir: prompt.md, settings.json, mcp.json, token,
@@ -336,7 +344,10 @@ not ready: CLI <v> missing", and `hyperhq mac upgrade` installs it.
 
 `HyperHQ Runner.app` runs as a LaunchAgent in `admin`'s GUI session (auto-login), so the
 Simulator, LaunchServices (`open`), `screencapture` and the Accessibility API work. It starts
-`hyperhq runner` as a child, restarts it on exit and stops it when it is stopped itself.
+`hyperhq runner` as a child, with a fixed environment, restarts it on exit and stops it when it is
+stopped itself. The hardened runtime and a `__RESTRICT` section keep libraries named in
+`DYLD_INSERT_LIBRARIES` out of the app that has the grants; with SIP off, as in the image, only the
+section does. If the launcher goes away, the runner stops.
 
 **Clicking and typing.** System Events (`osascript`) refuses every sandboxed caller we tried
 (error -10004, even under `(allow default)`). The Accessibility API works there. A `hyperhq`
@@ -366,10 +377,17 @@ Homebrew. Mitigations: `max_runs = 1` by default; the run dir is deleted after t
 run the runner ends every `admin` process started during the run's time window that it did not
 start itself, except macOS' own services and the client's sessions (owner, 2026-11-29: macOS
 starts `admin` processes of its own all the time). First it shuts down the simulators booted
-during the run (`simctl shutdown`). If the owner used the VM during the run (Screen Sharing, or
-real input in Tart's window), it ends nothing and lists those processes in the run log, so it
-never closes the owner's windows. Open question: a run may be able to fake input and so switch off
-its own cleanup; the owner decides before this part is built. The
+during the run (`simctl shutdown`). It does this while no run is active, and new runs wait for it.
+Processes and their real paths come from the kernel (`hyperhq-procs`), not from names a program can
+choose. A run can kill the runner and any tool. So the list from before each run is on disk, and
+while a cleanup has not finished, the runner takes no new work and says why. If the owner used the VM during the run, it ends nothing and
+lists those processes in the runner's log, so it never closes the owner's windows. It knows this
+from a marker (owner, 2026-11-29): `/usr/local/hyperhq/in-use`, which `hyperhq mac open` sets and
+which counts for 8 hours. Input or a Screen Sharing connection may be faked by a run. The marker
+has to belong to root: the processes to end run as `admin` outside the sandbox and could create
+one that `admin` can write. With "agents may sudo" on, they can create it anyway. The cleanup is
+off unless `runner.toml` says `cleanup = true`, which only setup writes, so a runner started on a
+developer's Mac never ends their programs. The
 runner token only lets its holder take this runner's jobs, and the owner can revoke it. The VM is
 the boundary to the owner's Mac.
 
@@ -419,7 +437,8 @@ as above. A session that ends without an exit report and without host loss count
                    /private$(getconf DARWIN_USER_TEMP_DIR) /private$(getconf DARWIN_USER_CACHE_DIR)
                    /dev/null /dev/tty /dev/dtracehelper /dev/ptmx #"^/dev/ttys[0-9]+$")
 (deny file-read* file-write* ~/hyperhq/runs ~/hyperhq/tasks ~/hyperhq/chats ~/hyperhq/memory
-                             ~/hyperhq/{token,runner.toml,runner.lock,pids,clones}
+                             ~/hyperhq/{token,runner.toml,runner.lock,runner.log}
+                             ~/hyperhq/{pids,clones,baselines}
                              ~/.ssh ~/.config/gh ~/.git-credentials ~/.netrc
                              ~/.cargo/credentials ~/.cargo/credentials.toml)
 (allow file-read-metadata ~/hyperhq/runs ~/hyperhq/tasks ~/hyperhq/chats ~/hyperhq/memory)

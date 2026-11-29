@@ -96,9 +96,56 @@ Listing `tasks/`, listing or stat-ing another task and reading the token stayed 
   reopening apps at login; not confirmed. If so, an app a run opened outlives the run.
 - **Simulators with two displays** (`iPhone Duo`) need `simctl io … screenshot --display=`.
 
+## The real runner on the VM (S4b-2, same day)
+
+The real runner under the new launcher app, against a test server on the Mac that only the VM's
+network reaches. A shell script stood in for the `claude` CLI, so every run was a real sandboxed
+run without credentials.
+
+| Question | Result |
+|---|---|
+| Grants in a sandboxed run, launcher with the hardened runtime | work (reading, a click, a screenshot), also right after both entries were added, without a launcher restart |
+| Launcher replaced | **the old entries stay, look switched on and do not count** (tccd: "Failed to match existing code requirement"). Switching Screen Recording on did not help. Removing (−) and adding both entries again did |
+| `launcher --status` | from `tart exec`: the guest agent's grants; through `open`: its own |
+| `open --env HOME=…` on the launcher | neither `HOME` nor another variable gets to the runner; the second runner stops at the lock |
+| `DYLD_INSERT_LIBRARIES` with SIP off | **the hardened runtime does not stop it**, a `__RESTRICT` section does |
+| `launchctl bootout` during a run | all gone after 0.4 s; the run goes on later without using an attempt. The next runner cleans up first |
+| A run kills the launcher (SIGKILL) | launchd starts another. The old runner stops and leaves the new one alone; the run goes on without using an attempt |
+| A run kills the runner | the launcher starts another, which ends the CLI left behind and cleans up. After about 33 s the server counts the run as crashed; the retry succeeded |
+| Cleanup | ends apps a run opened, stubborn processes and one that starts another when told to end. Afterwards, only Apple services were new |
+| Three leftover loops of `pkill -9 -x hyperhq-procs` | the cleanup still gets through and ends them |
+| `hyperhq-procs` cannot run | the runner says why, keeps the note and takes no work. Once fixed, it cleans up and goes on by itself |
+| Root's marker | protects what is open; `admin` cannot write its folder |
+| iOS test, then a simulator booted by hand | the test passes (35 s; 31 s in the final run), the simulator is shut down, nothing blocks the runner |
+| Clean shutdown after a cleanup | the app that was ended stays away (one try). TextEdit, Terminal and others come back, so macOS reopens apps at login. Launcher and runner start by themselves |
+| A 4.7 MB screenshot as a result | refused at first (413, see below), complete after the fix (same SHA-256) |
+
+Also found:
+
+- **Results over 2 MB were lost** (since S2b/S3). The worker read at most 2 MB (axum's default), but
+  a runner sends parts of up to 8 MiB and skips what the server refuses. Fixed.
+- **`tart stop` seems to cut the VM off.** After one, recent writes were missing: a result file was
+  empty, a log line was gone, and a finished run's note was back (the runner dropped it, because
+  the machine had started again). `sudo /sbin/shutdown -h now` inside the VM avoided this.
+- **Xcode asks about "External Agent Access"**, with "Always" preselected. Xcode runs outside a run's
+  sandbox, so a run might act through it (not tried). The owner chose "Never". `xcodebuild` worked
+  before and after that.
+- `pgrep` skips its own parents. A run has to use `pgrep -a` to find the runner and the launcher.
+
+Not tested: the real `claude` CLI, cloning a real repository, Rust, pnpm, MCP under Seatbelt, an SSH
+session during a cleanup, `launchctl submit`, code loaded into an Apple service with SIP off, and
+`--request accessibility` (`--request screen` opened macOS' prompt process).
+
 ## Left in the VM
 
-`/Library/HyperHQ` (original launcher, cdhash `694f43de…`, with both grants),
+After S4b-2: `/Library/HyperHQ` has the new launcher (cdhash `4b753ab0…`, with both grants). The two
+earlier ones are in `/usr/local/hyperhq-spike/launcher-backup` and `launcher-backup2`. The runner
+and `hyperhq-procs` are in `/usr/local/hyperhq/bin`, the LaunchAgent is installed but disabled
+(`launchctl enable gui/501/dev.hyperhq.runner` turns it on again). Test files are in
+`/usr/local/hyperhq-vmtest` and `~admin/hyperhq-install`. The spike's `~admin/hyperhq` is now
+`~admin/hyperhq-old`; the new one has `cleanup = true` and a token for the test server only.
+
+Before that: `/Library/HyperHQ` (original launcher, cdhash `694f43de…`, with both grants),
 `/usr/local/hyperhq-spike`, `~admin/hyperhq` (fake token), `~admin/hyperhq-spike` and the builds'
 DerivedData. The follow-up added its profile, scripts and logs to `~admin/hyperhq/tasks/t1/{b,d}`
 and `~admin/hyperhq-spike`. We set nothing up to start at boot, but `Counter.app` came back after a

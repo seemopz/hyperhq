@@ -245,6 +245,11 @@ pub fn usable(r: &Runner, now: i64, allow_unsandboxed: bool, pinned: Option<&str
     if state["sandbox"]["ok"] != Value::Bool(true) && !allow_unsandboxed {
         return Err(format!("runner {} has no working sandbox", r.name));
     }
+    // Also in dev: the runner starts nothing until its cleanup after a run succeeded.
+    if let Some(why) = state["blocked"].as_str() {
+        let why: String = why.chars().take(300).collect();
+        return Err(format!("runner {} takes no new work: {why}", r.name));
+    }
     // The runner does not install CLIs itself (a run could change what later runs execute).
     if let Some(v) = pinned
         && state["cli_fixed"] != Value::Bool(true)
@@ -400,6 +405,14 @@ pub(crate) mod tests {
         );
         let unsandboxed = |r: &mut Runner| r.state.as_mut().unwrap()["sandbox"]["ok"] = serde_json::json!(false);
         assert!(why(&unsandboxed, false).contains("sandbox"));
+        let blocked = |r: &mut Runner| {
+            r.state.as_mut().unwrap()["blocked"] = serde_json::json!(format!("it {}", "x".repeat(1000)))
+        };
+        for allow in [false, true] {
+            let why = why(&blocked, allow);
+            assert!(why.contains("takes no new work: it xxx"), "{why}");
+            assert!(why.len() < 400, "the text comes from the runner");
+        }
         let mut r = ok.clone();
         unsandboxed(&mut r);
         assert_eq!(

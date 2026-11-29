@@ -1655,10 +1655,24 @@ impl Scheduler {
                         store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(&run.trigger, "credential_switch"), run.attempt, now_ms())?;
                     }
                     Outcome::Interrupted => {
-                        store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(
-                                &run.trigger,
-                                if host_lost { "resume_after_host_lost" } else { "resume_after_shutdown" },
-                            ), run.attempt, now_ms())?;
+                        let trigger = if host_lost { "resume_after_host_lost" } else { "resume_after_shutdown" };
+                        let mut at = now_ms();
+                        if host_lost {
+                            // It costs no attempt, so it must not become a silent loop: a run could
+                            // stop its runner every time.
+                            let n = store::consecutive_interruptions(&tx, &run.agent_id, tid)?;
+                            let policy = retry::RetryPolicy::default();
+                            if let Some(late) = n.checked_sub(FREE_INTERRUPTIONS).filter(|l| *l > 0) {
+                                if let Next::RetryAt(later) = retry::next(&policy, late, at) {
+                                    at = later;
+                                }
+                                if retry::should_notify(&policy, n) {
+                                    let msg = format!("Run was interrupted {n} times in a row because its runner or host went away; it tries again later.");
+                                    store::upsert_inbox(&tx, "run_failing", Some(tid), Some(&run.id), &msg)?;
+                                }
+                            }
+                        }
+                        store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(&run.trigger, trigger), run.attempt, at)?;
                     }
                     // The tool that asked the person already blocked the task and filed the inbox item.
                     Outcome::Stopped | Outcome::WaitingHuman => {}
@@ -2005,6 +2019,10 @@ fn not_runnable(
     }
     None
 }
+
+/// How often in a row a run may lose its runner or host and go on at once; then it waits longer
+/// each time.
+const FREE_INTERRUPTIONS: u32 = 3;
 
 /// A run started by an @mention keeps that trigger when it is queued again, so the retry is still
 /// allowed on a task assigned to someone else.
@@ -4380,7 +4398,8 @@ mod tests {
                     &run,
                     crate::run::supervisor::Exit {
                         code: Some(0),
-                        signal: None
+                        signal: None,
+                        runner_stopped: false,
                     },
                     ""
                 )
@@ -4547,6 +4566,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runs_that_keep_losing_their_runner_wait_and_a_person_hears_about_it() {
+        let f = fixture(Limits::default());
+        runner(&f.s, "mac", &[], true).await;
+        let a = doc_agent(&f.s, "---\nname: ios\nmodel: fake:success\nrun_on: mac\n---\np").await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        let mut waits = Vec::new();
+        for n in 1..=6 {
+            f.s.db
+                .call(|c| Ok(c.execute("UPDATE runs SET not_before_ms=0 WHERE status='queued'", [])?))
+                .await
+                .unwrap();
+            // The last run's signals: they would be taken before the new job is there.
+            f.s.runners.take("mac", Duration::ZERO).await;
+            f.s.tick().await.unwrap();
+            let (run, _) = next_job(&f.s, "mac").await.unwrap();
+            let exit = crate::run::supervisor::Exit {
+                code: None,
+                signal: Some(15),
+                runner_stopped: true,
+            };
+            assert!(f.s.runners.exit("mac", &run, exit, "").await);
+            wait_idle(&f.s).await;
+            let rs = runs(&f.s, &t).await;
+            let next = rs.iter().find(|r| r.status == "queued").unwrap();
+            assert_eq!((next.attempt, rs.len()), (rs[0].attempt, n + 1), "never an attempt");
+            waits.push((next.not_before_ms - now_ms()).max(0) / 1000);
+        }
+        assert_eq!(waits[..3], [0, 0, 0], "a runner may go away now and then");
+        for (wait, minutes) in waits[3..].iter().zip([1, 2, 4]) {
+            assert!((minutes * 60 - 10..=minutes * 60).contains(wait), "{waits:?}");
+        }
+        let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].kind, "run_failing");
+        assert!(items[0].message.contains("6 times in a row"), "{}", items[0].message);
+    }
+
+    #[tokio::test]
     async fn a_run_missing_from_a_healthy_poll_is_crashed() {
         let f = fixture(Limits::default());
         runner(&f.s, "mac", &[], true).await;
@@ -4624,6 +4682,7 @@ mod tests {
                 crate::run::supervisor::Exit {
                     code: Some(0),
                     signal: None,
+                    runner_stopped: false,
                 },
                 "",
             )

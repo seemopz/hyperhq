@@ -324,7 +324,8 @@ fn percent(s: &str) -> String {
         .collect()
 }
 
-/// Results and memory, then the exit report; retried until the server takes them (it may be out of
+/// Results and memory, then the cleanup (the server may send the next run after the exit report)
+/// and the exit report; retried until the server takes them (it may be out of
 /// reach), and no new work meanwhile.
 async fn report(r: &Runner, run: &str, job: &Value, exit: &Value) {
     let mut counted = false;
@@ -336,6 +337,7 @@ async fn report(r: &Runner, run: &str, job: &Value, exit: &Value) {
             if let Some(dir) = job["memory"]["dir"].as_str() {
                 upload(r, run, "memory", Path::new(dir)).await?;
             }
+            r.clean_up().await;
             let resp = r
                 .post(&format!("runs/{run}/exit"), exit, Duration::from_secs(30))
                 .await?;
@@ -422,7 +424,12 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
     };
     let early = r.lock().get(id).and_then(|l| l.early);
     if let Some(sig) = early {
-        let exit = json!({"code": null, "signal": sig as i32, "stderr": "stopped before the CLI started"});
+        let exit = json!({
+            "code": null,
+            "signal": sig as i32,
+            "stderr": "stopped before the CLI started",
+            "runner_stopped": r.is_stopping(),
+        });
         finish(r, id, &job, &private, exit).await;
         return Ok(());
     }
@@ -499,9 +506,25 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // From here until the CLI ended, no cleanup starts; one that works now is waited for.
+    let active = r.active.read().await;
+    if let Some(cleanup) = &r.cleanup
+        && let Err(e) = cleanup.note(id).await
+    {
+        drop(active);
+        // What it leaves behind could not be told from what was there.
+        let stderr = format!("the runner could not note the running processes: {e:#}");
+        let exit = json!({"code": null, "signal": null, "stderr": stderr});
+        finish(r, id, &job, &private, exit).await;
+        return Ok(());
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            if let Some(cleanup) = &r.cleanup {
+                cleanup.forget(id);
+            }
+            drop(active);
             let stderr = format!("starting {}: {e}", program.display());
             finish(
                 r,
@@ -515,8 +538,13 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
         }
     };
     let pgid = child.id().map(|p| p as i32);
-    if let Some(l) = r.lock().get_mut(id) {
+    let missed = r.lock().get_mut(id).and_then(|l| {
         l.pgid = pgid;
+        l.early.take()
+    });
+    if let (Some(pgid), Some(sig)) = (pgid, missed) {
+        // It came after the check above, while the CLI was starting.
+        let _ = killpg(Pid::from_raw(pgid), sig);
     }
     if let Some(pgid) = pgid
         && let Err(e) = super::record_group(&r.data, id, pgid)
@@ -572,6 +600,8 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
             status = child.wait() => break status,
         }
     };
+    // Now, not later: a stop during the uploads does not explain how this run ended.
+    let runner_stopped = r.is_stopping();
     if let Some(l) = r.lock().get_mut(id) {
         // Reaped: the group id may belong to someone else soon.
         l.pgid = None;
@@ -582,6 +612,7 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
         let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
     }
     super::forget_group(&r.data, id);
+    drop(active);
     if open {
         let drain = async {
             while let Ok(n) = out.read_until(b'\n', &mut line).await {
@@ -601,7 +632,12 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
         .unwrap_or_default();
     use std::os::unix::process::ExitStatusExt;
     let exit = match status {
-        Ok(s) => json!({"code": s.code(), "signal": s.signal(), "stderr": stderr}),
+        Ok(s) => json!({
+            "code": s.code(),
+            "signal": s.signal(),
+            "stderr": stderr,
+            "runner_stopped": runner_stopped,
+        }),
         Err(e) => json!({"code": null, "signal": null, "stderr": format!("waiting for the CLI: {e}")}),
     };
     finish(r, id, &job, &private, exit).await;
