@@ -37,6 +37,10 @@ repository, and the runner itself (the child was a stand-in).
    `xcodebuild` then waits forever. Same test: 70 s without a sandbox, 72 s with the profile
    without its two signal rules, killed after 240 s with them. Allowing signals would let a run kill
    the runner or the launcher.
+   **Follow-up the same day, after the review:** allowing only SIGKILL to leave the sandbox is
+   enough. The same test (with warm caches) passed twice (34 s, 20 s; 20 s without a sandbox), and
+   the log showed no denied signal. Right after that, the old rules still hung: killed after 100 s,
+   with the same denied SIGKILL in the log.
 2. **System Events does not work from any sandbox we tried.** Error -10004, even under
    `(version 1)(allow default)`, so a profile change cannot fix it. Outside the sandbox it works. The
    Accessibility API works inside the sandbox. The spec and `MAC_NOTE` tell agents to use `osascript`.
@@ -86,6 +90,9 @@ Listing `tasks/`, listing or stat-ing another task and reading the token stayed 
   the VM image grew from 93 GB to 112 GB. Software Update listed macOS 27.2.1, and Preboot used
   19 GB. A prepared update probably explains part of this, but Preboot was not measured before
   the boot.
+- **Apps that come back.** After the VM was restarted for that follow-up, `Counter.app` from the
+  spike's task folder was running again: parent launchd, started at boot, not by us. Probably macOS
+  reopening apps at login; not confirmed. If so, an app a run opened outlives the run.
 - **Simulators with two displays** (`iPhone Duo`) need `simctl io … screenshot --display=`.
 
 ## Left in the VM

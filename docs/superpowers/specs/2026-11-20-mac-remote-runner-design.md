@@ -134,18 +134,25 @@ can do anything inside the VM. The VM stays the boundary to the owner's Mac.
   (DerivedData, Simulator devices, SwiftPM caches): builds stay fast and the Simulator works. A
   run could tamper with another run's DerivedData. Accepted: one VM belongs to one company.
 - **Mach services are open** (`(allow default)` base): the Simulator, LaunchServices and GUI
-  scripting need them. Seatbelt here guards files, not IPC and (owner, 2026-11-29) not signals:
-  `xcodebuild test` has to end `xctest`, which runs outside the run's sandbox, and hangs when the
-  profile denies that. So a run can kill the runner or the launcher (an app it starts through
-  LaunchServices should be able to as well; not tested). That must not leave a CLI running
-  unwatched: the runner keeps each run's process group outside the run folders, ends leftover
-  groups at its next start and holds a lock, so two runners never run at once. The launcher restarts
-  the runner, launchd restarts the launcher.
+  scripting need them. Seatbelt here guards files, not IPC. Of the signals, only SIGKILL leaves the
+  sandbox: `xcodebuild test` has to end `xctest`, which runs outside the run's sandbox, and hangs
+  when the profile denies that. (The owner approved dropping the signal rules altogether on
+  2026-11-29; the review found that a run could then freeze the runner with SIGSTOP, which would
+  keep its lock and stop no run any more.) So a run can still kill the runner or the launcher (an
+  app it starts through LaunchServices should be able to as well; not tested). That must not leave
+  a CLI running unwatched: the runner notes each run's process group in `pids/`, ends leftover
+  groups at its next start and holds a lock, so two runners never run at once. Runs can neither
+  read nor write `pids/` and the lock: whoever can open the lock file can take the lock. Once S4b-2
+  is built, the launcher restarts the runner and launchd restarts the launcher.
 - **Nothing outside the sandbox goes through `xcrun` or a PATH that runs can write.** `/usr/bin/git`
   and other shims use `xcrun`, which keeps a lookup cache (`xcrun_db`) in the user's temp folder.
   Runs can write there. Whether a changed cache redirects a shim was not tried. The runner calls
-  Xcode's own `git` and CoreSimulator's own `simctl` by path and keeps its short launchd PATH. Runs
-  get a PATH of their own (`path` in `runner.toml`, with a default).
+  Xcode's own `git` by path (with S4b-2 also CoreSimulator's own `simctl`) and keeps its short
+  launchd PATH. `claude` in `runner.toml` has to be an absolute path. Runs get a PATH of their own
+  (`path` in `runner.toml`); in the default, the folders runs can write come last.
+- **The runner clones out of reach of runs.** It builds the clone in `clones/<run>`, which runs can
+  neither read nor write, and moves it into the task folder in one step. Otherwise a process still
+  running there could plant a hook that git runs outside the sandbox, with the GitHub token.
 - **One run at a time per runner by default** (`max_runs = 1`), more by setting (not with
   "agents may sudo", see above).
 - **The VM reaches HyperHQ through the Mac's Tailscale** (tested: the front's `/health` answers
@@ -169,7 +176,10 @@ can do anything inside the VM. The VM stays the boundary to the owner's Mac.
   (base) and Xcode tools, SwiftLint, xcodes (xcode); no Rust. Runs may install and cache
   toolchains: the profile allows writes to `~/.cargo`, `~/.rustup`, `~/.npm`, `~/Library/pnpm`,
   `~/.cache`, `~/.local/share/mise` (list the builder's to extend). `HOME` is per run, so the job
-  points `CARGO_HOME`, `RUSTUP_HOME`, `npm_config_cache` and `PNPM_HOME` at the real home. Builds stay fast and an agent
+  points `CARGO_HOME`, `RUSTUP_HOME`, `npm_config_cache` and `PNPM_HOME` at the real home. Cargo's
+  login files (`credentials`, `credentials.toml`) stay closed, and `~/.cargo` cannot be moved to
+  get at them. Open question for the owner: private code (Cargo git checkouts, the npm cache) may
+  stay in these caches for later runs to read. Builds stay fast and an agent
   can `rustup` what it needs. Trade: a run can change the tools later runs use – accepted like the
   shared DerivedData; `reset` restores the image. Runs use `/opt/homebrew` but cannot write it:
   login shells commonly load it (`brew shellenv`), so a changed `brew` would run in them, against
@@ -310,9 +320,12 @@ change does: stream it (`tar | ssh 'sudo tar -x'`); a `--dir` share breaks Xcode
 ~admin/hyperhq/tasks/<task>/          task folder: repo/ (clone from origin), results/
 ~admin/hyperhq/chats/<chat>/          a chat's working folder
 ~admin/hyperhq/memory/<agent>/        the agent's memory (downloaded per run, uploaded after)
+~admin/hyperhq/runner.lock            held by the one running runner
+~admin/hyperhq/pids/<run>             the CLI's process group while it runs
+~admin/hyperhq/clones/<run>/          a clone being made, moved to tasks/<task>/repo
 ~admin/hyperhq/runs/<run>/            private dir: prompt.md, settings.json, mcp.json, token,
                                       env, argv, secrets/, skills/, claude-config/, home/, tmp/,
-                                      profile.sb, pgid
+                                      profile.sb
 ```
 
 Binaries, launcher and root helper are owned by root and installed by the client with `admin`'s
@@ -405,12 +418,18 @@ as above. A session that ends without an exit report and without host loss count
                    /private$(getconf DARWIN_USER_TEMP_DIR) /private$(getconf DARWIN_USER_CACHE_DIR)
                    /dev/null /dev/tty /dev/dtracehelper /dev/ptmx #"^/dev/ttys[0-9]+$")
 (deny file-read* file-write* ~/hyperhq/runs ~/hyperhq/tasks ~/hyperhq/chats ~/hyperhq/memory
-                             ~/hyperhq/token ~/.ssh)
+                             ~/hyperhq/{token,runner.toml,runner.lock,pids,clones}
+                             ~/.ssh ~/.config/gh ~/.git-credentials ~/.netrc
+                             ~/.cargo/credentials ~/.cargo/credentials.toml)
 (allow file-read-metadata ~/hyperhq/runs ~/hyperhq/tasks ~/hyperhq/chats ~/hyperhq/memory)
                              ; these four folders only (literal): without it cd and realpath
                              ; fail in the run's own folder
 (allow file-read* file-write* <run dir> <task or chat dir> <memory dir> <rw paths>)
 (deny file-write* <masks: task dir/.claude, workdir/.claude>)
+(deny file-write-unlink ~/.cargo)      ; only the folder itself (literal): it cannot be moved
+(deny signal)
+(allow signal (target same-sandbox))
+(allow signal (signal-number SIGKILL)) ; xcodebuild ends xctest, which runs outside
 ```
 
 The runner starts `sandbox-exec -f <run dir>/profile.sb -D TMP=… -D CACHE=… <claude> <argv>` in a
@@ -418,7 +437,7 @@ new process group, environment cleared to the run's `env` plus `TMPDIR` and `CLA
 in `<run dir>/tmp` (the CLI ignores `TMPDIR`), `XCODE_XCCONFIG_FILE` with
 `ENABLE_USER_SCRIPT_SANDBOXING = NO`. A macOS CI test checks the profile with the real
 `sandbox-exec`: own dirs writable and reachable (`cd`, `realpath`), other runs and the token
-refused, signals to processes outside allowed.
+refused, of the signals only SIGKILL reaches processes outside.
 
 ### Worker side
 

@@ -318,20 +318,24 @@ four parent folders; both signal rules go. The runner's self-check also runs `cd
 - macOS, real `sandbox-exec`: `cd` and `realpath` work in the task folder; listing `tasks/` and
   stat-ing another task stay refused; a sandboxed `kill` ends a helper started outside the sandbox.
 - Commit `fix(runner): let runs resolve their own folder and end processes`
+- From the review: only SIGKILL leaves the sandbox; `pids/`, `clones/`, `runner.lock` and Cargo's
+  login files are closed, and `~/.cargo` cannot be moved.
 
 ### Task 4b1.2: No shims and no PATH lookups outside the sandbox
-- `runner/job.rs`: `fn git(link: &Path) -> anyhow::Result<PathBuf>` returns `<developer
+- `runner/job.rs`: `fn developer_git(link: &Path, tools: &Path) -> anyhow::Result<PathBuf>` returns `<developer
   dir>/usr/bin/git`. The developer dir is the target of `/var/db/xcode_select_link`, else
   `/Library/Developer/CommandLineTools`. On macOS there is no fallback to the `/usr/bin/git` shim:
   without a git the run fails to prepare. Other systems use `/usr/bin/git`.
 - `darwin_dirs()` calls `/usr/bin/getconf`.
 - Test: `git_is_never_the_xcrun_shim` (link target used, missing link, link to a folder without git).
 - Commit `fix(runner): call git and getconf by path, not through xcrun`
+- From the review: the clone is made in `clones/<run>` and moved into the task folder in one step
+  (`move_into`, which follows no link); `claude` in `runner.toml` must be an absolute path.
 
 ### Task 4b1.3: PATH and caches of runs
-- `runner.toml` gets an optional `path`: the PATH for runs. Default: `~/.cargo/bin`,
-  `~/Library/pnpm`, `/opt/homebrew/opt/node@24/bin`, `/opt/homebrew/{bin,sbin}`, `/usr/local/bin`
-  and the system folders. The runner's own PATH never reaches a run.
+- `runner.toml` gets an optional `path`: the PATH for runs. Default:
+  `/opt/homebrew/opt/node@24/bin`, `/opt/homebrew/{bin,sbin}`, `/usr/local/bin`, the system
+  folders, then `~/.cargo/bin` and `~/Library/pnpm`, which runs can write. The runner's own PATH never reaches a run.
 - `remote_job` sets `CARGO_HOME`, `RUSTUP_HOME`, `npm_config_cache` and `PNPM_HOME` below the real home.
 - Tests: `a_run_on_task_run…` checks the four variables; an e2e checks that a run gets `path`, not
   the runner's PATH.
@@ -341,7 +345,7 @@ four parent folders; both signal rules go. The runner's self-check also runs `cd
 - `run()` takes an exclusive `flock` on `~/hyperhq/runner.lock` before it touches anything. If it
   is taken, the runner exits with "another runner is already running".
 - `~/hyperhq/pids/<run>` (0600 in 0700, not writable for runs) holds the CLI's process group and its
-  leader's start time (`/bin/ps -o lstart=`, `LC_ALL=C`). At startup, and before `runs/` is wiped,
+  leader's start time (`/bin/ps -o lstart=`, `LC_ALL=C`, `TZ=UTC`). At startup, and before `runs/` is wiped,
   the runner kills each recorded group whose leader still has that start time (so a reused pid is
   left alone), then removes the file. After a normal run the file is removed as well.
 - E2e tests: `a_second_runner_refuses_to_start_and_leaves_the_first_alone`,
@@ -372,6 +376,9 @@ Events fails in the sandbox). `brew install` and a plain `npm install -g` fail; 
   `simctl`, with a timeout). Only log while another run is active. **Owner decision first:** how
   the runner knows the owner is using the VM. Input and Screen Sharing (approved) may be faked by a
   run; the alternative is a marker that `hyperhq mac open` sets and runs cannot write.
+- **Apps that come back:** after a VM restart, an app a run had opened was running again (parent
+  launchd, started at boot). Probably macOS reopening apps at login; not confirmed. The cleanup has
+  to cover apps the run opened, and setup may have to turn the reopening off.
 - **Release:** a macOS arm64 job with its own checksum file. `ops/update.sh` checks `SHA256SUMS` with
   `--strict`, so that file stays Linux-only. Tell the owner when the job runs and how long it takes
   before the push. Add the launcher's path to the `macos` filter in `ci.yml`.
