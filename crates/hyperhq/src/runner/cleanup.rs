@@ -2,68 +2,57 @@
 //! behind, also those outside its process group and its sandbox (apps it opened).
 //!
 //! Only with `cleanup = true` in `runner.toml`, which `hyperhq mac setup` writes in the VM. On a
-//! developer's Mac it would end their programs, so no test turns it on.
+//! developer's Mac it would end their programs: tests use it only with a made-up process list that
+//! names nothing but processes they started.
+//!
+//! What ran before each run is noted on disk. When no run is active, the oldest note covers all
+//! of them. A run can kill the runner and every tool used here (SIGKILL leaves the sandbox), so a
+//! cleanup that did not finish never counts as done: the notes stay, and the runner takes no work
+//! until one succeeds.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use anyhow::Context;
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 
-/// Set by `hyperhq mac open` while the owner uses the VM: nothing is ended then.
-const MARKER: &str = "/usr/local/hyperhq/in-use";
 /// Nothing tells the client when the owner closes the screen, so the marker runs out.
 const MARKER_AGE: Duration = Duration::from_secs(8 * 3600);
+const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+/// A run can kill the tool while it works.
+const TRIES: usize = 5;
+/// A process can start another one when it is told to end.
+const ROUNDS: usize = 5;
+/// From SIGTERM in the first round to SIGKILL in the next.
+const GRACE: Duration = Duration::from_secs(2);
+const KILL_WAIT: Duration = Duration::from_millis(300);
 
-/// One process. Pid and start time together name it, because pids are reused.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One process, as `hyperhq-procs` prints it. Pid and start time together name it, because pids
+/// are reused.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct Proc {
     pid: i32,
     ppid: i32,
     uid: u32,
     start: String,
-    /// The kernel's name for it (`ucomm`). Unlike `comm`, a program cannot choose it.
-    name: String,
+    /// The program's real path, from the kernel.
+    path: Option<String>,
 }
 
-/// What ran when the run began.
+type Ids = HashSet<(i32, String)>;
+
+/// What ran when a run began.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct Baseline {
+struct Baseline {
     at: SystemTime,
-    procs: HashSet<(i32, String)>,
-    /// Booted simulators; `None` when they could not be listed.
+    procs: Ids,
+    /// Booted simulators; `None` when they could not be listed. The processes of a simulator are
+    /// ended like any others then.
     booted: Option<HashSet<String>>,
-}
-
-/// The output of `ps -axo pid=,ppid=,uid=,lstart=,ucomm=`.
-fn parse_ps(text: &str) -> Vec<Proc> {
-    text.lines()
-        .filter_map(|line| {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            Some(Proc {
-                pid: f.first()?.parse().ok()?,
-                ppid: f.get(1)?.parse().ok()?,
-                uid: f.get(2)?.parse().ok()?,
-                start: f.get(3..8)?.join(" "),
-                name: f.get(8..)?.join(" "),
-            })
-        })
-        .collect()
-}
-
-/// Each process's program, from `lsof -d txt -Fpn`: the first file of a process is its program,
-/// the others are libraries. The kernel names it, so the program cannot fake it as it can `comm`.
-fn parse_lsof(text: &str) -> HashMap<i32, PathBuf> {
-    let mut paths = HashMap::new();
-    let mut pid = None;
-    for line in text.lines() {
-        if let Some(p) = line.strip_prefix('p') {
-            pid = p.parse().ok();
-        } else if let (Some(path), Some(pid)) = (line.strip_prefix('n'), pid) {
-            paths.entry(pid).or_insert_with(|| path.into());
-        }
-    }
-    paths
 }
 
 /// The UDIDs in `simctl list devices booted -j`.
@@ -102,61 +91,53 @@ const SERVICES: &[&str] = &[
 ];
 
 // shortcut: a program of Apple's in these folders that runs scripts and is not named here is
-// kept; add it when one turns up.
-fn is_service(p: &Proc, path: Option<&PathBuf>) -> bool {
-    let Some(path) = path.and_then(|p| p.to_str()) else {
-        return false;
-    };
+// kept; add it when one turns up. With SIP off, a run may also be able to load code into a
+// service program (not tried).
+fn is_service(p: &Proc) -> bool {
+    let Some(path) = &p.path else { return false };
     let file = path.rsplit('/').next().unwrap_or_default();
+    // The widgets of Apple's apps; the apps themselves are something a run opened.
+    let widget = path.starts_with("/System/Applications/") && path.contains(".appex/Contents/MacOS/");
     p.ppid == 1
-        && SERVICES.iter().any(|s| path.starts_with(s))
+        && (widget || SERVICES.iter().any(|s| path.starts_with(s)))
         && !path.starts_with("/System/Library/CoreServices/Applications/")
         && !path.contains("/bin/")
         && !["jsc", "tclsh", "wish"].iter().any(|s| file.starts_with(s))
 }
 
-/// The processes of `uid` to end after a run, seen by the runner `me`: the new ones, but not the
-/// runner's own family, the client's sessions or Apple's services.
+/// The processes of `uid` to end, seen by the runner `me`: those that were not there `before`,
+/// but not the runner's own family, the client's sessions or Apple's services.
 // shortcut: a process that logs in over SSH (with a key it added) hides below sshd.
-fn leftovers<'a>(
-    before: &HashSet<(i32, String)>,
-    now: &'a [Proc],
-    paths: &HashMap<i32, PathBuf>,
-    me: i32,
-    uid: u32,
-) -> Vec<&'a Proc> {
+fn leftovers(before: &Ids, now: &[Proc], me: i32, uid: u32) -> Vec<Proc> {
     let by_pid: HashMap<i32, &Proc> = now.iter().map(|p| (p.pid, p)).collect();
     let is_old = |p: &Proc| before.contains(&(p.pid, p.start.clone()));
-    // Another launchd: the machine started again, and everything is new. No path for the runner
-    // itself: lsof failed, and every service would look like a leftover.
-    if !by_pid.get(&1).is_some_and(|p| is_old(p)) || !paths.contains_key(&me) {
-        return Vec::new();
-    }
-    // A process and its parents, up to but not including launchd.
+    // A process and its parents, up to but not including launchd. `take`: no endless loop, even
+    // if pids were reused while the list was made.
     let line = |pid: i32| {
         std::iter::successors(by_pid.get(&pid).copied(), |p| by_pid.get(&p.ppid).copied())
             .take_while(|p| p.pid > 1)
-            // Two snapshots can never make a loop, but a reused pid in one could.
             .take(now.len())
     };
     let own: HashSet<i32> = line(me).map(|p| p.pid).collect();
     let is_agent = |p: &Proc| {
-        let sshd = p.uid == 0 && ["sshd", "sshd-session"].contains(&p.name.as_str());
-        let guest_agent = p.name == "tart-guest-agent"
-            && is_old(p)
-            && paths.get(&p.pid).is_some_and(|path| {
-                path.starts_with("/opt/homebrew/Cellar/tart-guest-agent") || path.starts_with("/usr/local/hyperhq")
-            });
+        let path = p.path.as_deref().unwrap_or_default();
+        let sshd = p.uid == 0 && ["/usr/sbin/sshd", "/usr/libexec/sshd-session"].contains(&path);
+        let guest_agent = is_old(p)
+            && path.ends_with("/tart-guest-agent")
+            && ["/opt/homebrew/Cellar/tart-guest-agent/", "/usr/local/hyperhq/"]
+                .iter()
+                .any(|dir| path.starts_with(dir));
         sshd || guest_agent
     };
     now.iter()
         .filter(|p| p.uid == uid && p.pid > 1 && !is_old(p) && !own.contains(&p.pid))
-        .filter(|p| !is_service(p, paths.get(&p.pid)))
+        .filter(|p| !is_service(p))
         .filter(|p| !line(p.pid).any(|a| a.pid == me || is_agent(a)))
+        .cloned()
         .collect()
 }
 
-/// What the marker and its folder look like.
+/// What the owner's marker and its folder look like.
 #[derive(Debug, Clone, Copy)]
 struct Marker {
     /// A regular file, not a link, that belongs to root.
@@ -185,143 +166,185 @@ impl Marker {
     }
 }
 
-/// CoreSimulator's own `simctl`: the one in the PATH asks `xcrun` (see `git_path`).
-const SIMCTL: &str = "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl";
-const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
-/// From SIGTERM to SIGKILL.
-const GRACE: Duration = Duration::from_secs(2);
-
-/// The tool's output, whatever its exit code (lsof's is 1 when a process is gone meanwhile).
-async fn output(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+/// The output of a tool that succeeded.
+async fn output(program: &Path, args: &[&str], timeout: Duration) -> anyhow::Result<Vec<u8>> {
     let mut c = tokio::process::Command::new(program);
-    c.args(args)
-        // `started` in mod.rs reads the same times.
-        .env("LC_ALL", "C")
-        .env("TZ", "UTC")
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(timeout, c.output()).await.ok()?.ok()?;
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-async fn processes() -> Vec<Proc> {
-    let args = ["-axo", "pid=,ppid=,uid=,lstart=,ucomm="];
-    parse_ps(&output("/bin/ps", &args, TOOL_TIMEOUT).await.unwrap_or_default())
-}
-
-async fn booted() -> Option<HashSet<String>> {
-    let args = ["list", "devices", "booted", "-j"];
-    parse_booted(&output(SIMCTL, &args, TOOL_TIMEOUT).await?)
-}
-
-fn file(data: &Path, run: &str) -> PathBuf {
-    data.join("baselines").join(run)
-}
-
-/// Notes what runs before a run starts, also on disk (where runs cannot write): a run can kill
-/// the runner, and then the next one cleans up (`after_restart`).
-pub(super) async fn before_run(data: &Path, run: &str) -> anyhow::Result<Baseline> {
-    let booted = booted().await;
-    let procs: HashSet<_> = processes().await.into_iter().map(|p| (p.pid, p.start)).collect();
-    anyhow::ensure!(!procs.is_empty(), "ps listed no processes");
-    let base = Baseline {
-        at: SystemTime::now(),
-        procs,
-        booted,
-    };
-    super::job::private_dir(&data.join("baselines"))?;
-    super::job::write_private(&file(data, run), &serde_json::to_vec(&base)?)?;
-    Ok(base)
-}
-
-/// The run never started.
-pub(super) fn forget(data: &Path, run: &str) {
-    let _ = std::fs::remove_file(file(data, run));
-}
-
-/// Cleans up after a run. `keep` says why nothing may be ended now: then it is only logged.
-/// `quick`: the runner is stopping and has no time to shut simulators down.
-pub(super) async fn after_run(data: &Path, run: &str, base: &Baseline, keep: Option<&str>, quick: bool) {
-    let marker = Marker::read(Path::new(MARKER)).filter(|m| m.protects(base.at));
-    let keep = keep.or(marker.map(|_| "the owner uses this machine"));
-    clean(run, base, keep, quick).await;
-    forget(data, run);
-}
-
-/// Cleans up after the runs an earlier runner did not finish. The oldest baseline covers the
-/// others.
-pub(super) async fn after_restart(data: &Path) {
-    let mut found: Vec<(Baseline, String)> = std::fs::read_dir(data.join("baselines"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let base = serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
-            Some((base, e.file_name().to_string_lossy().into_owned()))
-        })
-        .collect();
-    found.sort_by_key(|(base, _)| base.at);
-    if let Some((base, run)) = found.first() {
-        after_run(data, run, base, None, false).await;
-    }
-    let _ = std::fs::remove_dir_all(data.join("baselines"));
-}
-
-async fn clean(run: &str, base: &Baseline, keep: Option<&str>, quick: bool) {
-    // Before anything else: after a reboot (another launchd) the baseline says nothing.
-    if !processes()
+    c.args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let out = tokio::time::timeout(timeout, c.output())
         .await
-        .into_iter()
-        .any(|p| p.pid == 1 && base.procs.contains(&(p.pid, p.start)))
-    {
-        tracing::info!(%run, "the machine started again since the run began: nothing to clean up");
-        return;
+        .with_context(|| format!("{} took longer than {timeout:?}", program.display()))?
+        .with_context(|| format!("starting {}", program.display()))?;
+    anyhow::ensure!(
+        out.status.success(),
+        "{} failed ({}): {}",
+        program.display(),
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(out.stdout)
+}
+
+pub(super) struct Cleanup {
+    /// The notes, `<home>/hyperhq/baselines`; runs cannot write there.
+    notes: PathBuf,
+    /// `hyperhq-procs` (`mac/procs`), root-owned next to the runner.
+    procs: PathBuf,
+    simctl: PathBuf,
+    /// Set by `hyperhq mac open` while the owner uses the VM: nothing is ended then.
+    marker: PathBuf,
+    launcher: Option<i32>,
+}
+
+impl Cleanup {
+    pub(super) fn new(data: &Path, exe: &Path, launcher: Option<i32>) -> Cleanup {
+        Cleanup {
+            notes: data.join("baselines"),
+            procs: exe.with_file_name("hyperhq-procs"),
+            // CoreSimulator's own: the one in the PATH asks `xcrun` (see `git_path`).
+            simctl: "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl"
+                .into(),
+            marker: "/usr/local/hyperhq/in-use".into(),
+            launcher,
+        }
     }
-    if !quick && let (Some(before), Some(now)) = (&base.booted, booted().await) {
-        for udid in now.difference(before) {
-            match keep {
-                Some(why) => tracing::info!(%run, %udid, "left a simulator running: {why}"),
-                None => {
-                    tracing::info!(%run, %udid, "shutting down a simulator the run booted");
-                    output(SIMCTL, &["shutdown", udid], SHUTDOWN_TIMEOUT).await;
+
+    /// Every process. Never an incomplete list: it has launchd and the runner itself.
+    async fn processes(&self) -> anyhow::Result<Vec<Proc>> {
+        let me = std::process::id() as i32;
+        let list = async || {
+            let list: Vec<Proc> = serde_json::from_slice(&output(&self.procs, &[], TOOL_TIMEOUT).await?)?;
+            anyhow::ensure!(
+                [1, me].iter().all(|pid| list.iter().any(|p| p.pid == *pid)),
+                "the process list is not complete"
+            );
+            Ok(list)
+        };
+        let mut result = list().await;
+        for _ in 1..TRIES {
+            if result.is_ok() {
+                break;
+            }
+            result = list().await;
+        }
+        result.context("listing the processes")
+    }
+
+    async fn booted(&self) -> Option<HashSet<String>> {
+        let out = output(&self.simctl, &["list", "devices", "booted", "-j"], TOOL_TIMEOUT).await;
+        parse_booted(&String::from_utf8_lossy(&out.ok()?))
+    }
+
+    /// Notes what runs before run `run` starts.
+    pub(super) async fn note(&self, run: &str) -> anyhow::Result<()> {
+        let booted = self.booted().await;
+        let procs = self.processes().await?;
+        let base = Baseline {
+            at: SystemTime::now(),
+            procs: procs.into_iter().map(|p| (p.pid, p.start)).collect(),
+            booted,
+        };
+        super::job::private_dir(&self.notes)?;
+        super::job::write_private(&self.notes.join(run), &serde_json::to_vec(&base)?)?;
+        Ok(())
+    }
+
+    /// Run `run` never started.
+    pub(super) fn forget(&self, run: &str) {
+        let _ = std::fs::remove_file(self.notes.join(run));
+    }
+
+    /// The oldest note: it covers the younger ones. A damaged one is of a run that never started
+    /// (the runner ended while writing it).
+    fn oldest(&self) -> anyhow::Result<Option<Baseline>> {
+        let mut oldest: Option<Baseline> = None;
+        let entries = match std::fs::read_dir(&self.notes) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).context("reading the notes"),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            match serde_json::from_slice::<Baseline>(&std::fs::read(&path)?) {
+                Ok(base) if oldest.as_ref().is_none_or(|o| base.at < o.at) => oldest = Some(base),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(note = %path.display(), "a damaged note is skipped: {e}"),
+            }
+        }
+        Ok(oldest)
+    }
+
+    fn done(&self) -> anyhow::Result<()> {
+        std::fs::remove_dir_all(&self.notes).context("removing the notes")
+    }
+
+    fn in_use(&self, base: &Baseline) -> bool {
+        Marker::read(&self.marker).is_some_and(|m| m.protects(base.at))
+    }
+
+    /// Cleans up after all noted runs. Only call it while no run is active. An error means that
+    /// something may still run; the notes stay for the next try.
+    pub(super) async fn clean(&self) -> anyhow::Result<()> {
+        let Some(base) = self.oldest()? else { return Ok(()) };
+        let now = self.processes().await?;
+        if !now
+            .iter()
+            .any(|p| p.pid == 1 && base.procs.contains(&(1, p.start.clone())))
+        {
+            tracing::info!("the machine started again since the run: nothing to clean up");
+            return self.done();
+        }
+        if !self.in_use(&base)
+            && let (Some(before), Some(now)) = (&base.booted, self.booted().await)
+        {
+            for udid in now.difference(before) {
+                if self.in_use(&base) {
+                    break;
+                }
+                tracing::info!(%udid, "shutting down a simulator a run booted");
+                if let Err(e) = output(&self.simctl, &["shutdown", udid], SHUTDOWN_TIMEOUT).await {
+                    // Its processes are ended below.
+                    tracing::warn!(%udid, "shutting down the simulator failed: {e:#}");
                 }
             }
         }
-    }
-    let now = processes().await;
-    let uid = nix::unistd::getuid().as_raw();
-    let args = ["-nP", "-a", "-d", "txt", "-u", &uid.to_string(), "-Fpn"];
-    let paths = parse_lsof(&output("/usr/sbin/lsof", &args, TOOL_TIMEOUT).await.unwrap_or_default());
-    let left = leftovers(&base.procs, &now, &paths, std::process::id() as i32, uid);
-    for p in &left {
-        let path = paths.get(&p.pid);
-        match keep {
-            Some(why) => tracing::info!(%run, pid = p.pid, name = %p.name, ?path, "left a process running: {why}"),
-            None => tracing::info!(%run, pid = p.pid, name = %p.name, ?path, "ending a process the run left behind"),
+        let (me, uid) = (std::process::id() as i32, nix::unistd::getuid().as_raw());
+        for round in 0..ROUNDS {
+            let left = leftovers(&base.procs, &self.processes().await?, me, uid);
+            if left.is_empty() {
+                return self.done();
+            }
+            if self.in_use(&base) {
+                for p in &left {
+                    tracing::info!(pid = p.pid, path = ?p.path, "left running: the owner uses this machine");
+                }
+                return self.done();
+            }
+            // After the list was made: a launcher that started later is not in it. With the
+            // launcher gone, a new one and its runner would look like leftovers.
+            anyhow::ensure!(
+                self.launcher.is_none_or(|pid| nix::unistd::getppid().as_raw() == pid),
+                "the launcher is gone"
+            );
+            let (sig, wait) = match round {
+                0 => (Signal::SIGTERM, GRACE),
+                _ => (Signal::SIGKILL, KILL_WAIT),
+            };
+            for p in &left {
+                tracing::info!(pid = p.pid, path = ?p.path, %sig, "ending a process a run left behind");
+                let _ = kill(Pid::from_raw(p.pid), sig);
+            }
+            tokio::time::sleep(wait).await;
         }
-    }
-    if keep.is_none() {
-        end(&left).await;
-    }
-}
-
-/// SIGTERM, then SIGKILL. Only to processes that are still the same.
-async fn end(procs: &[&Proc]) {
-    use nix::sys::signal::{Signal, kill};
-    for (sig, wait) in [(Signal::SIGTERM, GRACE), (Signal::SIGKILL, Duration::ZERO)] {
-        let same: HashSet<(i32, String)> = processes().await.into_iter().map(|p| (p.pid, p.start)).collect();
-        let alive: Vec<_> = procs
-            .iter()
-            .filter(|p| same.contains(&(p.pid, p.start.clone())))
-            .collect();
-        if alive.is_empty() {
-            return;
+        let left = leftovers(&base.procs, &self.processes().await?, me, uid);
+        match left.first() {
+            None => self.done(),
+            Some(p) => anyhow::bail!(
+                "{} processes keep running, the first is {:?} (pid {})",
+                left.len(),
+                p.path.as_deref().unwrap_or("?"),
+                p.pid
+            ),
         }
-        for p in alive {
-            let _ = kill(nix::unistd::Pid::from_raw(p.pid), sig);
-        }
-        tokio::time::sleep(wait).await;
     }
 }
 
@@ -329,35 +352,24 @@ async fn end(procs: &[&Proc]) {
 mod tests {
     use super::*;
 
-    const BOOT: &str = "Sun Nov 29 14:20:20 2026";
-    const BEFORE: &str = "Sun Nov 29 14:21:26 2026";
-    const DURING: &str = "Sun Nov 29 14:27:50 2026";
+    const BEFORE: &str = "100.5";
+    const DURING: &str = "900.5";
     const RUNNER: i32 = 872;
 
-    /// Processes as (pid, parent, uid, start, ucomm, real path).
-    type Row = (i32, i32, u32, &'static str, &'static str, &'static str);
+    /// Processes as (pid, parent, uid, start, real path).
+    type Row = (i32, i32, u32, &'static str, &'static str);
 
-    /// Recorded on the VM (macOS 27.2) before a run; the runner is a stand-in there.
+    const GUEST_AGENT: &str = "/opt/homebrew/Cellar/tart-guest-agent/0.15.0/bin/tart-guest-agent";
+    const LAUNCHER: &str = "/Library/HyperHQ/HyperHQ Runner.app/Contents/MacOS/launcher";
+
+    /// Recorded on the VM (macOS 27.2) before a run; the runner is a stand-in there. The start
+    /// times are made up.
     const OLD: &[Row] = &[
-        (1, 0, 0, BOOT, "launchd", ""),
-        (326, 1, 0, BOOT, "tart-guest-agent", ""),
-        (
-            752,
-            1,
-            501,
-            BEFORE,
-            "tart-guest-agent",
-            "/opt/homebrew/Cellar/tart-guest-agent/0.15.0/bin/tart-guest-agent",
-        ),
-        (
-            869,
-            1,
-            501,
-            BEFORE,
-            "launcher",
-            "/Library/HyperHQ/HyperHQ Runner.app/Contents/MacOS/launcher",
-        ),
-        (RUNNER, 869, 501, BEFORE, "child", "/usr/local/hyperhq-spike/bin/child"),
+        (1, 0, 0, BEFORE, "/sbin/launchd"),
+        (326, 1, 0, BEFORE, GUEST_AGENT),
+        (752, 1, 501, BEFORE, GUEST_AGENT),
+        (869, 1, 501, BEFORE, LAUNCHER),
+        (RUNNER, 869, 501, BEFORE, "/usr/local/hyperhq-spike/bin/child"),
     ];
 
     /// Recorded on the VM while a sandboxed run opened apps and left processes running.
@@ -367,7 +379,6 @@ mod tests {
             1,
             501,
             DURING,
-            "Counter",
             "/Users/admin/hyperhq/tasks/t1/Counter.app/Contents/MacOS/Counter",
         ),
         (
@@ -375,7 +386,6 @@ mod tests {
             1,
             501,
             DURING,
-            "TextEdit",
             "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit",
         ),
         (
@@ -383,45 +393,35 @@ mod tests {
             1,
             501,
             DURING,
-            "Terminal",
             "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
         ),
-        // `ps -o comm` shows this one as /usr/libexec/fakeservice.
-        (1442, 1, 501, DURING, "sleep", "/bin/sleep"),
-        (1443, 1, 501, DURING, "ruby", "/usr/bin/ruby"),
-        (1444, 1, 501, DURING, "perl", "/usr/bin/perl"),
-        (1445, 1, 501, DURING, "osascript", "/usr/bin/osascript"),
+        // `ps` shows this one as /usr/libexec/fakeservice.
+        (1442, 1, 501, DURING, "/bin/sleep"),
+        (1443, 1, 501, DURING, "/usr/bin/ruby"),
+        (1444, 1, 501, DURING, "/usr/bin/perl"),
+        (1445, 1, 501, DURING, "/usr/bin/osascript"),
         (
             1446,
             1,
             501,
             DURING,
-            "jsc",
             "/System/Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc",
         ),
         // Terminal's shell; root's `login` in between is not ours to end.
-        (1457, 1455, 501, DURING, "zsh", "/bin/zsh"),
+        (1457, 1455, 501, DURING, "/bin/zsh"),
     ];
 
-    /// Recorded there as well, new and to be kept: root's, the guest agent's child (`tart exec`)
-    /// and Apple's own services, which launchd starts all the time.
+    /// Recorded there as well (the widget was there before the run): the guest agent's child
+    /// (`tart exec`), root's, and what launchd starts of Apple's at any time.
     const KEPT: &[Row] = &[
-        (1455, 1441, 0, DURING, "login", ""),
-        (1395, 752, 501, DURING, "sleep", "/bin/sleep"),
-        (
-            1392,
-            1,
-            501,
-            DURING,
-            "backgroundassets",
-            "/usr/libexec/backgroundassets.user",
-        ),
+        (1455, 1441, 0, DURING, "/usr/bin/login"),
+        (1395, 752, 501, DURING, "/bin/sleep"),
+        (1392, 1, 501, DURING, "/usr/libexec/backgroundassets.user"),
         (
             1453,
             1,
             501,
             DURING,
-            "SetStoreUpdateSe",
             "/System/Library/PrivateFrameworks/CascadeSets.framework/Versions/A/XPCServices/SetStoreUpdateService.xpc/Contents/MacOS/SetStoreUpdateService",
         ),
         (
@@ -429,7 +429,6 @@ mod tests {
             1,
             501,
             DURING,
-            "CoreDeviceServic",
             "/Library/Developer/PrivateFrameworks/CoreDevice.framework/Versions/A/XPCServices/CoreDeviceService.xpc/Contents/MacOS/CoreDeviceService",
         ),
         (
@@ -437,44 +436,47 @@ mod tests {
             1,
             501,
             DURING,
-            "remotepairingd",
             "/Library/Apple/System/Library/PrivateFrameworks/RemotePairing.framework/Versions/A/XPCServices/remotepairingd.xpc/Contents/MacOS/remotepairingd",
+        ),
+        (
+            1060,
+            1,
+            501,
+            DURING,
+            "/System/Applications/Weather.app/Contents/PlugIns/WeatherWidget.appex/Contents/MacOS/WeatherWidget",
         ),
     ];
 
-    fn scene(rows: &[&[Row]]) -> (Vec<Proc>, HashMap<i32, PathBuf>) {
-        let rows: Vec<Row> = rows.concat();
-        let procs = rows
+    fn procs(rows: &[&[Row]]) -> Vec<Proc> {
+        rows.concat()
             .iter()
             .map(|r| Proc {
                 pid: r.0,
                 ppid: r.1,
                 uid: r.2,
                 start: r.3.into(),
-                name: r.4.into(),
+                path: (!r.4.is_empty()).then(|| r.4.into()),
             })
-            .collect();
-        let paths = rows
-            .iter()
-            .filter(|r| !r.5.is_empty())
-            .map(|r| (r.0, r.5.into()))
-            .collect();
-        (procs, paths)
+            .collect()
     }
 
-    fn before() -> HashSet<(i32, String)> {
+    fn before() -> Ids {
         OLD.iter().map(|r| (r.0, r.3.to_owned())).collect()
     }
 
-    /// The pids to end when `extra` runs next to what was there before the run.
-    fn ends(extra: &[&[Row]]) -> Vec<i32> {
-        let (now, paths) = scene(&[&[OLD], extra].concat());
-        let mut pids: Vec<i32> = leftovers(&before(), &now, &paths, RUNNER, 501)
+    /// The pids that end when only `rows` run, seen by the runner `me`.
+    fn ends_for(me: i32, rows: &[&[Row]]) -> Vec<i32> {
+        let mut pids: Vec<i32> = leftovers(&before(), &procs(rows), me, 501)
             .iter()
             .map(|p| p.pid)
             .collect();
         pids.sort();
         pids
+    }
+
+    /// The pids that end when `extra` runs next to what was there before the run.
+    fn ends(extra: &[&[Row]]) -> Vec<i32> {
+        ends_for(RUNNER, &[&[OLD], extra].concat())
     }
 
     #[test]
@@ -487,16 +489,14 @@ mod tests {
 
     #[test]
     fn a_service_is_started_by_launchd_and_takes_no_script() {
-        let services = "/System/Library/CoreServices";
         let rows: &[Row] = &[
             // A child of something a run left is not launchd's, wherever its program lies.
-            (2000, 1442, 501, DURING, "x", "/usr/libexec/x"),
+            (2000, 1442, 501, DURING, "/usr/libexec/x"),
             (
                 2001,
                 1,
                 501,
                 DURING,
-                "ruby",
                 "/System/Library/Frameworks/Ruby.framework/Versions/2.6/usr/bin/ruby",
             ),
             (
@@ -504,7 +504,6 @@ mod tests {
                 1,
                 501,
                 DURING,
-                "tclsh8.5",
                 "/System/Library/Frameworks/Tcl.framework/Versions/8.5/tclsh8.5",
             ),
             (
@@ -512,132 +511,86 @@ mod tests {
                 1,
                 501,
                 DURING,
-                "Feedback",
                 "/System/Library/CoreServices/Applications/Feedback Assistant.app/Contents/MacOS/Feedback",
             ),
-            (2004, 1, 501, DURING, "screencapture", "/usr/sbin/screencapture"),
-            // No path: gone already, or lsof could not say. Not known to be a service.
-            (2005, 1, 501, DURING, "unknown", ""),
-            (2006, 1, 501, DURING, "cfprefsd", "/usr/sbin/cfprefsd"),
+            (2004, 1, 501, DURING, "/usr/sbin/screencapture"),
+            // No path: it just ended, or it is not known to be a service.
+            (2005, 1, 501, DURING, ""),
             (
-                2007,
+                2006,
                 1,
                 501,
                 DURING,
-                "Dock",
+                "/Users/admin/x/System/Applications/W.appex/Contents/MacOS/W",
+            ),
+            (2010, 1, 501, DURING, "/usr/sbin/cfprefsd"),
+            (
+                2011,
+                1,
+                501,
+                DURING,
                 "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock",
             ),
         ];
-        assert!(rows[7].5.starts_with(services));
-        assert_eq!(ends(&[rows]), [2000, 2001, 2002, 2003, 2004, 2005]);
+        assert_eq!(ends(&[rows]), [2000, 2001, 2002, 2003, 2004, 2005, 2006]);
     }
 
     #[test]
     fn only_the_real_agents_and_the_runner_s_own_family_are_kept() {
         let rows: &[Row] = &[
-            // A child of the runner (`ps`), and an SSH session with its shell.
-            (2000, RUNNER, 501, DURING, "ps", "/bin/ps"),
-            (2001, 1, 0, DURING, "sshd", ""),
-            (2002, 2001, 501, DURING, "sshd-session", "/usr/libexec/sshd-session"),
-            (2003, 2002, 501, DURING, "zsh", "/bin/zsh"),
-            // Not root's sshd, and a guest agent that came during the run: both are fakes.
-            (2010, 1, 501, DURING, "sshd", "/Users/admin/hyperhq/tasks/t1/sshd"),
-            (2011, 2010, 501, DURING, "zsh", "/bin/zsh"),
-            (
-                2012,
-                1,
-                501,
-                DURING,
-                "tart-guest-agent",
-                "/opt/homebrew/Cellar/tart-guest-agent/0.15.0/bin/tart-guest-agent",
-            ),
-            (2013, 2012, 501, DURING, "zsh", "/bin/zsh"),
+            // A child of the runner, and an SSH session with its shell.
+            (2000, RUNNER, 501, DURING, "/usr/local/hyperhq/bin/hyperhq-procs"),
+            (2001, 1, 0, DURING, "/usr/libexec/sshd-session"),
+            (2002, 2001, 501, DURING, "/usr/libexec/sshd-session"),
+            (2003, 2002, 501, DURING, "/bin/zsh"),
+            // Not root's sshd, another program of root's, and a guest agent that came during
+            // the run: they protect nothing.
+            (2010, 1, 501, DURING, "/usr/sbin/sshd"),
+            (2011, 2010, 501, DURING, "/bin/zsh"),
+            (2012, 1, 0, DURING, "/usr/bin/login"),
+            (2013, 2012, 501, DURING, "/bin/zsh"),
+            (2014, 1, 501, DURING, GUEST_AGENT),
+            (2015, 2014, 501, DURING, "/bin/zsh"),
         ];
-        assert_eq!(ends(&[rows]), [2010, 2011, 2012, 2013]);
+        assert_eq!(ends(&[rows]), [2010, 2011, 2013, 2014, 2015]);
     }
 
     #[test]
     fn an_old_guest_agent_at_another_path_protects_nothing() {
         let mut old = OLD.to_vec();
-        old[2].5 = "/Users/admin/tart-guest-agent";
-        let child: &[Row] = &[(2000, 752, 501, DURING, "zsh", "/bin/zsh")];
-        let (now, paths) = scene(&[&old, child]);
-        let ended = leftovers(&before(), &now, &paths, RUNNER, 501);
-        assert_eq!(ended.iter().map(|p| p.pid).collect::<Vec<_>>(), [2000]);
+        old[2].4 = "/Users/admin/tart-guest-agent";
+        let child: &[Row] = &[(2000, 752, 501, DURING, "/bin/zsh")];
+        assert_eq!(ends_for(RUNNER, &[&old, child]), [2000]);
     }
 
     #[test]
     fn a_restarted_launcher_and_runner_never_end_themselves() {
-        // A run killed both; the new runner cleans up with the old baseline.
+        // A run killed both; the new runner cleans up with the old note.
         let rows: &[Row] = &[
-            (
-                3000,
-                1,
-                501,
-                DURING,
-                "launcher",
-                "/Library/HyperHQ/HyperHQ Runner.app/Contents/MacOS/launcher",
-            ),
-            (3001, 3000, 501, DURING, "hyperhq", "/usr/local/hyperhq/bin/hyperhq"),
-            (3002, 3001, 501, DURING, "ps", "/bin/ps"),
-            (3003, 1, 501, DURING, "sleep", "/bin/sleep"),
+            (3000, 1, 501, DURING, LAUNCHER),
+            (3001, 3000, 501, DURING, "/usr/local/hyperhq/bin/hyperhq"),
+            (3002, 3001, 501, DURING, "/usr/local/hyperhq/bin/hyperhq-procs"),
+            (3003, 1, 501, DURING, "/bin/sleep"),
         ];
-        let (now, paths) = scene(&[&OLD[..3], rows]);
-        let ended = leftovers(&before(), &now, &paths, 3001, 501);
-        assert_eq!(ended.iter().map(|p| p.pid).collect::<Vec<_>>(), [3003]);
+        assert_eq!(ends_for(3001, &[&OLD[..3], rows]), [3003]);
     }
 
     #[test]
-    fn a_reused_pid_is_new_and_after_a_reboot_nothing_ends() {
-        let reused: &[Row] = &[(869, 1, 501, DURING, "sleep", "/bin/sleep")];
-        let (now, paths) = scene(&[&OLD[..3], &[(RUNNER, 1, 501, BEFORE, "child", "/x")], reused]);
-        let ended = leftovers(&before(), &now, &paths, RUNNER, 501);
-        assert_eq!(ended.iter().map(|p| p.pid).collect::<Vec<_>>(), [869]);
-
-        let (mut now, paths) = scene(&[OLD, LEFT]);
-        now[0].start = DURING.into();
-        assert!(
-            leftovers(&before(), &now, &paths, RUNNER, 501).is_empty(),
-            "launchd is new: the machine started again, and everything would look new"
-        );
+    fn a_reused_pid_is_new() {
+        let reused: &[Row] = &[
+            (RUNNER, 1, 501, BEFORE, "/usr/local/hyperhq/bin/hyperhq"),
+            (869, 1, 501, DURING, "/bin/sleep"),
+        ];
+        assert_eq!(ends_for(RUNNER, &[&OLD[..3], reused]), [869]);
     }
 
     #[test]
-    fn without_real_paths_nothing_ends() {
-        let (now, _) = scene(&[OLD, LEFT, KEPT]);
-        assert!(
-            leftovers(&before(), &now, &HashMap::new(), RUNNER, 501).is_empty(),
-            "lsof failed: every service would look like a leftover"
-        );
-    }
-
-    #[test]
-    fn the_output_of_the_tools_is_read() {
-        let ps = "    1     0     0 Sun Nov 29 14:20:20 2026     launchd         \n 1442     1   501 Sun Nov  1 14:27:50 2026     My App          \ngarbage\n";
-        let procs = parse_ps(ps);
-        assert_eq!(procs.len(), 2, "{procs:?}");
-        assert_eq!((procs[0].pid, procs[0].ppid, procs[0].uid), (1, 0, 0));
-        assert_eq!((procs[0].start.as_str(), procs[0].name.as_str()), (BOOT, "launchd"));
-        assert_eq!(
-            (procs[1].start.as_str(), procs[1].name.as_str()),
-            ("Sun Nov 1 14:27:50 2026", "My App")
-        );
-
-        let lsof = "p1442\nftxt\nn/bin/sleep\nftxt\nn/usr/lib/dyld\np1443\nftxt\nn/usr/bin/ruby\n";
-        let paths = parse_lsof(lsof);
-        assert_eq!(paths.len(), 2);
-        assert_eq!(paths[&1442], Path::new("/bin/sleep"), "the program, not a library");
-        assert_eq!(paths[&1443], Path::new("/usr/bin/ruby"));
-
+    fn only_booted_simulators_with_a_plain_id_are_read() {
         let udid = "D6C006DF-1CEF-4EB4-823D-EE547D0E18E4";
         let json = format!(
             r#"{{"devices":{{"tvOS-27-2":[],"iOS-27-2":[{{"udid":"{udid}","state":"Booted"}},{{"udid":"--all","state":"Booted"}},{{"udid":"E6C006DF-1CEF-4EB4-823D-EE547D0E18E4","state":"Shutdown"}}]}}}}"#
         );
-        assert_eq!(
-            parse_booted(&json).unwrap(),
-            HashSet::from([udid.to_owned()]),
-            "only booted ones, and nothing that could be an option"
-        );
+        assert_eq!(parse_booted(&json).unwrap(), HashSet::from([udid.to_owned()]));
         assert!(parse_booted("no json").is_none());
     }
 
@@ -670,36 +623,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn only_the_same_process_ends() {
-        use std::os::unix::process::ExitStatusExt;
-        let spawn = |script: &str| {
-            std::process::Command::new("/bin/sh")
-                .args(["-c", script])
-                .spawn()
-                .unwrap()
-        };
-        let (mut gentle, mut stubborn, mut other) = (
-            spawn("exec sleep 30"),
-            spawn("trap '' TERM; exec sleep 30"),
-            spawn("exec sleep 30"),
-        );
-        // The trap has to be set before the signal.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let now = processes().await;
-        let of = |c: &std::process::Child| now.iter().find(|p| p.pid == c.id() as i32).unwrap().clone();
-        let (a, b, mut c) = (of(&gentle), of(&stubborn), of(&other));
-        assert_eq!(a.uid, nix::unistd::getuid().as_raw());
-        c.start = "Mon Jan 1 00:00:00 2001".into();
-        end(&[&a, &b, &c]).await;
-        assert_eq!(gentle.wait().unwrap().signal(), Some(15));
-        assert_eq!(stubborn.wait().unwrap().signal(), Some(9));
-        let goes_on = other.try_wait().unwrap().is_none();
-        other.kill().unwrap();
-        other.wait().unwrap();
-        assert!(goes_on, "its pid went to another process since");
-    }
-
     #[test]
     fn a_marker_this_user_made_does_not_count() {
         let d = tempfile::tempdir().unwrap();
@@ -715,7 +638,263 @@ mod tests {
         std::os::unix::fs::symlink("/etc/hosts", &link).unwrap();
         assert!(!Marker::read(&link).unwrap().roots_file);
         assert!(!Marker::read(Path::new("/usr/bin")).unwrap().roots_file);
-        let hosts = Marker::read(Path::new("/usr/bin/env")).unwrap();
-        assert!(hosts.roots_file && hosts.roots_folder, "{hosts:?}");
+        let env = Marker::read(Path::new("/usr/bin/env")).unwrap();
+        assert!(env.roots_file && env.roots_folder, "{env:?}");
+    }
+
+    /// A cleanup whose process list names only launchd, this test and the processes it started
+    /// with `start`: nothing else can be signalled. Its `simctl` is a script too.
+    struct Scene {
+        dir: tempfile::TempDir,
+        cleanup: Cleanup,
+    }
+
+    impl Scene {
+        fn new() -> Scene {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            let (me, parent, uid) = (std::process::id(), nix::unistd::getppid(), nix::unistd::getuid());
+            std::fs::write(d.join("boot"), "1.0").unwrap();
+            std::fs::create_dir(d.join("started")).unwrap();
+            // Lists the started processes that still run.
+            let list = format!(
+                r#"#!/bin/sh
+cd '{d}'
+if [ -e broken ]; then kill -9 $$; fi
+echo x >> listed
+printf '[{{"pid":1,"ppid":0,"uid":0,"start":"%s"}},' "$(cat boot)"
+printf '{{"pid":{me},"ppid":{parent},"uid":{uid},"start":"1.0"}}'
+for f in started/*; do
+  pid=${{f#started/}}
+  if [ "$pid" != '*' ] && kill -0 "$pid" 2>/dev/null; then
+    printf ',{{"pid":%s,"ppid":1,"uid":{uid},"start":"2.0","path":"/bin/sleep"}}' "$pid"
+  fi
+done
+echo ']'
+"#,
+                d = d.display()
+            );
+            let simctl = format!(
+                r#"#!/bin/sh
+cd '{d}'
+echo "$*" >> simctl.log
+if [ "$1" = list ]; then
+  if [ -e booted ]; then state=Booted; else state=Shutdown; fi
+  echo "{{\"devices\":{{\"iOS\":[{{\"udid\":\"{UDID}\",\"state\":\"$state\"}}]}}}}"
+fi
+"#,
+                d = d.display()
+            );
+            for (name, script) in [("procs", list), ("simctl", simctl)] {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(d.join(name), script).unwrap();
+                std::fs::set_permissions(d.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let cleanup = Cleanup {
+                notes: d.join("baselines"),
+                procs: d.join("procs"),
+                simctl: d.join("simctl"),
+                marker: d.join("in-use"),
+                launcher: None,
+            };
+            Scene { dir, cleanup }
+        }
+
+        /// Starts `script` as a process with init as its parent, which reaps it.
+        fn start(&self, script: &str) -> i32 {
+            let started = self.dir.path().join("started");
+            let out = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "/bin/sh -c \"$1\" >/dev/null 2>&1 </dev/null & echo $!",
+                    "sh",
+                    script,
+                ])
+                .env("STARTED", &started)
+                .output()
+                .unwrap();
+            let pid = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+            std::fs::write(started.join(&pid), "").unwrap();
+            // A trap has to be set before the signal comes.
+            std::thread::sleep(Duration::from_millis(300));
+            pid.parse().unwrap()
+        }
+
+        fn started(&self) -> Vec<i32> {
+            std::fs::read_dir(self.dir.path().join("started"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_str().unwrap().parse().unwrap())
+                .collect()
+        }
+
+        fn touch(&self, name: &str) {
+            std::fs::write(self.dir.path().join(name), "").unwrap();
+        }
+
+        fn simctl_log(&self) -> String {
+            std::fs::read_to_string(self.dir.path().join("simctl.log")).unwrap_or_default()
+        }
+
+        fn notes(&self) -> usize {
+            std::fs::read_dir(&self.cleanup.notes).map_or(0, |d| d.count())
+        }
+    }
+
+    impl Drop for Scene {
+        fn drop(&mut self) {
+            for pid in self.started() {
+                // Still one of ours, not a reused pid.
+                let ps = std::process::Command::new("/bin/ps")
+                    .args(["-o", "command=", "-p", &pid.to_string()])
+                    .output();
+                if ps.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("sleep 47")) {
+                    let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+                }
+            }
+        }
+    }
+
+    const UDID: &str = "D6C006DF-1CEF-4EB4-823D-EE547D0E18E4";
+
+    fn alive(pid: i32) -> bool {
+        kill(Pid::from_raw(pid), None).is_ok()
+    }
+
+    #[tokio::test]
+    async fn what_a_run_left_ends_and_what_was_there_stays() {
+        let s = Scene::new();
+        assert!(s.cleanup.clean().await.is_ok(), "nothing noted, nothing to do");
+        let old = s.start("exec sleep 47");
+        s.cleanup.note("r1").await.unwrap();
+        s.touch("booted");
+        let gentle = s.start("exec sleep 47");
+        let stubborn = s.start("trap '' TERM; exec sleep 47");
+        // A later note covers less: the oldest one counts.
+        s.cleanup.note("r2").await.unwrap();
+        std::fs::write(s.cleanup.notes.join("r3"), "damaged").unwrap();
+        s.cleanup.clean().await.unwrap();
+        assert!(!alive(gentle) && !alive(stubborn));
+        assert!(alive(old), "it was there before the run");
+        assert_eq!(s.notes(), 0);
+        let log = s.simctl_log();
+        assert_eq!(log.matches("shutdown").count(), 1, "{log}");
+        assert!(log.contains(&format!("shutdown {UDID}\n")), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_process_that_starts_another_when_told_to_end_does_not_escape() {
+        let s = Scene::new();
+        s.cleanup.note("r1").await.unwrap();
+        s.start("trap 'sleep 47 & : > \"$STARTED/$!\"; exit 0' TERM; while :; do sleep 0.1; done # sleep 47");
+        s.cleanup.clean().await.unwrap();
+        let started = s.started();
+        assert_eq!(started.len(), 2, "it did start another one");
+        assert!(!started.into_iter().any(alive));
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_whose_tool_is_killed_is_not_done() {
+        let s = Scene::new();
+        s.cleanup.note("r1").await.unwrap();
+        let left = s.start("exec sleep 47");
+        s.touch("broken");
+        let e = s.cleanup.clean().await.unwrap_err();
+        assert!(format!("{e:#}").contains("listing the processes"), "{e:#}");
+        assert!(alive(left));
+        assert_eq!(s.notes(), 1, "the note stays for the next try");
+        assert!(s.cleanup.note("r2").await.is_err(), "and no run starts without one");
+        std::fs::remove_file(s.dir.path().join("broken")).unwrap();
+        s.cleanup.clean().await.unwrap();
+        assert!(!alive(left));
+        assert_eq!(s.notes(), 0);
+    }
+
+    #[tokio::test]
+    async fn nothing_ends_when_the_launcher_is_gone() {
+        let mut s = Scene::new();
+        s.cleanup.note("r1").await.unwrap();
+        let left = s.start("exec sleep 47");
+        // No process has this pid as its parent.
+        s.cleanup.launcher = Some(i32::MAX);
+        let e = s.cleanup.clean().await.unwrap_err();
+        assert!(e.to_string().contains("launcher"), "{e}");
+        assert!(alive(left), "the next runner does it");
+        assert_eq!(s.notes(), 1);
+    }
+
+    #[tokio::test]
+    async fn after_a_reboot_nothing_ends() {
+        let s = Scene::new();
+        s.cleanup.note("r1").await.unwrap();
+        s.touch("booted");
+        let new = s.start("exec sleep 47");
+        std::fs::write(s.dir.path().join("boot"), "5.0").unwrap();
+        s.cleanup.clean().await.unwrap();
+        assert!(alive(new), "everything is new after a reboot");
+        assert!(!s.simctl_log().contains("shutdown"));
+        assert_eq!(s.notes(), 0);
+    }
+
+    #[tokio::test]
+    async fn nothing_ends_while_the_owner_uses_the_machine() {
+        let mut s = Scene::new();
+        // Tests cannot make root's files: this one is root's, and the note is as old.
+        s.cleanup.marker = "/usr/bin/env".into();
+        let set = std::fs::metadata("/usr/bin/env").unwrap().modified().unwrap();
+        s.cleanup.note("r1").await.unwrap();
+        let note = s.cleanup.notes.join("r1");
+        let mut base: Baseline = serde_json::from_slice(&std::fs::read(&note).unwrap()).unwrap();
+        base.at = set;
+        std::fs::write(&note, serde_json::to_vec(&base).unwrap()).unwrap();
+        s.touch("booted");
+        let window = s.start("exec sleep 47");
+        s.cleanup.clean().await.unwrap();
+        assert!(alive(window));
+        assert!(!s.simctl_log().contains("shutdown"));
+        assert_eq!(s.notes(), 0, "what runs now counts as the owner's");
+    }
+
+    /// The real tool, read only: nothing here is signalled.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_real_tool_is_not_fooled() {
+        use std::os::unix::process::CommandExt;
+        let s = Scene::new();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mac/procs/build.sh");
+        let out = std::process::Command::new("/bin/sh")
+            .arg(source)
+            .arg(s.dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let cleanup = Cleanup::new(s.dir.path(), &s.dir.path().join("hyperhq"), None);
+        let mut faked = std::process::Command::new("/bin/sleep")
+            .arg0("/usr/libexec/fakeservice")
+            .arg("47")
+            .spawn()
+            .unwrap();
+        // A name that would be a row of its own in `ps`. Scripts show their interpreter, so it
+        // has to be a program: a copy of the tool's own folder has one.
+        let named = s.dir.path().join("\n1 0 0 a b c d e");
+        std::fs::copy(s.dir.path().join("hyperhq-procs"), &named).unwrap();
+        let first = cleanup.processes().await;
+        let second = cleanup.processes().await;
+        let pid = faked.id() as i32;
+        faked.kill().unwrap();
+        faked.wait().unwrap();
+        let (first, second) = (first.unwrap(), second.unwrap());
+        let of = |list: &[Proc], pid: i32| list.iter().find(|p| p.pid == pid).unwrap().clone();
+        let p = of(&first, pid);
+        assert_eq!(p.path.as_deref(), Some("/bin/sleep"), "its real path");
+        assert_eq!(
+            (p.ppid, p.uid),
+            (std::process::id() as i32, nix::unistd::getuid().as_raw())
+        );
+        assert_eq!(p, of(&second, pid), "the same process has the same start time");
+        assert_eq!(of(&first, 1).path.as_deref(), Some("/sbin/launchd"), "root's as well");
+        let own: Vec<Proc> = serde_json::from_slice(&output(&named, &[], TOOL_TIMEOUT).await.unwrap()).unwrap();
+        let name = named.canonicalize().unwrap();
+        assert!(own.iter().any(|p| p.path.as_deref() == name.to_str()), "the whole name");
+        assert_eq!(own.iter().filter(|p| p.pid == 1).count(), 1);
     }
 }

@@ -13,7 +13,7 @@ use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-use super::{Input, Runner, cleanup};
+use super::{Input, Runner};
 use crate::worker::place::{RUNNER_EXE, SERVER_PLACEHOLDER};
 
 /// Upload parts stay well below the front's 16 MiB body limit.
@@ -324,7 +324,8 @@ fn percent(s: &str) -> String {
         .collect()
 }
 
-/// Results and memory, then the exit report; retried until the server takes them (it may be out of
+/// Results and memory, then the cleanup (the server may send the next run after the exit report)
+/// and the exit report; retried until the server takes them (it may be out of
 /// reach), and no new work meanwhile.
 async fn report(r: &Runner, run: &str, job: &Value, exit: &Value) {
     let mut counted = false;
@@ -336,6 +337,7 @@ async fn report(r: &Runner, run: &str, job: &Value, exit: &Value) {
             if let Some(dir) = job["memory"]["dir"].as_str() {
                 upload(r, run, "memory", Path::new(dir)).await?;
             }
+            r.clean_up().await;
             let resp = r
                 .post(&format!("runs/{run}/exit"), exit, Duration::from_secs(30))
                 .await?;
@@ -366,8 +368,7 @@ async fn report(r: &Runner, run: &str, job: &Value, exit: &Value) {
 }
 
 /// Removes the run's private folder (token, secrets, credential), then reports.
-async fn finish(r: &Runner, run: &str, job: &Value, private: &Path, mut exit: Value) {
-    exit["runner_stopped"] = r.stopping.load(Ordering::SeqCst).into();
+async fn finish(r: &Runner, run: &str, job: &Value, private: &Path, exit: Value) {
     let _ = std::fs::remove_dir_all(private);
     report(r, run, job, &exit).await;
 }
@@ -423,7 +424,12 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
     };
     let early = r.lock().get(id).and_then(|l| l.early);
     if let Some(sig) = early {
-        let exit = json!({"code": null, "signal": sig as i32, "stderr": "stopped before the CLI started"});
+        let exit = json!({
+            "code": null,
+            "signal": sig as i32,
+            "stderr": "stopped before the CLI started",
+            "runner_stopped": r.is_stopping(),
+        });
         finish(r, id, &job, &private, exit).await;
         return Ok(());
     }
@@ -500,17 +506,25 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut base = None;
-    if r.cleanup {
-        match cleanup::before_run(&r.data, id).await {
-            Ok(b) => base = Some(b),
-            Err(e) => tracing::warn!(run = %id, "no cleanup after this run: {e:#}"),
-        }
+    // From here until the CLI ended, no cleanup starts; one that works now is waited for.
+    let active = r.active.read().await;
+    if let Some(cleanup) = &r.cleanup
+        && let Err(e) = cleanup.note(id).await
+    {
+        drop(active);
+        // What it leaves behind could not be told from what was there.
+        let stderr = format!("the runner could not note the running processes: {e:#}");
+        let exit = json!({"code": null, "signal": null, "stderr": stderr});
+        finish(r, id, &job, &private, exit).await;
+        return Ok(());
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            cleanup::forget(&r.data, id);
+            if let Some(cleanup) = &r.cleanup {
+                cleanup.forget(id);
+            }
+            drop(active);
             let stderr = format!("starting {}: {e}", program.display());
             finish(
                 r,
@@ -586,6 +600,8 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
             status = child.wait() => break status,
         }
     };
+    // Now, not later: a stop during the uploads does not explain how this run ended.
+    let runner_stopped = r.is_stopping();
     if let Some(l) = r.lock().get_mut(id) {
         // Reaped: the group id may belong to someone else soon.
         l.pgid = None;
@@ -596,6 +612,7 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
         let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
     }
     super::forget_group(&r.data, id);
+    drop(active);
     if open {
         let drain = async {
             while let Ok(n) = out.read_until(b'\n', &mut line).await {
@@ -613,17 +630,14 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
         .ok()
         .and_then(Result::ok)
         .unwrap_or_default();
-    if let Some(base) = &base {
-        // Secrets first: what the run left behind could still read them during the cleanup. And
-        // before the exit report: then the server may send the next run.
-        let _ = std::fs::remove_dir_all(&private);
-        let others = r.lock().iter().any(|(other, l)| other != id && l.started);
-        let keep = others.then_some("another run is active");
-        cleanup::after_run(&r.data, id, base, keep, r.stopping.load(Ordering::SeqCst)).await;
-    }
     use std::os::unix::process::ExitStatusExt;
     let exit = match status {
-        Ok(s) => json!({"code": s.code(), "signal": s.signal(), "stderr": stderr}),
+        Ok(s) => json!({
+            "code": s.code(),
+            "signal": s.signal(),
+            "stderr": stderr,
+            "runner_stopped": runner_stopped,
+        }),
         Err(e) => json!({"code": null, "signal": null, "stderr": format!("waiting for the CLI: {e}")}),
     };
     finish(r, id, &job, &private, exit).await;

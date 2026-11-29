@@ -13,7 +13,7 @@ mod job;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,7 +25,7 @@ use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{RwLock, mpsc, watch};
 use tokio::time::Instant;
 
 use crate::worker::runners::PROTOCOL;
@@ -120,7 +120,7 @@ pub struct Runner {
     /// Runs whose results or exit could not be sent yet: no new work until they are.
     pending: AtomicUsize,
     /// The runner is being stopped; exit reports say so, and the server requeues those runs.
-    stopping: AtomicBool,
+    stopping: watch::Sender<bool>,
     /// `Some` when runs go through Seatbelt: the `TMP` and `CACHE` profile parameters.
     sandbox: Option<(PathBuf, PathBuf)>,
     /// The self-check's verdict, reported in every poll.
@@ -130,8 +130,12 @@ pub struct Runner {
     cli_fixed: bool,
     /// Started with `--no-sandbox` (tests): runs go without Seatbelt.
     no_sandbox: bool,
-    /// `cleanup` from runner.toml, on macOS only.
-    cleanup: bool,
+    /// With `cleanup` in runner.toml, on macOS only.
+    cleanup: Option<cleanup::Cleanup>,
+    /// Read: a run is active. Write: the cleanup works, and new runs wait for it.
+    active: RwLock<()>,
+    /// Why the last cleanup did not finish: no new work until one does.
+    unclean: Mutex<Option<String>>,
 }
 
 /// Where `hyperhq mac` installs the pinned CLI versions (root-owned).
@@ -349,7 +353,7 @@ impl Runner {
         for msg in answer["control"].as_array().into_iter().flatten() {
             self.apply(msg);
         }
-        if self.pending.load(Ordering::SeqCst) > 0 {
+        if self.pending.load(Ordering::SeqCst) > 0 || self.unclean().is_some() {
             return Vec::new();
         }
         let mut g = self.lock();
@@ -401,12 +405,38 @@ impl Runner {
         });
     }
 
+    fn unclean(&self) -> Option<String> {
+        self.unclean.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn is_stopping(&self) -> bool {
+        *self.stopping.borrow()
+    }
+
+    /// Ends what runs left behind, unless a run is active: the last one to end does it. Not while
+    /// the runner stops, which has little time: the next runner does it when it starts.
+    async fn clean_up(&self) {
+        let Some(cleanup) = &self.cleanup else { return };
+        let Ok(_idle) = self.active.try_write() else { return };
+        let mut stopping = self.stopping.subscribe();
+        let result = tokio::select! {
+            biased;
+            _ = stopping.wait_for(|s| *s) => return,
+            r = cleanup.clean() => r,
+        };
+        let problem = result.err().map(|e| format!("the cleanup after a run failed: {e:#}"));
+        if let Some(why) = &problem {
+            tracing::error!("{why}; no new work until it succeeds");
+        }
+        *self.unclean.lock().unwrap_or_else(|p| p.into_inner()) = problem;
+    }
+
     /// Ends every run and waits until they are reported. Nothing polls any more, so no new job
     /// comes in.
     // shortcut: a run still being cloned, or whose upload takes longer than `STOP_TIMEOUT`, is not
     // reported and counts as crashed; report it first if that happens often.
     async fn stop(&self) {
-        self.stopping.store(true, Ordering::SeqCst);
+        self.stopping.send_replace(true);
         let begun = Instant::now();
         for (sig, until) in [(Signal::SIGTERM, STOP_GRACE), (Signal::SIGKILL, STOP_TIMEOUT)] {
             let ids: Vec<String> = self.lock().keys().cloned().collect();
@@ -437,6 +467,7 @@ impl Runner {
             "cli_versions": cli_versions(Path::new(CLI_ROOT)),
             "cli_fixed": self.cli_fixed,
             "runs": runs,
+            "blocked": self.unclean(),
             "wait_ms": 25_000,
         })
     }
@@ -445,6 +476,9 @@ impl Runner {
         let mut last_ok = Instant::now();
         let mut stopped = false;
         loop {
+            if self.unclean().is_some() {
+                self.clean_up().await;
+            }
             let asked = Instant::now();
             let answer = match self.post("poll", &self.state(), Duration::from_secs(40)).await {
                 Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
@@ -550,10 +584,8 @@ pub async fn run(
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
-    let clean_up = cfg.cleanup && cfg!(target_os = "macos");
-    if clean_up {
-        cleanup::after_restart(&data).await;
-    }
+    let exe = std::env::current_exe()?;
+    let cleanup = (cfg.cleanup && cfg!(target_os = "macos")).then(|| cleanup::Cleanup::new(&data, &exe, launcher));
     let runner = Arc::new(Runner {
         server: cfg.server.trim_end_matches('/').to_owned(),
         token,
@@ -561,7 +593,7 @@ pub async fn run(
         home: home.to_owned(),
         cli_fixed: cfg.claude.is_some(),
         claude: cfg.claude.unwrap_or_else(|| "claude".into()),
-        exe: std::env::current_exe()?,
+        exe,
         run_path: run_path(home, cfg.path),
         lost_after: Duration::from_secs(cfg.lost_after_secs),
         http: reqwest::Client::builder()
@@ -570,15 +602,22 @@ pub async fn run(
             .build()?,
         runs: Mutex::new(HashMap::new()),
         pending: AtomicUsize::new(0),
-        stopping: AtomicBool::new(false),
+        stopping: watch::Sender::new(false),
         sandbox,
         sandbox_ok,
         sandbox_detail,
         no_sandbox,
-        cleanup: clean_up,
+        cleanup,
+        active: RwLock::new(()),
+        unclean: Mutex::new(None),
     });
+    let work = async {
+        // What the runs of an earlier runner left behind.
+        runner.clean_up().await;
+        runner.clone().poll_loop().await
+    };
     tokio::select! {
-        _ = runner.clone().poll_loop() => {}
+        _ = work => {}
         _ = shutdown => tracing::info!("stopping"),
         _ = launcher_gone(launcher) => tracing::warn!("the launcher is gone: stopping"),
     }
@@ -603,13 +642,15 @@ mod tests {
             http: reqwest::Client::new(),
             runs: Mutex::new(HashMap::new()),
             pending: AtomicUsize::new(0),
-            stopping: AtomicBool::new(false),
+            stopping: watch::Sender::new(false),
             sandbox: None,
             sandbox_ok: false,
             sandbox_detail: String::new(),
             cli_fixed: true,
             no_sandbox: true,
-            cleanup: false,
+            cleanup: None,
+            active: RwLock::new(()),
+            unclean: Mutex::new(None),
         }
     }
 
@@ -653,6 +694,50 @@ mod tests {
             r.state()["runs"].as_array().unwrap().is_empty(),
             "the server gave it up"
         );
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_that_failed_keeps_new_work_out() {
+        let d = tempfile::tempdir().unwrap();
+        let mut r = runner();
+        // A note and no tool to list the processes with: the cleanup cannot do anything.
+        std::fs::create_dir(d.path().join("baselines")).unwrap();
+        let note = d.path().join("baselines/r0");
+        std::fs::write(
+            &note,
+            r#"{"at":{"secs_since_epoch":1,"nanos_since_epoch":0},"procs":[],"booted":null}"#,
+        )
+        .unwrap();
+        r.cleanup = Some(cleanup::Cleanup::new(d.path(), &d.path().join("hyperhq"), None));
+        let answer = json!({"jobs": ["r1"], "control": []});
+
+        let running = r.active.read().await;
+        r.clean_up().await;
+        assert!(r.unclean().is_none(), "not tried while a run is active");
+        drop(running);
+
+        r.clean_up().await;
+        let why = r.state()["blocked"].as_str().unwrap().to_owned();
+        assert!(why.contains("listing the processes"), "{why}");
+        assert!(r.handle(&answer).is_empty(), "no new work");
+
+        std::fs::remove_file(note).unwrap();
+        r.clean_up().await;
+        assert!(r.state()["blocked"].is_null());
+        assert_eq!(r.handle(&answer).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stopping_runner_leaves_the_cleanup_to_the_next_one() {
+        let d = tempfile::tempdir().unwrap();
+        let mut r = runner();
+        std::fs::create_dir(d.path().join("baselines")).unwrap();
+        std::fs::write(d.path().join("baselines/r0"), "damaged").unwrap();
+        r.cleanup = Some(cleanup::Cleanup::new(d.path(), &d.path().join("hyperhq"), None));
+        r.stopping.send_replace(true);
+        r.clean_up().await;
+        assert!(d.path().join("baselines/r0").exists());
+        assert!(r.unclean().is_none());
     }
 
     #[test]
