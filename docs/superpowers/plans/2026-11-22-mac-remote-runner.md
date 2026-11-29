@@ -302,21 +302,115 @@ Ruling: S4 is split. S4a is what this Mac and CI can prove. S4b (`HyperHQ Runner
   - macOS only, real `sandbox-exec`: `the_profile_lets_a_run_write_its_folders_only` (unit)
   - macOS only, e2e: `a_sandboxed_runner_runs_and_refuses_escapes` (the run succeeds; a `fake-claude` write to `../../token` fails, and the token stays as it was)
 
-## S4b: Launcher and release (`feat/runner-launcher`) – after the spike on hq-ios
+## S4b-1: Fixes from the spike (`fix/runner-after-spike`) – detailed
 
-`HyperHQ Runner.app` (LaunchAgent in `admin`'s GUI session, starts `hyperhq runner` and restarts it), ending a run's leftover processes unless Screen Sharing is connected, the `aarch64-apple-darwin` release asset with sha256. Spike items 1, 2, 3, 5 decide its shape.
+Results: `docs/spikes/mac-runner-vm.md`. The owner approved all four proposals on 2026-11-29:
+drop the signal rule, build a click command as its own slice, move the guest daemon in S6, and
+clean up selectively. S4b is now two PRs: these fixes first, then the launcher, cleanup and release
+(S4b-2).
 
-Also check on the VM, with `/opt/homebrew` read-only for runs: do normal builds (Xcode, SwiftPM, Rust, Node) still work, and does `npm install -g` fail because Node comes from Homebrew (its global prefix would be there)? A separate Homebrew per task is out of scope: neither build nor test it.
+### Task 4b1.1: Profile
+`run/sandbox.rs`: after the deny block, `(allow file-read-metadata …)` with `(literal …)` for the
+four parent folders; both signal rules go. The runner's self-check also runs `cd <own folder> &&
+/bin/pwd -P`.
+- Linux: the metadata rule sits between the deny and the allow for the run's own folders, only as
+  `literal`; no rule mentions `signal`.
+- macOS, real `sandbox-exec`: `cd` and `realpath` work in the task folder; listing `tasks/` and
+  stat-ing another task stay refused; a sandboxed `kill` ends a helper started outside the sandbox.
+- Commit `fix(runner): let runs resolve their own folder and end processes`
+- From the review: only SIGKILL leaves the sandbox; `pids/`, `clones/`, `runner.lock` and Cargo's
+  login files are closed, and `~/.cargo` cannot be moved.
+
+### Task 4b1.2: No shims and no PATH lookups outside the sandbox
+- `runner/job.rs`: `fn developer_git(link: &Path, tools: &Path) -> anyhow::Result<PathBuf>` returns `<developer
+  dir>/usr/bin/git`. The developer dir is the target of `/var/db/xcode_select_link`, else
+  `/Library/Developer/CommandLineTools`. On macOS there is no fallback to the `/usr/bin/git` shim:
+  without a git the run fails to prepare. Other systems use `/usr/bin/git`.
+- `darwin_dirs()` calls `/usr/bin/getconf`.
+- Test: `git_is_never_the_xcrun_shim` (link target used, missing link, link to a folder without git).
+- Commit `fix(runner): call git and getconf by path, not through xcrun`
+- From the review: the clone is made in `clones/<run>` and moved into the task folder in one step
+  (`move_into`, which follows no link); `claude` in `runner.toml` must be an absolute path.
+
+### Task 4b1.3: PATH and caches of runs
+- `runner.toml` gets an optional `path`: the PATH for runs. Default:
+  `/opt/homebrew/opt/node@24/bin`, `/opt/homebrew/{bin,sbin}`, `/usr/local/bin`, the system
+  folders, then `~/.cargo/bin` and `~/Library/pnpm`, which runs can write. The runner's own PATH never reaches a run.
+- `remote_job` sets `CARGO_HOME`, `RUSTUP_HOME`, `npm_config_cache` and `PNPM_HOME` below the real home.
+- Tests: `a_run_on_task_run…` checks the four variables; an e2e checks that a run gets `path`, not
+  the runner's PATH.
+- Commit `fix(runner): give runs their own PATH and the shared caches`
+
+### Task 4b1.4: One runner, and no CLI outlives it unwatched
+- `run()` takes an exclusive `flock` on `~/hyperhq/runner.lock` before it touches anything. If it
+  is taken, the runner exits with "another runner is already running".
+- `~/hyperhq/pids/<run>` (0600 in 0700, not writable for runs) holds the CLI's process group and its
+  leader's start time (`/bin/ps -o lstart=`, `LC_ALL=C`, `TZ=UTC`). At startup, and before `runs/` is wiped,
+  the runner kills each recorded group whose leader still has that start time (so a reused pid is
+  left alone), then removes the file. After a normal run the file is removed as well.
+- E2e tests: `a_second_runner_refuses_to_start_and_leaves_the_first_alone`,
+  `a_killed_runner_leaves_no_cli_running_after_its_restart` (SIGKILL the runner during
+  `results_then_hang`, start it again, the CLI's pid is gone). Unit test:
+  `a_recorded_group_with_another_start_time_is_left_alone`.
+- Commit `fix(runner): one runner per machine, leftover CLIs end at its start`
+
+### Task 4b1.5: What agents are told
+`MAC_NOTE` covers `open`, `screencapture` and that clicking and typing do not work yet (System
+Events fails in the sandbox). `brew install` and a plain `npm install -g` fail; use `npx` or
+`npm install -g --prefix "$HOME/.npm-global"`. Commit `fix(runner): tell agents what works on the Mac`
+
+## S4b-2: Launcher, cleanup and release (`feat/runner-launcher`) – outline, after S4b-1
+
+- **Launcher** (Swift, one file): a child process, never exec. It restarts the runner on exit,
+  passes SIGTERM on and ends the runner before it exits. The path to the runner is fixed (no
+  override in release builds). It has its own version, and `hyperhq mac upgrade` replaces it only
+  when that version changes. It can ask for one permission at a time and report both (for S6), so
+  that it does not have to change again for the privacy step. The LaunchAgent plist ships with
+  `KeepAlive`, Aqua sessions only and an exit timeout longer than the launcher's stop.
+- **Runner stops cleanly:** on SIGTERM it ends its runs. It also exits when the launcher that
+  started it is gone.
+- **Cleanup after a run** (macOS): a pure function over process lists, with the spike's snapshots
+  as fixtures. "New" means (pid, start time) was not there before. Keep macOS' own service folders
+  seen in the snapshots, and descendants of sshd, the guest agent and the runner; never keep `/bin`
+  or `/usr/bin`. First shut down the simulators booted during the run (CoreSimulator's own
+  `simctl`, with a timeout). Only log while another run is active. **Owner decision first:** how
+  the runner knows the owner is using the VM. Input and Screen Sharing (approved) may be faked by a
+  run; the alternative is a marker that `hyperhq mac open` sets and runs cannot write.
+- **Apps that come back:** after a VM restart, an app a run had opened was running again (parent
+  launchd, started at boot). Probably macOS reopening apps at login; not confirmed. The cleanup has
+  to cover apps the run opened, and setup may have to turn the reopening off.
+- **Release:** a macOS arm64 job with its own checksum file. `ops/update.sh` checks `SHA256SUMS` with
+  `--strict`, so that file stays Linux-only. Tell the owner when the job runs and how long it takes
+  before the push. Add the launcher's path to the `macos` filter in `ci.yml`.
+- **On the VM:** a connected Screen Sharing session; whether synthetic key and mouse events reset
+  `HIDIdleTime`; a new Screen Recording grant without a restart; the real runner under the launcher.
 
 ## S5: sudo (`feat/runner-sudo`) – outline
 
-- Migration `034_runner_sudo.sql`: `sudo_requests (id, runner_id, run_id, command, reason, status, output, created_ms, decided_ms)` (approval rows reuse the inbox).
+- Migration: the next free company number (034 is `runs.runner`), `…_runner_sudo.sql`: `sudo_requests (id, runner_id, run_id, command, reason, status, output, created_ms, decided_ms)` (approval rows reuse the inbox).
 - MCP tool `request_sudo(command, reason)` (runner runs only) → approval → on approve the root helper fetches it (`POST runner/root/poll`, own token `ghq_rr_<slug>_…`), runs it as root in the run's workdir with a timeout, posts output; the tool call waits up to the approval timeout.
 - Homebrew refuses `brew install` as root (`check-run-command-as-root` in `brew.sh`, checked in 7.0.17), and runs have it read-only. The helper therefore has to run an approved `brew` command as `admin`, outside the run's sandbox. Test: an approved `brew install` runs as `admin`, other commands as root.
 - "agents may sudo": runner setting; the root helper writes/removes `/etc/sudoers.d/admin-nopasswd`; `max_runs` forced to 1 (higher only with a warning flag).
 - Tests: approve → output returned; deny → refusal; sudo on → `max_runs` 1; root token cannot poll jobs and vice versa.
 
+## S5b: Click command (`feat/runner-ui`) – outline, before S6
+
+A `hyperhq` subcommand that agents on a runner use to read, click and type through the
+Accessibility API (System Events fails in the sandbox). Write a short design first: commands,
+output and how to address elements. Test typing on the VM. Then update `MAC_NOTE`.
+
 ## S6: Mac client (`feat/mac-client`) – outline
+
+From the spike:
+- **Guest agent:** install a root-owned copy of `tart-guest-agent` outside Homebrew, point the root
+  daemon at it, and check for other files that root runs but `admin` can change.
+- **Privacy step:** one permission at a time. Open the pane by URL (its title differs between macOS
+  versions), wait for the grant, then take a test screenshot so that the window-picker prompt comes
+  during setup. Skip what is already granted.
+- **Guest updates and disk growth:** macOS in the VM may prepare updates on its own; the image
+  grew by about 19 GB during the spike. The owner decides how the VM handles updates.
+- **Shell commands:** the client uses absolute paths and no login shell in the VM. The login PATH
+  lists `~/Library/pnpm`, which runs can write, before the system folders.
 
 - `crates/hyperhq/src/mac/` (`#[cfg(target_os = "macos")]` for the commands, pure helpers testable everywhere): `setup` steps 1–9 of the spec, printed before they run and idempotent; `open`, `start`, `stop`, `pause`, `status`, `reset`, `upgrade`, `remove`, `sudo on|off`, `password`.
 - Pinned Tart and Softnet releases with sha256; LaunchAgent plist for `tart run --no-graphics --suspendable --net-softnet-allow …`; keychain via `security`.

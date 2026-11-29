@@ -10,12 +10,46 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use support::{Stack, wait_for};
 
+/// A runner process. When a test ends, also by a failure, the runner goes, and so do its CLIs: a
+/// stopped runner does not end them yet (slice S4b-2).
+struct Running {
+    child: Child,
+    home: PathBuf,
+}
+
+impl std::ops::Deref for Running {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for Running {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let pids = std::fs::read_dir(self.home.join("hyperhq/pids"));
+        for e in pids.into_iter().flatten().flatten() {
+            let text = std::fs::read_to_string(e.path()).unwrap_or_default();
+            if let Some(pgid) = text.split(' ').next().and_then(|p| p.parse().ok()).filter(|p| *p > 1) {
+                let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), nix::sys::signal::Signal::SIGKILL);
+            }
+        }
+    }
+}
+
 /// A paired runner `name` with its own home folder; returns the home and the running runner.
-async fn start_runner(s: &Stack, name: &str, extra: &str) -> (tempfile::TempDir, Child) {
+async fn start_runner(s: &Stack, name: &str, extra: &str) -> (tempfile::TempDir, Running) {
     start_runner_with(s, name, extra, &["--no-sandbox"]).await
 }
 
-async fn start_runner_with(s: &Stack, name: &str, extra: &str, flags: &[&str]) -> (tempfile::TempDir, Child) {
+async fn start_runner_with(s: &Stack, name: &str, extra: &str, flags: &[&str]) -> (tempfile::TempDir, Running) {
     let code = s.api("POST", "/runners", json!({"name": name})).await["code"]
         .as_str()
         .unwrap()
@@ -50,13 +84,17 @@ async fn start_runner_with(s: &Stack, name: &str, extra: &str, flags: &[&str]) -
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    let running = Running {
+        child,
+        home: home.path().to_owned(),
+    };
     let me = s;
     wait_for("the runner online", || async move {
         let (_, list) = me.front_get("/api/company/runners").await;
         list.as_array()?.iter().any(|r| r["online"] == true).then_some(())
     })
     .await;
-    (home, child)
+    (home, running)
 }
 
 async fn mac_agent(s: &Stack, name: &str, scenario: &str) -> String {
@@ -80,7 +118,7 @@ fn runner_task_dir(home: &Path, task: &str) -> PathBuf {
 #[tokio::test]
 async fn a_run_on_agent_runs_on_the_runner_and_its_results_arrive() {
     let s = Stack::start("").await;
-    let (home, mut runner) = start_runner(&s, "mac", "").await;
+    let (home, mut runner) = start_runner(&s, "mac", "path = \"/for-runs:/usr/bin:/bin\"").await;
     let a = mac_agent(&s, "ios", "attachments").await;
     let t = s.task(Some(&a)).await;
     let run = s.wait_run_outcome(&t).await;
@@ -101,6 +139,10 @@ async fn a_run_on_agent_runs_on_the_runner_and_its_results_arrive() {
                 .to_string()
         ),
         "{env_home}"
+    );
+    assert_eq!(
+        rec[0]["env"]["PATH"], "/for-runs:/usr/bin:/bin",
+        "the PATH for runs, not the runner's"
     );
     assert!(
         !s.task_dir(&t).join(".fake-claude").exists(),
@@ -211,6 +253,87 @@ async fn a_file_the_server_refuses_does_not_block_the_runner() {
         "the runner takes the next run"
     );
     support::terminate(&mut runner);
+}
+
+/// Starts a runner in an existing home, as launchd would after a crash.
+fn restart_runner(home: &Path) -> Running {
+    let child = Command::new(support::hyperhq_bin())
+        .args(["runner", "--no-sandbox", "--home"])
+        .arg(home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("RUST_LOG", "warn")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    Running {
+        child,
+        home: home.to_owned(),
+    }
+}
+
+/// Whether `pid` still runs (a zombie has ended).
+fn alive(pid: u32) -> bool {
+    let out = Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+/// The pid of the one CLI that ran for `task` on the runner.
+async fn cli_pid(home: &Path, task: &str) -> u32 {
+    let dir = runner_task_dir(home, task).join(".fake-claude");
+    wait_for("the CLI's record", || {
+        let dir = dir.clone();
+        async move {
+            std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.strip_suffix(".json")?.parse().ok()
+            })
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_second_runner_refuses_to_start_and_leaves_the_first_alone() {
+    let s = Stack::start("").await;
+    let (home, mut runner) = start_runner(&s, "mac", "").await;
+    let a = mac_agent(&s, "ios", "results_then_hang").await;
+    let t = s.task(Some(&a)).await;
+    let pid = cli_pid(home.path(), &t).await;
+    let runs = || std::fs::read_dir(home.path().join("hyperhq/runs")).unwrap().count();
+    assert_eq!(runs(), 1);
+    let mut second = restart_runner(home.path());
+    let status = wait_for("the second runner to give up", || {
+        let ended = second.try_wait().unwrap();
+        async move { ended }
+    })
+    .await;
+    assert!(!status.success());
+    let mut err = String::new();
+    std::io::Read::read_to_string(&mut second.stderr.take().unwrap(), &mut err).unwrap();
+    assert!(err.contains("another runner is already running"), "{err}");
+    assert!(alive(pid), "the first runner's CLI goes on");
+    assert_eq!(runs(), 1, "and keeps its files");
+    support::terminate(&mut runner);
+}
+
+#[tokio::test]
+async fn a_killed_runner_leaves_no_cli_running_after_its_restart() {
+    let s = Stack::start("").await;
+    let (home, mut runner) = start_runner(&s, "mac", "").await;
+    let a = mac_agent(&s, "ios", "results_then_hang").await;
+    let t = s.task(Some(&a)).await;
+    let pid = cli_pid(home.path(), &t).await;
+    runner.kill().unwrap();
+    runner.wait().unwrap();
+    assert!(alive(pid), "nobody watches this CLI now");
+    let mut again = restart_runner(home.path());
+    wait_for("the leftover CLI to end", || async move { (!alive(pid)).then_some(()) }).await;
+    support::terminate(&mut again);
 }
 
 /// The real Seatbelt sandbox (macOS): a run works in its folders, and a write to the runner's

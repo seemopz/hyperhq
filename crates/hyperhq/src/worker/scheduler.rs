@@ -679,14 +679,20 @@ impl Scheduler {
             b"ENABLE_USER_SCRIPT_SANDBOXING = NO\n",
         )
         .await?;
-        // The runner keeps its own PATH: the server's means nothing there. The CLI ignores TMPDIR
-        // and writes /tmp/claude-<uid> unless CLAUDE_CODE_TMPDIR says otherwise.
+        // The runner sets the run's PATH: the server's means nothing there. The CLI ignores TMPDIR
+        // and writes /tmp/claude-<uid> unless CLAUDE_CODE_TMPDIR says otherwise. HOME is the run's
+        // own, so the toolchains and caches all runs share need their real paths.
         let run_tmp = run_dir.join("tmp").display().to_string();
         let xcconfig = run_dir.join("xcode.xcconfig").display().to_string();
+        let shared = |dir: &str| home.join(dir).display().to_string();
         let extra = [
-            ("TMPDIR", &run_tmp),
-            ("CLAUDE_CODE_TMPDIR", &run_tmp),
-            ("XCODE_XCCONFIG_FILE", &xcconfig),
+            ("TMPDIR", run_tmp.clone()),
+            ("CLAUDE_CODE_TMPDIR", run_tmp),
+            ("XCODE_XCCONFIG_FILE", xcconfig),
+            ("CARGO_HOME", shared(".cargo")),
+            ("RUSTUP_HOME", shared(".rustup")),
+            ("npm_config_cache", shared(".npm")),
+            ("PNPM_HOME", shared("Library/pnpm")),
         ];
         let env: Vec<[&str; 2]> = spec
             .env
@@ -4318,6 +4324,13 @@ mod tests {
             "the Xcode note: {prompt}"
         );
         assert!(prompt.contains("screencapture"), "the screen note: {prompt}");
+        assert!(
+            !prompt.contains("click or type through"),
+            "System Events fails in the sandbox: {prompt}"
+        );
+        for limit in ["cannot click or type", "brew install", "npm install -g --prefix"] {
+            assert!(prompt.contains(limit), "{limit}: {prompt}");
+        }
         let env = |k: &str| {
             job["env"]
                 .as_array()
@@ -4337,6 +4350,19 @@ mod tests {
             Some(serde_json::json!(format!("{run_dir}/xcode.xcconfig")))
         );
         assert!(job["dirs"].as_array().unwrap().contains(&serde_json::json!("tmp")));
+        // HOME is the run's own, so the shared toolchains and caches need their real paths.
+        for (name, dir) in [
+            ("CARGO_HOME", ".cargo"),
+            ("RUSTUP_HOME", ".rustup"),
+            ("npm_config_cache", ".npm"),
+            ("PNPM_HOME", "Library/pnpm"),
+        ] {
+            assert_eq!(
+                env(name),
+                Some(serde_json::json!(format!("/Users/admin/{dir}"))),
+                "{name}"
+            );
+        }
         let server = f._dir.path().to_string_lossy().into_owned();
         assert!(
             !job.to_string().contains(&server),

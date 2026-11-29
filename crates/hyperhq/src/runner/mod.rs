@@ -18,6 +18,8 @@ use std::time::Duration;
 
 use anyhow::Context;
 use base64ct::{Base64, Encoding};
+use nix::errno::Errno;
+use nix::fcntl::{Flock, FlockArg};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use serde::Deserialize;
@@ -40,9 +42,39 @@ struct RunnerToml {
     /// The claude CLI to run (until the runner knows the pinned versions, slice S4).
     #[serde(default)]
     claude: Option<PathBuf>,
+    /// The PATH runs get (see `run_path` for the default); the runner's own stays out of runs.
+    #[serde(default)]
+    path: Option<String>,
     /// Without a successful poll for this long the runner stops its runs.
     #[serde(default = "default_lost_after")]
     lost_after_secs: u64,
+}
+
+/// A bare name in runner.toml would be looked up in the PATH of runs, which they can write to: a
+/// `claude` planted there would get later runs' credentials.
+fn check_claude(claude: Option<&Path>) -> anyhow::Result<()> {
+    if let Some(p) = claude {
+        anyhow::ensure!(
+            p.is_absolute(),
+            "claude in runner.toml must be an absolute path, not {}",
+            p.display()
+        );
+    }
+    Ok(())
+}
+
+/// The PATH of runs. It is their own: launchd gives the runner only the system folders, and what
+/// runs can write (`~/.cargo/bin`, `~/Library/pnpm`) must never be in the runner's PATH, because
+/// the runner starts programs outside the sandbox. In a run's PATH those two come last, so that
+/// nothing a run leaves there takes the place of a system tool in a later run.
+fn run_path(home: &Path, configured: Option<String>) -> String {
+    configured.unwrap_or_else(|| {
+        let home = home.display();
+        format!(
+            "/opt/homebrew/opt/node@24/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:\
+             /usr/bin:/bin:/usr/sbin:/sbin:{home}/.cargo/bin:{home}/Library/pnpm"
+        )
+    })
 }
 
 pub(super) type Input = mpsc::UnboundedReceiver<Option<Vec<u8>>>;
@@ -70,6 +102,8 @@ pub struct Runner {
     home: PathBuf,
     claude: PathBuf,
     exe: PathBuf,
+    /// The PATH of runs.
+    run_path: String,
     lost_after: Duration,
     http: reqwest::Client,
     runs: Mutex<HashMap<String, Live>>,
@@ -103,7 +137,8 @@ fn cli_versions(root: &Path) -> Vec<String> {
 }
 
 /// Renders a profile for a scratch run under `data/selfcheck` and checks that `sandbox-exec`
-/// lets it write its own folder and refuses another run's. Missing or failing → no work.
+/// lets it enter and write its own folder and refuses another run's and the token. Missing or
+/// failing → no work.
 fn self_check(data: &Path, dirs: &(PathBuf, PathBuf)) -> Result<(), String> {
     let home = data.join("selfcheck");
     let _ = std::fs::remove_dir_all(&home);
@@ -125,7 +160,7 @@ fn self_check(data: &Path, dirs: &(PathBuf, PathBuf)) -> Result<(), String> {
     };
     std::fs::write(&profile, crate::run::sandbox::seatbelt_profile(&m)).map_err(|e| e.to_string())?;
     let script = format!(
-        "echo ok > '{}/in' && ! (echo no > '{}/out') 2>/dev/null && ! cat '{}' >/dev/null 2>&1",
+        "cd '{}' && /bin/pwd -P >/dev/null && echo ok > in && ! (echo no > '{}/out') 2>/dev/null && ! cat '{}' >/dev/null 2>&1",
         own.display(),
         other.display(),
         token.display()
@@ -157,6 +192,76 @@ fn self_check(data: &Path, dirs: &(PathBuf, PathBuf)) -> Result<(), String> {
 }
 
 pub(super) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+/// When `pid` started, as `ps` prints it: with the pid it names one process, because pids are
+/// reused. `None` when it is gone.
+fn started(pid: i32) -> Option<String> {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Notes the process group of a run's CLI in `pids/<run>`, which runs cannot write: a run can kill
+/// the runner, and the next one must find the CLI that nobody watches any more.
+pub(super) fn record_group(data: &Path, run: &str, pgid: i32) -> anyhow::Result<()> {
+    let start = started(pgid).context("the CLI ended before it could be noted")?;
+    job::private_dir(&data.join("pids"))?;
+    // Renamed into place: a runner killed meanwhile leaves no half record.
+    let new = data.join("pids").join(format!("{run}.new"));
+    job::write_private(&new, format!("{pgid} {start}").as_bytes())?;
+    std::fs::rename(&new, data.join("pids").join(run))?;
+    Ok(())
+}
+
+pub(super) fn forget_group(data: &Path, run: &str) {
+    let _ = std::fs::remove_file(data.join("pids").join(run));
+}
+
+/// The group and its leader's start time from a record. 0, 1 and negative numbers would signal
+/// far more than one group.
+fn parse_group(text: &str) -> Option<(i32, &str)> {
+    let (pgid, start) = text.split_once(' ')?;
+    let pgid = pgid.parse().ok().filter(|p| *p > 1)?;
+    (!start.is_empty()).then_some((pgid, start))
+}
+
+/// Ends the CLIs an earlier runner left behind: every noted group whose leader is still the same
+/// process.
+// shortcut: misses processes in groups of their own and groups whose leader has ended; the
+// cleanup after a run (slice S4b-2) has to end those.
+fn end_leftover_groups(data: &Path) {
+    for e in std::fs::read_dir(data.join("pids")).into_iter().flatten().flatten() {
+        let text = std::fs::read_to_string(e.path()).unwrap_or_default();
+        if let Some((pgid, start)) = parse_group(&text)
+            && started(pgid).as_deref() == Some(start)
+        {
+            tracing::warn!(run = ?e.file_name(), pgid, "ending a CLI an earlier runner left behind");
+            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+        }
+        let _ = std::fs::remove_file(e.path());
+    }
+}
+
+/// The lock that keeps a second runner out: it would take jobs with the same token and wipe the
+/// files of live runs. Held until the process ends, however it ends.
+fn lock_runner(data: &Path) -> anyhow::Result<Flock<std::fs::File>> {
+    let path = data.join("runner.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, e)| match e {
+        Errno::EWOULDBLOCK => anyhow::anyhow!("another runner is already running ({} is locked)", path.display()),
+        e => anyhow::anyhow!("locking {}: {e}", path.display()),
+    })
+}
 
 fn signal_of(name: &str) -> Signal {
     match name {
@@ -347,7 +452,7 @@ impl Runner {
 }
 
 /// Loads `<home>/hyperhq/runner.toml` and the token, removes what earlier runs left in
-/// `runs/` (their secrets) and polls until killed.
+/// `runs/` (their secrets) and `clones/`, and polls until killed.
 pub async fn run(home: &Path, no_sandbox: bool) -> anyhow::Result<()> {
     // Seatbelt matches real paths only (`/tmp` is `/private/tmp`); the server renders the
     // profiles from the home reported here.
@@ -355,6 +460,10 @@ pub async fn run(home: &Path, no_sandbox: bool) -> anyhow::Result<()> {
         .canonicalize()
         .with_context(|| format!("the home folder {}", home.display()))?;
     let data = home.join("hyperhq");
+    std::fs::create_dir_all(&data).with_context(|| format!("creating {}", data.display()))?;
+    // Before anything else: below, what earlier runs left behind is ended and deleted.
+    let _lock = lock_runner(&data)?;
+    end_leftover_groups(&data);
     // Every run goes through Seatbelt unless told otherwise; a runner whose sandbox fails its
     // self-check says so and gets no work (and refuses any it gets).
     let (sandbox, sandbox_ok, sandbox_detail) = if no_sandbox {
@@ -362,10 +471,8 @@ pub async fn run(home: &Path, no_sandbox: bool) -> anyhow::Result<()> {
     } else {
         match crate::run::sandbox::darwin_dirs()
             .map_err(|e| format!("{e:#}"))
-            .and_then(|d| {
-                std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
-                self_check(&data, &d).map(|()| d)
-            }) {
+            .and_then(|d| self_check(&data, &d).map(|()| d))
+        {
             Ok(d) => (Some(d), true, "seatbelt".to_owned()),
             Err(e) => {
                 tracing::error!("the sandbox does not work here, so this runner takes no work: {e}");
@@ -377,12 +484,13 @@ pub async fn run(home: &Path, no_sandbox: bool) -> anyhow::Result<()> {
     let cfg: RunnerToml =
         toml::from_str(&std::fs::read_to_string(&cfg_path).with_context(|| format!("reading {}", cfg_path.display()))?)
             .with_context(|| format!("parsing {}", cfg_path.display()))?;
+    check_claude(cfg.claude.as_deref())?;
     let token = std::fs::read_to_string(data.join("token"))
         .context("reading the runner token")?
         .trim()
         .to_owned();
-    if let Ok(rd) = std::fs::read_dir(data.join("runs")) {
-        for e in rd.flatten() {
+    for dir in ["runs", "clones"] {
+        for e in std::fs::read_dir(data.join(dir)).into_iter().flatten().flatten() {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
@@ -394,6 +502,7 @@ pub async fn run(home: &Path, no_sandbox: bool) -> anyhow::Result<()> {
         cli_fixed: cfg.claude.is_some(),
         claude: cfg.claude.unwrap_or_else(|| "claude".into()),
         exe: std::env::current_exe()?,
+        run_path: run_path(home, cfg.path),
         lost_after: Duration::from_secs(cfg.lost_after_secs),
         http: reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
@@ -422,6 +531,7 @@ mod tests {
             home: "/nowhere".into(),
             claude: "claude".into(),
             exe: "/bin/hyperhq".into(),
+            run_path: "/usr/bin:/bin".into(),
             lost_after: Duration::from_secs(120),
             http: reqwest::Client::new(),
             runs: Mutex::new(HashMap::new()),
@@ -474,5 +584,68 @@ mod tests {
             r.state()["runs"].as_array().unwrap().is_empty(),
             "the server gave it up"
         );
+    }
+
+    #[test]
+    fn runs_get_a_path_of_their_own() {
+        let path = run_path(Path::new("/Users/admin"), None);
+        let dirs: Vec<&str> = path.split(':').collect();
+        assert!(
+            // What runs can write comes last: it must not shadow a system tool in a later run.
+            dirs.ends_with(&["/Users/admin/.cargo/bin", "/Users/admin/Library/pnpm"]),
+            "{path}"
+        );
+        assert!(
+            dirs.contains(&"/opt/homebrew/bin") && dirs.contains(&"/usr/bin"),
+            "{path}"
+        );
+        assert_eq!(run_path(Path::new("/Users/admin"), Some("/a:/b".into())), "/a:/b");
+    }
+
+    #[test]
+    fn only_a_real_group_is_read_from_a_record() {
+        assert_eq!(
+            parse_group("42 Mon Jan  1 00:00:00 2001"),
+            Some((42, "Mon Jan  1 00:00:00 2001"))
+        );
+        // 0, 1 and negative numbers would signal far more than one group.
+        for bad in ["0 x", "1 x", "-5 x", "x y", "42", "42 ", ""] {
+            assert_eq!(parse_group(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_configured_cli_is_an_absolute_path() {
+        assert!(check_claude(None).is_ok());
+        assert!(check_claude(Some(Path::new("/opt/claude/bin/claude"))).is_ok());
+        for bare in ["claude", "bin/claude", "./claude"] {
+            let e = check_claude(Some(Path::new(bare))).unwrap_err();
+            assert!(e.to_string().contains("absolute path"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_recorded_group_with_another_start_time_is_left_alone() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let d = tempfile::tempdir().unwrap();
+        let sleeper = || {
+            let mut c = std::process::Command::new("/bin/sleep");
+            c.arg("30").process_group(0).spawn().unwrap()
+        };
+        let (mut ours, mut reused) = (sleeper(), sleeper());
+        record_group(d.path(), "r1", ours.id() as i32).unwrap();
+        record_group(d.path(), "r2", reused.id() as i32).unwrap();
+        // The pid of r2 went to another process since.
+        let file = d.path().join("pids/r2");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let (pgid, _) = text.split_once(' ').unwrap();
+        std::fs::write(&file, format!("{pgid} Mon Jan  1 00:00:00 2001")).unwrap();
+        std::fs::write(d.path().join("pids/bad"), "x").unwrap();
+        end_leftover_groups(d.path());
+        assert_eq!(ours.wait().unwrap().signal(), Some(9), "the leftover group ends");
+        assert!(reused.try_wait().unwrap().is_none(), "the other process goes on");
+        assert_eq!(std::fs::read_dir(d.path().join("pids")).unwrap().count(), 0);
+        reused.kill().unwrap();
+        reused.wait().unwrap();
     }
 }
