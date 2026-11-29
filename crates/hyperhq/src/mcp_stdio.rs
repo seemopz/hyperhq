@@ -1,8 +1,10 @@
 //! `hyperhq mcp-stdio`: the MCP server the claude CLI starts for each run. It speaks JSON-RPC 2.0
-//! over stdio and forwards tool listing and tool calls to the company worker's socket, carrying
-//! the run's token. All tool logic lives in the worker (`worker::mcp`).
+//! over stdio and forwards tool listing and tool calls to the company worker's socket (or, on a
+//! remote runner, to the front over HTTPS), carrying the run's token. All tool logic lives in the
+//! worker (`worker::mcp`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use hyper::Method;
 use hyper::body::Bytes;
@@ -14,9 +16,73 @@ use crate::uds::Client;
 /// MCP protocol versions this bridge speaks (tools only), newest first.
 const SUPPORTED: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-pub async fn run(socket: &Path, token_file: &Path) -> anyhow::Result<()> {
+/// Where tool calls go: the worker's MCP socket, or the front's `…/api/company/mcp` URL.
+pub enum Transport {
+    Socket(Client),
+    Url { http: reqwest::Client, base: String },
+}
+
+/// A reply: status and body.
+struct Reply {
+    status: hyper::StatusCode,
+    body: Bytes,
+}
+
+impl Transport {
+    pub fn socket(path: PathBuf) -> Transport {
+        Transport::Socket(Client::new(path))
+    }
+
+    pub fn url(base: &str) -> anyhow::Result<Transport> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            // A tool call may take a while (a mail send, a long search), but never forever.
+            .timeout(Duration::from_secs(300))
+            .build()?;
+        Ok(Transport::Url {
+            http,
+            base: base.trim_end_matches('/').to_owned(),
+        })
+    }
+
+    /// `path` is `/tools` or `/call`.
+    async fn request(&self, method: Method, path: &str, auth: &str, body: Bytes) -> anyhow::Result<Reply> {
+        match self {
+            Transport::Socket(c) => {
+                let headers = [("authorization", auth), ("content-type", "application/json")];
+                let r = c.request(method, &format!("/mcp{path}"), &headers, body).await?;
+                Ok(Reply {
+                    status: r.status,
+                    body: r.body,
+                })
+            }
+            Transport::Url { http, base } => {
+                let m = reqwest::Method::from_bytes(method.as_str().as_bytes())?;
+                let r = http
+                    .request(m, format!("{base}{path}"))
+                    .header("authorization", auth)
+                    .header("content-type", "application/json")
+                    .body(body)
+                    .send()
+                    .await?;
+                Ok(Reply {
+                    status: hyper::StatusCode::from_u16(r.status().as_u16())?,
+                    body: r.bytes().await?,
+                })
+            }
+        }
+    }
+}
+
+impl Reply {
+    fn json(&self) -> Option<Value> {
+        serde_json::from_slice(&self.body).ok()
+    }
+}
+
+pub async fn run(transport: Transport, token_file: &Path) -> anyhow::Result<()> {
     let token = tokio::fs::read_to_string(token_file).await?.trim().to_owned();
-    let worker = Client::new(socket);
+    let worker = transport;
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut out = tokio::io::stdout();
     while let Some(line) = lines.next_line().await? {
@@ -42,7 +108,7 @@ fn tool_error(text: &str) -> Value {
 }
 
 /// One JSON-RPC message in, at most one reply out (notifications get none).
-pub async fn handle(worker: &Client, token: &str, line: &str) -> Option<Value> {
+pub async fn handle(worker: &Transport, token: &str, line: &str) -> Option<Value> {
     let Ok(msg) = serde_json::from_str::<Value>(line) else {
         return Some(error(Value::Null, -32700, "parse error"));
     };
@@ -50,7 +116,6 @@ pub async fn handle(worker: &Client, token: &str, line: &str) -> Option<Value> {
     // Responses to requests we never send carry an id but no method: ignore them.
     let method = msg.get("method").and_then(Value::as_str)?;
     let auth = format!("Run {token}");
-    let headers = [("authorization", auth.as_str()), ("content-type", "application/json")];
     let result = match method {
         "initialize" => {
             let asked = msg
@@ -65,8 +130,8 @@ pub async fn handle(worker: &Client, token: &str, line: &str) -> Option<Value> {
             })
         }
         "ping" => json!({}),
-        "tools/list" => match worker.request(Method::GET, "/mcp/tools", &headers, Bytes::new()).await {
-            Ok(r) if r.status.is_success() => json!({ "tools": r.json::<Value>().unwrap_or(json!([])) }),
+        "tools/list" => match worker.request(Method::GET, "/tools", &auth, Bytes::new()).await {
+            Ok(r) if r.status.is_success() => json!({ "tools": r.json().unwrap_or(json!([])) }),
             Ok(r) => return Some(error(id, -32000, &format!("HyperHQ refused: {}", r.status))),
             Err(e) => return Some(error(id, -32000, &format!("HyperHQ is not reachable: {e}"))),
         },
@@ -79,12 +144,10 @@ pub async fn handle(worker: &Client, token: &str, line: &str) -> Option<Value> {
                 "arguments": msg.pointer("/params/arguments").cloned().unwrap_or(json!({})),
             });
             match worker
-                .request(Method::POST, "/mcp/call", &headers, Bytes::from(body.to_string()))
+                .request(Method::POST, "/call", &auth, Bytes::from(body.to_string()))
                 .await
             {
-                Ok(r) if r.status.is_success() => r
-                    .json::<Value>()
-                    .unwrap_or_else(|_| tool_error("bad reply from HyperHQ")),
+                Ok(r) if r.status.is_success() => r.json().unwrap_or_else(|| tool_error("bad reply from HyperHQ")),
                 Ok(r) if r.status == hyper::StatusCode::UNAUTHORIZED => tool_error("This run is not active any more."),
                 Ok(r) => tool_error(&format!("HyperHQ refused the call: {}", r.status)),
                 Err(e) => tool_error(&format!("HyperHQ is not reachable: {e}")),
@@ -101,7 +164,7 @@ mod tests {
     use axum::routing::{get, post};
     use axum::{Json, Router};
 
-    fn worker(dir: &Path) -> Client {
+    fn worker(dir: &Path) -> Transport {
         let path = dir.join("w.sock");
         let listener = crate::uds::bind_exclusive(&path).unwrap();
         let app = Router::new()
@@ -119,7 +182,46 @@ mod tests {
                 }),
             );
         tokio::spawn(async move { axum::serve(listener, app).await });
-        Client::new(path)
+        Transport::Socket(Client::new(path))
+    }
+
+    #[tokio::test]
+    async fn url_transport_sends_run_token_to_tools() {
+        let app = Router::new()
+            .route(
+                "/api/company/mcp/tools",
+                get(|h: axum::http::HeaderMap| async move {
+                    let auth = h.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+                    Json(json!([{ "name": auth }]))
+                }),
+            )
+            .route(
+                "/api/company/mcp/call",
+                post(|Json(b): Json<Value>| async move {
+                    Json(json!({"content": [{"type": "text", "text": format!("called {}", b["name"])}], "isError": false}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let t = Transport::url(&format!("http://{addr}/api/company/mcp/")).unwrap();
+        let list = handle(&t, "tok", r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .await
+            .unwrap();
+        assert_eq!(list["result"]["tools"][0]["name"], "Run tok");
+        let call = handle(
+            &t,
+            "tok",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_task"}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(call["result"]["content"][0]["text"], "called \"get_task\"");
+        let gone = Transport::url("http://127.0.0.1:9/api/company/mcp").unwrap();
+        let down = handle(&gone, "tok", r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
+            .await
+            .unwrap();
+        assert_eq!(down["error"]["code"], -32000);
     }
 
     #[tokio::test]

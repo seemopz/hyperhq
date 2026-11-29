@@ -168,10 +168,12 @@ pub(crate) async fn current_user(st: &FrontState, headers: &HeaderMap) -> Option
     st.db.call(move |c| auth::session_user(c, &token)).await.ok().flatten()
 }
 
-/// Who is calling: a logged-in person, or a company-scoped service key passed through to the worker.
+/// Who is calling: a logged-in person, a company-scoped service key passed through to the worker,
+/// or a run's own token (a run on a remote runner reaching HyperHQ's MCP tools).
 pub(crate) enum Caller {
     User(User),
     ServiceKey(String),
+    Run(String),
 }
 
 const MUTATING: &[Method] = &[Method::POST, Method::PUT, Method::PATCH, Method::DELETE];
@@ -218,6 +220,18 @@ async fn authenticate(
             )))
         };
     }
+    if let Some(token) = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Run "))
+    {
+        // Run tokens are hex (`auth::new_token`); the worker checks whether the run is live.
+        return if !token.is_empty() && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Ok(Caller::Run(token.to_owned()))
+        } else {
+            Err(Box::new(error(StatusCode::UNAUTHORIZED, "malformed run token")))
+        };
+    }
     let Some(user) = current_user(st, headers).await else {
         return Err(Box::new(error(StatusCode::UNAUTHORIZED, "log in first")));
     };
@@ -244,6 +258,7 @@ pub(crate) fn identity_headers(st: &FrontState, caller: &Caller) -> Vec<(&'stati
             ),
         ],
         Caller::ServiceKey(k) => vec![("authorization", format!("Bearer {k}"))],
+        Caller::Run(t) => vec![("authorization", format!("Run {t}"))],
     }
 }
 
@@ -852,7 +867,7 @@ async fn proxy(State(st): S, Path(rest): Path<String>, req: Request) -> Response
     };
     let Some(slug) = slug else {
         // Without a company no token can be valid: `authenticate("")` has nothing to check it against.
-        if matches!(caller, Caller::ServiceKey(_)) {
+        if matches!(caller, Caller::ServiceKey(_) | Caller::Run(_)) {
             return error(StatusCode::UNAUTHORIZED, "unauthorized");
         }
         return error(
@@ -862,8 +877,18 @@ async fn proxy(State(st): S, Path(rest): Path<String>, req: Request) -> Response
     };
     let rest = rest.trim_start_matches('/');
     let first = rest.split('/').next().unwrap_or("");
-    // Worker-internal routes, its unauthenticated health and agents' MCP endpoint stay off the API.
-    if matches!(first, "internal" | "health" | "mcp") || rest.split('/').any(|seg| seg == ".." || seg == ".") {
+    // A run token reaches the two MCP routes and nothing else; they live on the worker's agent socket.
+    let mcp = matches!(
+        (req.method(), rest),
+        (&Method::GET, "mcp/tools") | (&Method::POST, "mcp/call")
+    );
+    if matches!(caller, Caller::Run(_)) != mcp {
+        return error(StatusCode::NOT_FOUND, "not found");
+    }
+    // Worker-internal routes, its unauthenticated health and (for everyone else) agents' MCP
+    // endpoint stay off the API.
+    if (!mcp && matches!(first, "internal" | "health" | "mcp")) || rest.split('/').any(|seg| seg == ".." || seg == ".")
+    {
         return error(StatusCode::NOT_FOUND, "not found");
     }
     let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
@@ -886,7 +911,12 @@ async fn proxy(State(st): S, Path(rest): Path<String>, req: Request) -> Response
     if let Some(c) = ct.as_deref() {
         headers.push(("content-type", c));
     }
-    match worker(&st, &slug).request(method, &uri, &headers, body).await {
+    let target = if mcp {
+        Client::new(st.cfg.worker_mcp_socket(&slug))
+    } else {
+        worker(&st, &slug)
+    };
+    match target.request(method, &uri, &headers, body).await {
         Ok(r) => {
             let mut resp = Response::new(Body::from(r.body));
             *resp.status_mut() = r.status;

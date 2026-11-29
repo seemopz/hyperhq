@@ -122,17 +122,27 @@ pub async fn supervise(
     supervise_with_input(adapter, spec, t, stop_rx, None, on_start, on_event).await
 }
 
-/// Like `supervise`, but keeps stdin open after the briefing and forwards everything `input`
-/// sends (live chat, spec §6.8). Dropping the sender closes stdin, and the CLI finishes.
-pub async fn supervise_with_input(
-    adapter: &dyn RuntimeAdapter,
-    spec: &RunSpec,
-    t: Timeouts,
-    mut stop_rx: watch::Receiver<Option<StopReason>>,
-    input: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
-    on_start: impl FnOnce(u32) + Send,
-    mut on_event: impl FnMut(u64, &[u8], &StreamEvent) + Send,
-) -> anyhow::Result<RunReport> {
+/// How a run ended: its exit code, or the signal that killed it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Exit {
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
+/// A started run as `supervise_process` drives it: a local child, or a run on a remote runner
+/// whose pipes and signals travel over the runner protocol.
+pub struct Process {
+    pub pid: Option<u32>,
+    pub stdin: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+    pub stdout: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+    pub stderr: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+    /// Signals the run's whole process group.
+    pub signal: Box<dyn Fn(Signal) + Send + Sync>,
+    pub exit: std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<Exit>> + Send>>,
+}
+
+/// Starts the run as a local child in its own process group (inside bwrap when the spec has a plan).
+pub fn spawn_local(adapter: &dyn RuntimeAdapter, spec: &RunSpec) -> anyhow::Result<Process> {
     let mut cmd = adapter.command(spec);
     if let Some(plan) = &spec.sandbox {
         let std_cmd = cmd.as_std();
@@ -162,10 +172,63 @@ pub async fn supervise_with_input(
         .id()
         .ok_or_else(|| anyhow::anyhow!("child exited before it could be watched"))?;
     let pgid = pid as i32;
-    on_start(pid);
+    Ok(Process {
+        pid: Some(pid),
+        stdin: Box::new(child.stdin.take().expect("piped stdin")),
+        stdout: Box::new(child.stdout.take().expect("piped stdout")),
+        stderr: Box::new(child.stderr.take().expect("piped stderr")),
+        signal: Box::new(move |sig| signal_group(pgid, sig)),
+        exit: Box::pin(async move {
+            use std::os::unix::process::ExitStatusExt;
+            // The future owns the child: dropping it kills the run (`kill_on_drop`).
+            let status = child.wait().await?;
+            Ok(Exit {
+                code: status.code(),
+                signal: status.signal(),
+            })
+        }),
+    })
+}
 
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let briefing = spec.briefing.clone();
+/// Like `supervise`, but keeps stdin open after the briefing and forwards everything `input`
+/// sends (live chat, spec §6.8). Dropping the sender closes stdin, and the CLI finishes.
+pub async fn supervise_with_input(
+    adapter: &dyn RuntimeAdapter,
+    spec: &RunSpec,
+    t: Timeouts,
+    stop_rx: watch::Receiver<Option<StopReason>>,
+    input: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+    on_start: impl FnOnce(u32) + Send,
+    on_event: impl FnMut(u64, &[u8], &StreamEvent) + Send,
+) -> anyhow::Result<RunReport> {
+    let p = spawn_local(adapter, spec)?;
+    supervise_process(p, spec.briefing.clone(), t, stop_rx, input, on_start, on_event).await
+}
+
+/// Watches a started run to its end: feeds it the briefing (and chat input), reads its stream,
+/// enforces the timeouts and runs the stop sequence through `p.signal`.
+pub async fn supervise_process(
+    p: Process,
+    briefing: Vec<u8>,
+    t: Timeouts,
+    mut stop_rx: watch::Receiver<Option<StopReason>>,
+    input: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+    on_start: impl FnOnce(u32) + Send,
+    mut on_event: impl FnMut(u64, &[u8], &StreamEvent) + Send,
+) -> anyhow::Result<RunReport> {
+    let Process {
+        pid,
+        stdin,
+        stdout,
+        stderr,
+        signal,
+        exit,
+    } = p;
+    let signal: std::sync::Arc<dyn Fn(Signal) + Send + Sync> = signal.into();
+    let mut exit = exit;
+    on_start(pid.unwrap_or(0));
+
+    let mut stdin = stdin;
     tokio::spawn(async move {
         // A CLI that exits without reading its stdin is reported through its stream, not here.
         if stdin.write_all(&briefing).await.is_err() {
@@ -179,7 +242,7 @@ pub async fn supervise_with_input(
             }
         }
     });
-    let mut stderr = child.stderr.take().expect("piped stderr");
+    let mut stderr = stderr;
     let stderr_task = tokio::spawn(async move {
         let mut tail = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -194,7 +257,7 @@ pub async fn supervise_with_input(
         }
         String::from_utf8_lossy(&tail).into_owned()
     });
-    let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut stdout = BufReader::new(stdout);
 
     let mut report = RunReport::default();
     let mut watchdog = Watchdog::new(&t);
@@ -238,13 +301,13 @@ pub async fn supervise_with_input(
                 return;
             }
             report.stop = Some(reason);
-            let (g1, g2) = (t.sigint_grace, t.sigterm_grace);
+            let (g1, g2, sig) = (t.sigint_grace, t.sigterm_grace, signal.clone());
             *escalation = Some(tokio::spawn(async move {
-                signal_group(pgid, Signal::SIGINT);
+                sig(Signal::SIGINT);
                 tokio::time::sleep(g1).await;
-                signal_group(pgid, Signal::SIGTERM);
+                sig(Signal::SIGTERM);
                 tokio::time::sleep(g2).await;
-                signal_group(pgid, Signal::SIGKILL);
+                sig(Signal::SIGKILL);
             }));
         };
 
@@ -267,7 +330,7 @@ pub async fn supervise_with_input(
                     _ => stdout_open = false,
                 }
             }
-            status = child.wait() => break status?,
+            status = &mut exit => break status?,
             _ = async { match deadline { Some((d, _)) => tokio::time::sleep_until(d).await, None => std::future::pending().await } } => {
                 if let Some((_, reason)) = deadline {
                     begin_stop(reason, &mut report, &mut escalation);
@@ -295,7 +358,7 @@ pub async fn supervise_with_input(
         e.abort();
     }
     // Leftovers (backgrounded tools) would otherwise keep the pipe open and keep running.
-    signal_group(pgid, Signal::SIGKILL);
+    signal(Signal::SIGKILL);
     if stdout_open {
         let drain = async {
             while let Ok(true) = read_line_capped(&mut stdout, &mut buf, MAX_EVENT_BYTES + 1).await {
@@ -305,9 +368,8 @@ pub async fn supervise_with_input(
         };
         let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
     }
-    use std::os::unix::process::ExitStatusExt;
-    report.exit_code = status.code();
-    report.signal = status.signal();
+    report.exit_code = status.code;
+    report.signal = status.signal;
     // A daemonised tool can hold stderr open forever; do not wait for it, and do not leak the reader.
     let mut stderr_task = stderr_task;
     report.stderr_tail = match tokio::time::timeout(Duration::from_secs(2), &mut stderr_task).await {
@@ -562,5 +624,102 @@ pub(crate) mod tests {
         );
         let off = Watchdog::new(&Timeouts::from_minutes(0, 0));
         assert_eq!(off.deadline(), None);
+    }
+
+    /// A `Process` made of pipes: what a remote run looks like to `supervise_process`.
+    struct Scripted {
+        stdin: tokio::io::DuplexStream,
+        stdout: tokio::io::DuplexStream,
+        exit: tokio::sync::oneshot::Sender<Exit>,
+        signals: std::sync::Arc<std::sync::Mutex<Vec<Signal>>>,
+    }
+
+    fn scripted() -> (Process, Scripted) {
+        let (stdin_w, stdin_r) = tokio::io::duplex(1 << 16);
+        let (stdout_w, stdout_r) = tokio::io::duplex(1 << 16);
+        let (_, stderr_r) = tokio::io::duplex(64);
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+        let signals = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = signals.clone();
+        let p = Process {
+            pid: None,
+            stdin: Box::new(stdin_w),
+            stdout: Box::new(stdout_r),
+            stderr: Box::new(stderr_r),
+            signal: Box::new(move |s| seen.lock().unwrap().push(s)),
+            exit: Box::pin(async move { exit_rx.await.map_err(std::io::Error::other) }),
+        };
+        (
+            p,
+            Scripted {
+                stdin: stdin_r,
+                stdout: stdout_w,
+                exit: exit_tx,
+                signals,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn a_scripted_process_is_supervised_like_a_child() {
+        let (p, mut s) = scripted();
+        let (_tx, rx) = watch::channel(None);
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let n = lines.clone();
+        let run = tokio::spawn(supervise_process(
+            p,
+            b"do it".to_vec(),
+            fast(None, None),
+            rx,
+            None,
+            |_| {},
+            move |_, _, _| *n.lock().unwrap() += 1,
+        ));
+        let mut brief = [0u8; 5];
+        s.stdin.read_exact(&mut brief).await.unwrap();
+        assert_eq!(&brief, b"do it");
+        s.stdout
+            .write_all(b"{\"type\":\"assistant\",\"message\":{\"content\":[]}}\n{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}\n")
+            .await
+            .unwrap();
+        drop(s.stdout);
+        s.exit
+            .send(Exit {
+                code: Some(0),
+                signal: None,
+            })
+            .unwrap();
+        let r = run.await.unwrap().unwrap();
+        assert!(r.result.is_some(), "{r:?}");
+        assert_eq!(r.exit_code, Some(0));
+        assert_eq!(*lines.lock().unwrap(), 2);
+        assert_eq!(decide(&r), Outcome::Success);
+    }
+
+    #[tokio::test]
+    async fn a_stop_on_a_scripted_process_escalates_through_its_signal_fn() {
+        let (p, s) = scripted();
+        let (tx, rx) = watch::channel(None);
+        let mut t = fast(None, None);
+        t.sigint_grace = Duration::from_millis(50);
+        t.sigterm_grace = Duration::from_millis(50);
+        let run = tokio::spawn(supervise_process(p, Vec::new(), t, rx, None, |_| {}, |_, _, _| {}));
+        tx.send(Some(StopReason::User)).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        s.exit
+            .send(Exit {
+                code: None,
+                signal: Some(9),
+            })
+            .unwrap();
+        let r = run.await.unwrap().unwrap();
+        assert_eq!(r.stop, Some(StopReason::User));
+        assert_eq!(r.signal, Some(9));
+        let sigs = s.signals.lock().unwrap().clone();
+        assert_eq!(
+            sigs[..3],
+            [Signal::SIGINT, Signal::SIGTERM, Signal::SIGKILL],
+            "{sigs:?}"
+        );
     }
 }

@@ -962,3 +962,145 @@ async fn worker_notifies_systemd_ready_then_watchdog() {
     let n = sock.recv(&mut buf).expect("a watchdog ping within 10 s");
     assert_eq!(&buf[..n], b"WATCHDOG=1");
 }
+
+#[tokio::test]
+async fn mcp_over_the_front_takes_run_tokens_only() {
+    let s = Stack::start("").await;
+    let a = s
+        .agent(
+            "a",
+            "fake:sigint_graceful",
+            json!({"limits": {"silence_timeout_min": 0, "max_run_min": 0}}),
+        )
+        .await;
+    let t = s.task(Some(&a)).await;
+    let (me, tr) = (&s, &t);
+    let run_id = wait_for("run running", || async move {
+        me.runs(tr)
+            .await
+            .into_iter()
+            .find(|r| r["status"] == "running")
+            .map(|r| r["id"].as_str().unwrap().to_owned())
+    })
+    .await;
+    let token_file = s
+        .dir
+        .path()
+        .join("data/companies")
+        .join(support::COMPANY)
+        .join("run-secrets")
+        .join(&run_id)
+        .join("token");
+    let tf = token_file.clone();
+    wait_for("token file", || {
+        let tf = tf.clone();
+        async move { tf.exists().then_some(()) }
+    })
+    .await;
+    let token = std::fs::read_to_string(&token_file).unwrap();
+    let base = format!("http://127.0.0.1:{}/api/company", s.port);
+
+    // The bridge as a runner starts it: over the front's public port.
+    let mut bridge = std::process::Command::new(support::hyperhq_bin())
+        .args(["mcp-stdio", "--url", &format!("{base}/mcp"), "--token-file"])
+        .arg(&token_file)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::{BufRead, Write};
+        let mut stdin = bridge.stdin.take().unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list"}}"#).unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(bridge.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        let names: Vec<&str> = reply["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{reply}"))
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"create_subtask"), "{names:?}");
+    }
+    let _ = bridge.kill();
+    let _ = bridge.wait();
+
+    let http = reqwest::Client::new();
+    let status = |r: reqwest::Response| r.status().as_u16();
+    // A run token works on the MCP routes only.
+    let other = http
+        .get(format!("{base}/tasks"))
+        .header("authorization", format!("Run {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status(other), 404, "a run token on the normal API");
+    let wrong = http
+        .get(format!("{base}/mcp/tools"))
+        .header("authorization", "Run deadbeef")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status(wrong), 401, "an unknown run token");
+    let junk = http
+        .get(format!("{base}/mcp/tools"))
+        .header("authorization", "Run x y")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status(junk), 401, "a token that is not hex");
+    let call = http
+        .post(format!("{base}/mcp/call"))
+        .header("authorization", format!("Run {token}"))
+        .json(&json!({"name": "get_task", "arguments": {}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status(call), 200, "a tool call through the front");
+    for (method, path) in [
+        ("GET", "mcp/call"),
+        ("POST", "mcp/tools"),
+        ("GET", "mcp/tools/"),
+        ("GET", "mcp//tools"),
+        ("GET", "mcp%2Ftools"),
+    ] {
+        let r = http
+            .request(method.parse().unwrap(), format!("{base}/{path}"))
+            .header("authorization", format!("Run {token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status(r), 404, "{method} {path}");
+    }
+    // People and service keys do not reach the MCP routes, nor anyone the worker's internals.
+    let (code, _) = s.front_get("/api/company/mcp/tools").await;
+    assert_eq!(code, 404, "a session on the MCP routes");
+    let key = s
+        .api(
+            "POST",
+            "/service-keys",
+            json!({"name": "probe", "scopes": ["tasks:read"]}),
+        )
+        .await;
+    let sk = http
+        .get(format!("{base}/mcp/tools"))
+        .header("authorization", format!("Bearer {}", key["token"].as_str().unwrap()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status(sk), 404, "a service key on the MCP routes");
+    let (code, _) = s.front_get("/api/company/health").await;
+    assert_eq!(code, 404);
+    let internal = http
+        .post(format!("{base}/internal/routines/x/webhook"))
+        .header("authorization", format!("Run {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status(internal), 404);
+    s.api("POST", &format!("/runs/{run_id}/stop"), Value::Null).await;
+    s.wait_run_outcome(&t).await;
+}

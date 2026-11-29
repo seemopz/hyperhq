@@ -245,7 +245,14 @@ impl Scheduler {
     /// What every agent process needs besides its task, in its private directory (readable by this
     /// run only, removed when it ends): the CLI credential and the agent's secrets, a CLI config
     /// dir of its own in the sandbox, and the agent's rights as permission rules with its memory.
-    pub(super) async fn process_setup(&self, run_id: &str, agent_id: &str) -> anyhow::Result<ProcessSetup> {
+    /// Prepares the run's private files on the server; every path written into them is the one
+    /// the run sees at `place`.
+    pub(super) async fn process_setup(
+        &self,
+        run_id: &str,
+        agent_id: &str,
+        place: &super::place::Place,
+    ) -> anyhow::Result<ProcessSetup> {
         let private = self.run_private_dir(run_id);
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -350,7 +357,7 @@ impl Scheduler {
             if !files.is_empty() {
                 prompt_note.push_str(&format!(
                     "\n\nYour secrets are files in {} ({}). Read them only when a task needs them and never print them.",
-                    dir.display(),
+                    place.see(&dir).display(),
                     files.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
                 ));
             }
@@ -390,6 +397,7 @@ impl Scheduler {
             let cfg = super::hosts::write_ssh_dir(&private.join("ssh"), &entries)?;
             // git runs this through sh and rsync splits it on spaces; both honour single quotes.
             // shortcut: a data dir with a ' in its path breaks it, quote properly if one shows up.
+            let cfg = place.see(&cfg);
             let ssh = format!("ssh -F '{}'", cfg.display());
             env.retain(|(k, _)| !matches!(k.as_str(), "HYPERHQ_SSH_CONFIG" | "GIT_SSH_COMMAND" | "RSYNC_RSH"));
             env.push(("HYPERHQ_SSH_CONFIG".into(), cfg.display().to_string()));
@@ -401,15 +409,16 @@ impl Scheduler {
                 aliases.join(", ")
             ));
         }
-        // In the sandbox the CLI gets a fresh config dir and home of its own (spike recipe): no
-        // user settings, hooks or plugins, and nothing shared between runs.
-        if self.cfg.sandbox.is_some() {
+        // In the sandbox (and on a runner, whose user is shared by all runs) the CLI gets a fresh
+        // config dir and home of its own (spike recipe): no user settings, hooks or plugins, and
+        // nothing shared between runs.
+        if self.cfg.sandbox.is_some() || place.is_runner() {
             let (cfg_dir, home) = (private.join("claude-config"), private.join("home"));
             tokio::fs::create_dir_all(&cfg_dir).await?;
             tokio::fs::create_dir_all(&home).await?;
             env.retain(|(k, _)| k != "HOME" && k != "CLAUDE_CONFIG_DIR");
-            env.push(("CLAUDE_CONFIG_DIR".into(), cfg_dir.display().to_string()));
-            env.push(("HOME".into(), home.display().to_string()));
+            env.push(("CLAUDE_CONFIG_DIR".into(), place.see(&cfg_dir).display().to_string()));
+            env.push(("HOME".into(), place.see(&home).display().to_string()));
         }
         // The agent's skills from the company library (spec §9), in a folder of this run's own.
         let skills_dir = if skills.is_empty() {
@@ -432,7 +441,7 @@ impl Scheduler {
         let mut settings = super::agents::permission_rules(&perms);
         let memory = self.agent_memory_dir(agent_id);
         tokio::fs::create_dir_all(&memory).await?;
-        settings["autoMemoryDirectory"] = serde_json::json!(memory);
+        settings["autoMemoryDirectory"] = serde_json::json!(place.see(&memory));
         tokio::fs::write(&settings_file, settings.to_string()).await?;
         Ok(ProcessSetup {
             private,
@@ -457,6 +466,7 @@ impl Scheduler {
         run_id: &str,
         agent_id: &str,
         task_id: Option<&str>,
+        place: &super::place::Place,
     ) -> anyhow::Result<(Option<PathBuf>, Vec<PathBuf>)> {
         let Some(mcp) = &self.cfg.mcp else {
             return Ok((None, Vec::new()));
@@ -471,7 +481,7 @@ impl Scheduler {
             task_id.map(str::to_owned),
             run_id.to_owned(),
         );
-        let (vault, may_merge) = (self.vault().cloned(), setup.may_merge);
+        let (vault, may_merge, remote) = (self.vault().cloned(), setup.may_merge, place.is_runner());
         let rendered = self
             .db
             .call(move |c| {
@@ -482,6 +492,21 @@ impl Scheduler {
                 let granted = super::grants::for_run(c, &rid)?.connectors;
                 let (names, not_granted) = super::connectors::for_run(c, &aid, &names, &granted, tid.as_deref())?;
                 let mut r = super::connectors::render(c, vault.as_deref(), &names, who, may_merge)?;
+                if remote {
+                    // Their programs live on the server: a runner run gets only `http` connectors.
+                    let stdio: Vec<String> = r
+                        .servers
+                        .iter()
+                        .filter(|(_, v)| v["type"] == "stdio")
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for n in stdio {
+                        r.servers.remove(&n);
+                        r.problems
+                            .push(format!("{n}: a stdio connector does not run on a remote runner"));
+                    }
+                    r.programs.clear();
+                }
                 r.problems.extend(
                     not_granted
                         .iter()
@@ -498,14 +523,21 @@ impl Scheduler {
             })
             .await?;
         let mut servers = rendered.servers;
-        servers.insert(
-            "hyperhq".into(),
+        let bridge = if place.is_runner() {
+            serde_json::json!({
+                "type": "stdio",
+                "command": super::place::RUNNER_EXE,
+                "args": ["mcp-stdio", "--url", format!("{}/api/company/mcp", super::place::SERVER_PLACEHOLDER),
+                         "--token-file", place.see(&token_file)],
+            })
+        } else {
             serde_json::json!({
                 "type": "stdio",
                 "command": mcp.exe,
                 "args": ["mcp-stdio", "--socket", mcp.socket, "--token-file", token_file],
-            }),
-        );
+            })
+        };
+        servers.insert("hyperhq".into(), bridge);
         let config = serde_json::json!({ "mcpServers": servers });
         write_private(&config_file, config.to_string().as_bytes()).await?;
         let rid = run_id.to_owned();
@@ -1025,7 +1057,8 @@ impl Scheduler {
         ]
         .concat();
         let brief = me.clone() + &briefing::build(&tv, &views, BRIEFING_CAP - me.len() - note.len()) + &note;
-        let setup = self.process_setup(&run.id, &agent.id).await?;
+        let place = super::place::Place::local();
+        let setup = self.process_setup(&run.id, &agent.id, &place).await?;
         let credential = setup.credential.clone();
         let private = setup.private.clone();
         // A copy for whoever debugs the run; never in the task folder, where agents plant links.
@@ -1071,7 +1104,7 @@ impl Scheduler {
         // The run's own token for HyperHQ's tools; it is only valid while the run is running. It
         // lives in the run's private directory, never in the task folder other runs share.
         let (mcp_config, connector_programs) = self
-            .write_mcp_config(&setup, &run.id, &agent.id, Some(&task.id))
+            .write_mcp_config(&setup, &run.id, &agent.id, Some(&task.id), &place)
             .await?;
         let mut spec = RunSpec {
             run_id: run.id.clone(),
@@ -3585,7 +3618,10 @@ mod tests {
                 .claim("r-x", &hosts, &["xcode".to_string()], &[])
                 .is_some()
         );
-        let setup = f.s.process_setup("r-x", &a).await.unwrap();
+        let setup =
+            f.s.process_setup("r-x", &a, &super::super::place::Place::local())
+                .await
+                .unwrap();
         let cfg = setup
             .env
             .iter()
@@ -3619,7 +3655,10 @@ mod tests {
         let hosts = vec![remote("mac", &["xcode"])];
         let want = ["xcode".to_string()];
         assert!(f.s.hosts_board().claim("r1", &hosts, &want, &[]).is_some());
-        let setup = f.s.process_setup("r1", &a).await.unwrap();
+        let setup =
+            f.s.process_setup("r1", &a, &super::super::place::Place::local())
+                .await
+                .unwrap();
         f.s.db
             .call(|c| crate::worker::hosts::delete(c, "mac", Who::SYSTEM))
             .await
@@ -3638,7 +3677,11 @@ mod tests {
         );
         f.s.hosts_board().record("mac", true, None, now_ms());
         assert!(f.s.hosts_board().claim("r2", &hosts, &want, &[]).is_some());
-        assert!(f.s.process_setup("r2", &a).await.is_err());
+        assert!(
+            f.s.process_setup("r2", &a, &super::super::place::Place::local())
+                .await
+                .is_err()
+        );
         f.s.drop_private("r2").await;
     }
 
@@ -3745,5 +3788,149 @@ mod tests {
         );
         assert!(chat_runs(&f.s).await.is_empty(), "a refusal leaves no failed run");
         assert_eq!(f.s.hosts_board().runs_on("mac"), vec!["r-task".to_string()]);
+    }
+
+    /// An agent from an AGENT.md, saved like the API does.
+    async fn doc_agent(s: &Scheduler, md: &str) -> String {
+        let md = md.to_owned();
+        s.db.call(move |c| {
+            let doc = crate::worker::agents::parse(&md).map_err(|e| anyhow::anyhow!(e))?;
+            Ok(crate::worker::agents::save(c, None, &doc, Who::SYSTEM)
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?
+                .id)
+        })
+        .await
+        .unwrap()
+    }
+
+    fn runner_place(s: &Scheduler, run: &str, agent: &str) -> crate::worker::place::Place {
+        crate::worker::place::Place::runner(std::path::Path::new("/Users/admin"))
+            .dir(&s.run_private_dir(run), &format!("runs/{run}"))
+            .dir(&s.agent_memory_dir(agent), &format!("memory/{agent}"))
+    }
+
+    #[tokio::test]
+    async fn process_setup_for_a_runner_names_runner_paths() {
+        let f = fixture(Limits::default());
+        let vault = f.s.vault().unwrap().clone();
+        f.s.db
+            .call(move |c| {
+                vault.put(c, "api:token", "t", Who::SYSTEM)?;
+                c.execute(
+                    "INSERT INTO grants(scope, scope_id, kind, name) VALUES('department', 'general', 'secret', 'api:token')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let a = doc_agent(
+            &f.s,
+            "---\nname: mac\nmodel: fake:success\nsecrets: [api:token]\n---\np",
+        )
+        .await;
+        let t = task(&f.s, &a).await;
+        let r = f.s.enqueue(&a, &t, "assignment").await.unwrap().unwrap();
+        let rid = r.clone();
+        f.s.db.call(move |c| store::mark_running(c, &rid)).await.unwrap();
+        let place = runner_place(&f.s, &r, &a);
+        let setup = f.s.process_setup(&r, &a, &place).await.unwrap();
+        let run_dir = format!("/Users/admin/hyperhq/runs/{r}");
+        let settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&setup.settings_file).unwrap()).unwrap();
+        assert_eq!(
+            settings["autoMemoryDirectory"],
+            format!("/Users/admin/hyperhq/memory/{a}")
+        );
+        assert!(
+            setup.prompt_note.contains(&format!("{run_dir}/secrets")),
+            "{}",
+            setup.prompt_note
+        );
+        let env = |k: &str| setup.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(env("HOME"), Some(format!("{run_dir}/home")), "set even without bwrap");
+        assert_eq!(env("CLAUDE_CONFIG_DIR"), Some(format!("{run_dir}/claude-config")));
+        assert!(
+            setup.private.join("secrets").join("api:token").is_file(),
+            "files stay on the server"
+        );
+        assert!(setup.settings_file.starts_with(&setup.private));
+        f.s.drop_private(&r).await;
+    }
+
+    #[tokio::test]
+    async fn a_runner_mcp_config_uses_the_url_bridge_and_drops_stdio_connectors() {
+        let mut f = fixture(Limits::default());
+        let exe = std::path::PathBuf::from("/srv/hyperhq");
+        Arc::get_mut(&mut f.s).unwrap().cfg.mcp = Some(McpSetup {
+            exe: exe.clone(),
+            socket: "/run/x.sock".into(),
+        });
+        f.s.db
+            .call(|c| {
+                for (name, kind) in [("gh", "stdio"), ("docs", "http")] {
+                    let k: crate::worker::connectors::Connector = serde_json::from_value(serde_json::json!({
+                        "name": name, "kind": kind,
+                        "command": (kind == "stdio").then_some("/usr/local/bin/gh-mcp"),
+                        "url": (kind == "http").then_some("https://mcp.example.org"),
+                    }))?;
+                    crate::worker::connectors::save(c, &k)?;
+                    c.execute(
+                        "INSERT INTO grants(scope, scope_id, kind, name) VALUES('department', 'general', 'connector', ?1)",
+                        [name],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let a = doc_agent(
+            &f.s,
+            "---\nname: mac\nmodel: fake:success\nconnectors: [gh, docs]\n---\np",
+        )
+        .await;
+        let t = task(&f.s, &a).await;
+        let r = f.s.enqueue(&a, &t, "assignment").await.unwrap().unwrap();
+        let rid = r.clone();
+        f.s.db.call(move |c| store::mark_running(c, &rid)).await.unwrap();
+        let place = runner_place(&f.s, &r, &a);
+        let setup = f.s.process_setup(&r, &a, &place).await.unwrap();
+        let (file, programs) = f.s.write_mcp_config(&setup, &r, &a, Some(&t), &place).await.unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file.unwrap()).unwrap()).unwrap();
+        let hq = &cfg["mcpServers"]["hyperhq"];
+        assert_eq!(hq["command"], crate::worker::place::RUNNER_EXE);
+        assert_eq!(
+            hq["args"],
+            serde_json::json!([
+                "mcp-stdio",
+                "--url",
+                "@SERVER@/api/company/mcp",
+                "--token-file",
+                format!("/Users/admin/hyperhq/runs/{r}/token")
+            ])
+        );
+        assert!(cfg["mcpServers"]["docs"].is_object());
+        assert!(cfg["mcpServers"].get("gh").is_none(), "{cfg}");
+        assert!(programs.is_empty());
+        let notice: String =
+            f.s.db
+                .call(|c| {
+                    Ok(
+                        c.query_row("SELECT message FROM inbox WHERE kind='connector_missing'", [], |r| {
+                            r.get(0)
+                        })?,
+                    )
+                })
+                .await
+                .unwrap();
+        assert!(notice.contains("gh"), "{notice}");
+        // On the server the same agent still gets its local bridge.
+        let local = crate::worker::place::Place::local();
+        let setup = f.s.process_setup(&r, &a, &local).await.unwrap();
+        let (file, _) = f.s.write_mcp_config(&setup, &r, &a, Some(&t), &local).await.unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file.unwrap()).unwrap()).unwrap();
+        assert_eq!(cfg["mcpServers"]["hyperhq"]["command"], exe.display().to_string());
+        assert!(cfg["mcpServers"]["gh"].is_object());
+        f.s.drop_private(&r).await;
     }
 }
