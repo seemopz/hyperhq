@@ -279,7 +279,8 @@ downloaded with `curl`, so no quarantine flag). Subcommands:
      which also replaces the stored password.
   9. Privacy step (below). Then a self-test: the runner takes a screenshot (must not be blank)
      and reads its own window through Accessibility, and reports "ready" to HyperHQ.
-- `open` – opens the VM's screen in macOS Screen Sharing (`open vnc://admin@<vm ip>`; the guest's
+- `open` – sets the marker that keeps the cleanup after a run from closing the owner's windows
+  (see "Known limit"), then opens the VM's screen in macOS Screen Sharing (`open vnc://admin@<vm ip>`; the guest's
   own Screen Sharing, enabled in Cirrus images). The first time, the client hands the password
   to Screen Sharing so it can remember it in the keychain; `hyperhq mac password` prints it, and
   the runners page shows it to admins for the browser's "Open screen" link. `--window` restarts the VM with Tart's window instead
@@ -366,10 +367,14 @@ Homebrew. Mitigations: `max_runs = 1` by default; the run dir is deleted after t
 run the runner ends every `admin` process started during the run's time window that it did not
 start itself, except macOS' own services and the client's sessions (owner, 2026-11-29: macOS
 starts `admin` processes of its own all the time). First it shuts down the simulators booted
-during the run (`simctl shutdown`). If the owner used the VM during the run (Screen Sharing, or
-real input in Tart's window), it ends nothing and lists those processes in the run log, so it
-never closes the owner's windows. Open question: a run may be able to fake input and so switch off
-its own cleanup; the owner decides before this part is built. The
+during the run (`simctl shutdown`). If the owner used the VM during the run, it ends nothing and
+lists those processes in the runner's log, so it never closes the owner's windows. It knows this
+from a marker (owner, 2026-11-29): `/usr/local/hyperhq/in-use`, which `hyperhq mac open` sets and
+which counts for 8 hours. Input or a Screen Sharing connection may be faked by a run. The marker
+has to belong to root: the processes to end run as `admin` outside the sandbox and could create
+one that `admin` can write. With "agents may sudo" on, they can create it anyway. The cleanup is
+off unless `runner.toml` says `cleanup = true`, which only setup writes, so a runner started on a
+developer's Mac never ends their programs. The
 runner token only lets its holder take this runner's jobs, and the owner can revoke it. The VM is
 the boundary to the owner's Mac.
 

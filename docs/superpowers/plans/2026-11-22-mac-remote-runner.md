@@ -359,31 +359,115 @@ four parent folders; both signal rules go. The runner's self-check also runs `cd
 Events fails in the sandbox). `brew install` and a plain `npm install -g` fail; use `npx` or
 `npm install -g --prefix "$HOME/.npm-global"`. Commit `fix(runner): tell agents what works on the Mac`
 
-## S4b-2: Launcher, cleanup and release (`feat/runner-launcher`) – outline, after S4b-1
+## S4b-2: Launcher, cleanup and release (`feat/runner-launcher`) – detailed, after S4b-1
 
-- **Launcher** (Swift, one file): a child process, never exec. It restarts the runner on exit,
-  passes SIGTERM on and ends the runner before it exits. The path to the runner is fixed (no
-  override in release builds). It has its own version, and `hyperhq mac upgrade` replaces it only
-  when that version changes. It can ask for one permission at a time and report both (for S6), so
-  that it does not have to change again for the privacy step. The LaunchAgent plist ships with
-  `KeepAlive`, Aqua sessions only and an exit timeout longer than the launcher's stop.
-- **Runner stops cleanly:** on SIGTERM it ends its runs. It also exits when the launcher that
-  started it is gone.
-- **Cleanup after a run** (macOS): a pure function over process lists, with the spike's snapshots
-  as fixtures. "New" means (pid, start time) was not there before. Keep macOS' own service folders
-  seen in the snapshots, and descendants of sshd, the guest agent and the runner; never keep `/bin`
-  or `/usr/bin`. First shut down the simulators booted during the run (CoreSimulator's own
-  `simctl`, with a timeout). Only log while another run is active. **Owner decision first:** how
-  the runner knows the owner is using the VM. Input and Screen Sharing (approved) may be faked by a
-  run; the alternative is a marker that `hyperhq mac open` sets and runs cannot write.
+Branched from `fix/runner-after-spike`. Not pushed before S4b-1 is merged.
+
+**Rules for this slice**
+- **Nothing here may touch a developer's own Mac.** `cargo test` starts real runners under the
+  developer's user, one of them sandboxed. So the cleanup, including the simulator shutdown, runs
+  only with `cleanup = true` in `runner.toml`. The default is off, no test sets it, and only
+  `hyperhq mac setup` (S6) writes it. Tests signal only processes they started.
+- `unsafe` stays forbidden and no crate is added, so libproc is out. `ps` names are argv[0], which
+  any program can choose (tried: a `sleep` shows up as `/usr/libexec/…`). Identity (pid, parent,
+  uid, start time) comes from `ps`, the program's real path from `/usr/sbin/lsof -d txt`, first entry.
+- Stop times are nested: the runner is done after at most 15 s, the launcher kills it after 20 s,
+  and the LaunchAgent has `ExitTimeOut` 30.
+
+### Task 4b2.1: The runner stops cleanly
+- `hyperhq runner --launcher-pid <pid>`: a stop begins on SIGTERM or SIGINT, or when the runner's
+  parent is no longer `<pid>` (checked every second).
+- A stop takes no new jobs, sends SIGTERM to every run's group and SIGKILL after 5 s, uploads and
+  reports as usual, and exits 0 after at most 15 s in total. Groups still alive are killed first.
+- A run ended this way reports `"runner_stopped": true` (default false). It arrives as a field of
+  `Exit`, and `supervise` sets `StopReason::HostLost` if no stop was under way. So the run is
+  requeued without an attempt. Without this, a clean stop counts as a crash (the run is missing in
+  two polls). A separate stop message could lose the race against the exit in `supervise`. If the
+  server cannot be reached within the 15 s, the run still ends as a crash or, after 60 s, as lost.
+- Tests: the exit field gives `HostLost` and keeps the attempt, but a run with a success result
+  stays a success; e2e `a_stopped_runner_ends_its_cli_and_its_run_is_requeued` and
+  `a_runner_whose_launcher_is_gone_stops`.
+- Commit `feat(runner): stop cleanly and end with the launcher`
+
+### Task 4b2.2: Launcher app
+- `mac/launcher/`: `main.swift`, `Info.plist` (own version, independent of HyperHQ's),
+  `dev.hyperhq.runner.plist` and `build.sh`, which builds and ad-hoc signs the app into a given
+  folder.
+- It starts `/usr/local/hyperhq/bin/hyperhq runner --launcher-pid <own pid>` as a child (never
+  exec), waits 2 s and starts it again when it exits. On SIGTERM it passes the signal on, waits up
+  to 20 s, then sends SIGKILL and exits. Only a test build (`-D TEST_CHILD`) takes another child path.
+- `--status` prints both grants. `--request screen|accessibility` asks for exactly one. Nothing
+  asks on a normal start. Whether a call from a shell reports the app's own grants or the shell's
+  has to be checked on the VM; if it is the shell's, S6 starts the app through launchd for this.
+- LaunchAgent: `KeepAlive`, `LimitLoadToSessionType` Aqua, `ProcessType` Interactive, `ExitTimeOut` 30.
+- Tests (macOS only, with a test build in a temp folder and a shell script as the child): the child
+  is restarted, SIGTERM reaches it, and one that ignores SIGTERM is killed. `plutil -lint` checks
+  both plists.
+- `ci.yml`: add `mac/` to the `macos` filter; the macOS job runs these tests.
+- Commit `feat(runner): launcher app that holds the privacy grants`
+
+### Task 4b2.3: Cleanup after a run
+- `runner/cleanup.rs`. A pure function gets the processes before and after the run, the real paths
+  and the runner's pid, and returns the processes to end: the runner user's processes whose (pid,
+  start time) is new, except
+  - the runner and its descendants, and descendants of a root-owned `sshd` or of the guest agent.
+    The guest agent only counts if it was there before the run and has its known path;
+  - Apple's own services: parent launchd, and a real path below one of a short list of service
+    folders. Nothing in `/bin`, `/usr/bin` or a `usr/bin` inside a framework (Ruby's, for
+    example), no app in `/System/Applications`, not `jsc`. The list comes from snapshots.
+- **New snapshots:** the spike recorded `ps` names. Record idle, GUI and build before and after
+  again on the VM, with real paths, and use those as fixtures before fixing the list.
+- **Simulators:** before and after the run, ask CoreSimulator's own `simctl` (its path is checked
+  on the VM, never through `xcrun`) for booted devices as JSON, with a timeout. Shut down the ones
+  that are new, then take the second snapshot.
+- A process is checked again (same start time) right before it is signalled: SIGTERM, then SIGKILL
+  after 2 s.
+- **Only log, end nothing and shut nothing down** while another run is active, or if the owner used
+  the VM during the run. What was ended, or would have been, goes into the runner's log.
+- **How the runner knows (owner, 2026-11-29: a marker, not input or Screen Sharing):**
+  `/usr/local/hyperhq/in-use`, a regular file (not a link) **owned by root**. A file `admin` could
+  write would not do: the processes this cleanup is for run as `admin` outside the sandbox and
+  could create it. `hyperhq mac open` (S6) sets it over SSH with `admin`'s password from the
+  owner's keychain. Screen Sharing does not tell the client when it is closed, so the marker counts
+  for 8 hours from its modification time: it protects a run if it was set less than 8 hours before
+  the run started, or at any time up to the cleanup. `/usr/local` and `/usr/local/hyperhq` must
+  belong to root as well (check on the VM).
+- **Until S6** nobody sets the marker automatically. Someone who uses the VM by hand sets it there
+  with `sudo touch /usr/local/hyperhq/in-use`. While passwordless sudo is on (until S6, or with
+  "agents may sudo"), an escaped process can set it too.
+- Known limits: an escaped process can add an SSH key for `admin`, log in over SSH and hide below
+  `sshd`. An Apple program that runs scripts and is not on the exclusion list is kept.
 - **Apps that come back:** after a VM restart, an app a run had opened was running again (parent
-  launchd, started at boot). Probably macOS reopening apps at login; not confirmed. The cleanup has
-  to cover apps the run opened, and setup may have to turn the reopening off.
-- **Release:** a macOS arm64 job with its own checksum file. `ops/update.sh` checks `SHA256SUMS` with
-  `--strict`, so that file stays Linux-only. Tell the owner when the job runs and how long it takes
-  before the push. Add the launcher's path to the `macos` filter in `ci.yml`.
-- **On the VM:** a connected Screen Sharing session; whether synthetic key and mouse events reset
-  `HIDIdleTime`; a new Screen Recording grant without a restart; the real runner under the launcher.
+  launchd, started at boot). Probably macOS reopening apps at login; not confirmed. Ending the app
+  after the run may be enough. Check it on the VM; otherwise setup (S6) turns the reopening off.
+- Tests: the fixtures (idle gives nothing to end, an opened app and Xcode's helpers are ended), a
+  faked name is ended, each exception, a reused pid, another active run; the marker (owned by root
+  or not, a link, age); with `cleanup` off nothing is listed or ended. Ownership is a parameter of
+  the pure function, because tests cannot create root's files. The ending itself is tested on a
+  process the test starts.
+- Commit `feat(runner): end what a run leaves behind`
+
+### Task 4b2.4: macOS release
+- `scripts/package-macos.sh <tag> <out>`: release build, launcher, LaunchAgent plist →
+  `hyperhq-<tag>-aarch64-apple-darwin.tar.gz` and `SHA256SUMS-macos`. `ops/update.sh` checks
+  `SHA256SUMS` with `--strict`, so that file stays Linux-only. Run the script here to test it.
+- `release-please.yml`: an `artifacts-macos` job on `macos-15` with the same condition as
+  `artifacts`, so a manual run builds it as well. If it fails, the Linux package is not affected. A
+  manual run for a tag without the script skips the macOS package with a notice.
+- Check the deployment targets of both binaries. Before the push, tell the owner that the job runs
+  on each release and on a manual run, and about how long it takes.
+- Commit `ci(release): macOS package with runner and launcher`
+
+### Task 4b2.5: On the VM
+- Installing the new launcher as root replaces the spike's and loses both grants, so the owner
+  clicks them again. **Ask first** and do it once, when everything else is ready. The root-owned
+  binary and the LaunchAgent go in the same step. Keep a copy of the spike's launcher.
+- Before any run with `cleanup = true` there, tell the owner: using the VM's window meanwhile needs
+  the marker.
+- Check: the real runner under the launcher, a clean stop (`launchctl bootout`), killing the
+  launcher and the runner, a cleanup with and without the marker, the reopened app, a new Screen
+  Recording grant without a restart, and `--status` from a shell. A connected Screen Sharing
+  session and synthetic input no longer need a test, because they are not used as signals.
 
 ## S5: sudo (`feat/runner-sudo`) – outline
 
@@ -400,6 +484,10 @@ Accessibility API (System Events fails in the sandbox). Write a short design fir
 output and how to address elements. Test typing on the VM. Then update `MAC_NOTE`.
 
 ## S6: Mac client (`feat/mac-client`) – outline
+
+From S4b-2: setup writes `cleanup = true` into `runner.toml`, makes sure `/usr/local/hyperhq` belongs
+to root, and `open` sets the marker `/usr/local/hyperhq/in-use` (as root, `touch`) before it opens
+the screen. If it cannot set the marker, it says so and does not open the screen.
 
 From the spike:
 - **Guest agent:** install a root-owned copy of `tart-guest-agent` outside Homebrew, point the root
