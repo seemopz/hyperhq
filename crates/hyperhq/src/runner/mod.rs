@@ -18,6 +18,8 @@ use std::time::Duration;
 
 use anyhow::Context;
 use base64ct::{Base64, Encoding};
+use nix::errno::Errno;
+use nix::fcntl::{Flock, FlockArg};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use serde::Deserialize;
@@ -176,6 +178,67 @@ fn self_check(data: &Path, dirs: &(PathBuf, PathBuf)) -> Result<(), String> {
 }
 
 pub(super) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+/// When `pid` started, as `ps` prints it: with the pid it names one process, because pids are
+/// reused. `None` when it is gone.
+fn started(pid: i32) -> Option<String> {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Notes the process group of a run's CLI in `pids/<run>`, which runs cannot write: a run can kill
+/// the runner, and the next one must find the CLI that nobody watches any more.
+pub(super) fn record_group(data: &Path, run: &str, pgid: i32) -> anyhow::Result<()> {
+    let start = started(pgid).context("the CLI ended before it could be noted")?;
+    job::private_dir(&data.join("pids"))?;
+    job::write_private(&data.join("pids").join(run), format!("{pgid} {start}").as_bytes())?;
+    Ok(())
+}
+
+pub(super) fn forget_group(data: &Path, run: &str) {
+    let _ = std::fs::remove_file(data.join("pids").join(run));
+}
+
+/// Ends the CLIs an earlier runner left behind: every noted group whose leader is still the same
+/// process.
+// shortcut: misses processes in groups of their own and groups whose leader has ended; the
+// cleanup after a run (slice S4b-2) has to end those.
+fn end_leftover_groups(data: &Path) {
+    for e in std::fs::read_dir(data.join("pids")).into_iter().flatten().flatten() {
+        let text = std::fs::read_to_string(e.path()).unwrap_or_default();
+        if let Some((pgid, start)) = text.split_once(' ')
+            && let Ok(pgid) = pgid.parse::<i32>()
+            // 0, 1 and negative numbers would signal far more than one group.
+            && pgid > 1
+            && started(pgid).as_deref() == Some(start)
+        {
+            tracing::warn!(run = ?e.file_name(), pgid, "ending a CLI an earlier runner left behind");
+            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+        }
+        let _ = std::fs::remove_file(e.path());
+    }
+}
+
+/// The lock that keeps a second runner out: it would take jobs with the same token and wipe the
+/// files of live runs. Held until the process ends, however it ends.
+fn lock_runner(data: &Path) -> anyhow::Result<Flock<std::fs::File>> {
+    let path = data.join("runner.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, e)| match e {
+        Errno::EWOULDBLOCK => anyhow::anyhow!("another runner is already running ({} is locked)", path.display()),
+        e => anyhow::anyhow!("locking {}: {e}", path.display()),
+    })
+}
 
 fn signal_of(name: &str) -> Signal {
     match name {
@@ -374,6 +437,10 @@ pub async fn run(home: &Path, no_sandbox: bool) -> anyhow::Result<()> {
         .canonicalize()
         .with_context(|| format!("the home folder {}", home.display()))?;
     let data = home.join("hyperhq");
+    std::fs::create_dir_all(&data).with_context(|| format!("creating {}", data.display()))?;
+    // Before anything else: below, what earlier runs left behind is ended and deleted.
+    let _lock = lock_runner(&data)?;
+    end_leftover_groups(&data);
     // Every run goes through Seatbelt unless told otherwise; a runner whose sandbox fails its
     // self-check says so and gets no work (and refuses any it gets).
     let (sandbox, sandbox_ok, sandbox_detail) = if no_sandbox {
@@ -381,10 +448,8 @@ pub async fn run(home: &Path, no_sandbox: bool) -> anyhow::Result<()> {
     } else {
         match crate::run::sandbox::darwin_dirs()
             .map_err(|e| format!("{e:#}"))
-            .and_then(|d| {
-                std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
-                self_check(&data, &d).map(|()| d)
-            }) {
+            .and_then(|d| self_check(&data, &d).map(|()| d))
+        {
             Ok(d) => (Some(d), true, "seatbelt".to_owned()),
             Err(e) => {
                 tracing::error!("the sandbox does not work here, so this runner takes no work: {e}");
@@ -510,5 +575,39 @@ mod tests {
             "{path}"
         );
         assert_eq!(run_path(Path::new("/Users/admin"), Some("/a:/b".into())), "/a:/b");
+    }
+
+    #[test]
+    fn a_recorded_group_with_another_start_time_is_left_alone() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let d = tempfile::tempdir().unwrap();
+        let sleeper = || {
+            let mut c = std::process::Command::new("/bin/sleep");
+            c.arg("30").process_group(0).spawn().unwrap()
+        };
+        let (mut ours, mut reused) = (sleeper(), sleeper());
+        record_group(d.path(), "r1", ours.id() as i32).unwrap();
+        record_group(d.path(), "r2", reused.id() as i32).unwrap();
+        // The pid of r2 went to another process since.
+        let file = d.path().join("pids/r2");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let (pgid, _) = text.split_once(' ').unwrap();
+        std::fs::write(&file, format!("{pgid} Mon Jan  1 00:00:00 2001")).unwrap();
+        // Neither a damaged record nor "every process" (0, 1, negative) may be signalled.
+        for (name, bad) in [
+            ("bad", "x"),
+            ("zero", "0 x"),
+            ("one", "1 x"),
+            ("neg", "-5 x"),
+            ("empty", ""),
+        ] {
+            std::fs::write(d.path().join("pids").join(name), bad).unwrap();
+        }
+        end_leftover_groups(d.path());
+        assert_eq!(ours.wait().unwrap().signal(), Some(9), "the leftover group ends");
+        assert!(reused.try_wait().unwrap().is_none(), "the other process goes on");
+        assert_eq!(std::fs::read_dir(d.path().join("pids")).unwrap().count(), 0);
+        reused.kill().unwrap();
+        reused.wait().unwrap();
     }
 }

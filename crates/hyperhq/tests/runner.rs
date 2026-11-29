@@ -217,6 +217,83 @@ async fn a_file_the_server_refuses_does_not_block_the_runner() {
     support::terminate(&mut runner);
 }
 
+/// Starts a runner in an existing home, as launchd would after a crash.
+fn restart_runner(home: &Path) -> Child {
+    Command::new(support::hyperhq_bin())
+        .args(["runner", "--no-sandbox", "--home"])
+        .arg(home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("RUST_LOG", "warn")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Whether `pid` still runs (a zombie has ended).
+fn alive(pid: u32) -> bool {
+    let out = Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+/// The pid of the one CLI that ran for `task` on the runner.
+async fn cli_pid(home: &Path, task: &str) -> u32 {
+    let dir = runner_task_dir(home, task).join(".fake-claude");
+    wait_for("the CLI's record", || {
+        let dir = dir.clone();
+        async move {
+            std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.strip_suffix(".json")?.parse().ok()
+            })
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_second_runner_refuses_to_start_and_leaves_the_first_alone() {
+    let s = Stack::start("").await;
+    let (home, mut runner) = start_runner(&s, "mac", "").await;
+    let a = mac_agent(&s, "ios", "results_then_hang").await;
+    let t = s.task(Some(&a)).await;
+    let pid = cli_pid(home.path(), &t).await;
+    let runs = || std::fs::read_dir(home.path().join("hyperhq/runs")).unwrap().count();
+    assert_eq!(runs(), 1);
+    let mut second = restart_runner(home.path());
+    let status = wait_for("the second runner to give up", || {
+        let ended = second.try_wait().unwrap();
+        async move { ended }
+    })
+    .await;
+    assert!(!status.success());
+    let mut err = String::new();
+    std::io::Read::read_to_string(&mut second.stderr.take().unwrap(), &mut err).unwrap();
+    assert!(err.contains("another runner is already running"), "{err}");
+    assert!(alive(pid), "the first runner's CLI goes on");
+    assert_eq!(runs(), 1, "and keeps its files");
+    support::terminate(&mut runner);
+}
+
+#[tokio::test]
+async fn a_killed_runner_leaves_no_cli_running_after_its_restart() {
+    let s = Stack::start("").await;
+    let (home, mut runner) = start_runner(&s, "mac", "").await;
+    let a = mac_agent(&s, "ios", "results_then_hang").await;
+    let t = s.task(Some(&a)).await;
+    let pid = cli_pid(home.path(), &t).await;
+    runner.kill().unwrap();
+    runner.wait().unwrap();
+    assert!(alive(pid), "nobody watches this CLI now");
+    let mut again = restart_runner(home.path());
+    wait_for("the leftover CLI to end", || async move { (!alive(pid)).then_some(()) }).await;
+    support::terminate(&mut again);
+}
+
 /// The real Seatbelt sandbox (macOS): a run works in its folders, and a write to the runner's
 /// token fails.
 #[cfg(target_os = "macos")]

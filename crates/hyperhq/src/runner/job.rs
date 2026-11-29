@@ -22,11 +22,11 @@ const STDERR_TAIL: usize = 16 * 1024;
 const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
-fn private_dir(p: &Path) -> std::io::Result<()> {
+pub(super) fn private_dir(p: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(p)
 }
 
-fn write_private(p: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_private(p: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     std::fs::OpenOptions::new()
         .write(true)
@@ -494,6 +494,12 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
     if let Some(l) = r.lock().get_mut(id) {
         l.pgid = pgid;
     }
+    if let Some(pgid) = pgid
+        && let Err(e) = super::record_group(&r.data, id, pgid)
+    {
+        // Without the note this CLI could outlive a killed runner; the run itself is fine.
+        tracing::warn!(run = %id, "noting the CLI's process group failed: {e:#}");
+    }
     let mut stdin = child.stdin.take().expect("piped stdin");
     tokio::spawn(async move {
         while let Some(Some(bytes)) = input.recv().await {
@@ -551,6 +557,7 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
         // Whatever the CLI left behind in its group goes with it.
         let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
     }
+    super::forget_group(&r.data, id);
     if open {
         let drain = async {
             while let Ok(n) = out.read_until(b'\n', &mut line).await {
