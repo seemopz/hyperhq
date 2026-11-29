@@ -153,13 +153,16 @@ can do anything inside the VM. The VM stays the boundary to the owner's Mac.
   its own and the previous one, so a server release does not stop Mac runs. Only a missing pinned
   CLI version makes the runner "not ready" until `hyperhq mac upgrade`. Self-update of the runner
   is a later change.
-- **Toolchains and caches are shared and writable for runs.** The images bring Homebrew, Node 24,
-  pnpm, yarn, mise, rbenv, gh, cmake (base) and Xcode tools, SwiftLint, xcodes (xcode); no Rust.
-  Runs may install and cache toolchains: the profile allows writes to `/opt/homebrew`, `~/.cargo`,
-  `~/.rustup`, `~/.npm`, `~/Library/pnpm`, `~/.cache`, `~/.local/share/mise` (list the builder's
-  to extend). Builds stay fast and an agent can `brew install` or `rustup` what it needs. Trade:
-  a run can change the tools later runs use – accepted like the shared DerivedData; `reset`
-  restores the image. Runner binary, launcher, CLI, shell profiles and LaunchAgents stay
+- **Toolchains and caches in the home are shared and writable for runs; Homebrew is read-only**
+  (owner, 2026-11-29). The images bring Homebrew, Node 24, pnpm, yarn, mise, rbenv, gh, cmake
+  (base) and Xcode tools, SwiftLint, xcodes (xcode); no Rust. Runs may install and cache
+  toolchains: the profile allows writes to `~/.cargo`, `~/.rustup`, `~/.npm`, `~/Library/pnpm`,
+  `~/.cache`, `~/.local/share/mise` (list the builder's to extend). Builds stay fast and an agent
+  can `rustup` what it needs. Trade: a run can change the tools later runs use – accepted like the
+  shared DerivedData; `reset` restores the image. Runs use `/opt/homebrew` but cannot write it:
+  login shells commonly load it (`brew shellenv`), so a changed `brew` would run in them, against
+  the anti-goal above. `brew install` needs an approved command (`request_sudo`, run as `admin`,
+  see "Root helper"). A separate Homebrew per task is not planned. Runner binary, launcher, CLI, shell profiles and LaunchAgents stay
   protected.
 - **Privacy grants are given to a small launcher app, not to the runner binary.** Screen
   Recording and Accessibility (needed for screenshots and clicks) are tied to the code signature
@@ -310,7 +313,9 @@ scope: this runner's approved sudo commands). It does not listen locally: it fet
 commands from the server itself, so nothing in the VM can hand it a command. It runs each as root
 in the run's working directory with a timeout and posts the output, which the server returns to
 the agent's `request_sudo` call (the call waits up to the approval timeout). It also applies the "agents may sudo" setting it
-receives from the server: writes or removes `/etc/sudoers.d/admin-nopasswd`.
+receives from the server: writes or removes `/etc/sudoers.d/admin-nopasswd`. Exception: Homebrew
+refuses `brew install` as root, so the helper runs an approved `brew` command as `admin`, still
+outside the run's sandbox.
 
 **Known limit:** a process a run starts through LaunchServices (`open App.app`) or `launchctl
 submit` is started by launchd, outside the run's Seatbelt profile, as `admin`. Opening the built

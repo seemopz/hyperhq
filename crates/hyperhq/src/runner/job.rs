@@ -88,8 +88,9 @@ pub(super) fn write_memory(dir: &Path, files: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// git from the system, never through PATH: a run can write `/opt/homebrew/bin` (spec), and this
-/// git runs outside the sandbox with the run's GitHub token.
+/// git from the system, never through PATH: this git runs outside the sandbox with the run's
+/// GitHub token. Homebrew is read-only for runs, but not for a process a run starts through
+/// LaunchServices (the spec's known limit), and runs can write `~/.cargo/bin`.
 const GIT: &str = "/usr/bin/git";
 
 /// The task (or chat) folder and the workdir must be what they claim: real folders below
@@ -120,7 +121,8 @@ pub(super) fn check_task_paths(data: &Path, task_dir: &Path, workdir: &Path) -> 
 }
 
 /// The CLI to run: the one runner.toml names, else the pinned version from the root-owned
-/// install. Never a PATH lookup: a run could plant a `claude` in `/opt/homebrew/bin`.
+/// install. Never a PATH lookup, for the same reason as `GIT`: a `claude` planted there would
+/// get later runs' credentials.
 pub(super) fn program(fixed: Option<&PathBuf>, version: Option<&str>) -> anyhow::Result<PathBuf> {
     if let Some(p) = fixed {
         return Ok(p.clone());

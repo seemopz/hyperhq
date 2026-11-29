@@ -157,10 +157,9 @@ pub struct MacPaths {
     pub rw_paths: Vec<PathBuf>,
 }
 
-/// Toolchains and caches runs may write (shared by all runs in the VM; spec: accepted, `reset`
-/// restores the image). Relative ones are below the home.
+/// Toolchains and caches below the home that runs may write (shared by all runs in the VM; spec:
+/// accepted, `reset` restores the image). Homebrew is not one of them: login shells load it.
 const MAC_TOOLCHAINS: &[&str] = &[
-    "/opt/homebrew",
     "Library/Developer",
     "Library/Caches",
     ".cargo",
@@ -189,16 +188,7 @@ pub fn seatbelt_profile(m: &MacPaths) -> String {
         .chain(&m.rw_paths)
         .map(|p| sub(p))
         .collect();
-    let tools: Vec<String> = MAC_TOOLCHAINS
-        .iter()
-        .map(|t| {
-            sub(&if t.starts_with('/') {
-                PathBuf::from(t)
-            } else {
-                m.home.join(t)
-            })
-        })
-        .collect();
+    let tools: Vec<String> = MAC_TOOLCHAINS.iter().map(|t| sub(&m.home.join(t))).collect();
     let closed: Vec<String> = ["runs", "tasks", "chats", "memory"]
         .iter()
         .map(|d| sub(&data.join(d)))
@@ -453,7 +443,6 @@ mod tests {
             "(param \"TMP\")",
             "(param \"CACHE\")",
             "/Users/admin/Library/Developer",
-            "/opt/homebrew",
             "/dev/ptmx",
             "#\"^/dev/ttys[0-9]+$\"",
             "(literal \"/dev/stdout\")",
@@ -462,6 +451,10 @@ mod tests {
         ] {
             assert!(p[allow_writes..deny_others].contains(w), "{w} writable\n{p}");
         }
+        assert!(
+            !p.contains("/opt/homebrew"),
+            "no rule reopens Homebrew for writing\n{p}"
+        );
         assert!(
             p.ends_with("(deny signal)\n(allow signal (target same-sandbox))\n"),
             "{p}"
@@ -536,5 +529,16 @@ mod tests {
             "build tools write to the terminal streams"
         );
         assert_eq!(std::fs::read_to_string(data.join("token")).unwrap(), "ghq_rk_x");
+        // Homebrew is this machine's real one: only open an existing file for appending and write
+        // nothing. Without the sandbox that works, so a refusal comes from the profile.
+        let brew = std::path::Path::new("/opt/homebrew/bin/brew");
+        if std::fs::OpenOptions::new().append(true).open(brew).is_ok() {
+            let read = sh(format!("head -c 1 '{}'", brew.display()));
+            assert!(read.status.success(), "Homebrew stays readable");
+            let open = sh(format!(": >> '{}'", brew.display()));
+            assert!(!open.status.success(), "Homebrew is read-only for runs");
+        } else {
+            eprintln!("no writable {} here: the Homebrew check was skipped", brew.display());
+        }
     }
 }

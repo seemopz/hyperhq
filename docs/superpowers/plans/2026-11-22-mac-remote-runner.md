@@ -290,7 +290,7 @@ Contract from S2b (the server relies on it):
 
 Ruling: S4 is split. S4a is what this Mac and CI can prove. S4b (`HyperHQ Runner.app` launcher, ending the run's leftover `admin` processes, the macOS release asset) waits for the spike on `hq-ios` (spike items 1, 2, 5), because the launcher's design depends on how macOS ties the privacy grants to it.
 
-- `run/sandbox.rs`: `pub struct MacPaths { home, run_dir, work_dir /*task or chat folder*/, workdir, memory_dir, rw_paths: Vec<PathBuf> }` and `pub fn seatbelt_profile(m: &MacPaths) -> String` in the spec's rule order. `TMP`/`CACHE` come as `(param …)`. Toolchain folders: `/opt/homebrew`, `~/.cargo`, `~/.rustup`, `~/.npm`, `~/Library/pnpm`, `~/.cache`, `~/.local/share/mise`. Paths are quoted and escaped.
+- `run/sandbox.rs`: `pub struct MacPaths { home, run_dir, work_dir /*task or chat folder*/, workdir, memory_dir, rw_paths: Vec<PathBuf> }` and `pub fn seatbelt_profile(m: &MacPaths) -> String` in the spec's rule order. `TMP`/`CACHE` come as `(param …)`. Writable toolchain folders: `~/.cargo`, `~/.rustup`, `~/.npm`, `~/Library/pnpm`, `~/.cache`, `~/.local/share/mise`; `/opt/homebrew` is read-only for runs (owner, 2026-11-29). Paths are quoted and escaped.
 - Server (`remote_job`): adds `profile.sb` to the run's files. The env gets `TMPDIR` and `CLAUDE_CODE_TMPDIR` = `<run>/tmp`, plus `XCODE_XCCONFIG_FILE` = `<run>/xcode.xcconfig` with `ENABLE_USER_SCRIPT_SANDBOXING = NO`. The job gets `cli_version`, the pinned version, which the worker reads from the CLI path (`…/<version>/bin/claude`, `RuntimeAdapter::version`).
 - Runner: without `--no-sandbox`, a self-check runs at start. It renders a profile for two temporary folders, then checks that writing inside works and writing into the other one is refused. Every CLI runs as `sandbox-exec -f <run>/profile.sb -D TMP=… -D CACHE=… <cli> <args>`. Before the run, `.claude` in the task folder and the workdir becomes an empty folder. The CLI is `/usr/local/hyperhq/cli/<cli_version>/bin/claude` unless `claude` is set in `runner.toml`. The poll reports `sandbox {ok, detail}`, `cli_versions` and `cli_fixed`.
 - Usable (`runners::usable`): a runner without the pinned CLI version, and not using a fixed `claude`, waits with "runner X lacks CLI <v>: hyperhq mac upgrade".
@@ -306,10 +306,13 @@ Ruling: S4 is split. S4a is what this Mac and CI can prove. S4b (`HyperHQ Runner
 
 `HyperHQ Runner.app` (LaunchAgent in `admin`'s GUI session, starts `hyperhq runner` and restarts it), ending a run's leftover processes unless Screen Sharing is connected, the `aarch64-apple-darwin` release asset with sha256. Spike items 1, 2, 3, 5 decide its shape.
 
+Also check on the VM, with `/opt/homebrew` read-only for runs: do normal builds (Xcode, SwiftPM, Rust, Node) still work, and does `npm install -g` fail because Node comes from Homebrew (its global prefix would be there)? A separate Homebrew per task is out of scope: neither build nor test it.
+
 ## S5: sudo (`feat/runner-sudo`) – outline
 
 - Migration `034_runner_sudo.sql`: `sudo_requests (id, runner_id, run_id, command, reason, status, output, created_ms, decided_ms)` (approval rows reuse the inbox).
 - MCP tool `request_sudo(command, reason)` (runner runs only) → approval → on approve the root helper fetches it (`POST runner/root/poll`, own token `ghq_rr_<slug>_…`), runs it as root in the run's workdir with a timeout, posts output; the tool call waits up to the approval timeout.
+- Homebrew refuses `brew install` as root (`check-run-command-as-root` in `brew.sh`, checked in 7.0.17), and runs have it read-only. The helper therefore has to run an approved `brew` command as `admin`, outside the run's sandbox. Test: an approved `brew install` runs as `admin`, other commands as root.
 - "agents may sudo": runner setting; the root helper writes/removes `/etc/sudoers.d/admin-nopasswd`; `max_runs` forced to 1 (higher only with a warning flag).
 - Tests: approve → output returned; deny → refusal; sudo on → `max_runs` 1; root token cannot poll jobs and vice versa.
 
