@@ -115,7 +115,8 @@ uid, or `hq-<slug>` for company `<slug>` only.
 | Task/chat folder cleanup, protocol pruning | worker | 1 h | `src/worker/mod.rs:136` |
 | Company DB snapshot | worker | 6 h | `src/db/mod.rs:150` |
 | Instance DB snapshot | front | 6 h | `src/front.rs:674` |
-| Telegram poll (`getUpdates` long poll, replies and answers to open questions → task comments, buttons → decisions, §8.1) | front | continuous (25 s long poll; 5 → 60 s backoff on errors; 30 s sleep without a token) | `src/telegram.rs` |
+| Telegram poll (`getUpdates` long poll, replies and answers to open questions → task comments, buttons → decisions, messages → the open chat with an agent, §8.1) | front | continuous (25 s long poll; 5 → 60 s backoff on errors; 30 s sleep without a token) | `src/telegram.rs` |
+| Telegram answers (reads followed agent chats, sends new answers, §8.1) | front | 2 s (after trouble, that chat pauses 2 → 60 s, or as long as Telegram's 429 asks) | `src/telegram/agent_chat.rs` |
 | Claude CLI version check (`cli_latest`, a notice per new version) | front | 24 h | `src/system.rs` |
 
 ---
@@ -200,7 +201,8 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `instance_audit` | 002 | Append-only (triggers abort UPDATE/DELETE) log of instance actions. |
 | `cli_versions` | 003 | Installed CLI versions: `candidate` / `active` / `previous` / `failed`. |
 | `user_channels` | 004 | Each person's notification channels, one JSON config per kind. |
-| `telegram_sent` | 011, 012 | Every Telegram message sent: `(bot_id, chat_id, message_id)` → company, task, kind, person, and the item its buttons decide (`ref_id`: approval, plan, mail, gate request, proposal or held task). Maps a reply to its task and a press to its item; rows older than 30 days are deleted on insert. |
+| `telegram_sent` | 011, 012 | Every Telegram message sent: `(bot_id, chat_id, message_id)` → company, task, kind, person, and the item its buttons decide (`ref_id`: approval, plan, mail, gate request, proposal or held task); for an agent's answer (kind `chat`), `ref_id` is its HyperHQ chat. Maps a reply to its task or chat and a press to its item; rows older than 30 days are deleted on insert. |
+| `telegram_chats` | 013 | The agent chat each person has open in Telegram: bot, Telegram chat, company, HyperHQ chat, agent name, when their last message was sent while answers are passed on (`follow_ms`, else 0) and the last answer passed on (`last_id`). Deleted by `/stop` and when Telegram is unlinked or linked again. |
 | `system_notices` | 007 | System inbox: one row per subject (`key`, e.g. `cli_update:<v>`), open until dismissed, installed or superseded. |
 
 ### Company database (`companies/<slug>/company.db`, owned by its worker)
@@ -271,6 +273,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/ldap.rs` | LDAP (LLDAP) sign-in: service bind, search, user bind; group → role mapping. |
 | `src/notify.rs` | Notification channels (webhook, Telegram, e-mail, Web Push), per-person channel API, SSRF-safe resolver, delivery endpoint for workers. |
 | `src/telegram.rs` | Two-way Telegram: link code endpoint `POST /api/me/channels/telegram/link`, `/start <code>` linking, the `getUpdates` poll loop, replies to notifications and answers to open questions posted as task comments and button presses decided through the worker, as the person. |
+| `src/telegram/agent_chat.rs` | Chatting with an agent from Telegram: `/chat`, `/stop`, messages to the open chat, and the loop that passes answers on. |
 | `src/notify_settings.rs` | The instance's transports (public URL, bot token, SMTP) set on the System page, sealed in `instance.db`. |
 | `src/cli.rs` | Pinned CLI versions: install into `data_dir/cli/<v>`, probe, activate, roll back, per-company pin; latest-version check; probe token. |
 | `src/setup.rs` | `hyperhq setup`, the first-run wizard (root): asks everything, prepares and checks (OS user, sandbox, CLI probe), then writes through `admin …` children run as each file's owner (`runuser`); the company-side admin commands. |
@@ -925,6 +928,7 @@ worker: mark sent / back off 10 s·2^n up to 1 h; give up after 20 attempts (inb
   ```
   front poll_loop: getUpdates ──▶ handle: private chats only, verified channel → active person
        reply_to_message ──▶ telegram_sent → (company, task) of that person
+       no reply, or a reply to an agent's answer, with a chat open ──▶ POST /chats/<id>/messages
        no reply ──▶ GET /inbox + /tasks/<id> as that person: open questions in telegram_sent
                     one ──▶ its task · several ──▶ bot asks with buttons, a press picks the task
        ──▶ POST /tasks/<id>/comments as that person, x-hyperhq-via: telegram ──▶ bot answers in the chat
@@ -937,6 +941,8 @@ worker: mark sent / back off 10 s·2^n up to 1 h; give up after 20 attempts (inb
   person is looked up in LDAP again before either acts (role pushed when it changed). Old rows
   without `verified` still get notifications. One bot token, one poller: a
   webhook or second poller makes Telegram answer 409 (logged once).
+  `/chat` and `/stop` start and end one HyperHQ chat per person (`telegram_chats`). Answers come
+  back through `relay_loop`, which reads `GET /chats/<id>` as the person until the process ends.
 - People manage channels at `/api/me/channels…` and test them with `…/test`; `public_url` builds
   links to tasks.
 - The transports (`public_url`, bot token, SMTP) come from `[notify]` or, part by part where the

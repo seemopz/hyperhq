@@ -1,6 +1,8 @@
 //! Two-way Telegram: linking a person's chat with a one-time deep link, turning replies to
-//! notifications and answers to open questions into task comments, and deciding with buttons
-//! (design: docs/telegram-chat.md).
+//! notifications and answers to open questions into task comments, deciding with buttons, and
+//! chatting with an agent (`agent_chat`; design: docs/telegram-chat.md).
+
+pub(crate) mod agent_chat;
 
 use std::{collections::HashMap, sync::Arc, sync::Mutex, time::Duration};
 
@@ -30,6 +32,8 @@ pub struct Links {
     codes: Mutex<HashMap<String, (String, i64)>>,
     /// (token, username)
     bot: Mutex<Option<(String, String)>>,
+    /// person -> when their last `/chat` ended without a chat (see `agent_chat::too_early`)
+    unstarted: Mutex<HashMap<String, i64>>,
 }
 
 pub fn routes() -> Router<Arc<FrontState>> {
@@ -150,6 +154,8 @@ pub(crate) async fn link(st: &FrontState, code: &str, chat_id: i64) -> Result<St
             for other in displaced {
                 unlink(&tx, &other, &format!("human:{user_id}"))?;
             }
+            // It may be another Telegram account now: the open chat with an agent stays behind.
+            tx.execute("DELETE FROM telegram_chats WHERE user_id=?1", [&user_id])?;
             tx.execute(
                 "INSERT INTO user_channels(user_id, kind, config, enabled) VALUES(?1, 'telegram', ?2, 1)
                  ON CONFLICT(user_id, kind) DO UPDATE SET config=excluded.config, enabled=1",
@@ -179,8 +185,10 @@ pub(crate) async fn link(st: &FrontState, code: &str, chat_id: i64) -> Result<St
     Err(err)
 }
 
-/// Removes a person's Telegram link and audits it; the caller owns the transaction.
+/// Removes a person's Telegram link, with their open chat, and audits it; the caller owns the
+/// transaction.
 pub(crate) fn unlink(c: &rusqlite::Connection, user_id: &str, actor: &str) -> rusqlite::Result<usize> {
+    c.execute("DELETE FROM telegram_chats WHERE user_id=?1", [user_id])?;
     let n = c.execute(
         "DELETE FROM user_channels WHERE kind='telegram' AND user_id=?1",
         [user_id],
@@ -213,9 +221,10 @@ const SLOW: &str =
 /// Notification kinds that ask for a decision; a comment does not make it.
 const DECISIONS: &[&str] = &["approval", "plan", "mail", "delivery_review", "agent_change", "gate"];
 
-const NO_QUESTION: &str = "You have no open question here. Reply to a notification to comment on its task.";
-const UNKNOWN_COMMAND: &str =
-    "I don't know this command. To answer with a text like this, reply to the question itself.";
+const NO_QUESTION: &str = "You have no open question here. Reply to a notification to comment on its task, \
+                           or start a chat with an agent: /chat.";
+const UNKNOWN_COMMAND: &str = "I only know the commands /chat and /stop, so nothing was sent. \
+                               To answer a question with a text like this, reply to the question itself.";
 const STALE: &str =
     "That question was answered or has changed, so nothing was posted. Send your message again if it still applies.";
 
@@ -261,7 +270,11 @@ pub(crate) async fn handle(st: &FrontState, bot: &str, update: &serde_json::Valu
     {
         let code = text.split_whitespace().nth(1).unwrap_or("");
         return Some(match link(st, code, chat).await {
-            Ok(name) => format!("Linked to {name}. Reply to a notification to comment on its task.").into(),
+            Ok(name) => format!(
+                "Linked to {name}. Reply to a notification to comment on its task, \
+                 or start a chat with an agent: /chat."
+            )
+            .into(),
             Err(LinkError::Unknown) => EXPIRED.into(),
             Err(LinkError::Refused) => REFUSED.into(),
             Err(LinkError::Internal) => TRY_LATER.into(),
@@ -276,28 +289,52 @@ pub(crate) async fn handle(st: &FrontState, bot: &str, update: &serde_json::Valu
             return Some(TRY_LATER.into());
         }
     };
+    // Also as a reply: `/stop` must never reach an agent or become a comment.
+    match command(text) {
+        Some((c, name)) if c == "chat" => {
+            return Some(agent_chat::start(st, bot, &chat_s, user, directory_id, name).await);
+        }
+        Some((c, _)) if c == "stop" => return Some(agent_chat::stop(st, bot, &chat_s, &user).await),
+        _ => {}
+    }
+    // Telegram counts in whole seconds; without a date, nothing is answered unasked.
+    let written = m["date"].as_i64().map_or(0, |s| s * 1000 + 999);
     let Some(replied) = m["reply_to_message"]["message_id"].as_i64() else {
-        // Telegram counts in whole seconds; without a date, nothing is answered unasked.
-        let written = m["date"].as_i64().map_or(0, |s| s * 1000 + 999);
-        return Some(free(st, bot, &chat_s, user, directory_id, text, written).await);
+        return free(st, bot, &chat_s, user, directory_id, text, written).await;
     };
-    let bot = bot.to_owned();
-    let uid = user.id.clone();
+    let (bot_s, chat_id, uid) = (bot.to_owned(), chat_s.clone(), user.id.clone());
     let sent = st
         .db
         .call(move |c| {
             Ok(c.query_row(
-                "SELECT company, task_id, kind FROM telegram_sent
-                 WHERE bot_id=?1 AND chat_id=?2 AND message_id=?3 AND user_id=?4 AND task_id IS NOT NULL",
-                params![bot, chat_s, replied, uid],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+                "SELECT company, task_id, kind, ref_id FROM telegram_sent
+                 WHERE bot_id=?1 AND chat_id=?2 AND message_id=?3 AND user_id=?4",
+                params![bot_s, chat_id, replied, uid],
+                |r| {
+                    let (task, ref_id) = (r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(3)?);
+                    Ok((r.get::<_, String>(0)?, task, r.get::<_, String>(2)?, ref_id))
+                },
             )
             .optional()?)
         })
         .await;
     let (company, task, kind) = match sent {
-        Ok(Some(s)) => s,
-        Ok(None) => return Some("You can't reply to this message.".into()),
+        // A reply to an agent's answer is a message like any other, while its chat is open.
+        Ok(Some((_, None, kind, Some(hq_chat)))) if kind == "chat" => {
+            return match agent_chat::open_chat(st, bot, &chat_s, &user.id).await {
+                Ok(Some(open)) if open.hq_chat == hq_chat => match unsendable(text) {
+                    Some(why) => Some(why.into()),
+                    None => agent_chat::say(st, &open, user, directory_id, text).await,
+                },
+                Ok(_) => Some(agent_chat::CLOSED.into()),
+                Err(e) => {
+                    tracing::error!("telegram: looking up the open chat: {e:#}");
+                    Some(TRY_LATER.into())
+                }
+            };
+        }
+        Ok(Some((company, Some(task), kind, _))) => (company, task, kind),
+        Ok(_) => return Some("You can't reply to this message.".into()),
         Err(e) => {
             tracing::error!("telegram: looking up the replied-to message: {e:#}");
             return Some(TRY_LATER.into());
@@ -377,17 +414,27 @@ struct Asked {
     open: Vec<Question>,
 }
 
-/// Whether a message starts with a bot command: a word like `/chat` or `/chat@bot`, but not a
-/// path like `/dev/sda1`.
-fn is_command(text: &str) -> bool {
-    let word = text.split_whitespace().next().unwrap_or("");
-    let name = word.split('@').next().unwrap_or("");
-    name.strip_prefix('/')
-        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+/// The bot command a message starts with, in lower case, and what follows it. A command is a word
+/// like `/chat` or `/chat@bot`, but not a path like `/dev/sda1`.
+fn command(text: &str) -> Option<(String, &str)> {
+    let text = text.trim_start();
+    let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let name = word.split('@').next()?.strip_prefix('/')?;
+    let ok = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    ok.then(|| (name.to_ascii_lowercase(), rest.trim()))
 }
 
-/// A message that is not a reply: it answers the person's one open question. The bot asks which
-/// one is meant when there are several, or when the latest wording never reached this chat.
+/// Why a message that comments on nothing is not passed on, if it isn't.
+fn unsendable(text: &str) -> Option<&'static str> {
+    if text.is_empty() {
+        return Some("Only text messages are posted.");
+    }
+    command(text).map(|_| UNKNOWN_COMMAND)
+}
+
+/// A message that is not a reply: it goes to the agent whose chat is open, else it answers the
+/// person's one open question. The bot asks which one is meant when there are several, or when the
+/// latest wording never reached this chat.
 /// So does it for a question that came only after the message was `written` (Telegram keeps
 /// messages for a day while HyperHQ is down).
 async fn free(
@@ -398,22 +445,30 @@ async fn free(
     directory_id: Option<String>,
     text: &str,
     written: i64,
-) -> Reply {
-    if text.is_empty() {
-        return "Only text messages are posted.".into();
+) -> Option<Reply> {
+    if let Some(why) = unsendable(text) {
+        return Some(why.into());
     }
-    if is_command(text) {
-        return UNKNOWN_COMMAND.into();
+    if agent_chat::too_early(st, &user.id, written) {
+        return Some(agent_chat::TOO_EARLY.into());
+    }
+    match agent_chat::open_chat(st, bot, chat, &user.id).await {
+        Ok(Some(open)) => return agent_chat::say(st, &open, user, directory_id, text).await,
+        Ok(None) => {}
+        Err(e) => {
+            tracing::error!("telegram: looking up the open chat: {e:#}");
+            return Some(TRY_LATER.into());
+        }
     }
     let a = match asked(st, bot, chat, user, directory_id).await {
         Ok(a) => a,
-        Err(text) => return text.into(),
+        Err(text) => return Some(text.into()),
     };
-    match a.open.as_slice() {
+    Some(match a.open.as_slice() {
         [] => NO_QUESTION.into(),
         [q] if q.worded <= q.sent && q.sent <= written => answer(st, &a, q, text).await.unwrap_or_else(|e| e).into(),
         open => which(open),
-    }
+    })
 }
 
 /// Posts `text` as the answer to `q` and names it: the person did not reply to it themselves.
@@ -608,12 +663,22 @@ async fn post_as(
     wait: Duration,
 ) -> Result<Option<crate::uds::Response>, ()> {
     let ident = identity_headers(st, &Caller::User(user.clone()));
-    let mut headers: Vec<(&str, &str)> = ident.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    headers.push(("content-type", "application/json"));
-    headers.push(("x-hyperhq-via", "telegram"));
-    let client = worker(st, company);
-    let req = client.request(Method::POST, uri, &headers, body.to_string().into());
-    match tokio::time::timeout(wait, req).await {
+    let (client, path) = (worker(st, company), uri.to_owned());
+    // Its own task: dropping the request would close the connection, and the worker would stop
+    // halfway (a chat that is starting could keep its slot).
+    // shortcut: a worker that never answers keeps this task, give it a long timeout if that happens
+    let req = tokio::spawn(async move {
+        let mut headers: Vec<(&str, &str)> = ident.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        headers.push(("content-type", "application/json"));
+        headers.push(("x-hyperhq-via", "telegram"));
+        client
+            .request(Method::POST, &path, &headers, body.to_string().into())
+            .await
+    });
+    match tokio::time::timeout(wait, req)
+        .await
+        .map(|r| r.map_err(anyhow::Error::from).flatten())
+    {
         Ok(Ok(r)) => Ok(Some(r)),
         Ok(Err(e)) => {
             tracing::warn!(user = %user.id, %company, %uri, "telegram: worker unreachable: {e:#}");
@@ -624,6 +689,12 @@ async fn post_as(
             Ok(None)
         }
     }
+}
+
+/// Why the worker refused, in its words.
+fn error_of(res: &crate::uds::Response) -> Option<String> {
+    let v = res.json::<serde_json::Value>().ok()?;
+    v["error"].as_str().map(str::to_owned)
 }
 
 /// A kind of notification whose buttons decide it: its decide route (`{}` is the item's id), the
@@ -704,9 +775,9 @@ pub(crate) async fn press(st: &FrontState, bot: &str, update: &serde_json::Value
         return None;
     }
     let data = q["data"].as_str()?;
-    let picked = data.strip_prefix(PICK);
+    let (picked, agent) = (data.strip_prefix(PICK), data.strip_prefix(agent_chat::AGENT));
     let yes = data == "y";
-    if picked.is_none() && !yes && data != "n" {
+    if picked.is_none() && agent.is_none() && !yes && data != "n" {
         return None;
     }
     let message_id = m["message_id"].as_i64()?;
@@ -721,6 +792,9 @@ pub(crate) async fn press(st: &FrontState, bot: &str, update: &serde_json::Value
     };
     if let Some(token) = picked {
         return Some(pick(st, bot, m, user, directory_id, token).await);
+    }
+    if let Some(agent) = agent {
+        return Some(agent_chat::start_picked(st, bot, &chat_s, user, directory_id, agent).await);
     }
     let (bot, uid) = (bot.to_owned(), user.id.clone());
     let sent = st
@@ -761,11 +835,6 @@ pub(crate) async fn press(st: &FrontState, bot: &str, update: &serde_json::Value
         }
         Err(()) => return Some(("Could not decide. Try again later.".into(), false)),
     };
-    let error = || {
-        res.json::<serde_json::Value>()
-            .ok()
-            .and_then(|v| v["error"].as_str().map(str::to_owned))
-    };
     Some(match res.status {
         s if s.is_success() => {
             // A failed send goes back to a draft that can be sent again.
@@ -780,7 +849,7 @@ pub(crate) async fn press(st: &FrontState, bot: &str, update: &serde_json::Value
                 ((if yes { b.done.0 } else { b.done.1 }).into(), true)
             }
         }
-        StatusCode::BAD_REQUEST => match error() {
+        StatusCode::BAD_REQUEST => match error_of(&res) {
             Some(e) if e.contains("already decided") => ("This was already decided.".into(), true),
             Some(e) => (format!("Not decided: {e}."), false),
             None => ("Could not decide. Try again later.".into(), false),
@@ -1049,11 +1118,11 @@ mod tests {
     use serde_json::Value;
 
     /// The text of the bot's answer; most tests check only that.
-    async fn handle(st: &FrontState, bot: &str, update: &Value) -> Option<String> {
+    pub(super) async fn handle(st: &FrontState, bot: &str, update: &Value) -> Option<String> {
         super::handle(st, bot, update).await.map(|r| r.text)
     }
 
-    async fn mock_api() -> String {
+    pub(super) async fn mock_api() -> String {
         let app = Router::new().route(
             "/bot123:TOKEN/getMe",
             axum::routing::get(|| async { Json(json!({"ok": true, "result": {"username": "hq_bot"}})) }),
@@ -1079,7 +1148,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn user_id(st: &FrontState, name: &'static str) -> String {
+    pub(super) async fn user_id(st: &FrontState, name: &'static str) -> String {
         st.db
             .call(move |c| Ok(c.query_row("SELECT id FROM users WHERE username=?1", [name], |r| r.get(0))?))
             .await
@@ -1269,7 +1338,7 @@ mod tests {
     }
 
     /// Ada is linked to chat 42; messages 10 (question), 11 (approval) and 12 (somebody else's) exist.
-    async fn seed(st: &FrontState) -> String {
+    pub(super) async fn seed(st: &FrontState) -> String {
         let ada = user_id(st, "ada").await;
         let a = ada.clone();
         st.db
@@ -1308,7 +1377,7 @@ mod tests {
         ada
     }
 
-    fn upd(chat_type: &str, from: i64, text: Option<&str>, reply: Option<i64>) -> Value {
+    pub(super) fn upd(chat_type: &str, from: i64, text: Option<&str>, reply: Option<i64>) -> Value {
         let mut m = json!({"message_id": 99, "date": 1, "chat": {"id": 42, "type": chat_type}, "from": {"id": from}});
         if let Some(t) = text {
             m["text"] = t.into();
@@ -1494,7 +1563,10 @@ mod tests {
         let r = handle(&st, "123", &upd("private", 42, Some("/start good"), None)).await;
         assert_eq!(
             r.as_deref(),
-            Some("Linked to ada. Reply to a notification to comment on its task.")
+            Some(
+                "Linked to ada. Reply to a notification to comment on its task, \
+                 or start a chat with an agent: /chat."
+            )
         );
     }
 
@@ -1549,6 +1621,28 @@ mod tests {
         seed(&st).await;
         let r = handle(&st, "123", &upd("private", 42, Some("hi"), Some(10))).await;
         assert_eq!(r.as_deref(), Some(SLOW), "the worker may still write it");
+    }
+
+    #[tokio::test]
+    async fn giving_up_does_not_stop_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with_telegram(dir.path(), mock_api().await).await;
+        let (tx, mut finished) = tokio::sync::mpsc::channel(1);
+        let app = Router::new().route(
+            "/tasks/{id}/comments",
+            post(move || async move {
+                tokio::time::sleep(2 * WORKER_TIMEOUT).await;
+                tx.send(()).await.unwrap();
+            }),
+        );
+        std::fs::create_dir_all(&st.cfg.run_dir).unwrap();
+        let l = crate::uds::bind_exclusive(&st.cfg.worker_socket("one")).unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await });
+        seed(&st).await;
+        let r = handle(&st, "123", &upd("private", 42, Some("hi"), Some(10))).await;
+        assert_eq!(r.as_deref(), Some(SLOW));
+        let done = tokio::time::timeout(4 * WORKER_TIMEOUT, finished.recv()).await;
+        assert_eq!(done, Ok(Some(())), "the worker's handler runs to its end");
     }
 
     #[tokio::test]
@@ -1720,6 +1814,22 @@ mod tests {
         assert_eq!(r.as_deref(), Some(GONE));
         let r = handle(&st, "123", &upd("private", 42, Some("hi"), None)).await;
         assert_eq!(r.as_deref(), Some(GONE), "without a reply too");
+        let a = ada.clone();
+        st.db
+            .call(move |c| {
+                Ok(c.execute(
+                    "INSERT INTO telegram_chats(user_id, bot_id, chat_id, company, hq_chat, agent)
+                     VALUES(?1, '123', '42', 'one', 'hq1', 'nova')",
+                    [a],
+                )?)
+            })
+            .await
+            .unwrap();
+        for text in ["hi", "/chat nova", "/chat"] {
+            let r = handle(&st, "123", &upd("private", 42, Some(text), None)).await;
+            assert_eq!(r.as_deref(), Some(GONE), "{text}: nor with an agent's chat open");
+        }
+        assert_eq!(press(&st, "123", &pressed(60, "c:a")).await, Some((GONE.into(), false)));
         assert_eq!(log.lock().unwrap().len(), 2, "nothing posted");
     }
 
@@ -1768,13 +1878,13 @@ mod tests {
     }
 
     /// An open question on `task`, asked at 100 and last worded at `worded`.
-    fn question(task: &str, worded: i64) -> Value {
+    pub(super) fn question(task: &str, worded: i64) -> Value {
         json!({"id": format!("q-{task}"), "kind": "question", "task_id": task,
                "message": format!("Nova asks: which disk for {task}?"), "created_ms": 100, "updated_ms": worded})
     }
 
     /// Ada's chat got a question on each of these tasks at 200 (message ids from 30).
-    async fn asked_in_chat(st: &FrontState, ada: &str, tasks: &'static [&'static str]) {
+    pub(super) async fn asked_in_chat(st: &FrontState, ada: &str, tasks: &'static [&'static str]) {
         let ada = ada.to_owned();
         st.db
             .call(move |c| {
@@ -1846,7 +1956,7 @@ mod tests {
         let (seen, inbox) = asking_worker(&st, json!([question("a1", 100)]));
         let ada = seed(&st).await;
         asked_in_chat(&st, &ada, &["a1"]).await;
-        for command in ["/chat", "/chat nova", "/stop@hq_bot"] {
+        for command in ["/help", "/etc now", "/task@hq_bot"] {
             let r = handle(&st, "123", &upd("private", 42, Some(command), None)).await;
             assert_eq!(r.as_deref(), Some(UNKNOWN_COMMAND), "{command}");
         }
@@ -1973,7 +2083,7 @@ mod tests {
     }
 
     /// A press of `data` on message `msg` in Ada's chat.
-    fn pressed(msg: i64, data: &str) -> Value {
+    pub(super) fn pressed(msg: i64, data: &str) -> Value {
         json!({"update_id": 8, "callback_query": {"id": "q1", "from": {"id": 42}, "data": data,
                "message": {"message_id": msg, "chat": {"id": 42, "type": "private"}}}})
     }
@@ -2314,7 +2424,7 @@ mod tests {
         assert!(rows(&st).await.is_empty(), "the reset unlinked Telegram");
     }
 
-    async fn seed_link(st: &FrontState, user: &str) {
+    pub(super) async fn seed_link(st: &FrontState, user: &str) {
         let u = user.to_owned();
         st.db
             .call(move |c| {

@@ -1,9 +1,9 @@
 # Two-way Telegram
 
-Status: implemented (slices 1 to 4), designed 2026-11-17. Slice 1 is replying to notifications,
+Status: implemented (slices 1 to 5), designed 2026-11-17. Slice 1 is replying to notifications,
 slice 2 deciding approvals, plans and mail drafts with buttons, slice 3 the same buttons for gate
-requests, agent changes and delivery reviews, slice 4 answering an open question without a reply;
-later slices are listed at the end.
+requests, agent changes and delivery reviews, slice 4 answering an open question without a reply,
+slice 5 chatting with an agent; what is left is listed at the end.
 
 ## Why
 
@@ -111,7 +111,8 @@ For each `message`:
    `verified = true` (switched off or not: "off" stops notifications only), whose account is active (not disabled, not missing in the directory: the
    same rule as for sessions). No such row → "This chat is not linked. Connect Telegram under
    Notifications in HyperHQ."
-4. No `reply_to_message` → slice 4, below.
+4. `/chat` and `/stop`, also as a reply → slice 5. Otherwise no `reply_to_message` → slices 4 and 5,
+   below.
 5. Look up `telegram_sent` by `(chat.id, reply_to_message.message_id)`. Not found, sent to a
    different person, or without a task → "You can't reply to this message."
 6. Empty text (a photo or sticker without a caption) → "Only text replies are posted."
@@ -229,7 +230,8 @@ set on the bot). `docs/architecture.md`: the new background loop, the `telegram_
 
 ## Slice 4: messages without a reply
 
-A message that is not a reply answers the person's one open question. With several, the bot asks
+A message that is not a reply answers the person's one open question, unless a chat with an agent
+is open (slice 5). With several, the bot asks
 which one is meant.
 
 - **Which questions count** (`telegram::asked`): open `question` items of the worker's `GET /inbox`
@@ -250,8 +252,9 @@ which one is meant.
   looked up again as above. An answered or reworded one posts nothing ("That question was answered
   or has changed…"). The buttons go after a post, for a stale question and when the person's
   message is gone; after other errors they stay.
-- **None:** "You have no open question here. Reply to a notification to comment on its task."
-- A command (one word such as `/chat`, also `/chat nova` or `/stop@bot`) is never posted, so a typo
+- **None:** "You have no open question here. Reply to a notification to comment on its task, or
+  start a chat with an agent: /chat."
+- A command (one word such as `/help`, also `/help me` or `/help@bot`) is never posted, so a typo
   can't answer a question. `/dev/sda1` is not a command. To answer with a text like a command,
   reply to the question. A message without text or caption is not posted either.
 - Trouble reading the questions gets "Something went wrong in HyperHQ. Try again later.", never
@@ -260,10 +263,86 @@ which one is meant.
   types the answer twice), and a worker route listing a person's questions (it would also count
   ones that never reached this chat).
 
+## Slice 5: chat with an agent
+
+Approved 2026-11-29. A person talks to an agent from Telegram, with the rights, limits and history
+of a chat in HyperHQ. Not included: `/task`, group chats, formatted answers.
+
+### Approaches
+
+| Approach | Trade-off | Decision |
+|---|---|---|
+| **The front reads `GET /chats/{id}` as the person** every 2 s while a chat is followed | Nothing changes in the worker, and lost access stops the answers at the next read. It polls while the chat's process runs. | **Picked** |
+| The worker sends answers through the notification outbox | It already retries, but it only looks every 5 s, and answers would need exceptions to its repeat window and to e-mail and push. | Rejected |
+
+### Commands and messages
+
+- `/chat` lists the agents as buttons (`c:<agent id>`), `/chat nova` starts at once, `/stop` ends.
+  The list holds the agents of `GET /agents` that are not paused and are nobody else's personal
+  agent. A press looks the agent up in it again, and the worker checks the rights
+  (`POST /chats`). Both commands work in any case, also as `/chat@bot` and `/chat @nova`.
+- `/chat` with an agent always starts a new HyperHQ chat. Once that worked, it replaces the open
+  one, which is closed (`POST /chats/{id}/close`).
+- A message written before the person could know that a `/chat` (or an agent button) started no
+  chat was meant for that agent. So after a failed start, and after the list of agents, a message
+  without a reply is refused if its `date` is not more than 2 s after the bot's answer ("Your last
+  /chat had not started a chat…"). It goes neither to the chat that is still open nor to an open
+  question. The time is kept in memory and dropped once a chat starts. Telegram's `date` is compared
+  with the host's clock, so that must be right (NTP).
+- While a chat is open, a message without a reply goes to the agent (`POST /chats/{id}/messages`,
+  after the directory re-check), even when a question is open. So does a reply to one of the
+  open chat's answers; a reply to an older chat's answer is refused. Replies to notifications
+  still go to their task. `/chat` and `/stop` work as a reply too. Other commands are never sent
+  to the agent.
+- The bot stays silent when the message was accepted. A refusal (paused agent, budget used up, no
+  free chat slot or credential) is passed on as "Not delivered: …". The worker saves a message
+  before it starts the process, so after a failed start (500) or a lost connection the agent may
+  still see it with the next one. After a timeout it may still arrive, since the request goes on
+  in its own task: dropping it would close the connection and stop the worker halfway. In these
+  cases the bot says to check the chat in HyperHQ. HyperHQ does not send it again. As with comments, an update
+  that was being handled when the front crashed is handled once more.
+- A chat stays open until `/stop`, another `/chat` or the end of the Telegram link (removed,
+  connected again or a password change), also across restarts. It never ends by itself: the next
+  message would otherwise answer an open question. The worker still ends the process after a quiet
+  spell; the next message starts one with the history.
+- `/stop` forgets the chat first and then closes it. An answer that comes later is only in
+  HyperHQ.
+
+### Answers
+
+- `telegram_chats` (instance migration `013_telegram_chats.sql`) holds one row per person: the bot,
+  the Telegram chat, company, HyperHQ chat and agent name, plus `follow_ms` (when the last message
+  was sent, 0: not followed) and `last_id` (the last answer passed on). Message ids are UUIDv7, so
+  a later answer has a greater id.
+- `follow_ms` is set before a message is posted, so no answer is missed, and put back to its
+  value from just before when the worker refuses it. If the chat is no longer open by then
+  (unlinked during the directory check), nothing is posted.
+- When the chat was not followed, `last_id` first moves to the newest answer. Answers from that
+  time (to messages written in HyperHQ) stay there: they would look like answers to the new
+  message. If the chat can't be read, nothing is posted.
+- `relay_loop` (2 s) follows the chat until its process has ended, not just until the first
+  answer: several messages can get one answer or several. Meanwhile, it also passes on answers to
+  what the person writes in the same chat in HyperHQ.
+- A closed chat may still finish its answer (30 s), so the loop follows it for another 60 s. If
+  the last message is then still the person's, the bot says the agent stopped without answering.
+  Following ends only if no newer message was sent meanwhile (`follow_ms` is unchanged).
+- Each round checks that the chat is still linked to the person. After the read and before
+  sending, it checks that the HyperHQ chat is still the open one and no newer message was sent.
+  Following ends when the link is gone or the worker answers 403 or 404. Each chat is handled on
+  its own, so trouble or a panic in one does not stop the others; trouble is logged once.
+- An answer is sent as plain text, starting with the agent's name and split at 4000 bytes
+  (Telegram takes 4096 characters), at a line break where possible. Each round sends one part per
+  chat. `telegram_sent` records it as kind `chat`, with the HyperHQ chat as `ref_id`, so replies
+  find it.
+- `last_id` moves on after the last part. After a network error, 429 (`retry_after`) or 5xx, the
+  part is tried again with a growing pause (up to 60 s). The parts already sent are kept in
+  memory, so only a restart, or a lost answer from Telegram, sends one twice. A 400 or 403 from
+  Telegram is logged and the part is skipped, so one bad message can't block the rest.
+
 ## Later slices (into `TODO.md`)
 
 1. ~~Buttons for gate requests, agent changes and delivery reviews.~~ Slice 3.
 2. ~~Messages without a reply: answer the person's single open question, or ask which one.~~
    Slice 4.
-3. Chat with an agent from Telegram (`chat_send`), one chat per Telegram conversation.
+3. ~~Chat with an agent from Telegram (`chat_send`), one chat per Telegram conversation.~~ Slice 5.
 4. Persisting the poll offset, if duplicates after a crash show up in practice.
