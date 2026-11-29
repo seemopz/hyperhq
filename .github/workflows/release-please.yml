@@ -1,7 +1,7 @@
 # Versions and the changelog come from Conventional Commits; release-please opens the release PR.
-# Merging that PR creates the release; the artifacts job then attaches the Linux package that
-# ops/update.sh installs. Run it by hand (Actions → release-please → Run workflow, with a tag)
-# to rebuild the package of an existing release.
+# Merging that PR creates the release; the artifacts jobs then attach the Linux package that
+# ops/update.sh installs and the macOS package for the remote runner. Run it by hand (Actions → release-please → Run workflow, with a tag)
+# to rebuild the packages of an existing release.
 name: release-please
 
 on:
@@ -29,7 +29,7 @@ jobs:
       - uses: googleapis/release-please-action@v4
         id: release
 
-  # Linux x86_64 only: the one platform HyperHQ runs on in production (docs/release-plan.md).
+  # Linux x86_64 only: the one platform the server runs on in production (docs/release-plan.md).
   artifacts:
     needs: release-please
     # !cancelled(): on a manual run the release-please job is skipped, and a skipped need would skip this job too.
@@ -69,3 +69,29 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" "dist/hyperhq-$TAG-x86_64-linux.tar.gz" dist/SHA256SUMS --clobber
+
+  # The remote runner for a macOS VM, with its launcher app. A job of its own: if it fails, the
+  # Linux package is not affected.
+  artifacts-macos:
+    needs: release-please
+    if: ${{ !cancelled() && (needs.release-please.outputs.created == 'true' || github.event_name == 'workflow_dispatch') }}
+    runs-on: macos-15
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || needs.release-please.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - name: Package and upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f scripts/package-macos.sh ]; then
+            echo "::notice::$TAG is older than the macOS package: nothing to build"
+            exit 0
+          fi
+          rustup show active-toolchain
+          sh scripts/package-macos.sh "$TAG" dist
+          gh release upload "$TAG" "dist/hyperhq-$TAG-aarch64-apple-darwin.tar.gz" dist/SHA256SUMS-macos --clobber
