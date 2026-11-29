@@ -1,5 +1,5 @@
-# Tests on Linux, the platform HyperHQ runs on (development happens on macOS); the remote
-# runner's sandbox is tested on macOS.
+# Tests on Linux, the platform HyperHQ runs on (development happens on macOS). Pull requests that
+# touch the remote runner or its sandbox are also tested on macOS.
 name: ci
 
 on:
@@ -17,6 +17,7 @@ concurrency:
 
 jobs:
   # A pull request that only touches web/, docs/ or Markdown skips the Rust job (about 6 minutes).
+  # The macOS job costs more per minute, so it runs only for the paths listed below.
   changes:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
@@ -24,6 +25,7 @@ jobs:
       pull-requests: read
     outputs:
       rust: ${{ steps.files.outputs.rust }}
+      macos: ${{ steps.files.outputs.macos }}
     steps:
       - id: files
         env:
@@ -31,6 +33,16 @@ jobs:
         run: |
           files=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate -q '.[].filename')
           if echo "$files" | grep -qvE '^(web/|docs/)|\.md$'; then echo rust=true; else echo rust=false; fi >> "$GITHUB_OUTPUT"
+          # scheduler.rs and place.rs supply the real paths in a run's Seatbelt profile; only the
+          # macOS job tests those paths against the real sandbox.
+          if echo "$files" | grep -qE \
+            -e '^crates/hyperhq/src/run/sandbox\.rs$' \
+            -e '^crates/hyperhq/src/runner/' \
+            -e '^crates/hyperhq/src/worker/(runners|place|scheduler)\.rs$' \
+            -e '^crates/hyperhq/tests/runner\.rs$' \
+            -e '^(crates/[^/]+/)?Cargo\.toml$' \
+            -e '^(Cargo\.lock|rust-toolchain\.toml|\.github/workflows/ci\.yml)$'
+          then echo macos=true; else echo macos=false; fi >> "$GITHUB_OUTPUT"
 
   # Also runs on main: tests the merged state and fills the cache PRs restore from.
   rust:
@@ -51,20 +63,20 @@ jobs:
       - run: cargo test --workspace
       - run: cargo build --release -p hyperhq
 
-  # The remote runner's Seatbelt sandbox for real: `sandbox-exec` exists on macOS only.
+  # The remote runner's Seatbelt sandbox for real: `sandbox-exec` exists on macOS only. Not on
+  # main: there the changes job is skipped, and so is this one. The pull request's run already
+  # tested the merge with main. No Rust cache: only runs on main would save it.
   macos:
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true') }}
+    if: needs.changes.outputs.macos == 'true'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
       - run: rustup show active-toolchain
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The runner tests start fake-claude and the real front and worker.
-      # The macOS-only code (cfg(target_os = "macos") tests) is linted here only.
+      # CI lints macOS-only code only here, so not in pull requests that touch none of the paths
+      # in the changes job.
       - run: cargo clippy -p hyperhq --all-targets -- -D warnings
+      # The runner tests start fake-claude and the real front and worker.
       - run: cargo build -p fake-claude -p hyperhq
       - run: "cargo test -p hyperhq --lib sandbox::"
       - run: cargo test -p hyperhq --test runner
