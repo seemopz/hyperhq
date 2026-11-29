@@ -172,7 +172,7 @@ Stacked on S1 (`feat/runner-seams`) while #113 is open. Inert: no run starts on 
 Decisions (rulings, also in the ledger):
 - A runner mirrors a host: a unique `name` (`hosts::valid_label`) plus `labels`; the name counts as a label. Two runners may share a label (spec "two runners with one label"). The VM password is the worker-only secret `RUNNER_PASSWORD_<NAME>`.
 - The pairing code is a credential of its own, `ghq_rp_<slug>_<hex>`, sent as `Bearer` like the token. The front treats both prefixes as `Caller::Runner`, so no route goes unauthenticated.
-- Removing a runner deletes it (like hosts); there is no `revoked_ms`. `may_sudo` comes with S5 (migration 034).
+- Removing a runner deletes it (like hosts); there is no `revoked_ms`. The `sudo` setting comes with S5 (migration 035).
 - `runner/poll` answers at once in S2a (`{"jobs": [], "control": []}`); the ≤ 30 s long-poll arrives with jobs in S2b.
 
 ### Task 2a.1: Runners table and module
@@ -519,11 +519,14 @@ helper in the VM runs exactly that command, and the tool call returns its output
 
 The plan follows the recommendation. Another choice changes only the named tasks.
 
-1. **What "agents may sudo" does (5.6).** The agreed sudoers rule alone would do nothing:
-   **Seatbelt does not start setuid programs, and `sudo` is one.** Tried on the developer's Mac
-   (macOS 27.0.1) with `top` and `ps`, without running `sudo`: both fail with "Operation not
-   permitted" even under `(allow default)`. `top` starts with an extra rule, `(allow process-exec
-   (literal "/usr/bin/top") (with no-sandbox))`. Not tried on the VM, nor with `sudo`.
+1. **What "agents may sudo" does (5.6).** On the developer's Mac, the agreed sudoers rule alone
+   would not help a run in the sandbox: **Seatbelt does not start setuid programs, and `sudo` is
+   one.** It would only give root to what has left the sandbox. Tried there (macOS 27.0.1, SIP on)
+   with `top` and `ps`, without running `sudo`: both fail with "Operation not permitted" even under
+   `(allow default)`. `top` starts with an extra rule, `(allow process-exec (literal
+   "/usr/bin/top") (with no-sandbox))`. Not tried with `sudo`, **nor in the VM (27.2, SIP off)**. If
+   `top` starts there under `(allow default)`, B needs no extra rule. The
+   recommendation stays A, for the reasons below.
    - **A, recommended:** `request_sudo` runs without asking a person while the setting is on.
      Every command still goes through the helper (log, time limit, stop), and the helper never
      touches `/etc`. Scripts that call `sudo` themselves do not work; the agent asks for the whole
@@ -609,7 +612,7 @@ notes. It is free on `main`, in the open PRs and on every branch and worktree he
 - [ ] Commit `feat(runner): root token and records for sudo commands`
 
 ### Task 5.2: `request_sudo` and the decision
-**Files:** `worker/sudo.rs`, `worker/mcp.rs`, `worker/api.rs`, `worker/notify.rs` (tests only),
+**Files:** `worker/sudo.rs`, `worker/mcp.rs`, `worker/api.rs`, `worker/notify.rs`,
 `worker/scheduler.rs`, `telegram.rs`, `run/briefing.rs`, `web/src/views/Inbox.tsx`,
 `web/src/logic.test.ts`.
 
@@ -641,11 +644,15 @@ Arc<tokio::sync::Notify>`.
   - allowed, and the run still running → `ready`, with the run's `workdir` from its job.
   - `done` → exit code, signal, note and output. Whoever sets `delivered_ms` returns them; a second
     call at the same time is told that the first one got them.
-  - the run has ended → an `asked` row becomes `parked`.
-  - after 240 s: still pending → `parked`, task `blocked`, the run ends with `WaitingHuman`. If the
+  - the run has ended → a pending row becomes `parked` and the task `blocked`, unless the task is
+    already done or cancelled.
+  - after 240 s: still pending → the same, and the run ends with `WaitingHuman`. If the
     decision came first, the wait handles that instead. `ready` → `parked` and an error (the helper
     did not take it; the yes stays valid). `running` → "still running, make the same call again for
     the output"; the run goes on.
+- **When the worker stops,** a waiting call does not hold it up: `worker/mod.rs` drains the runs as
+  usual and then aborts the MCP server. The row stays `asked`. The requeued run makes the same
+  call and goes on with it.
 - **Deciding** stays `POST approvals/{id}/decide`. With a `sudo_commands` row, it needs a person
   (`ActorKind::Human`) with `ManageCompany`, as well as today's checks. It wakes `sudo_wake`. It
   starts a new run only when nobody waits (not `asked`, or the asking run is no longer running).
@@ -657,7 +664,11 @@ Arc<tokio::sync::Notify>`.
   `sudo`, same route) only if the command is at most 300 characters and so shows in full. Add
   `sudo` next to `approval` in the scheduler's check for a run that asked a person, in the check for
   a review without a verdict, and in the rule for which inbox items cannot be dismissed
-  (`api.rs`, `"question" | "approval" | …`). `escalate` does not need it: the admins already know.
+  (`api.rs`, `"question" | "approval" | …`).
+- **Other readers of `approvals`** leave out rows that have a `sudo_commands` row: the query in
+  `notify::escalate` (otherwise a reminder about a Bash request could carry buttons that allow a
+  root command) and the one in `decide_approval` that decides whether to close the `approval` item.
+  Kind `sudo` is not escalated: the admins were asked at once.
 - **Web:** `list_approvals` adds `sudo: {runner, run_as, reason}` from the joined row, or null.
   `toEntries` uses it, never `tool_name`: title `{agent} wants to run a command as root on mac`,
   the reason, the command in full, and the note "Files this command uses can change until it
@@ -683,6 +694,8 @@ Arc<tokio::sync::Notify>`.
   - `a_new_run_gets_the_old_runs_result_but_does_not_keep_its_command_alive` (also: a result older
     than a day is not returned)
   - `an_approve_call_named_request_sudo_never_runs_as_root`
+  - `a_reminder_for_an_approval_never_carries_a_sudo_request` and
+    `a_pending_sudo_request_does_not_keep_the_approval_item_open`
   - `sudo_requests_notify_the_admins` (not the lead; a `ref_id` only up to 300 characters)
 - [ ] Vitest: `a sudo request shows who runs what, where and why`; a plain approval named
   `request_sudo` without `sudo` looks like any other.
@@ -698,8 +711,11 @@ Arc<tokio::sync::Notify>`.
   runner. The same statement makes it `running`, so it is handed out at most once.
 - If the poll does not list the command that is `running` here, the command becomes `done` with the note
   "The helper lost track of this command. It may have run, fully or in part." It is never sent again.
-- `cancel` is true when the listed command's run is no longer running, or when the command is not
-  this runner's running one (revoked, paired again).
+- **`cancel`** is true once a stop was sent to the command's run (`Live.signalled`, read through a
+  new `Board::ending(run) -> bool`, which is also true when the run is not live), when the run is
+  no longer `running`, or when the command is not this runner's running one (paired again). Not
+  only after the exit report: that comes after all uploads and the cleanup. If the CLI exits by
+  itself, the command is stopped only after the exit report. `ready` commands use the same check.
 - `POST runner/root/commands/{id}/result` `{"exit_code", "signal", "note", "output"}` → 204, or 404
   unless it is `running` on this runner. Adds the audit entry `sudo.done` (exit code, signal, note;
   never the output) and wakes `sudo_wake`. The worker cuts `output` and `note` as well (32 KiB
@@ -707,7 +723,8 @@ Arc<tokio::sync::Notify>`.
 
 - [ ] Tests first: `a_command_is_handed_out_once` (two polls at once),
   `a_command_whose_run_ended_is_not_handed_out`, `a_lost_command_is_done_and_says_so`,
-  `a_running_command_is_cancelled_when_its_run_ends`,
+  `a_running_command_is_cancelled_when_its_run_is_stopped` (before the exit report) and
+  `…_when_its_run_ends`,
   `results_come_only_from_the_runner_that_runs_it` (another runner, a late or second result: 404),
   `long_output_is_cut_to_its_end`.
 - [ ] See them fail, build it, see them pass. Commit `feat(runner): routes for the root helper`
@@ -727,8 +744,10 @@ Arc<tokio::sync::Notify>`.
   `https://` is taken (otherwise anyone on the way could send commands as root). No redirects.
   `user` must exist and must not be root.
 - **Working directory:** `fn open_workdir(home: &Path, workdir: &Path) -> anyhow::Result<OwnedFd>`.
-  It must be below `<home>/hyperhq/tasks/`, with plain names only. Every folder from `/` down is
-  opened with `openat` and `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`. The helper calls `fchdir` on the
+  It must be below `<home>/hyperhq/tasks/`, with plain names only. At its start, the helper resolves
+  the home from the user database once (`canonicalize`; the parent of a real home belongs to root,
+  and the tests' homes lie below `/tmp`, which is a link on macOS). It opens every folder of
+  that path and below it with `openat` and `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`. The helper calls `fchdir` on the
   result, starts the command (which inherits the folder) and goes back to `/`. A path passed to
   `current_dir` would be looked up again, and a run could swap it in between. The helper runs one
   command at a time, so changing its own folder is safe; that is why tests run it as its own process.
@@ -736,8 +755,8 @@ Arc<tokio::sync::Notify>`.
   stdout and stderr in one pipe.
   - root: `HOME=/var/root`, `USER` and `LOGNAME` `root`, `PATH=/usr/bin:/bin:/usr/sbin:/sbin`. No
     Homebrew and no `/usr/local/bin` (both `admin`'s), no `TMPDIR`.
-  - admin: uid of `user`, gid of the group `admin` (casks write to `/Applications`; std drops the
-    other groups), `HOME`, `USER` and `LOGNAME` of `user`, the same `PATH` plus
+  - admin: uid of `user`, gid of the group `admin` (casks write to `/Applications`;
+    according to std's docs, `uid` drops all other groups, and `groups` is not stable; checked in 5.8), `HOME`, `USER` and `LOGNAME` of `user`, the same `PATH` plus
     `/opt/homebrew/bin` at the end. No `sudo` or `su` in between: signals reach the command
     directly, and no login file is read. It is outside the sandbox. `fn spec(run_as, user) -> Spec
     { ids: Option<(u32, u32)>, env }` is pure, so both cases can be tested without root.
@@ -853,7 +872,8 @@ installs, and for a run with the real `claude` CLI (it uses the owner's subscrip
 aside, do not change the launcher or the privacy database, delete nothing, and shut down from
 inside. Note the hash, mode and owner of `/etc/sudoers.d/admin-nopasswd` before and after: with A
 they must be the same.
-- [ ] `top` in a run's sandbox fails as it did on the Mac. With B: `sudo -n id -u` in a run gives 0 with
+- [ ] **First, read only:** `top` under `(allow default)`, and again with the extra rule. This can
+  also be done before decision 1. With B: `sudo -n id -u` in a run gives 0 with
   the setting on and fails with it off.
 - [ ] `id -u; pwd` gives 0 and the task folder. A denied command is refused. `admin` can neither read
   the token nor signal the helper.

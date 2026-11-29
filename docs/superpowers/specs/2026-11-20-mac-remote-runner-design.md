@@ -96,7 +96,8 @@ can do anything inside the VM. The VM stays the boundary to the owner's Mac.
   password") for Screen Sharing from the browser. The client sends it along with the pairing
   code; the runner token cannot read it, because a process escaped from a run could read that
   token. Screen Sharing logs in as `admin` with it. Without this, anything that runs outside
-  the sandbox could become root. (A sandboxed run cannot start `sudo`, see Evidence.)
+  the sandbox could become root. (Seatbelt kept runs from starting
+  setuid programs on the owner's Mac, see Evidence; not checked in the VM.)
 - **sudo for agents goes through an approval by default.** Agents sometimes need root (install a
   built `.pkg`, a LaunchDaemon or system extension of the app under test, `xcode-select`,
   `/etc/hosts`, certificates). The agent calls the MCP tool `request_sudo(command, reason)`. A
@@ -111,8 +112,9 @@ can do anything inside the VM. The VM stays the boundary to the owner's Mac.
   erase all`, a `.pkg` over the app the other run tests) and one prompt-injected run could read the
   other's secrets. There is no way around that limit. The way back from any damage is
   `hyperhq mac reset`. **How it works is open (S5):** the first idea, a `NOPASSWD` rule that the
-  helper writes and removes, does nothing for runs, because Seatbelt does not start setuid
-  programs such as `sudo` (see Evidence). Either `request_sudo` runs without asking a person
+  helper writes and removes, would only help what has left the sandbox: on the owner's Mac,
+  Seatbelt does not start setuid programs such as `sudo` (see Evidence; not checked in the VM,
+  where SIP is off). Either `request_sudo` runs without asking a person
   (recommended), or the rule is combined with a profile rule that starts `sudo` outside the
   sandbox. "With 'agents may sudo' on" elsewhere in this document holds for both.
 - **All runs of a task bound to a runner go to that runner**, including agents without `run_on`
@@ -379,7 +381,7 @@ takes only `https://`.
 
 It runs one command at a time with `/bin/sh -c`, a fixed environment, the system `PATH` and a limit
 of 10 minutes, as root in the run's working directory. Runs can write that folder. So the helper
-opens every folder on the way without following links and starts the command in the folder it
+opens every folder below the resolved home without following links and starts the command in the folder it
 opened. A folder swapped after that has no effect. A command starts only while its run is
 still running and has called `request_sudo`, and the server hands it out at most once. If the
 helper restarts or an answer is lost, the command is not run again, and the agent is told that it
@@ -389,7 +391,8 @@ Exception: Homebrew refuses `brew install` as root. If the first word is `brew`,
 runs as `admin` (with the group `admin`), outside the run's sandbox. A run can kill such a command
 (SIGKILL leaves the sandbox), but not root's commands or the helper.
 
-**When its run ends, the command is stopped** (proposed): SIGTERM to its group, SIGKILL after 10 s.
+**When its run is stopped or has ended, the command is stopped** (proposed; if the CLI exits by
+itself, only after the exit report): SIGTERM to its group, SIGKILL after 10 s.
 The cleanup after a run never ends a command that still runs below the helper. It fails instead, so
 the runner takes no new work until the helper has stopped the command. After that, what `brew` left
 running as `admin` is ended like everything else the run left. Processes of root that left the
@@ -557,7 +560,7 @@ Seatbelt, on the owner's MacBook Air M4 (macOS 27.0.1, Xcode 27.2, iOS 26.5 runt
 - SSH: a silent remote process survives a killed client (ppid 1); `ClientAliveInterval` off; the
   owner's `sshd_config.d` forbids forwarding (reasons against SSH-in, see Approaches).
 
-- Setuid programs do not start under Seatbelt (macOS 27.0.1, 2026-11-29; tried with `top` and `ps`,
+- Setuid programs do not start under Seatbelt (macOS 27.0.1, SIP on, 2026-11-29; tried with `top` and `ps`,
   never with `sudo`): "Operation not permitted", even under `(allow default)`. With `(allow
   process-exec (literal "/usr/bin/top") (with no-sandbox))`, `top` starts. SBPL does not know
   `forbidden-exec-sugid`. Not checked in the VM yet (S5).
