@@ -51,7 +51,7 @@ default:
 #if TEST_CHILD
 let runner = arguments.first?.hasPrefix("/") == true ? arguments.removeFirst() : ""
 #else
-// Root-owned, so a run cannot replace what gets the grants. Nothing can override it.
+// Root-owned, so a run cannot replace what gets the grants. Nothing can choose another one.
 let runner = "/usr/local/hyperhq/bin/hyperhq"
 #endif
 
@@ -65,6 +65,19 @@ func log(_ message: String) {
     FileHandle.standardError.write(Data("launcher: \(message)\n".utf8))
 }
 
+// Nothing from this process's own environment: `open --env HOME=…` would start a second runner
+// with a run's own settings below the app that has the grants.
+guard let user = getpwuid(getuid()) else {
+    log("no such user: \(getuid())")
+    exit(1)
+}
+let environment = [
+    "HOME": String(cString: user.pointee.pw_dir),
+    "USER": String(cString: user.pointee.pw_name),
+    "LOGNAME": String(cString: user.pointee.pw_name),
+    "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+]
+
 // Everything below runs on the main queue.
 var child: Process?
 var stopping = false
@@ -75,6 +88,7 @@ func start() {
     p.executableURL = URL(fileURLWithPath: runner)
     // The runner stops by itself when this process is no longer its parent.
     p.arguments = ["runner", "--launcher-pid", String(getpid())]
+    p.environment = environment
     p.terminationHandler = { ended in
         DispatchQueue.main.async {
             if stopping { exit(0) }

@@ -10,4 +10,6 @@ app="$out/HyperHQ Runner.app"
 mkdir -p "$app/Contents/MacOS"
 cp "$src/Info.plist" "$app/Contents/Info.plist"
 swiftc -O -target arm64-apple-macos15.0 "$@" -o "$app/Contents/MacOS/launcher" "$src/main.swift"
-codesign --force --sign - "$app"
+# The hardened runtime keeps code out that others want to load (DYLD_INSERT_LIBRARIES): it would
+# have the grants.
+codesign --force --sign - --options runtime --entitlements "$src/entitlements.plist" "$app"

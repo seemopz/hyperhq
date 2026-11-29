@@ -110,6 +110,83 @@ impl Drop for Launcher {
     }
 }
 
+#[test]
+fn the_runner_gets_a_fixed_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = dir.path().join("child.sh");
+    let seen = dir.path().join("seen");
+    // Written elsewhere and moved, so that it is never read half written. `exec` keeps the
+    // shell's own variables out of the way.
+    let script = format!(
+        "#!/bin/sh\n/usr/bin/env > '{0}.new' && /bin/mv '{0}.new' '{0}'\nexec /bin/sleep 5\n",
+        seen.display()
+    );
+    std::fs::write(&child, script).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut launcher = Command::new(program())
+        .arg(&child)
+        .env("HOME", "/fake/home")
+        .env("PATH", "/fake/bin")
+        .env("PLANTED", "1")
+        .spawn()
+        .unwrap();
+    let begun = Instant::now();
+    while !seen.exists() && begun.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    kill(Pid::from_raw(launcher.id() as i32), Signal::SIGTERM).unwrap();
+    launcher.wait().unwrap();
+    let env = std::fs::read_to_string(&seen).unwrap();
+    let user = nix::unistd::User::from_uid(nix::unistd::getuid()).unwrap().unwrap();
+    for line in [
+        format!("HOME={}", user.dir.display()),
+        format!("USER={}", user.name),
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin".to_owned(),
+    ] {
+        assert!(env.lines().any(|l| l == line), "{line} missing in\n{env}");
+    }
+    assert!(!env.contains("PLANTED") && !env.contains("/fake"), "{env}");
+}
+
+#[test]
+fn no_foreign_code_gets_into_the_launcher() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, library) = (dir.path().join("x.c"), dir.path().join("x.dylib"));
+    std::fs::write(
+        &source,
+        "#include <unistd.h>\n__attribute__((constructor)) static void f(void) { write(2, \"PLANTED\", 7); }\n",
+    )
+    .unwrap();
+    let built = Command::new("/usr/bin/clang")
+        .args(["-dynamiclib", "-o"])
+        .args([&library, &source])
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let with = |program: &Path| {
+        let out = Command::new(program)
+            .arg("--status")
+            .env("DYLD_INSERT_LIBRARIES", &library)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stderr).contains("PLANTED")
+    };
+    // The control: the same program without the hardened runtime takes it.
+    let soft = dir.path().join("soft");
+    std::fs::copy(program(), &soft).unwrap();
+    let signed = Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(&soft)
+        .output()
+        .unwrap();
+    assert!(signed.status.success());
+    assert!(with(&soft), "the library itself does not work");
+    assert!(!with(&program()));
+}
+
 fn run(args: &[&str]) -> Output {
     Command::new(program()).args(args).output().unwrap()
 }
@@ -175,7 +252,7 @@ fn the_property_lists_and_the_signature_are_valid() {
             String::from_utf8_lossy(&out.stderr)
         );
     };
-    for plist in ["Info.plist", "dev.hyperhq.runner.plist"] {
+    for plist in ["Info.plist", "entitlements.plist", "dev.hyperhq.runner.plist"] {
         ok("/usr/bin/plutil", &["-lint".as_ref(), source(plist).as_os_str()]);
     }
     ok(
