@@ -102,8 +102,10 @@ pub fn identity(name: &str, title: Option<&str>, department: &str) -> String {
 pub const MAC_NOTE: &str = "\n\nYou work on a Mac (a virtual machine of your own) with Xcode and a screen. \
 Your run is sandboxed, so tools that sandbox themselves cannot nest: use `swift build --disable-sandbox` \
 and `swift test --disable-sandbox`; Xcode's own package and script sandboxes are already off. \
-To test apps, start them with `open`, take screenshots with `screencapture` and read them, \
-and click or type through `osascript` (System Events).";
+To test apps, start them with `open`, take screenshots with `screencapture` and read them. \
+You cannot click or type in apps yet: `osascript` with System Events fails in the sandbox. \
+Homebrew is read-only, so `brew install` and a plain `npm install -g` fail: use `npx` or \
+`npm install -g --prefix \"$HOME/.npm-global\"`, and say in your report if you need a tool that is missing.";
 
 pub const REPORT_NOTE: &str = "\n# Your report\n\nYour final message is posted to the thread as your report; \
                                do not post the same text with the comment tool.\n";

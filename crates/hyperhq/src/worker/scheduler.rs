@@ -4324,6 +4324,13 @@ mod tests {
             "the Xcode note: {prompt}"
         );
         assert!(prompt.contains("screencapture"), "the screen note: {prompt}");
+        assert!(
+            !prompt.contains("click or type through"),
+            "System Events fails in the sandbox: {prompt}"
+        );
+        for limit in ["cannot click or type", "brew install", "npm install -g --prefix"] {
+            assert!(prompt.contains(limit), "{limit}: {prompt}");
+        }
         let env = |k: &str| {
             job["env"]
                 .as_array()
