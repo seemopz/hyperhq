@@ -127,6 +127,9 @@ pub async fn supervise(
 pub struct Exit {
     pub code: Option<i32>,
     pub signal: Option<i32>,
+    /// The remote runner ended the run because it was itself stopped. Part of the exit, not a
+    /// message of its own: that one could come after the exit, and the run would count as crashed.
+    pub runner_stopped: bool,
 }
 
 /// A started run as `supervise_process` drives it: a local child, or a run on a remote runner
@@ -185,6 +188,7 @@ pub fn spawn_local(adapter: &dyn RuntimeAdapter, spec: &RunSpec) -> anyhow::Resu
             Ok(Exit {
                 code: status.code(),
                 signal: status.signal(),
+                runner_stopped: false,
             })
         }),
     })
@@ -356,6 +360,9 @@ pub async fn supervise_process(
 
     if let Some(e) = escalation {
         e.abort();
+    }
+    if status.runner_stopped {
+        report.stop.get_or_insert(StopReason::HostLost);
     }
     // Leftovers (backgrounded tools) would otherwise keep the pipe open and keep running.
     signal(Signal::SIGKILL);
@@ -687,6 +694,7 @@ pub(crate) mod tests {
             .send(Exit {
                 code: Some(0),
                 signal: None,
+                runner_stopped: false,
             })
             .unwrap();
         let r = run.await.unwrap().unwrap();
@@ -694,6 +702,49 @@ pub(crate) mod tests {
         assert_eq!(r.exit_code, Some(0));
         assert_eq!(*lines.lock().unwrap(), 2);
         assert_eq!(decide(&r), Outcome::Success);
+    }
+
+    /// The report of a run whose runner was stopped, after `stream` and, with `user_stop`, a stop
+    /// by a person.
+    async fn runner_stopped(stream: &str, user_stop: bool) -> RunReport {
+        let (p, mut s) = scripted();
+        let (tx, rx) = watch::channel(None);
+        let run = tokio::spawn(supervise_process(
+            p,
+            Vec::new(),
+            fast(None, None),
+            rx,
+            None,
+            |_| {},
+            |_, _, _| {},
+        ));
+        s.stdout.write_all(stream.as_bytes()).await.unwrap();
+        drop(s.stdout);
+        if user_stop {
+            tx.send(Some(StopReason::User)).unwrap();
+            while s.signals.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        s.exit
+            .send(Exit {
+                code: None,
+                signal: Some(15),
+                runner_stopped: true,
+            })
+            .unwrap();
+        run.await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_run_its_stopped_runner_ended_is_interrupted_not_crashed() {
+        let r = runner_stopped("", false).await;
+        assert_eq!(r.stop, Some(StopReason::HostLost));
+        assert_eq!(decide(&r), Outcome::Interrupted);
+        let done = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}\n";
+        assert_eq!(decide(&runner_stopped(done, false).await), Outcome::Success);
+        let r = runner_stopped("", true).await;
+        assert_eq!(decide(&r), Outcome::Stopped, "a person stopped it first");
     }
 
     #[tokio::test]
@@ -710,6 +761,7 @@ pub(crate) mod tests {
             .send(Exit {
                 code: None,
                 signal: Some(9),
+                runner_stopped: false,
             })
             .unwrap();
         let r = run.await.unwrap().unwrap();

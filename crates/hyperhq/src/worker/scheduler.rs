@@ -4380,7 +4380,8 @@ mod tests {
                     &run,
                     crate::run::supervisor::Exit {
                         code: Some(0),
-                        signal: None
+                        signal: None,
+                        runner_stopped: false,
                     },
                     ""
                 )
@@ -4624,6 +4625,7 @@ mod tests {
                 crate::run::supervisor::Exit {
                     code: Some(0),
                     signal: None,
+                    runner_stopped: false,
                 },
                 "",
             )

@@ -10,8 +10,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use support::{Stack, wait_for};
 
-/// A runner process. When a test ends, also by a failure, the runner goes, and so do its CLIs: a
-/// stopped runner does not end them yet (slice S4b-2).
+/// A runner process. When a test ends, also by a failure, the runner is killed, and so are the
+/// CLIs it noted: a killed runner does not end them.
 struct Running {
     child: Child,
     home: PathBuf,
@@ -34,6 +34,16 @@ impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // The runner of `a_runner_whose_launcher_is_gone_stops` is not our child. Its home is in
+        // its command line, so a reused pid is left alone.
+        if let Ok(pid) = std::fs::read_to_string(self.home.join("runner.pid"))
+            && let Ok(ps) = Command::new("/bin/ps")
+                .args(["-o", "command=", "-p", pid.trim()])
+                .output()
+            && String::from_utf8_lossy(&ps.stdout).contains(&self.home.display().to_string())
+        {
+            let _ = Command::new("/bin/kill").args(["-9", pid.trim()]).status();
+        }
         let pids = std::fs::read_dir(self.home.join("hyperhq/pids"));
         for e in pids.into_iter().flatten().flatten() {
             let text = std::fs::read_to_string(e.path()).unwrap_or_default();
@@ -334,6 +344,79 @@ async fn a_killed_runner_leaves_no_cli_running_after_its_restart() {
     let mut again = restart_runner(home.path());
     wait_for("the leftover CLI to end", || async move { (!alive(pid)).then_some(()) }).await;
     support::terminate(&mut again);
+}
+
+/// Waits until the task's first run is requeued and checks that this cost it no attempt.
+async fn requeued_without_an_attempt(s: &Stack, task: &str) {
+    let runs = wait_for("the run requeued", || async move {
+        let runs = s.runs(task).await;
+        (runs.len() >= 2).then_some(runs)
+    })
+    .await;
+    let first = runs.iter().find(|r| r["status"] == "finished").expect("finished");
+    let next = runs.iter().find(|r| r["id"] != first["id"]).expect("another");
+    assert_eq!(first["outcome"], "interrupted", "{runs:?}");
+    assert_eq!(next["trigger"], "resume_after_host_lost", "{runs:?}");
+    assert_eq!(next["attempt"], first["attempt"], "{runs:?}");
+}
+
+#[tokio::test]
+async fn a_stopped_runner_ends_its_cli_and_its_run_is_requeued() {
+    let s = Stack::start("").await;
+    let (home, mut runner) = start_runner(&s, "mac", "").await;
+    let a = mac_agent(&s, "ios", "results_then_hang").await;
+    let t = s.task(Some(&a)).await;
+    let pid = cli_pid(home.path(), &t).await;
+    support::terminate(&mut runner);
+    assert!(
+        runner.try_wait().unwrap().unwrap().success(),
+        "ended by itself, with exit code 0"
+    );
+    assert!(!alive(pid), "its CLI ended first");
+    let left = std::fs::read_dir(home.path().join("hyperhq/runs")).unwrap().count();
+    assert_eq!(left, 0, "the run's private folder (token, secrets) is gone");
+    assert!(
+        s.task_dir(&t).join("results/partial.txt").exists(),
+        "the results were uploaded"
+    );
+    requeued_without_an_attempt(&s, &t).await;
+}
+
+#[tokio::test]
+async fn a_runner_whose_launcher_is_gone_stops() {
+    let s = Stack::start("").await;
+    let (home, mut first) = start_runner(&s, "mac", "").await;
+    support::terminate(&mut first);
+    // A shell stands in for the launcher: the runner is its child and gets its pid.
+    let pid_file = home.path().join("runner.pid");
+    let script = format!(
+        "'{}' runner --no-sandbox --launcher-pid $$ --home '{}' & echo $! > '{}'; wait",
+        support::hyperhq_bin().display(),
+        home.path().display(),
+        pid_file.display()
+    );
+    let launcher = Command::new("/bin/sh")
+        .args(["-c", &script])
+        .env("PATH", "/usr/bin:/bin")
+        .env("RUST_LOG", "warn")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut launcher = Running {
+        child: launcher,
+        home: home.path().to_owned(),
+    };
+    let a = mac_agent(&s, "ios", "results_then_hang").await;
+    let t = s.task(Some(&a)).await;
+    let cli = cli_pid(home.path(), &t).await;
+    let runner: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+    assert!(alive(runner), "it runs on while its launcher does");
+    launcher.kill().unwrap();
+    launcher.wait().unwrap();
+    wait_for("the runner to end", || async move { (!alive(runner)).then_some(()) }).await;
+    assert!(!alive(cli), "its CLI ended first");
+    requeued_without_an_attempt(&s, &t).await;
 }
 
 /// The real Seatbelt sandbox (macOS): a run works in its folders, and a write to the runner's

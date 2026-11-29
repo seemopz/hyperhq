@@ -40,6 +40,9 @@ enum Cmd {
         /// Run without a sandbox (tests; a server only gives such a runner work with `dev = true`).
         #[arg(long)]
         no_sandbox: bool,
+        /// The launcher that started the runner: the runner stops when this is no longer its parent.
+        #[arg(long)]
+        launcher_pid: Option<i32>,
     },
     /// First-run wizard on a fresh host (as root): company, account, admin, agent token, first agent.
     Setup,
@@ -167,14 +170,19 @@ async fn main() -> anyhow::Result<()> {
         return hyperhq::mcp_stdio::run(transport, token_file).await;
     }
     // The runner lives on another machine: it has no server config either.
-    if let Cmd::Runner { home, no_sandbox } = &cli.cmd {
+    if let Cmd::Runner {
+        home,
+        no_sandbox,
+        launcher_pid,
+    } = &cli.cmd
+    {
         let home = match home {
             Some(h) => h.clone(),
             None => std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .ok_or_else(|| anyhow::anyhow!("no --home and no $HOME"))?,
         };
-        return hyperhq::runner::run(&home, *no_sandbox).await;
+        return hyperhq::runner::run(&home, *no_sandbox, *launcher_pid, shutdown_signal()).await;
     }
     let cfg = Config::load(&cli.config).unwrap_or_else(|e| hyperhq::config::exit(e));
     match cli.cmd {

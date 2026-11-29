@@ -186,6 +186,7 @@ impl Board {
                         Exit {
                             code: None,
                             signal: Some(sig as i32),
+                            runner_stopped: false,
                         },
                     );
                     return;
@@ -353,6 +354,7 @@ impl Board {
                     Exit {
                         code: None,
                         signal: Some(Signal::SIGKILL as i32),
+                        runner_stopped: false,
                     },
                 );
             } else {

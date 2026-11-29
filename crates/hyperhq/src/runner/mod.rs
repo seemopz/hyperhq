@@ -12,7 +12,7 @@ mod job;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,6 +28,11 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::worker::runners::PROTOCOL;
+
+/// How long a stopping runner gives its CLIs after SIGTERM, and how long it takes in all. The
+/// launcher kills it after 20 s, launchd the launcher after 30 s (`mac/launcher`).
+const STOP_GRACE: Duration = Duration::from_secs(5);
+const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn default_lost_after() -> u64 {
     120
@@ -109,6 +114,8 @@ pub struct Runner {
     runs: Mutex<HashMap<String, Live>>,
     /// Runs whose results or exit could not be sent yet: no new work until they are.
     pending: AtomicUsize,
+    /// The runner is being stopped; exit reports say so, and the server requeues those runs.
+    stopping: AtomicBool,
     /// `Some` when runs go through Seatbelt: the `TMP` and `CACHE` profile parameters.
     sandbox: Option<(PathBuf, PathBuf)>,
     /// The self-check's verdict, reported in every poll.
@@ -387,6 +394,31 @@ impl Runner {
         });
     }
 
+    /// Ends every run and waits until they are reported. Nothing polls any more, so no new job
+    /// comes in.
+    // shortcut: a run still being cloned, or whose upload takes longer than `STOP_TIMEOUT`, is not
+    // reported and counts as crashed; report it first if that happens often.
+    async fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let begun = Instant::now();
+        for (sig, until) in [(Signal::SIGTERM, STOP_GRACE), (Signal::SIGKILL, STOP_TIMEOUT)] {
+            let ids: Vec<String> = self.lock().keys().cloned().collect();
+            for id in &ids {
+                self.signal(id, sig);
+            }
+            while self.lock().values().any(|l| l.started) {
+                if begun.elapsed() >= until {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let left = self.lock().values().filter(|l| l.started).count();
+        if left > 0 {
+            tracing::warn!(runs = left, "stopping without having reported every run");
+        }
+    }
+
     fn state(&self) -> Value {
         let runs: Vec<String> = self.lock().keys().cloned().collect();
         json!({
@@ -451,9 +483,26 @@ impl Runner {
     }
 }
 
+/// Returns once `launcher` is no longer this process's parent: it ended without stopping the
+/// runner, and launchd starts another one, with a runner of its own. Never without a launcher.
+async fn launcher_gone(launcher: Option<i32>) {
+    let Some(pid) = launcher else {
+        return std::future::pending().await;
+    };
+    while nix::unistd::getppid().as_raw() == pid {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Loads `<home>/hyperhq/runner.toml` and the token, removes what earlier runs left in
-/// `runs/` (their secrets) and `clones/`, and polls until killed.
-pub async fn run(home: &Path, no_sandbox: bool) -> anyhow::Result<()> {
+/// `runs/` (their secrets) and `clones/`, and polls until `shutdown` or until
+/// the launcher is gone. Then it ends and reports its runs.
+pub async fn run(
+    home: &Path,
+    no_sandbox: bool,
+    launcher: Option<i32>,
+    shutdown: impl Future<Output = ()>,
+) -> anyhow::Result<()> {
     // Seatbelt matches real paths only (`/tmp` is `/private/tmp`); the server renders the
     // profiles from the home reported here.
     let home = &home
@@ -510,12 +559,18 @@ pub async fn run(home: &Path, no_sandbox: bool) -> anyhow::Result<()> {
             .build()?,
         runs: Mutex::new(HashMap::new()),
         pending: AtomicUsize::new(0),
+        stopping: AtomicBool::new(false),
         sandbox,
         sandbox_ok,
         sandbox_detail,
         no_sandbox,
     });
-    runner.poll_loop().await;
+    tokio::select! {
+        _ = runner.clone().poll_loop() => {}
+        _ = shutdown => tracing::info!("stopping"),
+        _ = launcher_gone(launcher) => tracing::warn!("the launcher is gone: stopping"),
+    }
+    runner.stop().await;
     Ok(())
 }
 
@@ -536,6 +591,7 @@ mod tests {
             http: reqwest::Client::new(),
             runs: Mutex::new(HashMap::new()),
             pending: AtomicUsize::new(0),
+            stopping: AtomicBool::new(false),
             sandbox: None,
             sandbox_ok: false,
             sandbox_detail: String::new(),

@@ -4109,6 +4109,8 @@ struct ExitBody {
     signal: Option<i32>,
     #[serde(default)]
     stderr: String,
+    #[serde(default)]
+    runner_stopped: bool,
 }
 
 async fn runner_exit(
@@ -4120,6 +4122,7 @@ async fn runner_exit(
     let exit = crate::run::supervisor::Exit {
         code: b.code,
         signal: b.signal,
+        runner_stopped: b.runner_stopped,
     };
     if st.sched.runners.exit(&runner.name, &run, exit, &b.stderr).await {
         Ok(StatusCode::NO_CONTENT)

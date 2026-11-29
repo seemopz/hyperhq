@@ -366,7 +366,8 @@ async fn report(r: &Runner, run: &str, job: &Value, exit: &Value) {
 }
 
 /// Removes the run's private folder (token, secrets, credential), then reports.
-async fn finish(r: &Runner, run: &str, job: &Value, private: &Path, exit: Value) {
+async fn finish(r: &Runner, run: &str, job: &Value, private: &Path, mut exit: Value) {
+    exit["runner_stopped"] = r.stopping.load(Ordering::SeqCst).into();
     let _ = std::fs::remove_dir_all(private);
     report(r, run, job, &exit).await;
 }
@@ -515,8 +516,13 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
         }
     };
     let pgid = child.id().map(|p| p as i32);
-    if let Some(l) = r.lock().get_mut(id) {
+    let missed = r.lock().get_mut(id).and_then(|l| {
         l.pgid = pgid;
+        l.early.take()
+    });
+    if let (Some(pgid), Some(sig)) = (pgid, missed) {
+        // It came after the check above, while the CLI was starting.
+        let _ = killpg(Pid::from_raw(pgid), sig);
     }
     if let Some(pgid) = pgid
         && let Err(e) = super::record_group(&r.data, id, pgid)
