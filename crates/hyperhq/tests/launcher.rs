@@ -174,17 +174,26 @@ fn no_foreign_code_gets_into_the_launcher() {
             .unwrap();
         String::from_utf8_lossy(&out.stderr).contains("PLANTED")
     };
-    // The control: the same program without the hardened runtime takes it.
-    let soft = dir.path().join("soft");
-    std::fs::copy(program(), &soft).unwrap();
-    let signed = Command::new("/usr/bin/codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(&soft)
-        .output()
+    // The control: a program without any protection takes it.
+    let (source, soft) = (dir.path().join("soft.c"), dir.path().join("soft"));
+    std::fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+    let built = Command::new("/usr/bin/clang")
+        .arg("-o")
+        .args([&soft, &source])
+        .status()
         .unwrap();
-    assert!(signed.status.success());
+    assert!(built.success());
     assert!(with(&soft), "the library itself does not work");
     assert!(!with(&program()));
+    // Where SIP is off (the VM), the hardened runtime does not keep it out, but this section does.
+    // With SIP on, as on most machines that run this test, both do.
+    let sections = Command::new("/usr/bin/otool")
+        .arg("-l")
+        .arg(program())
+        .output()
+        .unwrap();
+    let sections = String::from_utf8_lossy(&sections.stdout);
+    assert!(sections.contains("segname __RESTRICT") && sections.contains("sectname __restrict"));
 }
 
 fn run(args: &[&str]) -> Output {
