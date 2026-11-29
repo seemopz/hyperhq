@@ -158,6 +158,10 @@ async fn a_run_on_agent_runs_on_the_runner_and_its_results_arrive() {
         !s.task_dir(&t).join(".fake-claude").exists(),
         "nothing ran on the server"
     );
+    assert!(
+        !home.path().join("hyperhq/baselines").exists(),
+        "the cleanup is off unless runner.toml turns it on"
+    );
     let runs_dir = home.path().join("hyperhq/runs");
     let left = std::fs::read_dir(&runs_dir).map(|d| d.count()).unwrap_or(0);
     assert_eq!(left, 0, "the run's private folder (token, secrets) is gone");

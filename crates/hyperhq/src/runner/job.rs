@@ -13,7 +13,7 @@ use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-use super::{Input, Runner};
+use super::{Input, Runner, cleanup};
 use crate::worker::place::{RUNNER_EXE, SERVER_PLACEHOLDER};
 
 /// Upload parts stay well below the front's 16 MiB body limit.
@@ -500,9 +500,17 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    let mut base = None;
+    if r.cleanup {
+        match cleanup::before_run(&r.data, id).await {
+            Ok(b) => base = Some(b),
+            Err(e) => tracing::warn!(run = %id, "no cleanup after this run: {e:#}"),
+        }
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            cleanup::forget(&r.data, id);
             let stderr = format!("starting {}: {e}", program.display());
             finish(
                 r,
@@ -605,6 +613,14 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
         .ok()
         .and_then(Result::ok)
         .unwrap_or_default();
+    if let Some(base) = &base {
+        // Secrets first: what the run left behind could still read them during the cleanup. And
+        // before the exit report: then the server may send the next run.
+        let _ = std::fs::remove_dir_all(&private);
+        let others = r.lock().iter().any(|(other, l)| other != id && l.started);
+        let keep = others.then_some("another run is active");
+        cleanup::after_run(&r.data, id, base, keep, r.stopping.load(Ordering::SeqCst)).await;
+    }
     use std::os::unix::process::ExitStatusExt;
     let exit = match status {
         Ok(s) => json!({"code": s.code(), "signal": s.signal(), "stderr": stderr}),

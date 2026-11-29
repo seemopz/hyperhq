@@ -417,8 +417,22 @@ Branched from `fix/runner-after-spike`. Not pushed before S4b-1 is merged.
   - Apple's own services: parent launchd, and a real path below one of a short list of service
     folders. Nothing in `/bin`, `/usr/bin` or a `usr/bin` inside a framework (Ruby's, for
     example), no app in `/System/Applications`, not `jsc`. The list comes from snapshots.
-- **New snapshots:** the spike recorded `ps` names. Record idle, GUI and build before and after
-  again on the VM, with real paths, and use those as fixtures before fixing the list.
+- **Snapshots** recorded again on the VM with real paths (2026-11-29); the rows that matter are
+  in the tests. Idle for 90 s: one service and one `tart exec` child, both kept. After a sandboxed
+  run that opened apps and left processes running: 16 new, 9 of them to end (three apps, Terminal's
+  shell, and a `sleep` with a faked name, `ruby`, `perl`, `osascript` and `jsc`, all with launchd as
+  their parent). iOS test: none, the simulator was off again afterwards. A simulator booted with
+  `simctl boot`: 113, one service left after the shutdown (3 s). `jsc` lies in a system folder, so
+  it has to be named. `/usr/local` belongs to root there, `/usr/local/bin` to `admin`.
+- `sshd` is recognised by root as its owner and by `ucomm`. Unlike `comm`, that name could not be
+  faked with argv[0] or through a link. lsof cannot read the paths of root's processes as `admin`.
+  Not tried with a real SSH session.
+- If lsof fails, nothing ends: without paths, every service would look like a leftover.
+- **The list from before the run is also kept on disk** (`~/hyperhq/baselines/<run>`, not writable
+  for runs), because a run may kill the runner. The next runner then cleans up with the oldest
+  one. After a reboot (pid 1 has another start time) the list is dropped.
+- The run's private folder, with its secrets, is deleted before the cleanup. A stopping runner does
+  not shut simulators down; their processes are ended like the others.
 - **Simulators:** before and after the run, ask CoreSimulator's own `simctl` (its path is checked
   on the VM, never through `xcrun`) for booted devices as JSON, with a timeout. Shut down the ones
   that are new, then take the second snapshot.
@@ -429,7 +443,8 @@ Branched from `fix/runner-after-spike`. Not pushed before S4b-1 is merged.
 - **How the runner knows (owner, 2026-11-29: a marker, not input or Screen Sharing):**
   `/usr/local/hyperhq/in-use`, a regular file (not a link) **owned by root**. A file `admin` could
   write would not do: the processes this cleanup is for run as `admin` outside the sandbox and
-  could create it. `hyperhq mac open` (S6) sets it over SSH with `admin`'s password from the
+  could create it. Its folder must belong to root too and be writable for nobody else; otherwise `admin` could put a
+  file of root's there. `hyperhq mac open` (S6) sets the marker over SSH with `admin`'s password from the
   owner's keychain. Screen Sharing does not tell the client when it is closed, so the marker counts
   for 8 hours from its modification time: it protects a run if it was set less than 8 hours before
   the run started, or at any time up to the cleanup. `/usr/local` and `/usr/local/hyperhq` must
@@ -437,16 +452,19 @@ Branched from `fix/runner-after-spike`. Not pushed before S4b-1 is merged.
 - **Until S6** nobody sets the marker automatically. Someone who uses the VM by hand sets it there
   with `sudo touch /usr/local/hyperhq/in-use`. While passwordless sudo is on (until S6, or with
   "agents may sudo"), an escaped process can set it too.
-- Known limits: an escaped process can add an SSH key for `admin`, log in over SSH and hide below
+- Known limits: with `max_runs` above 1, what a run leaves behind while another one is active may
+  stay. A process started with `launchctl submit` may come back after it is ended (not tried). An
+  escaped process can change the list on disk, like everything else of `admin`'s. It can also add an SSH key for `admin`, log in over SSH and hide below
   `sshd`. An Apple program that runs scripts and is not on the exclusion list is kept.
 - **Apps that come back:** after a VM restart, an app a run had opened was running again (parent
   launchd, started at boot). Probably macOS reopening apps at login; not confirmed. Ending the app
   after the run may be enough. Check it on the VM; otherwise setup (S6) turns the reopening off.
 - Tests: the fixtures (idle gives nothing to end, an opened app and Xcode's helpers are ended), a
   faked name is ended, each exception, a reused pid, another active run; the marker (owned by root
-  or not, a link, age); with `cleanup` off nothing is listed or ended. Ownership is a parameter of
-  the pure function, because tests cannot create root's files. The ending itself is tested on a
-  process the test starts.
+  or not, a link, age); with `cleanup` off nothing is listed or ended. Ownership is a field of the
+  marker's data, because tests cannot create root's files. Ending processes is tested on processes
+  the test starts. No test runs the whole cleanup: a bug would end the developer's programs. That
+  is checked on the VM.
 - Commit `feat(runner): end what a run leaves behind`
 
 ### Task 4b2.4: macOS release

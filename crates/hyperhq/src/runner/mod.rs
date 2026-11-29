@@ -8,6 +8,7 @@
 //! messages are applied before new jobs start; a run is listed in every poll from its fetch until
 //! its exit report was accepted; uploads come before the exit report.
 
+mod cleanup;
 mod job;
 
 use std::collections::HashMap;
@@ -53,6 +54,10 @@ struct RunnerToml {
     /// Without a successful poll for this long the runner stops its runs.
     #[serde(default = "default_lost_after")]
     lost_after_secs: u64,
+    /// After each run, end what it left running (macOS, see `cleanup`). Only for a machine that
+    /// is the runner's own, such as the VM: it ends this user's other new processes as well.
+    #[serde(default)]
+    cleanup: bool,
 }
 
 /// A bare name in runner.toml would be looked up in the PATH of runs, which they can write to: a
@@ -125,6 +130,8 @@ pub struct Runner {
     cli_fixed: bool,
     /// Started with `--no-sandbox` (tests): runs go without Seatbelt.
     no_sandbox: bool,
+    /// `cleanup` from runner.toml, on macOS only.
+    cleanup: bool,
 }
 
 /// Where `hyperhq mac` installs the pinned CLI versions (root-owned).
@@ -543,6 +550,10 @@ pub async fn run(
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
+    let clean_up = cfg.cleanup && cfg!(target_os = "macos");
+    if clean_up {
+        cleanup::after_restart(&data).await;
+    }
     let runner = Arc::new(Runner {
         server: cfg.server.trim_end_matches('/').to_owned(),
         token,
@@ -564,6 +575,7 @@ pub async fn run(
         sandbox_ok,
         sandbox_detail,
         no_sandbox,
+        cleanup: clean_up,
     });
     tokio::select! {
         _ = runner.clone().poll_loop() => {}
@@ -597,6 +609,7 @@ mod tests {
             sandbox_detail: String::new(),
             cli_fixed: true,
             no_sandbox: true,
+            cleanup: false,
         }
     }
 
