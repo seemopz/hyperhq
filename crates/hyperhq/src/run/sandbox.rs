@@ -176,10 +176,11 @@ fn sbpl(p: &Path) -> String {
 }
 
 /// The Seatbelt profile of one run: SBPL, where the last matching rule wins. Everything may be
-/// read and run (Simulator, LaunchServices and System Events need the open default) except other
-/// runs' folders, the runner token and `.ssh`; writes go only to the run's own folders, the
+/// read and run (Simulator, LaunchServices and the Accessibility API need the open default) except
+/// other runs' folders, the runner token and `.ssh`; writes go only to the run's own folders, the
 /// shared toolchains and caches, the user's temp and cache dirs (`TMP`/`CACHE` parameters) and
-/// the terminals Xcode's tools open; `.claude` stays unwritable; signals stay inside.
+/// the terminals Xcode's tools open; `.claude` stays unwritable. Signals are not limited:
+/// `xcodebuild test` hangs when it cannot end `xctest`, which runs outside the sandbox.
 pub fn seatbelt_profile(m: &MacPaths) -> String {
     let data = m.home.join("hyperhq");
     let sub = |p: &Path| format!("(subpath {})", sbpl(p));
@@ -189,9 +190,10 @@ pub fn seatbelt_profile(m: &MacPaths) -> String {
         .map(|p| sub(p))
         .collect();
     let tools: Vec<String> = MAC_TOOLCHAINS.iter().map(|t| sub(&m.home.join(t))).collect();
-    let closed: Vec<String> = ["runs", "tasks", "chats", "memory"]
+    let parents = ["runs", "tasks", "chats", "memory"].map(|d| data.join(d));
+    let closed: Vec<String> = parents
         .iter()
-        .map(|d| sub(&data.join(d)))
+        .map(|d| sub(d))
         .chain(
             ["token", "runner.toml"]
                 .iter()
@@ -225,9 +227,12 @@ pub fn seatbelt_profile(m: &MacPaths) -> String {
         "(deny file-read* file-write*\n    {})\n",
         closed.join("\n    ")
     ));
+    // These four folders themselves, not what is in them: cd and realpath look at every parent of
+    // the run's own folder.
+    let parents: Vec<String> = parents.iter().map(|d| format!("(literal {})", sbpl(d))).collect();
+    p.push_str(&format!("(allow file-read-metadata\n    {})\n", parents.join("\n    ")));
     p.push_str(&format!("(allow file-read* file-write*\n    {})\n", own.join("\n    ")));
     p.push_str(&format!("(deny file-write*\n    {})\n", masks.join("\n    ")));
-    p.push_str("(deny signal)\n(allow signal (target same-sandbox))\n");
     p
 }
 
@@ -455,10 +460,19 @@ mod tests {
             !p.contains("/opt/homebrew"),
             "no rule reopens Homebrew for writing\n{p}"
         );
-        assert!(
-            p.ends_with("(deny signal)\n(allow signal (target same-sandbox))\n"),
-            "{p}"
-        );
+        // The four parent folders: only their own metadata, so that cd and realpath work below
+        // them, and never a whole subtree (that would open every other run).
+        let metadata = at("(allow file-read-metadata");
+        assert!(deny_others < metadata && metadata < allow_own, "{p}");
+        let rule = &p[metadata..allow_own];
+        for parent in ["runs", "tasks", "chats", "memory"] {
+            assert!(
+                rule.contains(&format!("(literal \"/Users/admin/hyperhq/{parent}\")")),
+                "{parent}\n{p}"
+            );
+        }
+        assert!(!rule.contains("subpath"), "{rule}");
+        assert!(!p.contains("signal"), "xcodebuild must be able to end xctest\n{p}");
         let mut odd = mac();
         odd.run_dir = "/Users/admin/hyperhq/runs/a\"b\\c".into();
         assert!(
@@ -518,6 +532,39 @@ mod tests {
         assert!(!ok(&data.join("tasks/t2/x")), "another task");
         assert!(!ok(&data.join("token")), "the runner token");
         assert!(!ok(&home.join("x")), "the home folder");
+        // A run reaches its own folder, though its parents are closed.
+        let task = m.work_dir.display();
+        let cd = sh(format!("cd '{task}' && /bin/pwd -P && /bin/realpath '{task}'"));
+        assert_eq!(
+            String::from_utf8_lossy(&cd.stdout),
+            format!("{task}\n{task}\n"),
+            "{}",
+            String::from_utf8_lossy(&cd.stderr)
+        );
+        let t2 = data.join("tasks/t2");
+        assert!(
+            !sh(format!("/bin/ls '{}'", data.join("tasks").display()))
+                .status
+                .success(),
+            "no list of tasks"
+        );
+        assert!(
+            !sh(format!("/bin/ls '{}'", t2.display())).status.success(),
+            "no look into another task"
+        );
+        assert!(
+            !sh(format!("/usr/bin/stat '{}'", t2.display())).status.success(),
+            "not even its metadata"
+        );
+        // Signals go out: xcodebuild ends xctest, which runs outside the sandbox.
+        let mut helper = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let kill = sh(format!("kill -9 {}", helper.id()));
+        if !kill.status.success() {
+            let _ = helper.kill();
+        }
+        let ended = helper.wait().unwrap();
+        assert!(kill.status.success(), "{}", String::from_utf8_lossy(&kill.stderr));
+        assert_eq!(std::os::unix::process::ExitStatusExt::signal(&ended), Some(9));
         let read = sh(format!("cat '{}'", data.join("runs/r2/token").display()));
         assert!(!read.status.success(), "another run's token cannot be read");
         let read = sh(format!("cat '{}'", data.join("token").display()));

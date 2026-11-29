@@ -103,7 +103,8 @@ fn cli_versions(root: &Path) -> Vec<String> {
 }
 
 /// Renders a profile for a scratch run under `data/selfcheck` and checks that `sandbox-exec`
-/// lets it write its own folder and refuses another run's. Missing or failing → no work.
+/// lets it enter and write its own folder and refuses another run's and the token. Missing or
+/// failing → no work.
 fn self_check(data: &Path, dirs: &(PathBuf, PathBuf)) -> Result<(), String> {
     let home = data.join("selfcheck");
     let _ = std::fs::remove_dir_all(&home);
@@ -125,7 +126,7 @@ fn self_check(data: &Path, dirs: &(PathBuf, PathBuf)) -> Result<(), String> {
     };
     std::fs::write(&profile, crate::run::sandbox::seatbelt_profile(&m)).map_err(|e| e.to_string())?;
     let script = format!(
-        "echo ok > '{}/in' && ! (echo no > '{}/out') 2>/dev/null && ! cat '{}' >/dev/null 2>&1",
+        "cd '{}' && /bin/pwd -P >/dev/null && echo ok > in && ! (echo no > '{}/out') 2>/dev/null && ! cat '{}' >/dev/null 2>&1",
         own.display(),
         other.display(),
         token.display()
