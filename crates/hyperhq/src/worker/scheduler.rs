@@ -4221,6 +4221,92 @@ mod tests {
         assert_eq!(f.s.hosts_board().in_use("mac"), 1, "the live chat holds the host");
     }
 
+    /// Drops a `chat_send` like a handler whose caller hangs up: the run row, the claim and the
+    /// run's private directory exist, the process does not yet.
+    async fn drop_chat_send_during_setup(s: &Arc<Scheduler>, chat: &str) {
+        let mut send = Box::pin(s.chat_send(chat, "u1", "hello"));
+        // Polled by hand: work inside this future only moves here, so the drop hits the setup.
+        while std::future::poll_fn(|cx| std::task::Poll::Ready(send.as_mut().poll(cx)))
+            .await
+            .is_pending()
+        {
+            if private_dirs(s) > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    fn private_dirs(s: &Scheduler) -> usize {
+        std::fs::read_dir(s.private_root()).map_or(0, |d| d.count())
+    }
+
+    /// Waits until the only chat run has finished; returns the chat runs either way.
+    async fn wait_for_chat_end(s: &Scheduler) -> Vec<(String, Option<String>)> {
+        for _ in 0..100 {
+            if chat_runs(s).await.iter().any(|r| r.0 == "finished") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        chat_runs(s).await
+    }
+
+    #[tokio::test]
+    async fn a_dropped_chat_request_leaves_no_slot_or_host_taken() {
+        let f = fixture(Limits::default());
+        save_hosts(&f.s, vec![remote("mac", &["xcode"])]).await;
+        f.s.hosts_board().record("mac", true, None, now_ms());
+        let a = host_agent(&f.s, "ios", "fake:success").await;
+        let chat =
+            f.s.db
+                .call(move |c| crate::worker::chat::create(c, &a, "u1"))
+                .await
+                .unwrap();
+        drop_chat_send_during_setup(&f.s, &chat.id).await;
+        // The chat starts anyway, answers and closes after its quiet spell.
+        let runs = wait_for_chat_end(&f.s).await;
+        assert_eq!(
+            (runs, f.s.hosts_board().in_use("mac"), private_dirs(&f.s)),
+            (vec![("finished".to_owned(), Some("success".to_owned()))], 0, 0),
+            "(chat runs, runs on the host, private directories)"
+        );
+    }
+
+    /// The worker itself can still die during a chat's setup.
+    #[tokio::test]
+    async fn a_restart_frees_the_slot_of_a_half_started_chat() {
+        let f = fixture(Limits {
+            chat_pool: 1,
+            ..Limits::default()
+        });
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let chat =
+            f.s.db
+                .call(move |c| {
+                    let chat = crate::worker::chat::create(c, &a, "u1")?;
+                    c.execute(
+                        "INSERT INTO runs(id, agent_id, kind, trigger, status, attempt, not_before_ms, started_ms, created_ms, chat_id, department_id)
+                         VALUES('r-half', ?1, 'chat', 'chat', 'running', 1, 0, 0, 0, ?2, 'general')",
+                        rusqlite::params![a, chat.id],
+                    )?;
+                    Ok(chat)
+                })
+                .await
+                .unwrap();
+        std::fs::create_dir_all(f.s.run_private_dir("r-half")).unwrap();
+        assert!(matches!(
+            f.s.chat_send(&chat.id, "u1", "hello").await,
+            Err(crate::worker::chat::ChatError::Busy)
+        ));
+        assert_eq!(f.s.recover_on_start().await.unwrap(), 1);
+        assert_eq!(
+            (chat_runs(&f.s).await, private_dirs(&f.s)),
+            (vec![("finished".to_owned(), Some("interrupted".to_owned()))], 0)
+        );
+        f.s.chat_send(&chat.id, "u1", "hello").await.unwrap();
+    }
+
     #[tokio::test]
     async fn chat_losing_the_host_race_is_refused() {
         let f = fixture(Limits::default());
@@ -4821,7 +4907,10 @@ mod tests {
         );
         runner(&f.s, "mac", &[], true).await;
         f.s.chat_send(&chat.id, "u1", "hello").await.unwrap();
-        let (run, job) = next_job(&f.s, "mac").await.expect("the chat runs on the runner");
+        // Not `next_job`, which drops the control messages: the input may come with the job.
+        let (jobs, mut control) = f.s.runners.take("mac", Duration::from_secs(3)).await;
+        let run = jobs.into_iter().next().expect("the chat runs on the runner");
+        let job = f.s.runners.bundle("mac", &run).unwrap();
         assert_eq!(job["kind"], "chat");
         assert_eq!(job["workdir"], format!("/Users/admin/hyperhq/chats/{}", chat.id));
         assert_eq!(run_runner_of(&f.s, &run).await.as_deref(), Some("mac"));
@@ -4832,7 +4921,9 @@ mod tests {
                 .map(|i| String::from_utf8(Base64::decode_vec(i).unwrap()).unwrap())
                 .collect::<String>()
         };
-        let (_, control) = f.s.runners.take("mac", Duration::from_secs(2)).await;
+        if control.is_empty() {
+            control = f.s.runners.take("mac", Duration::from_secs(2)).await.1;
+        }
         assert!(input(control).contains("hello"));
         f.s.chat_send(&chat.id, "u1", "again").await.unwrap();
         let (_, control) = f.s.runners.take("mac", Duration::from_secs(2)).await;
@@ -4862,6 +4953,35 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        assert_eq!(f.s.runners.in_use("mac"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_chat_request_leaves_no_runner_taken() {
+        let f = fixture(Limits::default());
+        runner(&f.s, "mac", &[], true).await;
+        let a = doc_agent(&f.s, "---\nname: ios\nmodel: fake:success\nrun_on: mac\n---\np").await;
+        let chat =
+            f.s.db
+                .call(move |c| crate::worker::chat::create(c, &a, "u1"))
+                .await
+                .unwrap();
+        drop_chat_send_during_setup(&f.s, &chat.id).await;
+        let Some((run, _)) = next_job(&f.s, "mac").await else {
+            panic!(
+                "no job for the runner, yet runs on it: {}, chat runs: {:?}",
+                f.s.runners.in_use("mac"),
+                chat_runs(&f.s).await
+            );
+        };
+        assert!(f.s.chat_close(&chat.id).await);
+        let exit = crate::run::supervisor::Exit {
+            code: Some(0),
+            signal: None,
+            runner_stopped: false,
+        };
+        f.s.runners.exit("mac", &run, exit, "").await;
+        wait_for_chat_end(&f.s).await;
         assert_eq!(f.s.runners.in_use("mac"), 0);
     }
 
