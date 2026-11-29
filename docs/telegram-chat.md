@@ -1,8 +1,9 @@
 # Two-way Telegram
 
-Status: implemented (slices 1 to 3), designed 2026-11-17. Slice 1 is replying to notifications,
+Status: implemented (slices 1 to 4), designed 2026-11-17. Slice 1 is replying to notifications,
 slice 2 deciding approvals, plans and mail drafts with buttons, slice 3 the same buttons for gate
-requests, agent changes and delivery reviews; later slices are listed at the end.
+requests, agent changes and delivery reviews, slice 4 answering an open question without a reply;
+later slices are listed at the end.
 
 ## Why
 
@@ -110,7 +111,7 @@ For each `message`:
    `verified = true` (switched off or not: "off" stops notifications only), whose account is active (not disabled, not missing in the directory: the
    same rule as for sessions). No such row → "This chat is not linked. Connect Telegram under
    Notifications in HyperHQ."
-4. No `reply_to_message` → "Reply to a notification to comment on its task."
+4. No `reply_to_message` → slice 4, below.
 5. Look up `telegram_sent` by `(chat.id, reply_to_message.message_id)`. Not found, sent to a
    different person, or without a task → "You can't reply to this message."
 6. Empty text (a photo or sticker without a caption) → "Only text replies are posted."
@@ -226,9 +227,43 @@ set on the bot). `docs/architecture.md`: the new background loop, the `telegram_
   the gate route now tells a decided request from one the gate decides itself, and `release`
   says "this task was already decided or never waited for approval".
 
+## Slice 4: messages without a reply
+
+A message that is not a reply answers the person's one open question. With several, the bot asks
+which one is meant.
+
+- **Which questions count** (`telegram::asked`): open `question` items of the worker's `GET /inbox`
+  (read as the person, after the directory re-check) whose question went to this chat: a
+  `telegram_sent` row of this bot, chat and person for the task, sent after the question was first
+  asked. The inbox alone would not do, since every member sees the questions asked of others.
+  Questions on done or cancelled tasks don't count (finishing a task leaves its question open, but
+  an answer wakes nobody).
+- **One:** the text is posted as a reply would post it. The bot also names the question and its
+  task, since the person did not pick it.
+- **Several**, or one whose latest wording never reached the chat (a repeat within the hour is not
+  sent), or one that came only after the message was written (its `date`; Telegram keeps messages
+  for a day while HyperHQ is down): nothing is posted. The bot answers on the person's message with the newest eight
+  questions and a numbered button each. Older ones are answered with a reply.
+- **A press** on such a button carries `q:<inbox id>:<updated_ms>` (at most 64 bytes). Telegram
+  sends the person's message along (`reply_to_message`), so HyperHQ doesn't keep it; only a message
+  from the person counts, never the bot's own text. The button data is not trusted: the question is
+  looked up again as above. An answered or reworded one posts nothing ("That question was answered
+  or has changed…"). The buttons go after a post, for a stale question and when the person's
+  message is gone; after other errors they stay.
+- **None:** "You have no open question here. Reply to a notification to comment on its task."
+- A command (one word such as `/chat`, also `/chat nova` or `/stop@bot`) is never posted, so a typo
+  can't answer a question. `/dev/sda1` is not a command. To answer with a text like a command,
+  reply to the question. A message without text or caption is not posted either.
+- Trouble reading the questions gets "Something went wrong in HyperHQ. Try again later.", never
+  "no open question". Reading them all takes at most 30 s.
+- Considered: sending each open question again, to be replied to (no new button, but the person
+  types the answer twice), and a worker route listing a person's questions (it would also count
+  ones that never reached this chat).
+
 ## Later slices (into `TODO.md`)
 
 1. ~~Buttons for gate requests, agent changes and delivery reviews.~~ Slice 3.
-2. Messages without a reply: answer the person's single open question, or ask which one.
+2. ~~Messages without a reply: answer the person's single open question, or ask which one.~~
+   Slice 4.
 3. Chat with an agent from Telegram (`chat_send`), one chat per Telegram conversation.
 4. Persisting the poll offset, if duplicates after a crash show up in practice.
