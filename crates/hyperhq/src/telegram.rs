@@ -666,6 +666,7 @@ async fn post_as(
     let (client, path) = (worker(st, company), uri.to_owned());
     // Its own task: dropping the request would close the connection, and the worker would stop
     // halfway (a chat that is starting could keep its slot).
+    // shortcut: a worker that never answers keeps this task, give it a long timeout if that happens
     let req = tokio::spawn(async move {
         let mut headers: Vec<(&str, &str)> = ident.iter().map(|(k, v)| (*k, v.as_str())).collect();
         headers.push(("content-type", "application/json"));

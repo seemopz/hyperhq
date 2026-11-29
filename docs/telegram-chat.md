@@ -287,7 +287,8 @@ of a chat in HyperHQ. Not included: `/task`, group chats, formatted answers.
   chat was meant for that agent. So after a failed start, and after the list of agents, a message
   without a reply is refused if its `date` is not more than 2 s after the bot's answer ("Your last
   /chat had not started a chat…"). It goes neither to the chat that is still open nor to an open
-  question. The time is kept in memory and dropped once a chat starts.
+  question. The time is kept in memory and dropped once a chat starts. Telegram's `date` is compared
+  with the host's clock, so that must be right (NTP).
 - While a chat is open, a message without a reply goes to the agent (`POST /chats/{id}/messages`,
   after the directory re-check), even when a question is open. So does a reply to one of the
   open chat's answers; a reply to an older chat's answer is refused. Replies to notifications

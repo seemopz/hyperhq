@@ -29,14 +29,14 @@
 ### Task 1: Start, write to and stop a chat
 
 **Files:**
-- Create: `crates/hyperhq/src/db/migrations/instance/013_telegram_chats.sql`, `crates/hyperhq/src/telegram/chat.rs` (with its tests)
+- Create: `crates/hyperhq/src/db/migrations/instance/013_telegram_chats.sql`, `crates/hyperhq/src/telegram/agent_chat.rs` (with its tests)
 - Modify: `crates/hyperhq/src/db/mod.rs` (register 013), `crates/hyperhq/src/telegram.rs` (`link`, `unlink`, `handle`, `free`, `press`)
 
 **Interfaces:**
 - Consumes: `recheck`, `post_as`, `get_as`, `Reply`, `WORKER_TIMEOUT` from `telegram.rs`
 - Produces: `Open { user_id, chat_id, company, hq_chat, agent, follow_ms, last_id }`; `open_chat(st, bot, chat, user_id) -> anyhow::Result<Option<Open>>`; `command(text) -> Option<(String, &str)>` (lower-case name, rest); `menu(...)`, `start_named(...)`, `start_picked(...)`, `say(...)`, `stop(...)`
 
-- [x] **Step 1:** Write failing tests in `telegram/chat.rs`:
+- [x] **Step 1:** Write failing tests in `telegram/agent_chat.rs`:
   - `/chat` lists only usable agents, with `c:<id>` data of at most 64 bytes
   - `/chat nova`, `/Chat @Nova` and a press start a chat; a second start closes the first; a failed start keeps it
   - an unknown, paused or someone else's agent starts nothing
@@ -50,7 +50,7 @@
 ### Task 2: Pass on the agent's answers
 
 **Files:**
-- Modify: `crates/hyperhq/src/telegram/chat.rs`, `crates/hyperhq/src/front.rs` (spawn the loop), `crates/hyperhq/src/notify.rs` (`record_sent` becomes `pub(crate)`)
+- Modify: `crates/hyperhq/src/telegram/agent_chat.rs`, `crates/hyperhq/src/front.rs` (spawn the loop), `crates/hyperhq/src/notify.rs` (`record_sent` becomes `pub(crate)`)
 
 **Interfaces:**
 - Consumes: `Open`, `open_chat`, `linked_person`, `get_as`, `record_sent`
