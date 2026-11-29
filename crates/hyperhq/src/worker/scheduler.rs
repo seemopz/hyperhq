@@ -680,7 +680,7 @@ impl Scheduler {
             "files": files,
             "dirs": dirs,
             "task": task,
-            "memory": {"files": memory_files},
+            "memory": {"dir": place.see(&setup.memory), "files": memory_files},
         }))
     }
 
@@ -1391,7 +1391,7 @@ impl Scheduler {
         let process = match &remote {
             Some(r) => {
                 let repo = repo.map(|url| serde_json::json!({"url": url, "branch": format!("task/{}", task.id)}));
-                let task = serde_json::json!({"id": task.id, "repo": repo});
+                let task = serde_json::json!({"id": task.id, "dir": place.see(&task_dir), "repo": repo});
                 self.remote_job(&run.id, "task", &spec, &place, &setup, task)
                     .await
                     .map(|job| self.runners.start_remote(&run.id, r, job))
@@ -4260,6 +4260,8 @@ mod tests {
             "{job}"
         );
         assert_eq!(job["task"]["id"], t.as_str());
+        assert_eq!(job["task"]["dir"], format!("/Users/admin/hyperhq/tasks/{t}"));
+        assert_eq!(job["memory"]["dir"], format!("/Users/admin/hyperhq/memory/{a}"));
         let server = f._dir.path().to_string_lossy().into_owned();
         assert!(
             !job.to_string().contains(&server),

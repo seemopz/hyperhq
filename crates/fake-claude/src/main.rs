@@ -46,6 +46,8 @@ scenarios!(
     "set_done",
     "triage",
     "ask_then_finish",
+    "results_then_hang",
+    "results_bad_name",
     "approval_then_finish",
     "attachments",
 );

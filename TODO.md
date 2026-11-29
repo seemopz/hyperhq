@@ -47,7 +47,8 @@
    - [x] S1 seams: `supervise` over any `Process`, run paths rendered per `Place`, `mcp-stdio --url`, the front lets run tokens reach `mcp/tools` and `mcp/call`
    - [x] S2a runner records: `runners` table, pairing code → runner token (`ghq_rp_`/`ghq_rk_`, front passes them to `runner/*` only), `runner/poll` heartbeat, `run_on:` in AGENT.md (runs wait "waiting for runner <label>", chats refused until S2b)
    - [x] S2b remote runs: the scheduler sends `run_on` runs (and every run of a task bound to a runner) to a usable runner; job, stream, stop, exit, results and memory uploads over `runner/*`; a quiet runner's runs requeue without an attempt and wait for it; chats on runners; run tokens from outside only for runner runs
-   - [ ] S3 `hyperhq runner` · S4 Seatbelt and macOS build · S5 sudo approvals · S6 `hyperhq mac` · S7 runners page and docs
+   - [x] S3 `hyperhq runner --no-sandbox`: polls, fetches jobs, writes the run folder, clones the task's repository, runs the CLI, streams back, applies stops and input, uploads results and memory, reports the exit; stops its runs after 120 s without the server and uploads when back. Without `--no-sandbox` it refuses to start until S4.
+   - [ ] S4 Seatbelt and macOS build · S5 sudo approvals · S6 `hyperhq mac` · S7 runners page and docs
 
 ## From the Paperclip comparison (2026-11-17)
 
