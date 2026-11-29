@@ -20,6 +20,7 @@ suite("dashboard", () => {
     expect(queueReason(q, s)).toBe("waiting for host xcode");
     expect(queueReason(q, { ...s, busy: new Set(["a"]) })).toBe("waits for nova's current run");
     expect(queueReason({ ...q, waiting_for_hosts: undefined }, s)).toBe("starts soon");
+    expect(queueReason({ ...q, waiting_for_hosts: undefined, waiting_for_runner: "mac" }, s)).toBe("waiting for runner mac");
   });
 
   it("says how long ago in short units", () => {

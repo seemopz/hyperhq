@@ -169,11 +169,13 @@ pub(crate) async fn current_user(st: &FrontState, headers: &HeaderMap) -> Option
 }
 
 /// Who is calling: a logged-in person, a company-scoped service key passed through to the worker,
-/// or a run's own token (a run on a remote runner reaching HyperHQ's MCP tools).
+/// a run's own token (a run on a remote runner reaching HyperHQ's MCP tools), or a remote runner
+/// with its token or pairing code.
 pub(crate) enum Caller {
     User(User),
     ServiceKey(String),
     Run(String),
+    Runner(String),
 }
 
 const MUTATING: &[Method] = &[Method::POST, Method::PUT, Method::PATCH, Method::DELETE];
@@ -213,6 +215,11 @@ async fn authenticate(
         let prefix = format!("ghq_sk_{slug}_");
         return if bearer.starts_with(&prefix) {
             Ok(Caller::ServiceKey(bearer.to_owned()))
+        } else if [format!("ghq_rk_{slug}_"), format!("ghq_rp_{slug}_")]
+            .iter()
+            .any(|p| bearer.starts_with(p))
+        {
+            Ok(Caller::Runner(bearer.to_owned()))
         } else {
             Err(Box::new(error(
                 StatusCode::UNAUTHORIZED,
@@ -259,6 +266,7 @@ pub(crate) fn identity_headers(st: &FrontState, caller: &Caller) -> Vec<(&'stati
         ],
         Caller::ServiceKey(k) => vec![("authorization", format!("Bearer {k}"))],
         Caller::Run(t) => vec![("authorization", format!("Run {t}"))],
+        Caller::Runner(t) => vec![("authorization", format!("Runner {t}"))],
     }
 }
 
@@ -867,7 +875,7 @@ async fn proxy(State(st): S, Path(rest): Path<String>, req: Request) -> Response
     };
     let Some(slug) = slug else {
         // Without a company no token can be valid: `authenticate("")` has nothing to check it against.
-        if matches!(caller, Caller::ServiceKey(_) | Caller::Run(_)) {
+        if matches!(caller, Caller::ServiceKey(_) | Caller::Run(_) | Caller::Runner(_)) {
             return error(StatusCode::UNAUTHORIZED, "unauthorized");
         }
         return error(
@@ -883,6 +891,10 @@ async fn proxy(State(st): S, Path(rest): Path<String>, req: Request) -> Response
         (&Method::GET, "mcp/tools") | (&Method::POST, "mcp/call")
     );
     if matches!(caller, Caller::Run(_)) != mcp {
+        return error(StatusCode::NOT_FOUND, "not found");
+    }
+    // A runner's credential reaches the runner routes and nothing else, and only it does.
+    if matches!(caller, Caller::Runner(_)) != (first == "runner") {
         return error(StatusCode::NOT_FOUND, "not found");
     }
     // Worker-internal routes, its unauthenticated health and (for everyone else) agents' MCP

@@ -1104,3 +1104,42 @@ async fn mcp_over_the_front_takes_run_tokens_only() {
     s.api("POST", &format!("/runs/{run_id}/stop"), Value::Null).await;
     s.wait_run_outcome(&t).await;
 }
+
+#[tokio::test]
+async fn a_runner_pairs_and_polls_through_the_front() {
+    let s = Stack::start("").await;
+    let code = s
+        .api("POST", "/runners", json!({"name": "mac", "labels": ["xcode"]}))
+        .await["code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let base = format!("http://127.0.0.1:{}/api/company", s.port);
+    let http = reqwest::Client::new();
+    let send = |method: &str, path: &str, bearer: &str, body: Value| {
+        http.request(method.parse().unwrap(), format!("{base}/{path}"))
+            .bearer_auth(bearer)
+            .json(&body)
+            .send()
+    };
+    let r = send("POST", "runner/pair", &code, json!({"password": "pw"}))
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let token = r.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_owned();
+    let r = send("POST", "runner/poll", &token, json!({"protocol": 1}))
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let (_, list) = s.front_get("/api/company/runners").await;
+    assert_eq!(list[0]["online"], true, "{list}");
+    // The token reaches the runner routes and nothing else.
+    for (method, path) in [("GET", "tasks"), ("GET", "mcp/tools"), ("GET", "runners")] {
+        let r = send(method, path, &token, Value::Null).await.unwrap();
+        assert_eq!(r.status().as_u16(), 404, "{method} {path}");
+    }
+    let (code_status, _) = s.front_request("POST", "/api/company/runner/poll", json!({})).await;
+    assert_eq!(code_status, 404, "a session on the runner routes");
+    let r = send("POST", "runner/poll", "ghq_rk_other_x", json!({})).await.unwrap();
+    assert_eq!(r.status().as_u16(), 401, "another company's token");
+}

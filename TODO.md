@@ -45,7 +45,8 @@
    - [x] The design's open-question mark on a person's lane: a question has no addressee (`inbox.user_id` is empty), so it goes on the lane of the person who created the task (who is notified of it), at the window's left edge when it was asked earlier; on a task an agent created it stays off.
 7. [ ] **Remote runner on macOS**: the agent's CLI runs on the Mac itself (native Read/Edit there). Designed 2026-11-22 in `docs/superpowers/specs/2026-11-20-mac-remote-runner-design.md` (Tart VM, runner dials out, Seatbelt sandbox per run). Implementation in eight slices, one PR each (`docs/superpowers/plans/2026-11-22-mac-remote-runner.md`), ~11.5 days plus the spike on the VM.
    - [x] S1 seams: `supervise` over any `Process`, run paths rendered per `Place`, `mcp-stdio --url`, the front lets run tokens reach `mcp/tools` and `mcp/call`
-   - [ ] S2a runner records, pairing, poll, `run_on` · S2b remote runs · S3 `hyperhq runner` · S4 Seatbelt and macOS build · S5 sudo approvals · S6 `hyperhq mac` · S7 runners page and docs
+   - [x] S2a runner records: `runners` table, pairing code → runner token (`ghq_rp_`/`ghq_rk_`, front passes them to `runner/*` only), `runner/poll` heartbeat, `run_on:` in AGENT.md (runs wait "waiting for runner <label>", chats refused until S2b)
+   - [ ] S2b remote runs · S3 `hyperhq runner` · S4 Seatbelt and macOS build · S5 sudo approvals · S6 `hyperhq mac` · S7 runners page and docs
 
 ## From the Paperclip comparison (2026-11-17)
 

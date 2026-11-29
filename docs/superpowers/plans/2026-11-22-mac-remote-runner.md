@@ -164,15 +164,64 @@ Total ≈ 11.5 days plus the spike on `hq-ios`. Until S7, pairing on the real VM
 
 ---
 
-## S2a: Runner records (`feat/runner-records`) – outline, detailed when S1 is merged
+## S2a: Runner records (`feat/runner-records`) – detailed
 
-- Migration `033_runners.sql`: `runners (id TEXT PRIMARY KEY, label TEXT NOT NULL, max_runs INTEGER NOT NULL DEFAULT 1, paused INTEGER NOT NULL DEFAULT 0, may_sudo INTEGER NOT NULL DEFAULT 0, token_hash TEXT UNIQUE, pair_code_hash TEXT UNIQUE, pair_expires_ms INTEGER, state TEXT /*json: version, os, cli versions, sandbox check, vm ip, home, free disk, runs*/, last_poll_ms INTEGER, created_ms INTEGER NOT NULL, revoked_ms INTEGER)`; `task_runners (task_id TEXT PRIMARY KEY, runner_id TEXT NOT NULL)`.
-- `worker/runners.rs`: `Runner`, `create(c, label, max_runs) -> (Runner, pair_code)`, `pair(c, code, password, vault) -> token` (one-time, 15 min, atomic `UPDATE … WHERE pair_code_hash=? AND pair_expires_ms>?`), `by_token`, `record_poll`, `usable(now)` (not paused, not revoked, polled < 60 s, sandbox ok or `dev`, protocol in window, pinned CLI present).
-- Front: `Bearer ghq_rk_<slug>_…` → `Caller::Runner` → `authorization: Runner <token>`, allowed on `runner/*` only; `POST runner/pair` passes without auth (the code is the credential).
-- Worker: `RunnerCaller` extractor; routes `POST runners` (admin), `POST runner/pair`, `POST runner/poll` (records state, answers `{}` after ≤ 30 s while nothing is claimable).
-- `agents.rs`: `run_on: Option<String>` (one label, `hosts::valid_label`), refused together with `hosts:` (the run's ssh config names server paths, S1 review), covered by `grants_beyond`.
-- Scheduler: a queued run whose agent has `run_on` never starts on the server; the queue reason is "waiting for runner <label>".
-- Tests: `run_on` parsing and `grants_beyond`; pairing (wrong, reused, expired, racing → one token); token scopes (runner token on `tasks` → 404/403, on `runner/poll` → 200); `run_on` run stays queued with the reason.
+Stacked on S1 (`feat/runner-seams`) while #113 is open. Inert: no run starts on a runner yet.
+
+Decisions (rulings, also in the ledger):
+- A runner mirrors a host: a unique `name` (`hosts::valid_label`) plus `labels`; the name counts as a label. Two runners may share a label (spec "two runners with one label"). The VM password is the worker-only secret `RUNNER_PASSWORD_<NAME>`.
+- The pairing code is a credential of its own, `ghq_rp_<slug>_<hex>`, sent as `Bearer` like the token. The front treats both prefixes as `Caller::Runner`, so no route goes unauthenticated.
+- Removing a runner deletes it (like hosts); there is no `revoked_ms`. `may_sudo` comes with S5 (migration 034).
+- `runner/poll` answers at once in S2a (`{"jobs": [], "control": []}`); the ≤ 30 s long-poll arrives with jobs in S2b.
+
+### Task 2a.1: Runners table and module
+
+**Files:** Create `crates/hyperhq/src/db/migrations/company/033_runners.sql`, `crates/hyperhq/src/worker/runners.rs`. Modify `db/mod.rs` (append), `worker/mod.rs`, `worker/secrets.rs` (`worker_only`).
+
+**Interfaces – produces:**
+- `033_runners.sql`: `runners(name TEXT PRIMARY KEY, labels TEXT NOT NULL DEFAULT '[]', max_runs INTEGER NOT NULL DEFAULT 1, paused INTEGER NOT NULL DEFAULT 0, token_hash TEXT UNIQUE, code_hash TEXT UNIQUE, code_expires_ms INTEGER, state TEXT, last_poll_ms INTEGER, created_ms INTEGER NOT NULL)`; `task_runners(task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE, runner TEXT NOT NULL)` (used from S2b).
+- `pub const PROTOCOL: u32 = 1;` `pub const CODE_TTL_MS: i64 = 15 * 60_000;` `pub const ONLINE_MS: i64 = 60_000;`
+- `pub struct Runner { name, labels: Vec<String>, max_runs: u32, paused: bool, state: Option<Value>, last_poll_ms: Option<i64>, paired: bool }` (Serialize); `impl Runner { fn has_label(&self, l) -> bool; fn online(&self, now) -> bool }`
+- `pub struct Settings { labels: Vec<String>, max_runs: u32, paused: bool }` (Deserialize, defaults; `deny_unknown_fields`); `pub fn validate(name: &str, s: &Settings) -> anyhow::Result<()>`
+- `pub fn create(c, name, &Settings, slug) -> anyhow::Result<String /*code*/>`; `pub fn new_code(c, name, slug) -> anyhow::Result<String>`; `pub fn set(c, name, &Settings) -> anyhow::Result<bool>`; `pub fn get / list`; `pub fn delete(c, name, who) -> anyhow::Result<bool>` (also the password secret and `task_runners` rows)
+- `pub fn pair(c, vault: &Vault, code: &str, password: &str, slug, now) -> anyhow::Result<Option<(String /*name*/, String /*token*/)>>`: one `UPDATE … SET token_hash=?, code_hash=NULL, code_expires_ms=NULL WHERE code_hash=? AND code_expires_ms>? RETURNING name`, then the password into the vault. A new token replaces the old one.
+- `pub fn by_token(c, token) -> anyhow::Result<Option<String /*name*/>>`; `pub fn record_poll(c, name, state: &Value, now) -> anyhow::Result<()>`
+- `pub fn password_secret(name) -> String` = `"RUNNER_PASSWORD_" + upper(name with '-' → '_')`; `is_password_secret`; `worker_only` true for it.
+
+- [ ] **Step 1: Failing tests** in `runners.rs`: `validate_names_labels_and_max_runs` (`"Mac"`, `""`, label `"x_y"`, `max_runs: 0` → Err; `"mac-air"` + `["xcode"]` → Ok); `create_pair_once_within_the_ttl` (code starts `ghq_rp_lab_`; `pair` with it → token `ghq_rk_lab_…`, `by_token` → name, password secret readable and `worker_only`; the same code again → None; a second code after `CODE_TTL_MS + 1` → None; a new code pairs again and the old token stops working); `record_poll_and_online` (`online` false before a poll, true at `now`, false at `now + ONLINE_MS + 1`); `delete_removes_secret_and_bindings`.
+- [ ] **Step 2: Run** `cargo test -p hyperhq --lib runners::` → FAIL (module missing).
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** → PASS. **Step 5: Commit** `feat(runner): runners table, pairing codes and tokens`
+
+### Task 2a.2: Worker routes
+
+**Files:** Modify `crates/hyperhq/src/worker/api.rs` (routes, handlers next to the hosts ones, tests), `worker/runners.rs` (`RunnerCaller`).
+
+**Interfaces – produces:**
+- `pub struct RunnerCaller { pub name: String }`: extractor for `authorization: Runner ghq_rk_…` (401 otherwise).
+- Admin (Actor, `ManageCompany` to change, company-visible to list): `GET /runners` (`Runner` + `online`), `POST /runners {name, labels, max_runs, paused}` → `201 {"code"}` (409 if it exists), `PATCH /runners/{name}` (Settings), `POST /runners/{name}/code` → `{"code"}`, `DELETE /runners/{name}`; each change audited (`runner.set|code|delete`).
+- Runner side: `POST /runner/pair {password}` with `authorization: Runner ghq_rp_…` → `{"name", "token"}` (401 on a bad, used or expired code; 400 on an empty password); `POST /runner/poll {protocol, os, cli_versions, sandbox, vm_ip, home, free_disk_mb, runs}` (RunnerCaller) → records it, `{"jobs": [], "control": []}`.
+
+- [ ] **Step 1: Failing tests** in `api.rs` tests: `runners_admin_only_and_audited` (member → 403 on POST; admin POST → 201 with code; again → 409; member GET lists without code; PATCH paused; DELETE → 204, list empty); `runner_pairs_and_polls_with_its_token_only` (pair with code → token; poll with token → 200 and `GET /runners` shows `online` and the reported `vm_ip`; poll with the code → 401; pair again with the same code → 401; a runner token on `GET /tasks` → 401; a session on `POST /runner/poll` → 401).
+- [ ] **Step 2–4: Run** `cargo test -p hyperhq --lib api::tests::runner` → FAIL, implement, PASS. **Step 5: Commit** `feat(runner): admin and runner routes`
+
+### Task 2a.3: The front passes runner credentials
+
+**Files:** Modify `crates/hyperhq/src/front.rs`; test in `crates/hyperhq/tests/e2e.rs`.
+
+**Interfaces – produces:** `Caller::Runner(String)` for `Bearer ghq_rk_<slug>_…` and `Bearer ghq_rp_<slug>_…`; forwarded as `authorization: Runner <token>`; allowed only when the first path segment is `runner`; any other caller on `runner/*` → 404.
+
+- [ ] **Step 1: Failing e2e test** `a_runner_pairs_and_polls_through_the_front`: admin `POST /runners` → code; `POST /api/company/runner/pair` with `Bearer <code>` → token; `POST …/runner/poll` with `Bearer <token>` → 200; that token on `GET …/tasks` → 404; on `…/mcp/tools` → 404; the session cookie on `…/runner/poll` → 404; `Bearer ghq_rk_other_x` → 401.
+- [ ] **Step 2–4:** FAIL → implement → PASS. **Step 5: Commit** `feat(front): runner credentials reach the runner routes only`
+
+### Task 2a.4: `run_on` and the waiting reason
+
+**Files:** Modify `worker/agents.rs`, `worker/scheduler.rs` (`tick`), `worker/chat.rs` (`chat_send`), `worker/api.rs` (`waiting_for_hosts` callers), `web/src/api.ts`, `web/src/views/Dashboard.tsx`, `web/src/views/Task.tsx`, `web/src/views/Dashboard.test.ts`.
+
+**Interfaces – produces:** `Front.run_on: Option<String>`; validation (`hosts::valid_label`, not together with `hosts`); `grants_beyond` true for a `run_on` the editor lacks and the agent did not have; queued runs of such an agent stay queued (`tick` skips them); `chat_send` → `ChatError::Refused("… runs on runner <label>, which is not available yet")`; queued runs in `GET /tasks/{id}/runs` and the dashboard carry `waiting_for_runner: "<label>"`, shown as "waiting for runner <label>".
+
+- [ ] **Step 1: Failing tests:** `agents.rs` `run_on_parses_validates_and_is_guarded` (parse `run_on: mac`; `run_on: Mac` → Err; with `hosts: [x]` → Err; `grants_beyond` true for a lead without it, false when the agent had it); `scheduler.rs` `a_run_on_agent_waits_and_never_starts_here` (enqueue, tick twice → run still `queued`, no `.fake-claude` record); `api.rs` `queued_run_says_which_runner_it_waits_for`; `chat.rs`/scheduler `chat_refused_for_a_run_on_agent`; `Dashboard.test.ts` reason text "waiting for runner mac".
+- [ ] **Step 2–4:** FAIL → implement → PASS. **Step 5: Commit** `feat(runner): run_on waits for a runner`
 
 ## S2b: Remote runs (`feat/runner-remote-runs`) – outline
 
@@ -182,6 +231,7 @@ Total ≈ 11.5 days plus the spike on `hq-ios`. Until S7, pairing on the real VM
 - Lost: a sweep every 10 s; no poll for 60 s with runs → `StopReason::HostLost` for its runs. A remote session ending without exit on a healthy runner → `Crashed`.
 - Binding: `task_runners` set on the first runner run; every later run of that task (reviewer, mention, lead) goes there whatever its `run_on`; unbound when the task closes or the runner is revoked (inbox item).
 - From the S1 review: a run token that comes through the front is valid only for a runner run (the front marks the request, the worker's `RunCaller` checks it), run tokens are exactly 64 hex characters, the bridge sends no redirects (`redirect::Policy::none()`) and maps 401 the same for `tools/list` and `tools/call`, `--url` is parsed at start (https except loopback), a remote run stores no pid (decide what marks "CLI started"), `Place::see` warns when a runner place leaves a path under the data dir unmapped.
+- From the S2a review: dispatching a runner run goes through `execute`, so `not_runnable` finishes queued runs of closed or reassigned tasks (in S2a they wait as "waiting for runner"); `waiting_for_runner` says whether the runner is unknown, unpaired, offline or paused; the poll body is checked (`protocol` within the window, bounded size); a live chat ends when its agent gets `run_on`; pairing after a reset unbinds the runner's tasks; `RUNNER_PASSWORD_*` is refused as a gate `token_secret` and on `PUT/DELETE /secrets` like `HOST_KEY_*`; e2e also tries a service key and a run token on `runner/*`.
 - Restart: runs requeue as today; a poll that reports a run the server no longer runs gets a stop for it.
 - Refusals: folder project → setup fails with an inbox item; protocol two versions behind or missing CLI → runner not usable (waits with reason).
 - Tests with a scripted runner client in `scheduler.rs` tests (calls the router in-process): streams/stops/uploads; silent runner requeues without attempt; exit missing → `Crashed`; version window; reviewer on bound task; folder project refused; review-focus items 2–4; bundle contents (no other run's secrets, token file present, `@SERVER@` in mcp.json); unsandboxed runner gets nothing without `dev`.

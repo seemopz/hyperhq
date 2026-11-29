@@ -170,6 +170,8 @@ export interface Run {
   cost_usd: number | null;
   /// A queued run's remote host labels that have no usable host right now.
   waiting_for_hosts?: string[];
+  /// A queued run's runner label (`run_on`): such a run waits for that runner.
+  waiting_for_runner?: string;
 }
 
 /// A running run (`/live`). Run and task are null when the reader may not see them (someone else's chat).

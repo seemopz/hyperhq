@@ -58,6 +58,9 @@ pub struct Front {
     /// Labels of remote hosts the agent works on (`hosts`); it starts only while one is usable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hosts: Vec<String>,
+    /// Label of the remote runner the agent's CLI runs on (`runners`); it never runs on the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_on: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub permissions: BTreeMap<String, bool>,
     #[serde(default)]
@@ -110,6 +113,7 @@ pub fn front_from(name: &str, model: &str, effort: Option<&str>, config: &AgentC
         skills: vec![],
         secrets: vec![],
         hosts: vec![],
+        run_on: None,
         permissions: BTreeMap::new(),
         limits: config.limits.clone(),
         retry: config.retry,
@@ -181,6 +185,17 @@ pub fn validate(doc: &AgentDoc) -> Result<(), String> {
         return Err(format!(
             "hosts: {h:?} is not a host label (a-z, 0-9 and '-', up to 32 characters)"
         ));
+    }
+    if let Some(r) = &f.run_on {
+        if !super::hosts::valid_label(r) {
+            return Err(format!(
+                "run_on: {r:?} is not a runner label (a-z, 0-9 and '-', up to 32 characters)"
+            ));
+        }
+        // The ssh config of `hosts` names files on the server, which a runner run cannot reach.
+        if !f.hosts.is_empty() {
+            return Err("run_on and hosts cannot be combined: a runner run has no ssh hosts".into());
+        }
     }
     if let Some(k) = f.permissions.keys().find(|k| !PERMISSIONS.contains(&k.as_str())) {
         return Err(format!("unknown permission {k:?}; known: {}", PERMISSIONS.join(", ")));
@@ -433,6 +448,8 @@ pub fn grants_beyond(editor: &Front, current: Option<&Front>, new: &Front) -> bo
     };
     let new_secret = outside(&new.secrets, &editor.secrets, current.map(|c| c.secrets.as_slice()));
     let new_host = outside(&new.hosts, &editor.hosts, current.map(|c| c.hosts.as_slice()));
+    let new_runner =
+        new.run_on.is_some() && new.run_on != editor.run_on && current.is_none_or(|c| c.run_on != new.run_on);
     let new_connector = outside(
         &new.connectors,
         &editor.connectors,
@@ -466,10 +483,13 @@ pub fn grants_beyond(editor: &Front, current: Option<&Front>, new: &Front) -> bo
             || c.model != new.model
             || c.effort != new.effort
             || c.session != new.session
+            // Where it runs moves its secrets and working copy: a runner and the server alike.
+            || c.run_on != new.run_on
     });
     new_perm
         || new_secret
         || new_host
+        || new_runner
         || new_connector
         || more_budget
         || more_limits
@@ -658,6 +678,42 @@ You are Heimdall, the server operator… (job description = prompt)
                 .unwrap_err()
                 .contains("hosts")
         );
+    }
+
+    #[test]
+    fn run_on_parses_validates_and_is_guarded() {
+        let doc = parse("---\nname: ios\nmodel: m\nrun_on: mac\n---\n").unwrap();
+        assert_eq!(doc.front.run_on.as_deref(), Some("mac"));
+        assert!(
+            parse("---\nname: ios\nmodel: m\nrun_on: Mac\n---\n")
+                .unwrap_err()
+                .contains("run_on")
+        );
+        assert!(
+            parse("---\nname: ios\nmodel: m\nrun_on: mac\nhosts: [x]\n---\n")
+                .unwrap_err()
+                .contains("run_on"),
+            "a runner run cannot use the server's ssh hosts"
+        );
+        let f = |md: &str| parse(md).unwrap().front;
+        let lead = f("---\nname: lead\nmodel: m\n---\n");
+        let plain = f("---\nname: helper\nmodel: m\n---\n");
+        let on_mac = f("---\nname: helper\nmodel: m\nrun_on: mac\n---\n");
+        assert!(
+            grants_beyond(&lead, Some(&plain), &on_mac),
+            "a runner is a right like a host"
+        );
+        assert!(!grants_beyond(&lead, Some(&on_mac), &on_mac), "keeping it is fine");
+        assert!(
+            grants_beyond(&lead, Some(&on_mac), &plain),
+            "moving the agent back to the server is a change like its model"
+        );
+        let mac_lead = f("---\nname: lead\nmodel: m\nrun_on: mac\n---\n");
+        assert!(
+            !grants_beyond(&mac_lead, None, &on_mac),
+            "a lead on the runner may create a helper there"
+        );
+        assert!(grants_beyond(&lead, None, &on_mac), "one that is not may not");
     }
 
     #[test]

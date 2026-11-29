@@ -22,6 +22,7 @@ pub mod notify;
 pub mod place;
 pub mod ratelimit;
 pub mod routines;
+pub mod runners;
 pub mod scheduler;
 pub mod search;
 pub mod secrets;
