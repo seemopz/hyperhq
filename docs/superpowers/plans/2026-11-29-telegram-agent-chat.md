@@ -36,7 +36,7 @@
 - Consumes: `recheck`, `post_as`, `get_as`, `Reply`, `WORKER_TIMEOUT` from `telegram.rs`
 - Produces: `Open { user_id, chat_id, company, hq_chat, agent, follow_ms, last_id }`; `open_chat(st, bot, chat, user_id) -> anyhow::Result<Option<Open>>`; `command(text) -> Option<(String, &str)>` (lower-case name, rest); `menu(...)`, `start_named(...)`, `start_picked(...)`, `say(...)`, `stop(...)`
 
-- [ ] **Step 1:** Write failing tests in `telegram/chat.rs`:
+- [x] **Step 1:** Write failing tests in `telegram/chat.rs`:
   - `/chat` lists only usable agents, with `c:<id>` data of at most 64 bytes
   - `/chat nova`, `/Chat @Nova` and a press start a chat; a second start closes the first; a failed start keeps it
   - an unknown, paused or someone else's agent starts nothing
@@ -44,8 +44,8 @@
   - a reply to the open chat's answer goes to the agent, to an older chat's is refused, to a notification becomes a comment
   - `/stop` removes the row even when the worker is down, and the next message answers a question again
   - linking and unlinking remove the row; another bot does not see it
-- [ ] **Step 2:** Run `cargo test -p hyperhq --lib telegram`; expected: the new tests fail.
-- [ ] **Step 3:** Implement until it passes, then commit.
+- [x] **Step 2:** Run `cargo test -p hyperhq --lib telegram`; expected: the new tests fail.
+- [x] **Step 3:** Implement until it passes, then commit.
 
 ### Task 2: Pass on the agent's answers
 
@@ -56,20 +56,20 @@
 - Consumes: `Open`, `open_chat`, `linked_person`, `get_as`, `record_sent`
 - Produces: `relay_loop(st: Arc<FrontState>)`; `relay_once(st, http, &mut HashMap<String, Follow>)`; `parts(text: &str) -> Vec<&str>`
 
-- [ ] **Step 1:** Write failing tests:
+- [x] **Step 1:** Write failing tests:
   - new answers arrive once, in order, with the agent's name, and are recorded so a reply finds them; user messages are not sent
   - `parts` rejoins to the same text, splits at line breaks, and handles multi-byte text without any
   - 429 on part 2 of 2 sends part 1 once and part 2 after the pause; a 400 skips the part
   - an ended process without an answer is reported once and no longer followed; with an answer it is silent
   - a newer `follow_ms` keeps the chat followed
   - a stopped chat, a lost link, a disabled person and a 403 from the worker send nothing
-- [ ] **Step 2:** Run `cargo test -p hyperhq --lib telegram`; expected: the new tests fail.
-- [ ] **Step 3:** Implement until it passes, then commit.
+- [x] **Step 2:** Run `cargo test -p hyperhq --lib telegram`; expected: the new tests fail.
+- [x] **Step 3:** Implement until it passes, then commit.
 
 ### Task 3: Docs and checks
 
 **Files:** `docs/telegram-chat.md`, `docs/manual.md`, `docs/architecture.md`, `TODO.md`
 
-- [ ] **Step 1:** Update the docs and tick the TODO item.
-- [ ] **Step 2:** Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `pnpm test` in `web/`; expected: all exit 0.
-- [ ] **Step 3:** Commit and get a whole-branch review. Ask the user before pushing.
+- [x] **Step 1:** Update the docs and tick the TODO item.
+- [x] **Step 2:** Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `pnpm test` in `web/`; expected: all exit 0.
+- [x] **Step 3:** Commit and get a whole-branch review. Ask the user before pushing.

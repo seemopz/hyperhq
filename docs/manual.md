@@ -992,13 +992,23 @@ Which channels you see depends on the instance:
 Replying in Telegram:
 
 - Reply (Telegram's reply function) to a notification about a task. Your text becomes a comment on that task, written as you, with your rights. If the agent has an open question on the task, the comment answers it, and the bot says so.
-- You can also answer without replying. If one question sent to this chat is open, your next message answers it, and the bot says which question it was. If several are open (or the question is newer than your message or was asked again in other words), the bot lists up to eight with a numbered button each: press the number your message answers. For an older question, reply to its notification. Nothing is posted before you press, or when no question is open. Commands such as `/chat` are never posted; a path such as `/dev/sda1` is a normal answer.
+- You can also answer without replying, unless a chat with an agent is open (see below). If one question sent to this chat is open, your next message answers it, and the bot says which question it was. If several are open (or the question is newer than your message or was asked again in other words), the bot lists up to eight with a numbered button each: press the number your message answers. For an older question, reply to its notification. Nothing is posted before you press, or when no question is open. Commands such as `/help` are never posted; a path such as `/dev/sda1` is a normal answer.
 - Approvals, plans, mail drafts, gate requests, agent changes and delivery reviews come with two buttons (**Allow**/**Deny**, **Approve**/**Reject**, **Send**/**Discard**, **Approve**/**Deny**, **Apply**/**Reject**, **Let through**/**Reject**). A press decides as you, with your rights, exactly like the inbox; the bot answers and removes the buttons once it is decided. A reason cannot be given from Telegram. The buttons need a connected (not typed-in) chat. The message shows a plan's summary but not its steps, a mail's recipients and subject but not its text, a gate request's action but not its detail, and a delivery review's task title: open the link to read them first. A request too long for the message comes without buttons, and so do an agent change that gives the agent anything new (a right, secret, host, connector, skill, more budget or limits, another model, role or manager) and a proposed new agent: decide those in HyperHQ, where you see the AGENT.md. A gate that decides for itself answers a press with "decided at the gate itself".
-- A reply decides nothing. Delivery reviews, agent changes and gate requests are still decided in HyperHQ; the bot says so and links to it.
-- Changing your password removes the Telegram link, like your other sessions. Connect again afterwards.
-- If you sign in through LDAP, each reply checks the directory first: someone no longer in the company's groups cannot comment from Telegram either. If the directory cannot be reached, the reply is posted with your roles as they were.
+- A reply decides nothing: use the buttons, or decide in HyperHQ. The bot says so and links to it.
+- Changing your password removes the Telegram link, like your other sessions, and ends an open chat with an agent in Telegram. Connect again afterwards.
+- If you sign in through LDAP, each reply or other message checks the directory first: someone no longer in the company's groups cannot comment or chat from Telegram either. If the directory cannot be reached, it goes ahead with your roles as they were.
 - If HyperHQ is slow to answer, the bot says the comment may still appear. Look at the task before you send it again.
-- Only text works, and only as a reply to a notification. A photo's caption is posted as the comment (the photo itself is not). Other messages, photos without a caption, and replies to test messages get a short answer from the bot.
+- Only text works. A photo's caption counts as its text (the photo itself is not used). Photos without a caption and replies to test messages get a short answer from the bot.
+
+Chatting with an agent in Telegram:
+
+- Send `/chat` and press an agent, or name it: `/chat nova`. You can choose agents that are not paused, including your own personal agent. This starts a new chat in HyperHQ with your rights; a chat that was open in Telegram ends.
+- While a chat is open, your messages go to the agent, even if another agent is waiting for an answer: reply to that question's notification to answer it. You can also reply to one of the agent's answers.
+- Each answer starts with the agent's name and can take a moment. It is plain text; a long one arrives in several messages. While the agent's process runs, you also get its answers to what you write in the same chat in HyperHQ. If it stops without answering, the bot says so.
+- The same limits apply as in HyperHQ. If the agent is paused, a budget is used up or all chat slots are busy, the bot tells you and the message is not sent.
+- The chat stays open until you send `/stop`, even after days or a restart. After a quiet spell only the agent's process ends (10 minutes, unless the agent sets another time); your next message continues the chat. Removing or reconnecting Telegram also ends it. The chat stays in HyperHQ, and so does an answer that comes after `/stop`.
+- `/chat` and `/stop` also work as a reply. Other commands are never sent to an agent.
+- Chats pass through Telegram's servers, and chats with bots are not end-to-end encrypted. Don't send passwords or other secrets.
 
 What you receive:
 

@@ -55,12 +55,12 @@
 ## From the Paperclip comparison (2026-11-17)
 
 - [x] **Company-wide full-text search** over tasks, comments, documents and results (SQLite FTS5), reachable from the nav search (`f`, ⌘K), which today matches sections, agents and task titles only. ~1–2 days.
-- [ ] **Chat with agents over Telegram (later Slack/Discord)**: reply to a notification to answer a question or decide an approval, or start a chat. Today Telegram only notifies. ~2–3 days.
+- [ ] **Chat with agents over Telegram (later Slack/Discord)**: reply to a notification to answer a question or decide an approval, or start a chat. Done for Telegram, except for the poll offset below. ~2–3 days.
   - [x] Replying to a notification posts a comment as the person, which also answers an open question (slice 1, `docs/telegram-chat.md`)
   - [x] Approvals over Telegram: inline buttons decide approvals, plans and mail drafts through the `…/decide` routes; the notification carries the id (slice 2, `docs/telegram-chat.md`)
   - [x] Buttons for gate requests, agent changes and delivery reviews (slice 3, `docs/telegram-chat.md`); an agent change only when it widens nothing
   - [x] Messages without a reply answer the person's single open question; with several the bot asks which one, with buttons (slice 4, `docs/telegram-chat.md`)
-  - [ ] Chat with an agent from Telegram (`chat_send`), one chat per Telegram conversation
+  - [x] Chat with an agent from Telegram: `/chat`, `/stop`, one open chat per person (slice 5, `docs/telegram-chat.md`)
   - [ ] Persist the poll offset, if duplicates after a crash show up in practice
   - [x] Telegram slice 1 leftovers (branch `fix/telegram-leftovers`): the review bugs and test gaps, plus re-checking the LDAP role before a Telegram reply, unlinking Telegram on a password change and ending the repeat window when a question is answered. Left as they are (reasons in the PR): the link hook in every channel pane (it does nothing until Connect is clicked).
 - [x] **Dashboard** (step 1; the timeline is item 6 above): one page with what runs now, what waits or hangs, what finished today and the budget state, plus a timeline of runs and status changes. Overlaps the ideas "Agent wall" and "Morning standup". ~2 days.
