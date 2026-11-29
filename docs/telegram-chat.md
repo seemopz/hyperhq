@@ -283,14 +283,22 @@ of a chat in HyperHQ. Not included: `/task`, group chats, formatted answers.
   (`POST /chats`). Both commands work in any case, also as `/chat@bot` and `/chat @nova`.
 - `/chat` with an agent always starts a new HyperHQ chat. Once that worked, it replaces the open
   one, which is closed (`POST /chats/{id}/close`).
+- A message written before the person could know that a `/chat` (or an agent button) started no
+  chat was meant for that agent. So after a failed start, and after the list of agents, a message
+  without a reply is refused if its `date` is not more than 2 s after the bot's answer ("Your last
+  /chat had not started a chat…"). It goes neither to the chat that is still open nor to an open
+  question. The time is kept in memory and dropped once a chat starts.
 - While a chat is open, a message without a reply goes to the agent (`POST /chats/{id}/messages`,
   after the directory re-check), even when a question is open. So does a reply to one of the
   open chat's answers; a reply to an older chat's answer is refused. Replies to notifications
   still go to their task. `/chat` and `/stop` work as a reply too. Other commands are never sent
   to the agent.
 - The bot stays silent when the message was accepted. A refusal (paused agent, budget used up, no
-  free chat slot or credential) is passed on as "Not sent: …". After a timeout, the message may
-  still arrive, and the bot says so. HyperHQ does not send it again. As with comments, an update
+  free chat slot or credential) is passed on as "Not delivered: …". The worker saves a message
+  before it starts the process, so after a failed start (500) or a lost connection the agent may
+  still see it with the next one. After a timeout it may still arrive, since the request goes on
+  in its own task: dropping it would close the connection and stop the worker halfway. In these
+  cases the bot says to check the chat in HyperHQ. HyperHQ does not send it again. As with comments, an update
   that was being handled when the front crashed is handled once more.
 - A chat stays open until `/stop`, another `/chat` or the end of the Telegram link (removed,
   connected again or a password change), also across restarts. It never ends by itself: the next
@@ -305,10 +313,15 @@ of a chat in HyperHQ. Not included: `/task`, group chats, formatted answers.
   the Telegram chat, company, HyperHQ chat and agent name, plus `follow_ms` (when the last message
   was sent, 0: not followed) and `last_id` (the last answer passed on). Message ids are UUIDv7, so
   a later answer has a greater id.
-- `follow_ms` is set before a message is posted, so no answer is missed, and put back when the
-  worker refuses it. `relay_loop` (2 s) follows the chat until its process has ended, not just
-  until the first answer: several messages can get one answer or several. It thus also passes on
-  answers to what the person writes in the same chat in HyperHQ meanwhile.
+- `follow_ms` is set before a message is posted, so no answer is missed, and put back to its
+  value from just before when the worker refuses it. If the chat is no longer open by then
+  (unlinked during the directory check), nothing is posted.
+- When the chat was not followed, `last_id` first moves to the newest answer. Answers from that
+  time (to messages written in HyperHQ) stay there: they would look like answers to the new
+  message. If the chat can't be read, nothing is posted.
+- `relay_loop` (2 s) follows the chat until its process has ended, not just until the first
+  answer: several messages can get one answer or several. Meanwhile, it also passes on answers to
+  what the person writes in the same chat in HyperHQ.
 - A closed chat may still finish its answer (30 s), so the loop follows it for another 60 s. If
   the last message is then still the person's, the bot says the agent stopped without answering.
   Following ends only if no newer message was sent meanwhile (`follow_ms` is unchanged).

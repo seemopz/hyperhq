@@ -1004,8 +1004,9 @@ Chatting with an agent in Telegram:
 
 - Send `/chat` and press an agent, or name it: `/chat nova`. You can choose agents that are not paused, including your own personal agent. This starts a new chat in HyperHQ with your rights; a chat that was open in Telegram ends.
 - While a chat is open, your messages go to the agent, even if another agent is waiting for an answer: reply to that question's notification to answer it. You can also reply to one of the agent's answers.
-- Each answer starts with the agent's name and can take a moment. It is plain text; a long one arrives in several messages. While the agent's process runs, you also get its answers to what you write in the same chat in HyperHQ. If it stops without answering, the bot says so.
-- The same limits apply as in HyperHQ. If the agent is paused, a budget is used up or all chat slots are busy, the bot tells you and the message is not sent.
+- Each answer starts with the agent's name and can take a moment. It is plain text; a long one arrives in several messages. After a message from Telegram, and until the agent's process ends, you also get its answers to what you write in the same chat in HyperHQ. Answers after that stay in HyperHQ, until you write from Telegram again. If the agent stops without answering, the bot says so.
+- The same limits apply as in HyperHQ. If the agent is paused, a budget is used up or all chat slots are busy, the bot tells you and the message is not delivered. If the bot says something went wrong or HyperHQ did not answer in time, check the chat in HyperHQ before you send the message again.
+- If `/chat` starts no chat, a message you wrote before you could see that is not sent to anyone. The bot tells you; choose an agent or send it again.
 - The chat stays open until you send `/stop`, even after days or a restart. After a quiet spell only the agent's process ends (10 minutes, unless the agent sets another time); your next message continues the chat. Removing or reconnecting Telegram also ends it. The chat stays in HyperHQ, and so does an answer that comes after `/stop`.
 - `/chat` and `/stop` also work as a reply. Other commands are never sent to an agent.
 - Chats pass through Telegram's servers, and chats with bots are not end-to-end encrypted. Don't send passwords or other secrets.

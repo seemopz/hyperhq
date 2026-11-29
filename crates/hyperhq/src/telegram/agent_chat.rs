@@ -11,6 +11,14 @@ pub(super) const AGENT: &str = "c:";
 /// The most agents offered as buttons; the rest are started by name.
 const MAX_AGENTS: usize = 40;
 const NO_AGENT: &str = "There is no agent you can chat with right now.";
+pub(super) const CLOSED: &str = "This chat is no longer open. Start a new one with /chat.";
+const NO_ACCESS: &str = "You can't write in this chat any more. /stop ends it.";
+const UNSURE: &str = "Something went wrong. The agent may still see your message; \
+                      check the chat in HyperHQ before you send it again.";
+pub(super) const TOO_EARLY: &str = "Your last /chat had not started a chat when you wrote this, so nothing was sent. \
+                                    Choose an agent, or send your message again.";
+/// How long the person needs at least to get and read the bot's answer.
+const READ_MS: i64 = 2000;
 
 /// The chat a person has open in Telegram (a `telegram_chats` row).
 #[derive(Clone, Debug)]
@@ -54,14 +62,13 @@ pub(super) async fn open_chat(st: &FrontState, bot: &str, chat: &str, user: &str
         .await
 }
 
-/// Sets `follow_ms`, with `only_if` just when it still has that value (no newer message was sent).
-async fn follow(st: &FrontState, o: &Open, ms: i64, only_if: Option<i64>) -> anyhow::Result<()> {
+/// Sets `follow_ms` if it is still `only_if` (no newer message was sent).
+async fn follow(st: &FrontState, o: &Open, ms: i64, only_if: i64) -> anyhow::Result<()> {
     let (user, hq_chat) = (o.user_id.clone(), o.hq_chat.clone());
     st.db
         .call(move |c| {
             c.execute(
-                "UPDATE telegram_chats SET follow_ms=?3
-                 WHERE user_id=?1 AND hq_chat=?2 AND (?4 IS NULL OR follow_ms=?4)",
+                "UPDATE telegram_chats SET follow_ms=?3 WHERE user_id=?1 AND hq_chat=?2 AND follow_ms=?4",
                 params![user, hq_chat, ms, only_if],
             )?;
             Ok(())
@@ -128,6 +135,24 @@ fn menu(mut text: String, agents: &[(String, String)]) -> Reply {
     }
 }
 
+/// Whether the person wrote this (`written`: the end of its second) before they could know that
+/// their last `/chat` started no chat. It was meant for that agent, so it must not go to the open
+/// chat or answer a question.
+pub(super) fn too_early(st: &FrontState, user: &str, written: i64) -> bool {
+    let unstarted = st.telegram.unstarted.lock().unwrap();
+    unstarted.get(user).is_some_and(|t| written - 999 <= t + READ_MS)
+}
+
+/// Remembers for `too_early` whether a `/chat` or a press started a chat.
+fn note_start(st: &FrontState, user: &str, started: bool) {
+    let mut unstarted = st.telegram.unstarted.lock().unwrap();
+    if started {
+        unstarted.remove(user);
+    } else {
+        unstarted.insert(user.to_owned(), crate::db::now_ms());
+    }
+}
+
 /// `/chat`: offers the agents, or starts a chat with the one called `name`.
 pub(super) async fn start(
     st: &FrontState,
@@ -137,24 +162,31 @@ pub(super) async fn start(
     directory_id: Option<String>,
     name: &str,
 ) -> Reply {
-    let (company, user, agents) = match agents(st, user, directory_id).await {
-        Ok(found) => found,
-        Err(text) => return text.into(),
-    };
+    let uid = user.id.clone();
+    let started = start_named(st, bot, chat, user, directory_id, name).await;
+    note_start(st, &uid, started.is_ok());
+    started.map_or_else(|r| r, Reply::from)
+}
+
+/// `Err`: no chat was started.
+async fn start_named(
+    st: &FrontState,
+    bot: &str,
+    chat: &str,
+    user: User,
+    directory_id: Option<String>,
+    name: &str,
+) -> Result<String, Reply> {
+    let (company, user, agents) = agents(st, user, directory_id).await?;
     let name = name.strip_prefix('@').unwrap_or(name);
     if name.is_empty() {
-        return menu("Who do you want to chat with?".into(), &agents);
+        return Err(menu("Who do you want to chat with?".into(), &agents));
     }
-    match agents.iter().find(|(_, n)| n.eq_ignore_ascii_case(name)) {
-        Some(agent) => begin(st, bot, chat, &company, &user, agent)
-            .await
-            .unwrap_or_else(|e| e)
-            .into(),
-        None => menu(
-            format!("You can't chat with {} right now. Choose an agent:", cut(name, 80)),
-            &agents,
-        ),
-    }
+    let Some(agent) = agents.iter().find(|(_, n)| n.eq_ignore_ascii_case(name)) else {
+        let text = format!("You can't chat with {} right now. Choose an agent:", cut(name, 80));
+        return Err(menu(text, &agents));
+    };
+    Ok(begin(st, bot, chat, &company, &user, agent).await?)
 }
 
 /// A press on one of `menu`'s buttons; returns like `press`. The agent is looked up again.
@@ -166,14 +198,17 @@ pub(super) async fn start_picked(
     directory_id: Option<String>,
     id: &str,
 ) -> (String, bool) {
-    let (company, user, agents) = match agents(st, user, directory_id).await {
-        Ok(found) => found,
-        Err(text) => return (text.into(), false),
+    let uid = user.id.clone();
+    let started = async {
+        let (company, user, agents) = agents(st, user, directory_id).await?;
+        let Some(agent) = agents.iter().find(|(i, _)| i == id) else {
+            return Err("You can't chat with this agent right now.".to_owned());
+        };
+        begin(st, bot, chat, &company, &user, agent).await
     };
-    let Some(agent) = agents.iter().find(|(i, _)| i == id) else {
-        return ("You can't chat with this agent right now.".into(), false);
-    };
-    match begin(st, bot, chat, &company, &user, agent).await {
+    let started = started.await;
+    note_start(st, &uid, started.is_ok());
+    match started {
         Ok(text) => (text, true),
         Err(text) => (text, false),
     }
@@ -276,6 +311,50 @@ pub(super) async fn stop(st: &FrontState, bot: &str, chat: &str, user: &User) ->
     }
 }
 
+/// The chat as the person sees it. `None`: they may not see it, or it is gone.
+async fn read_chat(st: &FrontState, o: &Open, user: &User) -> anyhow::Result<Option<serde_json::Value>> {
+    let uri = format!("/chats/{}", o.hq_chat);
+    let read = get_as(st, &o.company, user, &uri);
+    tokio::time::timeout(WORKER_TIMEOUT, read)
+        .await
+        .context("the worker did not answer in time")?
+}
+
+/// The agent's answers (id, text) in a chat that was read.
+fn answers(chat: &serde_json::Value) -> impl Iterator<Item = (&str, &str)> {
+    let messages = chat["messages"].as_array().into_iter().flatten();
+    messages
+        .filter(|m| m["role"] == "agent")
+        .filter_map(|m| Some((m["id"].as_str()?, m["body"].as_str()?)))
+}
+
+/// Starts following the chat for a new message and marks the answers up to `seen` as passed on.
+/// Returns the old and the new `follow_ms`; `None`: the chat is no longer open.
+async fn follow_new(st: &FrontState, o: &Open, seen: String) -> anyhow::Result<Option<(i64, i64)>> {
+    let (user, hq_chat) = (o.user_id.clone(), o.hq_chat.clone());
+    st.db
+        .call(move |c| {
+            let tx = c.transaction()?;
+            let before = tx
+                .query_row(
+                    "SELECT follow_ms FROM telegram_chats WHERE user_id=?1 AND hq_chat=?2",
+                    [&user, &hq_chat],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?;
+            let Some(before) = before else { return Ok(None) };
+            // A new value each time, so that the loop can tell the messages apart.
+            let now = crate::db::now_ms().max(before + 1);
+            tx.execute(
+                "UPDATE telegram_chats SET follow_ms=?2, last_id=max(last_id, ?3) WHERE user_id=?1",
+                params![user, now, seen],
+            )?;
+            tx.commit()?;
+            Ok(Some((before, now)))
+        })
+        .await
+}
+
 /// Sends the person's message to the agent. `None`: it was accepted, and the answer follows.
 pub(super) async fn say(
     st: &FrontState,
@@ -288,34 +367,50 @@ pub(super) async fn say(
         Ok(u) => u,
         Err(text) => return Some(text.into()),
     };
-    // Before the message is posted, so that no answer is missed; a new value each time.
-    let now = crate::db::now_ms().max(open.follow_ms + 1);
-    if let Err(e) = follow(st, open, now, None).await {
-        tracing::error!(user = %user.id, "telegram: following the chat: {e:#}");
-        return Some(TRY_LATER.into());
+    // Answers from while the chat was not followed stay in HyperHQ: here they would look like
+    // answers to this message.
+    let mut seen = String::new();
+    if open.follow_ms == 0 {
+        match read_chat(st, open, &user).await {
+            Ok(Some(chat)) => seen = answers(&chat).map(|(id, _)| id).max().unwrap_or_default().to_owned(),
+            Ok(None) => return Some(NO_ACCESS.into()),
+            Err(e) => {
+                tracing::warn!(user = %user.id, chat = %open.hq_chat, "telegram: reading the chat: {e:#}");
+                return Some(TRY_LATER.into());
+            }
+        }
     }
+    // Before the message is posted, so that no answer is missed. The chat may have been unlinked
+    // since it was looked up.
+    let (before, now) = match follow_new(st, open, seen).await {
+        Ok(Some(times)) => times,
+        Ok(None) => return Some(CLOSED.into()),
+        Err(e) => {
+            tracing::error!(user = %user.id, "telegram: following the chat: {e:#}");
+            return Some(TRY_LATER.into());
+        }
+    };
     let uri = format!("/chats/{}/messages", open.hq_chat);
     let body = json!({ "body": text });
     let refused = match post_as(st, &open.company, &user, &uri, body, WORKER_TIMEOUT).await {
         Ok(Some(r)) if r.status.is_success() => return None,
         Ok(None) => {
-            let text = "HyperHQ did not answer in time. Your message may still reach the agent; \
-                        wait for an answer before you send it again.";
+            let text = "HyperHQ did not answer in time. The agent may still get your message; \
+                        check the chat in HyperHQ before you send it again.";
             return Some(text.into());
         }
         Ok(Some(r)) => match (r.status, error_of(&r)) {
-            (StatusCode::BAD_REQUEST, Some(e)) => format!("Not sent: {e}."),
-            (StatusCode::FORBIDDEN | StatusCode::NOT_FOUND, _) => {
-                "You can't write in this chat any more. /stop ends it.".into()
-            }
+            (StatusCode::BAD_REQUEST, Some(e)) => format!("Not delivered: {e}."),
+            (StatusCode::FORBIDDEN | StatusCode::NOT_FOUND, _) => NO_ACCESS.into(),
+            // The worker saves a message before it starts the process, which may have failed.
             (status, _) => {
                 tracing::warn!(user = %user.id, %uri, %status, "telegram chat: worker refused");
-                "Could not send your message. Try again later.".into()
+                UNSURE.into()
             }
         },
-        Err(()) => "Could not send your message. Try again later.".into(),
+        Err(()) => UNSURE.into(),
     };
-    if let Err(e) = follow(st, open, open.follow_ms, Some(now)).await {
+    if let Err(e) = follow(st, open, before, now).await {
         tracing::error!(user = %user.id, "telegram: no longer following the chat: {e:#}");
     }
     Some(refused.into())
@@ -430,26 +525,17 @@ async fn relay(
     // As the person, every time: whoever lost the link or their access gets nothing more.
     let user = match linked_person(st, &o.chat_id).await? {
         Some((u, _)) if u.id == o.user_id => u,
-        _ => return follow(st, o, 0, Some(o.follow_ms)).await,
+        _ => return follow(st, o, 0, o.follow_ms).await,
     };
-    let uri = format!("/chats/{}", o.hq_chat);
-    let read = get_as(st, &o.company, &user, &uri);
-    let read = tokio::time::timeout(WORKER_TIMEOUT, read).await;
-    let Some(v) = read.context("the worker did not answer in time")?? else {
-        return follow(st, o, 0, Some(o.follow_ms)).await;
+    let Some(v) = read_chat(st, o, &user).await? else {
+        return follow(st, o, 0, o.follow_ms).await;
     };
     // During the read, the chat may have been stopped or unlinked, or a newer message sent.
     let now = open_chat(st, bot, &o.chat_id, &o.user_id).await?;
     if now.is_none_or(|n| n.hq_chat != o.hq_chat || n.follow_ms != o.follow_ms) {
         return Ok(());
     }
-    let messages = v["messages"].as_array().context("a chat without messages")?;
-    let next = messages
-        .iter()
-        .filter(|m| m["role"] == "agent")
-        .filter_map(|m| Some((m["id"].as_str()?, m["body"].as_str()?)))
-        .filter(|(id, _)| *id > o.last_id.as_str())
-        .min();
+    let next = answers(&v).filter(|(id, _)| *id > o.last_id.as_str()).min();
     if let Some((id, body)) = next {
         f.gone = None;
         if f.sending.0 != id {
@@ -500,14 +586,15 @@ async fn relay(
     if since.elapsed() < GRACE {
         return Ok(());
     }
-    if messages.last().is_some_and(|m| m["role"] == "user") {
+    let last = v["messages"].as_array().and_then(|m| m.last());
+    if last.is_some_and(|m| m["role"] == "user") {
         let text = format!(
             "{} stopped without answering. Send your message again, or check the chat in HyperHQ.",
             o.agent
         );
         send_text(http, api, token, &o.chat_id, &text).await?;
     }
-    follow(st, o, 0, Some(o.follow_ms)).await
+    follow(st, o, 0, o.follow_ms).await
 }
 
 /// Splits `text` into parts Telegram takes, at a line break if one is in a part's second half.
@@ -581,6 +668,10 @@ mod tests {
         chat: Value,
         /// SQL that runs on the front's database during that read.
         during_read: &'static str,
+        /// For every POST: its path, and the open chat with its `follow_ms` at that moment.
+        open_at: Vec<(String, Option<(String, i64)>)>,
+        /// Who read or wrote.
+        users: std::collections::BTreeSet<String>,
         inbox: Vec<Value>,
     }
 
@@ -590,26 +681,39 @@ mod tests {
             ..Default::default()
         }));
         let (h1, h2, h3, front) = (hq.clone(), hq.clone(), hq.clone(), st.db.clone());
-        let posted = post(move |uri: axum::http::Uri, Json(b): Json<Value>| async move {
-            let path = uri.path().to_owned();
-            let (hang, answer) = {
-                let mut h = h1.lock().unwrap();
-                h.posts.push((path.clone(), b));
-                let n = h.posts.iter().filter(|(p, _)| p == "/chats").count();
-                let answer = match (path.as_str(), &h.refuse) {
-                    (p, _) if p.ends_with("/close") => (204, Value::Null),
-                    (_, Some(refuse)) => refuse.clone(),
-                    ("/chats", _) => (201, json!({"id": format!("hq{n}")})),
-                    (p, _) if p.ends_with("/comments") => (201, json!({"answered": true})),
-                    _ => (202, Value::Null),
+        let db = st.db.clone();
+        let who = |h: &HeaderMap| h["x-hyperhq-user-id"].to_str().unwrap().to_owned();
+        let posted = post(
+            move |uri: axum::http::Uri, headers: HeaderMap, Json(b): Json<Value>| async move {
+                let path = uri.path().to_owned();
+                let open = db
+                    .call(|c| {
+                        let q = "SELECT hq_chat, follow_ms FROM telegram_chats";
+                        Ok(c.query_row(q, [], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+                    })
+                    .await
+                    .unwrap();
+                let (hang, answer) = {
+                    let mut h = h1.lock().unwrap();
+                    h.open_at.push((path.clone(), open));
+                    h.users.insert(who(&headers));
+                    h.posts.push((path.clone(), b));
+                    let n = h.posts.iter().filter(|(p, _)| p == "/chats").count();
+                    let answer = match (path.as_str(), &h.refuse) {
+                        (p, _) if p.ends_with("/close") => (204, Value::Null),
+                        (_, Some(refuse)) => refuse.clone(),
+                        ("/chats", _) => (201, json!({"id": format!("hq{n}")})),
+                        (p, _) if p.ends_with("/comments") => (201, json!({"answered": true})),
+                        _ => (202, Value::Null),
+                    };
+                    (h.hang, answer)
                 };
-                (h.hang, answer)
-            };
-            if hang {
-                std::future::pending::<()>().await;
-            }
-            (StatusCode::from_u16(answer.0).unwrap(), Json(answer.1))
-        });
+                if hang {
+                    std::future::pending::<()>().await;
+                }
+                (StatusCode::from_u16(answer.0).unwrap(), Json(answer.1))
+            },
+        );
         let agents = json!([
             {"id": "a-nova", "name": "nova", "paused": false, "owner_user_id": null},
             {"id": "a-atlas", "name": "atlas", "paused": false},
@@ -628,9 +732,10 @@ mod tests {
             )
             .route(
                 "/chats/{id}",
-                get(move || async move {
+                get(move |headers: HeaderMap| async move {
                     let (v, sql) = {
-                        let h = h3.lock().unwrap();
+                        let mut h = h3.lock().unwrap();
+                        h.users.insert(who(&headers));
                         (h.chat.clone(), h.during_read)
                     };
                     front.call(move |c| Ok(c.execute_batch(sql)?)).await.unwrap();
@@ -774,6 +879,17 @@ mod tests {
             hq.lock().unwrap().posts.clone(),
             [("/chats/hq1/close".to_owned(), json!({}))]
         );
+        {
+            let h = hq.lock().unwrap();
+            for (path, open) in &h.open_at {
+                match path.as_str() {
+                    "/chats/hq1/messages" => assert!(open.as_ref().unwrap().1 > 0, "followed before the post"),
+                    "/chats/hq1/close" => assert_eq!(*open, None, "forgotten before it is closed"),
+                    _ => {}
+                }
+            }
+            assert_eq!(h.users.iter().collect::<Vec<_>>(), [&ada], "always as Ada");
+        }
         let r = write(&st, "/stop", Some(70)).await;
         assert_eq!(r.as_deref(), Some("No chat is open. Start one with /chat."));
         let r = write(&st, "sda1", None).await.unwrap();
@@ -788,14 +904,10 @@ mod tests {
             (
                 400,
                 json!({"error": "agent nova is paused"}),
-                "Not sent: agent nova is paused.",
+                "Not delivered: agent nova is paused.",
             ),
-            (
-                404,
-                Value::Null,
-                "You can't write in this chat any more. /stop ends it.",
-            ),
-            (500, Value::Null, "Could not send your message. Try again later."),
+            (404, Value::Null, NO_ACCESS),
+            (500, Value::Null, UNSURE),
         ];
         for (code, body, says) in cases {
             hq.lock().unwrap().refuse = Some((code, body));
@@ -808,14 +920,108 @@ mod tests {
         }
         hq.lock().unwrap().hang = true;
         let r = write(&st, "hi", None).await.unwrap();
-        assert!(r.contains("may still reach the agent"), "{r}");
-        assert!(
-            open(&st, &ada).await.unwrap().follow_ms > 0,
-            "so its answer is passed on"
-        );
+        assert!(r.contains("may still get your message"), "{r}");
+        let followed = open(&st, &ada).await.unwrap().follow_ms;
+        assert!(followed > 0, "so its answer is passed on");
+        // A refusal goes back to following the message before.
+        {
+            let mut h = hq.lock().unwrap();
+            h.hang = false;
+            h.refuse = Some((400, json!({"error": "busy"})));
+        }
+        assert_eq!(write(&st, "hi", None).await.as_deref(), Some("Not delivered: busy."));
+        assert_eq!(open(&st, &ada).await.unwrap().follow_ms, followed);
+        hq.lock().unwrap().hang = true;
         // `/stop` works even when the worker does not answer.
         let r = write(&st, "/stop", None).await.unwrap();
         assert!(r.contains("has ended") && open(&st, &ada).await.is_none(), "{r}");
+    }
+
+    /// Like `write`, for a message written `secs` from now.
+    async fn write_in(st: &FrontState, text: &str, secs: i64) -> Option<String> {
+        let mut u = upd("private", 42, Some(text), None);
+        u["message"]["date"] = (crate::db::now_ms() / 1000 + secs).into();
+        handle(st, "123", &u).await
+    }
+
+    #[tokio::test]
+    async fn a_message_written_before_a_failed_start_was_known_goes_nowhere() {
+        let (_d, st, hq, ada) = fixture().await;
+        hq.lock().unwrap().inbox = vec![question("a1", 100)];
+        asked_in_chat(&st, &ada, &["a1"]).await;
+        // Meant for the agent, not as the answer to the open question. A menu starts nothing either.
+        for failed in ["/chat nobody", "/chat"] {
+            write(&st, failed, None).await;
+            assert_eq!(write_in(&st, "hello", 0).await.as_deref(), Some(TOO_EARLY), "{failed}");
+        }
+        assert!(hq.lock().unwrap().posts.is_empty());
+
+        // Once a chat has started, messages go there.
+        write(&st, "/chat nova", None).await;
+        assert_eq!(write_in(&st, "hello", 0).await, None);
+        // Meant for atlas, not for nova, whose chat stays open.
+        for by_button in [false, true] {
+            hq.lock().unwrap().refuse = Some((403, Value::Null));
+            if by_button {
+                press(&st, "123", &pressed(60, "c:a-atlas")).await;
+            } else {
+                write(&st, "/chat atlas", None).await;
+            }
+            {
+                let mut h = hq.lock().unwrap();
+                h.refuse = None;
+                h.posts.clear();
+            }
+            assert_eq!(write_in(&st, "deploy now", 0).await.as_deref(), Some(TOO_EARLY));
+            assert!(hq.lock().unwrap().posts.is_empty());
+            // After reading the bot's answer, the person means nova again.
+            assert_eq!(write_in(&st, "status?", 10).await, None);
+            assert_eq!(hq.lock().unwrap().posts[0].0, "/chats/hq1/messages");
+        }
+        // And without a chat, the question.
+        write(&st, "/stop", None).await;
+        let r = write_in(&st, "sda1", 10).await.unwrap();
+        assert!(r.contains("which disk for a1?"), "{r}");
+    }
+
+    #[tokio::test]
+    async fn answers_from_while_the_chat_was_not_followed_stay_in_hyperhq() {
+        let (_d, st, hq, ada, sent, _) = following().await;
+        let (http, mut f) = (poll_client(), HashMap::new());
+        let now = open(&st, &ada).await.unwrap();
+        follow(&st, &now, 0, now.follow_ms).await.unwrap();
+        let mut messages = vec![msg("1", "user", "Delete it?"), msg("2", "agent", "Yes, delete it")];
+        hq.lock().unwrap().chat = json!({"live": true, "messages": messages});
+        assert_eq!(write(&st, "Is the backup done?", None).await, None);
+        relay_once(&st, &http, &mut f).await;
+        messages.extend([msg("3", "user", "Is the backup done?"), msg("4", "agent", "No")]);
+        hq.lock().unwrap().chat = json!({"live": true, "messages": messages});
+        relay_once(&st, &http, &mut f).await;
+        assert_eq!(sent.lock().unwrap().clone(), ["nova: No"]);
+        // While it is followed, an answer that has not arrived yet is not skipped.
+        messages.push(msg("5", "agent", "Now it is"));
+        hq.lock().unwrap().chat = json!({"live": true, "messages": messages});
+        assert_eq!(write(&st, "thanks", None).await, None);
+        relay_once(&st, &http, &mut f).await;
+        assert_eq!(sent.lock().unwrap()[1..], ["nova: Now it is"]);
+    }
+
+    #[tokio::test]
+    async fn a_chat_closed_or_out_of_reach_meanwhile_gets_no_message() {
+        let (_d, st, hq, _ada) = fixture().await;
+        write(&st, "/chat nova", None).await;
+        hq.lock().unwrap().posts.clear();
+        for (code, says) in [(403, NO_ACCESS), (500, TRY_LATER)] {
+            hq.lock().unwrap().chat = json!({ "status": code });
+            assert_eq!(write(&st, "hi", None).await.as_deref(), Some(says));
+        }
+        {
+            let mut h = hq.lock().unwrap();
+            h.chat = json!({"messages": []});
+            h.during_read = "DELETE FROM telegram_chats";
+        }
+        assert_eq!(write(&st, "hi", None).await.as_deref(), Some(CLOSED));
+        assert!(hq.lock().unwrap().posts.is_empty());
     }
 
     #[tokio::test]
@@ -941,7 +1147,7 @@ mod tests {
         let old = open(&st, &ada).await.unwrap();
         tokio::time::sleep(GRACE).await;
         assert_eq!(write(&st, "hello?", None).await, None);
-        follow(&st, &old, 0, Some(old.follow_ms)).await.unwrap();
+        follow(&st, &old, 0, old.follow_ms).await.unwrap();
         relay_once(&st, &http, &mut f).await;
         assert!(sent.lock().unwrap().is_empty());
         assert!(open(&st, &ada).await.unwrap().follow_ms > old.follow_ms);

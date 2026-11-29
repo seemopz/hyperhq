@@ -32,6 +32,8 @@ pub struct Links {
     codes: Mutex<HashMap<String, (String, i64)>>,
     /// (token, username)
     bot: Mutex<Option<(String, String)>>,
+    /// person -> when their last `/chat` ended without a chat (see `agent_chat::too_early`)
+    unstarted: Mutex<HashMap<String, i64>>,
 }
 
 pub fn routes() -> Router<Arc<FrontState>> {
@@ -320,10 +322,11 @@ pub(crate) async fn handle(st: &FrontState, bot: &str, update: &serde_json::Valu
         // A reply to an agent's answer is a message like any other, while its chat is open.
         Ok(Some((_, None, kind, Some(hq_chat)))) if kind == "chat" => {
             return match agent_chat::open_chat(st, bot, &chat_s, &user.id).await {
-                Ok(Some(open)) if open.hq_chat == hq_chat => {
-                    free(st, bot, &chat_s, user, directory_id, text, written).await
-                }
-                Ok(_) => Some("This chat is no longer open. Start a new one with /chat.".into()),
+                Ok(Some(open)) if open.hq_chat == hq_chat => match unsendable(text) {
+                    Some(why) => Some(why.into()),
+                    None => agent_chat::say(st, &open, user, directory_id, text).await,
+                },
+                Ok(_) => Some(agent_chat::CLOSED.into()),
                 Err(e) => {
                     tracing::error!("telegram: looking up the open chat: {e:#}");
                     Some(TRY_LATER.into())
@@ -421,6 +424,14 @@ fn command(text: &str) -> Option<(String, &str)> {
     ok.then(|| (name.to_ascii_lowercase(), rest.trim()))
 }
 
+/// Why a message that comments on nothing is not passed on, if it isn't.
+fn unsendable(text: &str) -> Option<&'static str> {
+    if text.is_empty() {
+        return Some("Only text messages are posted.");
+    }
+    command(text).map(|_| UNKNOWN_COMMAND)
+}
+
 /// A message that is not a reply: it goes to the agent whose chat is open, else it answers the
 /// person's one open question. The bot asks which one is meant when there are several, or when the
 /// latest wording never reached this chat.
@@ -435,11 +446,11 @@ async fn free(
     text: &str,
     written: i64,
 ) -> Option<Reply> {
-    if text.is_empty() {
-        return Some("Only text messages are posted.".into());
+    if let Some(why) = unsendable(text) {
+        return Some(why.into());
     }
-    if command(text).is_some() {
-        return Some(UNKNOWN_COMMAND.into());
+    if agent_chat::too_early(st, &user.id, written) {
+        return Some(agent_chat::TOO_EARLY.into());
     }
     match agent_chat::open_chat(st, bot, chat, &user.id).await {
         Ok(Some(open)) => return agent_chat::say(st, &open, user, directory_id, text).await,
@@ -652,12 +663,21 @@ async fn post_as(
     wait: Duration,
 ) -> Result<Option<crate::uds::Response>, ()> {
     let ident = identity_headers(st, &Caller::User(user.clone()));
-    let mut headers: Vec<(&str, &str)> = ident.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    headers.push(("content-type", "application/json"));
-    headers.push(("x-hyperhq-via", "telegram"));
-    let client = worker(st, company);
-    let req = client.request(Method::POST, uri, &headers, body.to_string().into());
-    match tokio::time::timeout(wait, req).await {
+    let (client, path) = (worker(st, company), uri.to_owned());
+    // Its own task: dropping the request would close the connection, and the worker would stop
+    // halfway (a chat that is starting could keep its slot).
+    let req = tokio::spawn(async move {
+        let mut headers: Vec<(&str, &str)> = ident.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        headers.push(("content-type", "application/json"));
+        headers.push(("x-hyperhq-via", "telegram"));
+        client
+            .request(Method::POST, &path, &headers, body.to_string().into())
+            .await
+    });
+    match tokio::time::timeout(wait, req)
+        .await
+        .map(|r| r.map_err(anyhow::Error::from).flatten())
+    {
         Ok(Ok(r)) => Ok(Some(r)),
         Ok(Err(e)) => {
             tracing::warn!(user = %user.id, %company, %uri, "telegram: worker unreachable: {e:#}");
@@ -1603,6 +1623,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn giving_up_does_not_stop_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with_telegram(dir.path(), mock_api().await).await;
+        let (tx, mut finished) = tokio::sync::mpsc::channel(1);
+        let app = Router::new().route(
+            "/tasks/{id}/comments",
+            post(move || async move {
+                tokio::time::sleep(2 * WORKER_TIMEOUT).await;
+                tx.send(()).await.unwrap();
+            }),
+        );
+        std::fs::create_dir_all(&st.cfg.run_dir).unwrap();
+        let l = crate::uds::bind_exclusive(&st.cfg.worker_socket("one")).unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await });
+        seed(&st).await;
+        let r = handle(&st, "123", &upd("private", 42, Some("hi"), Some(10))).await;
+        assert_eq!(r.as_deref(), Some(SLOW));
+        let done = tokio::time::timeout(4 * WORKER_TIMEOUT, finished.recv()).await;
+        assert_eq!(done, Ok(Some(())), "the worker's handler runs to its end");
+    }
+
+    #[tokio::test]
     async fn the_worker_hears_the_person_and_refusals_are_explained() {
         let dir = tempfile::tempdir().unwrap();
         let st = state_with_telegram(dir.path(), mock_api().await).await;
@@ -1771,6 +1813,22 @@ mod tests {
         assert_eq!(r.as_deref(), Some(GONE));
         let r = handle(&st, "123", &upd("private", 42, Some("hi"), None)).await;
         assert_eq!(r.as_deref(), Some(GONE), "without a reply too");
+        let a = ada.clone();
+        st.db
+            .call(move |c| {
+                Ok(c.execute(
+                    "INSERT INTO telegram_chats(user_id, bot_id, chat_id, company, hq_chat, agent)
+                     VALUES(?1, '123', '42', 'one', 'hq1', 'nova')",
+                    [a],
+                )?)
+            })
+            .await
+            .unwrap();
+        for text in ["hi", "/chat nova", "/chat"] {
+            let r = handle(&st, "123", &upd("private", 42, Some(text), None)).await;
+            assert_eq!(r.as_deref(), Some(GONE), "{text}: nor with an agent's chat open");
+        }
+        assert_eq!(press(&st, "123", &pressed(60, "c:a")).await, Some((GONE.into(), false)));
         assert_eq!(log.lock().unwrap().len(), 2, "nothing posted");
     }
 
