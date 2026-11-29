@@ -1,6 +1,6 @@
 # Remote runner on macOS – design
 
-Date: 2026-11-20, revised 2026-11-22 · Branch: `vakium/mac-runner-design-a25045` · TODO item 7
+Date: 2026-11-20, revised 2026-11-22 and 2026-11-29 (after the spike, `docs/spikes/mac-runner-vm.md`) · Branch: `vakium/mac-runner-design-a25045` · TODO item 7
 ("Remote runner on macOS"). Builds on remote hosts (#98, `2026-11-19-remote-hosts-design.md`)
 and the task-to-host binding (#105, `task_hosts`).
 
@@ -134,7 +134,18 @@ can do anything inside the VM. The VM stays the boundary to the owner's Mac.
   (DerivedData, Simulator devices, SwiftPM caches): builds stay fast and the Simulator works. A
   run could tamper with another run's DerivedData. Accepted: one VM belongs to one company.
 - **Mach services are open** (`(allow default)` base): the Simulator, LaunchServices and GUI
-  scripting need them. Seatbelt here guards files and signals, not IPC.
+  scripting need them. Seatbelt here guards files, not IPC and (owner, 2026-11-29) not signals:
+  `xcodebuild test` has to end `xctest`, which runs outside the run's sandbox, and hangs when the
+  profile denies that. So a run can kill the runner or the launcher (an app it starts through
+  LaunchServices should be able to as well; not tested). That must not leave a CLI running
+  unwatched: the runner keeps each run's process group outside the run folders, ends leftover
+  groups at its next start and holds a lock, so two runners never run at once. The launcher restarts
+  the runner, launchd restarts the launcher.
+- **Nothing outside the sandbox goes through `xcrun` or a PATH that runs can write.** `/usr/bin/git`
+  and other shims use `xcrun`, which keeps a lookup cache (`xcrun_db`) in the user's temp folder.
+  Runs can write there. Whether a changed cache redirects a shim was not tried. The runner calls
+  Xcode's own `git` and CoreSimulator's own `simctl` by path and keeps its short launchd PATH. Runs
+  get a PATH of their own (`path` in `runner.toml`, with a default).
 - **One run at a time per runner by default** (`max_runs = 1`), more by setting (not with
   "agents may sudo", see above).
 - **The VM reaches HyperHQ through the Mac's Tailscale** (tested: the front's `/health` answers
@@ -157,7 +168,8 @@ can do anything inside the VM. The VM stays the boundary to the owner's Mac.
   (owner, 2026-11-29). The images bring Homebrew, Node 24, pnpm, yarn, mise, rbenv, gh, cmake
   (base) and Xcode tools, SwiftLint, xcodes (xcode); no Rust. Runs may install and cache
   toolchains: the profile allows writes to `~/.cargo`, `~/.rustup`, `~/.npm`, `~/Library/pnpm`,
-  `~/.cache`, `~/.local/share/mise` (list the builder's to extend). Builds stay fast and an agent
+  `~/.cache`, `~/.local/share/mise` (list the builder's to extend). `HOME` is per run, so the job
+  points `CARGO_HOME`, `RUSTUP_HOME`, `npm_config_cache` and `PNPM_HOME` at the real home. Builds stay fast and an agent
   can `rustup` what it needs. Trade: a run can change the tools later runs use – accepted like the
   shared DerivedData; `reset` restores the image. Runs use `/opt/homebrew` but cannot write it:
   login shells commonly load it (`brew shellenv`), so a changed `brew` would run in them, against
@@ -168,8 +180,12 @@ can do anything inside the VM. The VM stays the boundary to the owner's Mac.
   Recording and Accessibility (needed for screenshots and clicks) are tied to the code signature
   of the process macOS holds responsible. An ad-hoc signed `hyperhq` changes signature on every
   update and would lose them. `HyperHQ Runner.app` is a tiny launcher that changes rarely, starts
-  the runner as its child and is what the owner grants once. Spike item; fallback: Developer ID
-  signing (needs an Apple Developer account – owner call).
+  the runner as its child and is what the owner grants once. Spike result: the grants reach the
+  sandboxed run and survive a new child. They belong to exactly this build of the launcher: a
+  changed launcher has none, and the original gets its own back. So the launcher has its own version,
+  and an update replaces it only when that version changes; the owner then grants both again. It
+  passes SIGTERM on and ends the runner before it exits. Fallback: Developer ID signing (needs an
+  Apple Developer account – owner call).
 - Profiles are rendered on the server (testable on Linux CI), the runner only applies them.
 - `sandbox-exec` missing or failing its self-check → the runner reports "not ready", runs wait.
 
@@ -305,8 +321,19 @@ does not install CLI versions itself: it reports a missing pinned version, the s
 not ready: CLI <v> missing", and `hyperhq mac upgrade` installs it.
 
 `HyperHQ Runner.app` runs as a LaunchAgent in `admin`'s GUI session (auto-login), so the
-Simulator, LaunchServices (`open`), `screencapture` and System Events work. It starts `hyperhq
-runner` as a child and restarts it on exit.
+Simulator, LaunchServices (`open`), `screencapture` and the Accessibility API work. It starts
+`hyperhq runner` as a child, restarts it on exit and stops it when it is stopped itself.
+
+**Clicking and typing.** System Events (`osascript`) refuses every sandboxed caller we tried
+(error -10004, even under `(allow default)`). The Accessibility API works there. A `hyperhq`
+command will use it to read, click and type (its own slice, S5b, before S6). Until then agents are
+told that they cannot click or type.
+
+**The guest agent runs as root from Homebrew.** The image's `tart-guest-daemon` LaunchDaemon runs
+`/opt/homebrew/bin/tart-guest-agent` as root, but `admin` owns that file. A process of `admin`
+outside the sandbox could replace it and become root (from reading the files, not tried). Setup
+(S6) makes a root-owned copy outside Homebrew, points the daemon at it, and checks the image for
+more files like this one. Until then the VM gets only test tasks without real secrets.
 
 **Root helper.** A LaunchDaemon (`hyperhq runner --root`) with its own token (root-only file,
 scope: this runner's approved sudo commands). It does not listen locally: it fetches approved
@@ -323,8 +350,12 @@ app is exactly what GUI tests need, so this stays open. Such a process can read 
 read (other runs' folders while they exist, the runner token) and write `/Applications` and
 Homebrew. Mitigations: `max_runs = 1` by default; the run dir is deleted after the run; after the
 run the runner ends every `admin` process started during the run's time window that it did not
-start itself – unless the owner was connected over Screen Sharing during the run: then it ends
-nothing and lists those processes in the run log, so it never closes the owner's windows. The
+start itself, except macOS' own services and the client's sessions (owner, 2026-11-29: macOS
+starts `admin` processes of its own all the time). First it shuts down the simulators booted
+during the run (`simctl shutdown`). If the owner used the VM during the run (Screen Sharing, or
+real input in Tart's window), it ends nothing and lists those processes in the run log, so it
+never closes the owner's windows. Open question: a run may be able to fake input and so switch off
+its own cleanup; the owner decides before this part is built. The
 runner token only lets its holder take this runner's jobs, and the owner can revoke it. The VM is
 the boundary to the owner's Mac.
 
@@ -375,18 +406,19 @@ as above. A session that ends without an exit report and without host loss count
                    /dev/null /dev/tty /dev/dtracehelper /dev/ptmx #"^/dev/ttys[0-9]+$")
 (deny file-read* file-write* ~/hyperhq/runs ~/hyperhq/tasks ~/hyperhq/chats ~/hyperhq/memory
                              ~/hyperhq/token ~/.ssh)
+(allow file-read-metadata ~/hyperhq/runs ~/hyperhq/tasks ~/hyperhq/chats ~/hyperhq/memory)
+                             ; these four folders only (literal): without it cd and realpath
+                             ; fail in the run's own folder
 (allow file-read* file-write* <run dir> <task or chat dir> <memory dir> <rw paths>)
 (deny file-write* <masks: task dir/.claude, workdir/.claude>)
-(deny signal)
-(allow signal (target same-sandbox))
 ```
 
 The runner starts `sandbox-exec -f <run dir>/profile.sb -D TMP=… -D CACHE=… <claude> <argv>` in a
 new process group, environment cleared to the run's `env` plus `TMPDIR` and `CLAUDE_CODE_TMPDIR`
 in `<run dir>/tmp` (the CLI ignores `TMPDIR`), `XCODE_XCCONFIG_FILE` with
-`ENABLE_USER_SCRIPT_SANDBOXING = NO`. A macOS CI test pins the rule order (own dirs writable,
-other runs and the token refused, signals outside the sandbox refused). Spike: `screencapture`
-and System Events from inside this profile.
+`ENABLE_USER_SCRIPT_SANDBOXING = NO`. A macOS CI test checks the profile with the real
+`sandbox-exec`: own dirs writable and reachable (`cd`, `realpath`), other runs and the token
+refused, signals to processes outside allowed.
 
 ### Worker side
 
@@ -408,7 +440,8 @@ and System Events from inside this profile.
   `process_setup` and `write_mcp_config` take a `Place` (`Local` or `Runner { home }`) and render
   every path the run sees for that place; `stdio` connectors are dropped with a
   `connector_missing` inbox item; the briefing gets the Xcode note and "you have a screen: use
-  `open`, `screencapture`, `osascript`/System Events to test GUI apps".
+  `open` and `screencapture` to test GUI apps", that clicking and typing do not work yet, and
+  that `brew install` and a plain `npm install -g` fail.
 - **Supervise**: `supervise` runs over a `RunProcess` that is either a local child or a remote run
   fed by the events route; stop actions become control messages. Watchdog, rate limits, events
   and progress are unchanged.
