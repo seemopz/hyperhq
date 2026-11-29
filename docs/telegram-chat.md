@@ -260,6 +260,65 @@ which one is meant.
   types the answer twice), and a worker route listing a person's questions (it would also count
   ones that never reached this chat).
 
+## Slice 5: chat with an agent
+
+Approved 2026-11-29. A person talks to an agent from Telegram, with the rights, limits and history
+of a chat in HyperHQ. Not included: `/task`, group chats, formatted answers.
+
+### Approaches
+
+| Approach | Trade-off | Decision |
+|---|---|---|
+| **The front reads `GET /chats/{id}` as the person** every 2 s while a chat is followed | Nothing changes in the worker, and lost access stops the answers at the next read. It polls while the chat's process runs. | **Picked** |
+| The worker sends answers through the notification outbox | It already retries, but it only looks every 5 s, and answers would need exceptions to its repeat window and to e-mail and push. | Rejected |
+
+### Commands and messages
+
+- `/chat` lists the agents as buttons (`c:<agent id>`), `/chat nova` starts at once, `/stop` ends.
+  The list holds the agents of `GET /agents` that are not paused and are nobody else's personal
+  agent. A press looks the agent up in it again, and the worker checks the rights
+  (`POST /chats`). Both commands work in any case, also as `/chat@bot` and `/chat @nova`.
+- `/chat` with an agent always starts a new HyperHQ chat. Once that worked, it replaces the open
+  one, which is closed (`POST /chats/{id}/close`).
+- While a chat is open, a message without a reply goes to the agent (`POST /chats/{id}/messages`,
+  after the directory re-check), even when a question is open. So does a reply to one of the
+  open chat's answers; a reply to an older chat's answer is refused. Replies to notifications
+  still go to their task. Other commands are never sent.
+- The bot stays silent when the message was accepted. A refusal (paused agent, budget used up, no
+  free chat slot or credential) is passed on as "Not sent: …". After a timeout, the message may
+  still arrive, and the bot says so. HyperHQ does not send it again. As with comments, an update
+  that was being handled when the front crashed is handled once more.
+- A chat stays open until `/stop`, another `/chat` or the end of the Telegram link (removed,
+  connected again or a password change), also across restarts. It never ends by itself: the next
+  message would otherwise answer an open question. The worker still ends the process after a quiet
+  spell; the next message starts one with the history.
+- `/stop` forgets the chat first and then closes it. An answer that comes later is only in
+  HyperHQ.
+
+### Answers
+
+- `telegram_chats` (instance migration `013_telegram_chats.sql`) holds one row per person: the bot,
+  the Telegram chat, company, HyperHQ chat and agent name, plus `follow_ms` (when the last message
+  was sent, 0: not followed) and `last_id` (the last answer passed on). Message ids are UUIDv7, so
+  a later answer has a greater id.
+- `follow_ms` is set before a message is posted, so no answer is missed, and put back when the
+  worker refuses it. `relay_loop` (2 s) follows the chat until its process has ended, not just
+  until the first answer: several messages can get one answer or several. It thus also passes on
+  answers to what the person writes in the same chat in HyperHQ meanwhile.
+- A closed chat may still finish its answer (30 s), so the loop follows it for another 45 s. If
+  the last message is then still the person's, the bot says the agent stopped without answering.
+  Following ends only if no newer message was sent meanwhile (`follow_ms` is unchanged).
+- Each round checks that the chat is still linked to the person. After the read and before
+  sending, it checks that the HyperHQ chat is still the open one.
+- An answer is sent as plain text, starting with the agent's name and split at 4000 bytes
+  (Telegram takes 4096 characters), at a line break where possible. Each round sends one part per
+  chat. `telegram_sent` records it as kind `chat`, with the HyperHQ chat as `ref_id`, so replies
+  find it.
+- `last_id` moves on after the last part. After a network error, 429 (`retry_after`) or 5xx, the
+  part is tried again with a growing pause (up to 60 s). The parts already sent are kept in
+  memory, so only a restart sends them twice. Telegram's other refusals (4xx) are logged and the
+  part is skipped, so one bad message can't block the rest.
+
 ## Later slices (into `TODO.md`)
 
 1. ~~Buttons for gate requests, agent changes and delivery reviews.~~ Slice 3.
