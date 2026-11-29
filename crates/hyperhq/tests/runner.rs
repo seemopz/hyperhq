@@ -10,12 +10,46 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use support::{Stack, wait_for};
 
+/// A runner process. When a test ends, also by a failure, the runner goes, and so do its CLIs: a
+/// stopped runner does not end them yet (slice S4b-2).
+struct Running {
+    child: Child,
+    home: PathBuf,
+}
+
+impl std::ops::Deref for Running {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for Running {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let pids = std::fs::read_dir(self.home.join("hyperhq/pids"));
+        for e in pids.into_iter().flatten().flatten() {
+            let text = std::fs::read_to_string(e.path()).unwrap_or_default();
+            if let Some(pgid) = text.split(' ').next().and_then(|p| p.parse().ok()).filter(|p| *p > 1) {
+                let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), nix::sys::signal::Signal::SIGKILL);
+            }
+        }
+    }
+}
+
 /// A paired runner `name` with its own home folder; returns the home and the running runner.
-async fn start_runner(s: &Stack, name: &str, extra: &str) -> (tempfile::TempDir, Child) {
+async fn start_runner(s: &Stack, name: &str, extra: &str) -> (tempfile::TempDir, Running) {
     start_runner_with(s, name, extra, &["--no-sandbox"]).await
 }
 
-async fn start_runner_with(s: &Stack, name: &str, extra: &str, flags: &[&str]) -> (tempfile::TempDir, Child) {
+async fn start_runner_with(s: &Stack, name: &str, extra: &str, flags: &[&str]) -> (tempfile::TempDir, Running) {
     let code = s.api("POST", "/runners", json!({"name": name})).await["code"]
         .as_str()
         .unwrap()
@@ -50,13 +84,17 @@ async fn start_runner_with(s: &Stack, name: &str, extra: &str, flags: &[&str]) -
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    let running = Running {
+        child,
+        home: home.path().to_owned(),
+    };
     let me = s;
     wait_for("the runner online", || async move {
         let (_, list) = me.front_get("/api/company/runners").await;
         list.as_array()?.iter().any(|r| r["online"] == true).then_some(())
     })
     .await;
-    (home, child)
+    (home, running)
 }
 
 async fn mac_agent(s: &Stack, name: &str, scenario: &str) -> String {
@@ -218,8 +256,8 @@ async fn a_file_the_server_refuses_does_not_block_the_runner() {
 }
 
 /// Starts a runner in an existing home, as launchd would after a crash.
-fn restart_runner(home: &Path) -> Child {
-    Command::new(support::hyperhq_bin())
+fn restart_runner(home: &Path) -> Running {
+    let child = Command::new(support::hyperhq_bin())
         .args(["runner", "--no-sandbox", "--home"])
         .arg(home)
         .env("PATH", "/usr/bin:/bin")
@@ -227,7 +265,11 @@ fn restart_runner(home: &Path) -> Child {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap()
+        .unwrap();
+    Running {
+        child,
+        home: home.to_owned(),
+    }
 }
 
 /// Whether `pid` still runs (a zombie has ended).
@@ -277,8 +319,6 @@ async fn a_second_runner_refuses_to_start_and_leaves_the_first_alone() {
     assert!(alive(pid), "the first runner's CLI goes on");
     assert_eq!(runs(), 1, "and keeps its files");
     support::terminate(&mut runner);
-    // A stopped runner does not end its CLI yet (slice S4b-2).
-    let _ = Command::new("/bin/kill").args(["-9", &pid.to_string()]).status();
 }
 
 #[tokio::test]

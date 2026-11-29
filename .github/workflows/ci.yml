@@ -78,7 +78,7 @@ jobs:
       - run: cargo clippy -p hyperhq --all-targets -- -D warnings
       # The runner tests start fake-claude and the real front and worker.
       - run: cargo build -p fake-claude -p hyperhq
-      - run: "cargo test -p hyperhq --lib sandbox::"
+      - run: "cargo test -p hyperhq --lib -- sandbox:: runner::"
       - run: cargo test -p hyperhq --test runner
 
   audit:

@@ -105,7 +105,8 @@ and `swift test --disable-sandbox`; Xcode's own package and script sandboxes are
 To test apps, start them with `open`, take screenshots with `screencapture` and read them. \
 You cannot click or type in apps yet: `osascript` with System Events fails in the sandbox. \
 Homebrew is read-only, so `brew install` and a plain `npm install -g` fail: use `npx` or \
-`npm install -g --prefix \"$HOME/.npm-global\"`, and say in your report if you need a tool that is missing.";
+`npm install -g --prefix \"$HOME/.npm-global\"` (then call the tool by its path in `$HOME/.npm-global/bin`, \
+which is not on your PATH), and say in your report if you need a tool that is missing.";
 
 pub const REPORT_NOTE: &str = "\n# Your report\n\nYour final message is posted to the thread as your report; \
                                do not post the same text with the comment tool.\n";

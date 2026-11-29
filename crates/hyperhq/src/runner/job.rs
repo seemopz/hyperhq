@@ -94,7 +94,8 @@ pub(super) fn write_memory(dir: &Path, files: &Value) -> anyhow::Result<()> {
 /// `/usr/bin/git`: that shim asks `xcrun`, whose cache lies in the temp folder runs can write.
 fn git_path() -> anyhow::Result<PathBuf> {
     if cfg!(target_os = "macos") {
-        // Both root-owned: the link `xcode-select` sets, and Apple's command line tools.
+        // The link, the command line tools and the image's Xcode belong to root. Admins can write
+        // `/Applications`, though: a process outside the sandbox may be able to swap Xcode there.
         developer_git(
             Path::new("/var/db/xcode_select_link"),
             Path::new("/Library/Developer/CommandLineTools"),
@@ -154,8 +155,10 @@ pub(super) fn program(fixed: Option<&PathBuf>, version: Option<&str>) -> anyhow:
     Ok(Path::new(super::CLI_ROOT).join(v).join("bin/claude"))
 }
 
-/// Clones the task's repository into `workdir` (once) on the branch `task/<id>`.
-async fn clone(repo: &Value, workdir: &Path, private: &Path) -> anyhow::Result<()> {
+/// Clones the task's repository into `workdir` (once) on the branch `task/<id>`. Built in
+/// `clones/<run>`, where no run can reach (git would run a hook planted meanwhile, outside the
+/// sandbox and with the token), and moved in whole, so a half-made clone never counts as ready.
+async fn clone(data: &Path, run: &str, repo: &Value, workdir: &Path, private: &Path) -> anyhow::Result<()> {
     let (Some(url), Some(branch)) = (repo["url"].as_str(), repo["branch"].as_str()) else {
         return Ok(());
     };
@@ -187,16 +190,24 @@ async fn clone(repo: &Value, workdir: &Path, private: &Path) -> anyhow::Result<(
         c.kill_on_drop(true);
         c
     };
-    let work = workdir.display().to_string();
+    // As on the server: leftovers without a `.git` make way. `check_task_paths` ran just before.
+    if std::fs::symlink_metadata(workdir).is_ok() {
+        std::fs::remove_dir_all(workdir)?;
+    }
+    let clones = data.join("clones");
+    private_dir(&clones)?;
+    let tmp = clones.join(run);
+    let _ = std::fs::remove_dir_all(&tmp);
+    let tmp_arg = tmp.display().to_string();
     let fresh = async {
-        let out = git(&["clone", "--", url, &work], None).output().await?;
+        let out = git(&["clone", "--", url, &tmp_arg], None).output().await?;
         anyhow::ensure!(
             out.status.success(),
             "git clone failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
         let remote = format!("origin/{branch}");
-        let has = git(&["rev-parse", "--verify", "-q", &remote], Some(workdir))
+        let has = git(&["rev-parse", "--verify", "-q", &remote], Some(&tmp))
             .output()
             .await?
             .status
@@ -205,7 +216,7 @@ async fn clone(repo: &Value, workdir: &Path, private: &Path) -> anyhow::Result<(
         if has {
             args.push(&remote);
         }
-        let out = git(&args, Some(workdir)).output().await?;
+        let out = git(&args, Some(&tmp)).output().await?;
         anyhow::ensure!(
             out.status.success(),
             "git checkout failed: {}",
@@ -216,11 +227,24 @@ async fn clone(repo: &Value, workdir: &Path, private: &Path) -> anyhow::Result<(
     let done = tokio::time::timeout(CLONE_TIMEOUT, fresh)
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("git clone took longer than {CLONE_TIMEOUT:?}")));
+    let done = done.and_then(|()| move_into(&tmp, workdir).context("moving the clone into the task folder"));
     if done.is_err() {
-        // A half-made clone would be taken as done by the next run.
-        let _ = std::fs::remove_dir_all(workdir);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
     done
+}
+
+/// Moves a finished clone to `workdir`. The clone took a while, so the task folder is opened
+/// without following a link put there since the check; the rename itself follows none.
+fn move_into(src: &Path, workdir: &Path) -> anyhow::Result<()> {
+    use nix::fcntl::{AT_FDCWD, OFlag, open, renameat};
+    let (Some(parent), Some(name)) = (workdir.parent(), workdir.file_name()) else {
+        anyhow::bail!("{} has no parent folder", workdir.display());
+    };
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let dir = open(parent, flags, nix::sys::stat::Mode::empty())?;
+    renameat(AT_FDCWD, src, &dir, name)?;
+    Ok(())
 }
 
 /// The regular files below `dir` to send, by relative path. Links are never followed (an agent
@@ -376,7 +400,7 @@ pub(super) async fn run(r: &Runner, id: &str, mut input: Input) -> Result<(), (a
             .as_str()
             .map_or_else(|| workdir.clone(), PathBuf::from);
         check_task_paths(&r.data, &task_dir, &workdir)?;
-        clone(&job["task"]["repo"], &workdir, &private).await?;
+        clone(&r.data, id, &job["task"]["repo"], &workdir, &private).await?;
         std::fs::create_dir_all(&workdir)?;
         anyhow::Ok(workdir)
     }
@@ -735,5 +759,100 @@ mod tests {
             "{}",
             git.display()
         );
+    }
+
+    /// A repository with one commit, and the job's description of it.
+    fn source_repo(dir: &Path) -> Value {
+        let src = dir.join("source");
+        std::fs::create_dir_all(&src).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new(git_path().unwrap())
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .current_dir(&src)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        std::fs::write(src.join("a.txt"), "a").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "one"]);
+        json!({"url": src.display().to_string(), "branch": "task/t1"})
+    }
+
+    #[tokio::test]
+    async fn a_clone_is_made_out_of_reach_and_moved_in_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let (data, private) = (d.path().join("hyperhq"), d.path().join("private"));
+        let task = data.join("tasks/t1");
+        std::fs::create_dir_all(&task).unwrap();
+        let repo = source_repo(d.path());
+        let work = task.join("repo");
+        // Nothing can be created in the task folder now: every git step must work without it, and
+        // only the move at the end fails. (root ignores modes, so there is nothing to see then.)
+        if !nix::unistd::geteuid().is_root() {
+            std::fs::set_permissions(&task, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let e = clone(&data, "r1", &repo, &work, &private).await.unwrap_err();
+            std::fs::set_permissions(&task, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(format!("{e:#}").contains("moving the clone"), "{e:#}");
+            assert!(!work.exists());
+        }
+        clone(&data, "r1", &repo, &work, &private).await.unwrap();
+        assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "a");
+        assert_eq!(
+            std::fs::read_to_string(work.join(".git/HEAD")).unwrap(),
+            "ref: refs/heads/task/t1\n"
+        );
+        assert_eq!(
+            std::fs::read_dir(data.join("clones")).unwrap().count(),
+            0,
+            "nothing left behind"
+        );
+        // Leftovers without a `.git` make way, as on the server.
+        std::fs::remove_dir_all(work.join(".git")).unwrap();
+        std::fs::write(work.join("old.txt"), "old").unwrap();
+        clone(&data, "r1", &repo, &work, &private).await.unwrap();
+        assert!(work.join(".git").is_dir() && !work.join("old.txt").exists());
+        // A second run keeps the working copy.
+        std::fs::write(work.join("b.txt"), "b").unwrap();
+        clone(&data, "r2", &repo, &work, &private).await.unwrap();
+        assert!(work.join("b.txt").exists());
+    }
+
+    #[test]
+    fn a_clone_never_moves_through_a_link() {
+        let d = tempfile::tempdir().unwrap();
+        let made = |name: &str| {
+            let dir = d.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("file"), name).unwrap();
+            dir
+        };
+        let outside = made("outside");
+        // The task folder itself is a link.
+        let linked = d.path().join("t-link");
+        std::os::unix::fs::symlink(&outside, &linked).unwrap();
+        assert!(move_into(&made("c1"), &linked.join("repo")).is_err());
+        assert!(!outside.join("repo").exists());
+        // `repo` is a link: it is replaced, never followed, or the move fails.
+        let task = made("t1");
+        std::os::unix::fs::symlink(&outside, task.join("repo")).unwrap();
+        let _ = move_into(&made("c2"), &task.join("repo"));
+        assert_eq!(std::fs::read_to_string(outside.join("file")).unwrap(), "outside");
+        // An existing folder with files is never overwritten; the normal case works.
+        let full = made("t2");
+        std::fs::create_dir(full.join("repo")).unwrap();
+        std::fs::write(full.join("repo/keep"), "k").unwrap();
+        assert!(move_into(&made("c3"), &full.join("repo")).is_err());
+        assert!(full.join("repo/keep").exists());
+        let fresh = made("t3");
+        move_into(&made("c4"), &fresh.join("repo")).unwrap();
+        assert_eq!(std::fs::read_to_string(fresh.join("repo/file")).unwrap(), "c4");
     }
 }
