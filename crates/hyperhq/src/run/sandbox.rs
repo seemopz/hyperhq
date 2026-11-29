@@ -240,7 +240,8 @@ pub fn seatbelt_profile(m: &MacPaths) -> String {
 /// of the profile's `TMP` and `CACHE` parameters. macOS only (`getconf`).
 pub fn darwin_dirs() -> anyhow::Result<(PathBuf, PathBuf)> {
     let get = |name: &str| -> anyhow::Result<PathBuf> {
-        let out = std::process::Command::new("getconf").arg(name).output()?;
+        // Not through PATH: this runs outside the sandbox.
+        let out = std::process::Command::new("/usr/bin/getconf").arg(name).output()?;
         anyhow::ensure!(out.status.success(), "getconf {name} failed (not macOS?)");
         let v = String::from_utf8(out.stdout)?.trim().trim_end_matches('/').to_owned();
         anyhow::ensure!(v.starts_with('/'), "getconf {name}: {v:?}");

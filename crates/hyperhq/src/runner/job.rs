@@ -88,10 +88,32 @@ pub(super) fn write_memory(dir: &Path, files: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// git from the system, never through PATH: this git runs outside the sandbox with the run's
-/// GitHub token. Homebrew is read-only for runs, but not for a process a run starts through
-/// LaunchServices (the spec's known limit), and runs can write `~/.cargo/bin`.
-const GIT: &str = "/usr/bin/git";
+/// The git for the clone, which runs outside the sandbox with the run's GitHub token. Never
+/// through PATH: Homebrew is read-only for runs, but not for a process a run starts through
+/// LaunchServices (the spec's known limit), and runs can write `~/.cargo/bin`. On macOS also never
+/// `/usr/bin/git`: that shim asks `xcrun`, whose cache lies in the temp folder runs can write.
+fn git_path() -> anyhow::Result<PathBuf> {
+    if cfg!(target_os = "macos") {
+        // Both root-owned: the link `xcode-select` sets, and Apple's command line tools.
+        developer_git(
+            Path::new("/var/db/xcode_select_link"),
+            Path::new("/Library/Developer/CommandLineTools"),
+        )
+    } else {
+        Ok("/usr/bin/git".into())
+    }
+}
+
+/// git in the developer folder `link` points at, else in the command line tools.
+fn developer_git(link: &Path, tools: &Path) -> anyhow::Result<PathBuf> {
+    std::fs::read_link(link)
+        .ok()
+        .into_iter()
+        .chain([tools.to_owned()])
+        .map(|dir| dir.join("usr/bin/git"))
+        .find(|git| git.is_file())
+        .context("no git in Xcode or the command line tools: install Xcode or select it with xcode-select")
+}
 
 /// The task (or chat) folder and the workdir must be what they claim: real folders below
 /// `tasks/` or `chats/`, no link anywhere on the way. A run can replace `repo` with a link (to
@@ -121,7 +143,7 @@ pub(super) fn check_task_paths(data: &Path, task_dir: &Path, workdir: &Path) -> 
 }
 
 /// The CLI to run: the one runner.toml names, else the pinned version from the root-owned
-/// install. Never a PATH lookup, for the same reason as `GIT`: a `claude` planted there would
+/// install. Never a PATH lookup, for the same reason as `git_path`: a `claude` planted there would
 /// get later runs' credentials.
 pub(super) fn program(fixed: Option<&PathBuf>, version: Option<&str>) -> anyhow::Result<PathBuf> {
     if let Some(p) = fixed {
@@ -153,8 +175,9 @@ async fn clone(repo: &Value, workdir: &Path, private: &Path) -> anyhow::Result<(
             ("GIT_CONFIG_VALUE_0".into(), format!("Authorization: Basic {basic}")),
         ];
     }
+    let program = git_path()?;
     let git = |args: &[&str], cwd: Option<&Path>| {
-        let mut c = tokio::process::Command::new(GIT);
+        let mut c = tokio::process::Command::new(&program);
         c.args(args)
             .envs(auth.iter().map(|(k, v)| (k, v)))
             .env("GIT_TERMINAL_PROMPT", "0");
@@ -665,5 +688,47 @@ mod tests {
         }
         let fixed = PathBuf::from("/opt/fake/claude");
         assert_eq!(program(Some(&fixed), Some("2.1.312")).unwrap(), fixed);
+    }
+
+    #[test]
+    fn git_is_never_the_xcrun_shim() {
+        let d = tempfile::tempdir().unwrap();
+        let dev = d.path().join("Xcode.app/Contents/Developer");
+        let tools = d.path().join("CommandLineTools");
+        let link = d.path().join("xcode_select_link");
+        for dir in [&dev, &tools] {
+            std::fs::create_dir_all(dir.join("usr/bin")).unwrap();
+        }
+        assert!(
+            developer_git(&link, &tools).is_err(),
+            "no git anywhere: no fallback to a shim"
+        );
+        std::fs::write(tools.join("usr/bin/git"), "").unwrap();
+        assert_eq!(
+            developer_git(&link, &tools).unwrap(),
+            tools.join("usr/bin/git"),
+            "no link"
+        );
+        std::os::unix::fs::symlink(&dev, &link).unwrap();
+        assert_eq!(
+            developer_git(&link, &tools).unwrap(),
+            tools.join("usr/bin/git"),
+            "the selected developer dir has no git"
+        );
+        std::fs::write(dev.join("usr/bin/git"), "").unwrap();
+        assert_eq!(developer_git(&link, &tools).unwrap(), dev.join("usr/bin/git"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn this_macs_git_runs_and_is_not_usr_bin_git() {
+        let git = git_path().unwrap();
+        assert_ne!(git, Path::new("/usr/bin/git"));
+        let out = std::process::Command::new(&git).arg("--version").output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&out.stdout).starts_with("git version"),
+            "{}",
+            git.display()
+        );
     }
 }
