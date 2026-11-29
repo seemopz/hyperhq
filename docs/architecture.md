@@ -115,7 +115,7 @@ uid, or `hq-<slug>` for company `<slug>` only.
 | Task/chat folder cleanup, protocol pruning | worker | 1 h | `src/worker/mod.rs:136` |
 | Company DB snapshot | worker | 6 h | `src/db/mod.rs:150` |
 | Instance DB snapshot | front | 6 h | `src/front.rs:674` |
-| Telegram poll (`getUpdates` long poll, replies → task comments, buttons → decisions, §8.1) | front | continuous (25 s long poll; 5 → 60 s backoff on errors; 30 s sleep without a token) | `src/telegram.rs` |
+| Telegram poll (`getUpdates` long poll, replies and answers to open questions → task comments, buttons → decisions, §8.1) | front | continuous (25 s long poll; 5 → 60 s backoff on errors; 30 s sleep without a token) | `src/telegram.rs` |
 | Claude CLI version check (`cli_latest`, a notice per new version) | front | 24 h | `src/system.rs` |
 
 ---
@@ -270,7 +270,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/auth.rs` | Argon2 passwords, session tokens (only hashes stored), login throttle, directory users. |
 | `src/ldap.rs` | LDAP (LLDAP) sign-in: service bind, search, user bind; group → role mapping. |
 | `src/notify.rs` | Notification channels (webhook, Telegram, e-mail, Web Push), per-person channel API, SSRF-safe resolver, delivery endpoint for workers. |
-| `src/telegram.rs` | Two-way Telegram: link code endpoint `POST /api/me/channels/telegram/link`, `/start <code>` linking, the `getUpdates` poll loop, replies to notifications posted as task comments and button presses decided through the worker, as the person. |
+| `src/telegram.rs` | Two-way Telegram: link code endpoint `POST /api/me/channels/telegram/link`, `/start <code>` linking, the `getUpdates` poll loop, replies to notifications and answers to open questions posted as task comments and button presses decided through the worker, as the person. |
 | `src/notify_settings.rs` | The instance's transports (public URL, bot token, SMTP) set on the System page, sealed in `instance.db`. |
 | `src/cli.rs` | Pinned CLI versions: install into `data_dir/cli/<v>`, probe, activate, roll back, per-company pin; latest-version check; probe token. |
 | `src/setup.rs` | `hyperhq setup`, the first-run wizard (root): asks everything, prepares and checks (OS user, sandbox, CLI probe), then writes through `admin …` children run as each file's owner (`runuser`); the company-side admin commands. |
@@ -925,13 +925,15 @@ worker: mark sent / back off 10 s·2^n up to 1 h; give up after 20 attempts (inb
   ```
   front poll_loop: getUpdates ──▶ handle: private chats only, verified channel → active person
        reply_to_message ──▶ telegram_sent → (company, task) of that person
+       no reply ──▶ GET /inbox + /tasks/<id> as that person: open questions in telegram_sent
+                    one ──▶ its task · several ──▶ bot asks with buttons, a press picks the task
        ──▶ POST /tasks/<id>/comments as that person, x-hyperhq-via: telegram ──▶ bot answers in the chat
   ```
 
   The worker answers `answered` when the comment resolved an open `ask_human`. Replies decide
-  nothing; approvals, plans and mails with a `ref_id` get Allow/Deny-style inline buttons on a
-  verified chat, and a press (`callback_query`, answered at once) goes to
-  `POST /{approvals|plans|mails}/<id>/decide` as the person after the same checks. A directory
+  nothing; items with a `ref_id` get Allow/Deny-style inline buttons on a verified chat, and a
+  press (`callback_query`, answered at once) goes to the item's decide route (`BUTTONS`) as the
+  person after the same checks. A directory
   person is looked up in LDAP again before either acts (role pushed when it changed). Old rows
   without `verified` still get notifications. One bot token, one poller: a
   webhook or second poller makes Telegram answer 409 (logged once).

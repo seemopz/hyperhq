@@ -499,7 +499,7 @@ impl Notifier {
 }
 
 /// At most `max` bytes of `s`, cut at a character boundary and marked with `…`.
-fn cut(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
+pub(crate) fn cut(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
     if s.len() <= max {
         return s.into();
     }
