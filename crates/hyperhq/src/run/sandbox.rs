@@ -197,11 +197,11 @@ pub fn seatbelt_profile(m: &MacPaths) -> String {
         .iter()
         .map(|d| sub(d))
         .chain(
-            ["token", "runner.toml", "runner.lock"]
+            ["token", "runner.toml", "runner.lock", "runner.log"]
                 .iter()
                 .map(|f| format!("(literal {})", sbpl(&data.join(f)))),
         )
-        .chain(["pids", "clones"].iter().map(|d| sub(&data.join(d))))
+        .chain(["pids", "clones", "baselines"].iter().map(|d| sub(&data.join(d))))
         // The runner user's own credentials (ssh, gh, git, netrc) stay out of reach of runs.
         .chain([sub(&m.home.join(".ssh")), sub(&m.home.join(".config/gh"))])
         .chain(
@@ -449,6 +449,8 @@ mod tests {
             "(subpath \"/Users/admin/hyperhq/pids\")",
             "(subpath \"/Users/admin/hyperhq/clones\")",
             "(literal \"/Users/admin/hyperhq/runner.lock\")",
+            "(subpath \"/Users/admin/hyperhq/baselines\")",
+            "(literal \"/Users/admin/hyperhq/runner.log\")",
             "(literal \"/Users/admin/.cargo/credentials\")",
             "(literal \"/Users/admin/.cargo/credentials.toml\")",
         ] {
@@ -586,11 +588,18 @@ mod tests {
         // The runner's own files: a run that could open the lock could take it and keep every new
         // runner out.
         let cargo = home.join(".cargo");
-        for dir in [data.join("pids"), data.join("clones/r2"), cargo.clone()] {
+        for dir in [
+            data.join("pids"),
+            data.join("baselines"),
+            data.join("clones/r2"),
+            cargo.clone(),
+        ] {
             std::fs::create_dir_all(dir).unwrap();
         }
         let closed = [
             data.join("runner.lock"),
+            data.join("runner.log"),
+            data.join("baselines/r2"),
             data.join("pids/r2"),
             data.join("clones/r2/file"),
             cargo.join("credentials.toml"),
