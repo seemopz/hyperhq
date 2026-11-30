@@ -340,6 +340,17 @@ of a chat in HyperHQ. Not included: `/task`, group chats, formatted answers.
   memory, so only a restart, or a lost answer from Telegram, sends one twice. A 400 or 403 from
   Telegram is logged and the part is skipped, so one bad message can't block the rest.
 
+## Slice 6: answering a question with a button
+
+- A question asked with options carries `<inbox id>:<updated_ms>` as `ref_id` (the same token as in
+  slice 4). The inbox id alone would not do: a question asked again on the task keeps its inbox row,
+  and an old button would answer the new question.
+- The worker sends the options along (`notify::pending` joins `inbox.choices`, only while that
+  wording is open). The front adds one button per option, with `o:<index>` as data. A text too long
+  for the message gets no buttons.
+- A press looks up `telegram_sent`, then the open questions as in slice 4, and comments
+  "Answer: <label>" as the person. The label comes from the worker, never from the button.
+
 ## Later slices (into `TODO.md`)
 
 1. ~~Buttons for gate requests, agent changes and delivery reviews.~~ Slice 3.

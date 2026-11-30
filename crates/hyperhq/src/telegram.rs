@@ -227,6 +227,7 @@ const UNKNOWN_COMMAND: &str = "I only know the commands /chat and /stop, so noth
                                To answer a question with a text like this, reply to the question itself.";
 const STALE: &str =
     "That question was answered or has changed, so nothing was posted. Send your message again if it still applies.";
+const ANSWERED: &str = "This question was already answered or has changed, so nothing was posted.";
 
 /// What the bot answers: a text and, when it asks something back, the buttons under it.
 #[derive(Debug)]
@@ -405,6 +406,7 @@ struct Question {
     /// the hour is not sent, so that may have been an earlier wording.
     worded: i64,
     sent: i64,
+    choices: Option<crate::worker::store::Choices>,
 }
 
 /// The company, the person as the directory knows them now, and their open questions, newest first.
@@ -533,6 +535,35 @@ async fn pick(
     }
 }
 
+/// Starts the data of a button that answers its message's question; the option's index follows.
+const OPTION: &str = "o:";
+
+/// A press on option `i` under the notification of question `token`. Returns like `press`. Only
+/// the wording the message showed is answered: it must still be open and the person's.
+async fn choose(
+    st: &FrontState,
+    bot: &str,
+    chat: &str,
+    user: User,
+    directory_id: Option<String>,
+    token: &str,
+    i: usize,
+) -> (String, bool) {
+    let a = match asked(st, bot, chat, user, directory_id).await {
+        Ok(a) => a,
+        Err(text) => return (text.into(), false),
+    };
+    let q = a.open.iter().find(|q| q.token == token);
+    let Some((q, o)) = q.and_then(|q| Some((q, q.choices.as_ref()?.options.get(i)?))) else {
+        return (ANSWERED.into(), true);
+    };
+    let text = format!("Answer: {}", o.label);
+    match answer(st, &a, q, &text).await {
+        Ok(posted) => (format!("{text}\n\n{posted}"), true),
+        Err(text) => (text, false),
+    }
+}
+
 /// The questions sent to the person in this chat that are still open on an unfinished task. An
 /// inbox alone would not do: every member sees the questions asked of others. `Err`: what the bot
 /// says when they can't be read.
@@ -631,6 +662,7 @@ async fn still_open(
             line: format!("{} ({})", cut(message, 300), cut(title, 80)),
             worded,
             sent: *sent,
+            choices: serde_json::from_value(i["choices"].clone())?,
         });
     }
     Ok(open)
@@ -754,10 +786,24 @@ const BUTTONS: &[Buttons] = &[
 ];
 const CANNOT_DECIDE: &str = "You can't decide this here. Open HyperHQ to decide.";
 
-/// Yes/no buttons for a notification about one decidable item (`BUTTONS`). A press carries only `y`
-/// or `n`: what it decides, and for whom, is looked up from the message (`telegram_sent`).
+/// Yes/no buttons for a notification about one decidable item (`BUTTONS`), or one button per option
+/// of a question. A press carries only `y` or `n`, or the option's index: what it decides or
+/// answers, and for whom, is looked up from the message (`telegram_sent`).
 pub(crate) fn keyboard(m: &crate::notify::Message) -> Option<serde_json::Value> {
     m.ref_id.as_ref()?;
+    if m.kind == "question" {
+        // Only under a message that shows the whole question and what each option leads to.
+        let c = m
+            .choices
+            .as_ref()
+            .filter(|_| m.text.len() <= crate::notify::TELEGRAM_TEXT)?;
+        let button = |(i, o): (usize, &crate::worker::store::Choice)| {
+            let star = if i == c.recommended { "★ " } else { "" };
+            json!([{"text": format!("{star}{}", o.label), "callback_data": format!("{OPTION}{i}")}])
+        };
+        let rows: Vec<_> = c.options.iter().enumerate().map(button).collect();
+        return Some(json!({"inline_keyboard": rows}));
+    }
     let b = BUTTONS.iter().find(|b| b.kind == m.kind)?;
     Some(json!({"inline_keyboard": [[
         {"text": b.labels.0, "callback_data": "y"},
@@ -776,8 +822,9 @@ pub(crate) async fn press(st: &FrontState, bot: &str, update: &serde_json::Value
     }
     let data = q["data"].as_str()?;
     let (picked, agent) = (data.strip_prefix(PICK), data.strip_prefix(agent_chat::AGENT));
+    let option: Option<usize> = data.strip_prefix(OPTION).and_then(|i| i.parse().ok());
     let yes = data == "y";
-    if picked.is_none() && agent.is_none() && !yes && data != "n" {
+    if picked.is_none() && agent.is_none() && option.is_none() && !yes && data != "n" {
         return None;
     }
     let message_id = m["message_id"].as_i64()?;
@@ -796,14 +843,14 @@ pub(crate) async fn press(st: &FrontState, bot: &str, update: &serde_json::Value
     if let Some(agent) = agent {
         return Some(agent_chat::start_picked(st, bot, &chat_s, user, directory_id, agent).await);
     }
-    let (bot, uid) = (bot.to_owned(), user.id.clone());
+    let (bot_s, chat_id, uid) = (bot.to_owned(), chat_s.clone(), user.id.clone());
     let sent = st
         .db
         .call(move |c| {
             Ok(c.query_row(
                 "SELECT company, kind, ref_id FROM telegram_sent
                  WHERE bot_id=?1 AND chat_id=?2 AND message_id=?3 AND user_id=?4 AND ref_id IS NOT NULL",
-                params![bot, chat_s, message_id, uid],
+                params![bot_s, chat_id, message_id, uid],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
             )
             .optional()?)
@@ -817,6 +864,14 @@ pub(crate) async fn press(st: &FrontState, bot: &str, update: &serde_json::Value
             return Some((TRY_LATER.into(), false));
         }
     };
+    if let Some(i) = option {
+        // Never a decision on another kind of item.
+        return Some(if kind == "question" {
+            choose(st, bot, &chat_s, user, directory_id, &ref_id, i).await
+        } else {
+            (CANNOT_DECIDE.into(), false)
+        });
+    }
     let Some(b) = BUTTONS.iter().find(|b| b.kind == kind) else {
         return Some((CANNOT_DECIDE.into(), false));
     };
@@ -2103,6 +2158,7 @@ mod tests {
             line: format!("{} ({})", cut(&"x".repeat(999), 300), cut(&"y".repeat(999), 80)),
             worded: 0,
             sent: 0,
+            choices: None,
         };
         let r = which(&(0..20).map(|_| q()).collect::<Vec<_>>());
         assert!(r.text.len() < 4096, "{}", r.text.len());
@@ -2208,6 +2264,77 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 3);
     }
 
+    /// `question` with the options `sdb` and `sdc`.
+    fn card(task: &str, worded: i64) -> Value {
+        let mut q = question(task, worded);
+        q["choices"] = json!({"recommended": 1, "options": [
+            {"label": "sdb", "consequence": "Wipes it."}, {"label": "sdc", "consequence": null}]});
+        q
+    }
+
+    #[tokio::test]
+    async fn an_option_button_answers_its_question_as_the_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with_telegram(dir.path(), mock_api().await).await;
+        let (seen, inbox) = asking_worker(&st, json!([card("a1", 100), card("a2", 100)]));
+        let ada = seed(&st).await;
+        asked_in_chat(&st, &ada, &["a1", "a2"]).await;
+        st.db
+            .call(|c| Ok(c.execute("UPDATE telegram_sent SET ref_id='q-a1:100' WHERE message_id=30", [])?))
+            .await
+            .unwrap();
+        // Never a yes/no, never on another item, message or bot, and no option that isn't there.
+        for (bot, msg, data) in [
+            ("123", 30, "y"),
+            ("123", 11, "o:0"),
+            ("123", 31, "o:0"),
+            ("999", 30, "o:0"),
+        ] {
+            let r = press(&st, bot, &pressed(msg, data)).await;
+            assert_eq!(r, Some((CANNOT_DECIDE.into(), false)), "{bot} {msg} {data}");
+        }
+        assert_eq!(press(&st, "123", &pressed(30, "o:x")).await, None);
+        let r = press(&st, "123", &pressed(30, "o:2")).await;
+        assert_eq!(r, Some((ANSWERED.into(), true)));
+        // Asked again with other options since: the old buttons answer nothing.
+        *inbox.lock().unwrap() = json!([card("a1", 150), card("a2", 100)]);
+        let r = press(&st, "123", &pressed(30, "o:0")).await;
+        assert_eq!(r, Some((ANSWERED.into(), true)));
+        assert!(seen.lock().unwrap().is_empty());
+
+        *inbox.lock().unwrap() = json!([card("a1", 100), card("a2", 100)]);
+        let (text, done) = press(&st, "123", &pressed(30, "o:1")).await.unwrap();
+        assert!(
+            done && text.starts_with("Answer: sdc\n\nPosted as a comment. This answered"),
+            "{text}"
+        );
+        let want = (Some("a1".into()), Some(ada), json!({"body": "Answer: sdc"}));
+        assert_eq!(seen.lock().unwrap().clone(), vec![want]);
+        let r = press(&st, "123", &pressed(30, "o:1")).await;
+        assert_eq!(r, Some((ANSWERED.into(), true)), "a second press posts nothing");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_question_gets_one_button_per_option() {
+        let mut m = crate::notify::Message {
+            company: "one".into(),
+            kind: "question".into(),
+            text: "Which disk?".into(),
+            task_id: Some("t1".into()),
+            link: None,
+            ref_id: Some("q:1".into()),
+            choices: serde_json::from_value(card("t1", 1)["choices"].clone()).unwrap(),
+        };
+        assert_eq!(
+            keyboard(&m).unwrap()["inline_keyboard"],
+            json!([[{"text": "sdb", "callback_data": "o:0"}], [{"text": "★ sdc", "callback_data": "o:1"}]])
+        );
+        // The message would not show every option and what it leads to.
+        m.text = "x".repeat(3001);
+        assert!(keyboard(&m).is_none());
+    }
+
     #[tokio::test]
     async fn a_mail_that_fails_to_send_keeps_its_buttons() {
         let dir = tempfile::tempdir().unwrap();
@@ -2311,6 +2438,7 @@ mod tests {
             task_id: Some("t1".into()),
             link: None,
             ref_id: ref_id.map(str::to_owned),
+            choices: None,
         };
         let k = keyboard(&m("plan", Some("p1"))).unwrap();
         assert_eq!(
@@ -2406,6 +2534,7 @@ mod tests {
             task_id: Some("t1".into()),
             link: None,
             ref_id: Some("ap1".into()),
+            choices: None,
         };
         for verified in [true, false] {
             let ch = crate::notify::Channel::Telegram {

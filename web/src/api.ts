@@ -219,7 +219,12 @@ export interface InboxItem {
   message: string;
   count: number;
   updated_ms: number;
+  /// A question's options; null when it is open-ended.
+  choices: Choices | null;
 }
+
+/// `recommended` is the index of the option the agent would take.
+export interface Choices { recommended: number; options: { label: string; consequence: string | null }[] }
 
 export interface Member {
   user_id: string;

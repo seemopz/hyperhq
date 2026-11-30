@@ -1401,7 +1401,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn telegram_sends_are_recorded() {
         let dir = tempfile::tempdir().unwrap();
-        let app = Router::new().fallback(|| async { Json(json!({"ok": true, "result": {"message_id": 7}})) });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().fallback(move |Json(b): Json<serde_json::Value>| async move {
+            tx.send(b).unwrap();
+            Json(json!({"ok": true, "result": {"message_id": 7}}))
+        });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await });
@@ -1429,7 +1433,9 @@ pub(crate) mod tests {
         let sock = tokio::net::UnixListener::bind(st.cfg.worker_socket("one")).unwrap();
         tokio::spawn(async move { axum::serve(sock, wapp).await });
         let body = json!({"items": [
-            {"id": "n1", "user_id": uid, "kind": "question", "task_id": "t1", "message": "Which disk?"}]})
+            {"id": "n1", "user_id": uid, "kind": "question", "task_id": "t1", "message": "Which disk?",
+             "ref_id": "q1:100", "choices": {"recommended": 0, "options": [
+                {"label": "sdb", "consequence": null}, {"label": "sdc", "consequence": null}]}}]})
         .to_string();
         assert_eq!(
             send(internal(st.clone()), "POST", "/internal/companies/one/notify", &body).await,
@@ -1439,7 +1445,7 @@ pub(crate) mod tests {
             .db
             .call(|c| {
                 let mut q = c.prepare(
-                    "SELECT bot_id||'/'||chat_id||'/'||message_id||'/'||company||'/'||task_id||'/'||kind||'/'||user_id
+                    "SELECT bot_id||'/'||chat_id||'/'||message_id||'/'||company||'/'||task_id||'/'||kind||'/'||user_id||'/'||ref_id
                      FROM telegram_sent",
                 )?;
                 Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
@@ -1448,8 +1454,13 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(
             rows,
-            [format!("123/42/7/one/t1/question/{uid}")],
+            [format!("123/42/7/one/t1/question/{uid}/q1:100")],
             "the old row is pruned"
+        );
+        // The worker's options are the buttons.
+        assert_eq!(
+            rx.try_recv().unwrap()["reply_markup"]["inline_keyboard"],
+            json!([[{"text": "★ sdb", "callback_data": "o:0"}], [{"text": "sdc", "callback_data": "o:1"}]])
         );
     }
 

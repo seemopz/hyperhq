@@ -139,6 +139,9 @@ pub struct Message {
     /// signed webhook body, which stays as it was.
     #[serde(skip)]
     pub ref_id: Option<String>,
+    /// The options of the question `ref_id` names, offered as buttons the same way.
+    #[serde(skip)]
+    pub choices: Option<crate::worker::store::Choices>,
 }
 
 fn b64(s: &str) -> anyhow::Result<Vec<u8>> {
@@ -398,7 +401,7 @@ impl Notifier {
     pub async fn send(&self, ch: &Channel, m: &Message) -> anyhow::Result<Option<(String, i64)>> {
         let t = self.now();
         // Telegram takes at most 4096 characters; the link always fits after the text.
-        let short = cut(&m.text, 3000);
+        let short = cut(&m.text, TELEGRAM_TEXT);
         let text = match &m.link {
             Some(l) => format!("[{}] {short}\n{l}", m.company),
             None => format!("[{}] {short}", m.company),
@@ -497,6 +500,9 @@ impl Notifier {
             .unwrap_or_else(|| "mailto:admin@localhost".into())
     }
 }
+
+/// The most bytes of a notification's text that a chat message shows.
+pub(crate) const TELEGRAM_TEXT: usize = 3000;
 
 /// At most `max` bytes of `s`, cut at a character boundary and marked with `…`.
 pub(crate) fn cut(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
@@ -703,6 +709,7 @@ async fn test_channel(State(st): S, headers: HeaderMap, Path(kind): Path<String>
         task_id: None,
         link: st.notifier.public_url(),
         ref_id: None,
+        choices: None,
     };
     match st.notifier.send(&ch, &m).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
@@ -720,6 +727,8 @@ struct Outgoing {
     message: String,
     #[serde(default)]
     ref_id: Option<String>,
+    #[serde(default)]
+    choices: Option<crate::worker::store::Choices>,
 }
 
 #[derive(Deserialize)]
@@ -770,6 +779,7 @@ async fn notify(
         let m = Message {
             link: st.notifier.link(o.task_id.as_deref()),
             ref_id: o.ref_id,
+            choices: o.choices,
             company: slug.clone(),
             kind: o.kind,
             text: o.message,
@@ -956,6 +966,7 @@ mod tests {
             task_id: Some("t1".into()),
             link: n.link(Some("t1")),
             ref_id: None,
+            choices: None,
         };
         let secret = "0123456789abcdef";
         n.send(
@@ -1023,6 +1034,7 @@ mod tests {
             task_id: Some("t1".into()),
             link: Some("https://hq.example.org".into()),
             ref_id: None,
+            choices: None,
         };
         n.send(
             &Channel::Email {
@@ -1082,6 +1094,7 @@ mod tests {
             task_id: None,
             link: None,
             ref_id: None,
+            choices: None,
         };
         n.send(&ch, &m).await.unwrap();
         let h = rx.recv().await.unwrap();
