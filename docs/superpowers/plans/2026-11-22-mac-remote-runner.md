@@ -840,6 +840,15 @@ program.
 - [ ] Commit `docs(runner): root helper and sudo approvals`. Ask before the push (with the macOS
   job's time), then open the PR.
 
+**Changed after the review:** the helper asks the server once more before each start. The runner
+looks for an approved command again after its exit report, also without notes. An unanswered request
+ends its run even when the call's connection is gone. Removing a runner says that a started command
+may have run. Sudo requests show in an admin's inbox whatever their department.
+
+**Open, for the owner:** a result counts as delivered before the agent has it. If the answer is lost
+on the way, the same call asks again. With "agents may sudo" the command then runs a second time
+without a person.
+
 ### Task 5.8: On the VM (only with the owner's OK, before the PR)
 Ask for the VM first, then separately for the install as root, for the test package that `brew`
 installs, and for a run with the real `claude` CLI (it uses the owner's subscription). Stop below
