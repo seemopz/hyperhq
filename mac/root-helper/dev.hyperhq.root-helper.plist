@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- /Library/LaunchDaemons/dev.hyperhq.root-helper.plist in the VM, root-owned: runs as root. No
+     Umask: approved commands would inherit it. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.hyperhq.root-helper</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/hyperhq/bin/hyperhq</string>
+		<string>runner</string>
+		<string>--root</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<!-- Longer than the helper needs to end its command and report it (17 s). -->
+	<key>ExitTimeOut</key>
+	<integer>30</integer>
+	<key>StandardOutPath</key>
+	<string>/var/log/hyperhq-root-helper.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/hyperhq-root-helper.log</string>
+</dict>
+</plist>

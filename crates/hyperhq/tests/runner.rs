@@ -73,8 +73,10 @@ async fn start_runner_with(s: &Stack, name: &str, extra: &str, flags: &[&str]) -
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), 200);
-    let token = r.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_owned();
+    let tokens = r.json::<Value>().await.unwrap();
+    let token = tokens["token"].as_str().unwrap();
     let home = tempfile::Builder::new().prefix("ghr").tempdir_in("/tmp").unwrap();
+    write_helper_files(home.path(), &base, tokens["root_token"].as_str().unwrap());
     let data = home.path().join("hyperhq");
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(data.join("token"), token).unwrap();
@@ -105,6 +107,207 @@ async fn start_runner_with(s: &Stack, name: &str, extra: &str, flags: &[&str]) -
     })
     .await;
     (home, running)
+}
+
+/// What the root helper reads, as `hyperhq mac setup` writes it.
+fn write_helper_files(home: &Path, server: &str, token: &str) {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let dir = home.join("hyperhq-root");
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let me = nix::unistd::User::from_uid(nix::unistd::getuid())
+        .unwrap()
+        .unwrap()
+        .name;
+    let toml = format!("server = {server:?}\nuser = {me:?}\nallow_http = true\n");
+    for (file, text) in [("root.toml", toml.as_str()), ("token", token)] {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join(file))
+            .unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+    }
+}
+
+/// The root helper, which never runs as root here. It is killed when the test ends, and so are
+/// the processes whose pids its commands wrote to `pids` in their folder.
+struct HelperProcess {
+    child: Child,
+    home: PathBuf,
+}
+
+impl HelperProcess {
+    fn start(home: &Path) -> HelperProcess {
+        let child = Command::new(support::hyperhq_bin())
+            .args(["runner", "--root", "--unprivileged", "--home"])
+            .arg(home)
+            .env("CANARY", "from-the-helper")
+            .env("RUST_LOG", "warn")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        HelperProcess {
+            child,
+            home: home.to_owned(),
+        }
+    }
+
+    async fn online(home: &Path, s: &Stack) -> HelperProcess {
+        let helper = HelperProcess::start(home);
+        wait_for("the helper online", || async move {
+            let (_, list) = s.front_get("/api/company/runners").await;
+            list[0]["root_last_poll_ms"].as_i64()
+        })
+        .await;
+        helper
+    }
+}
+
+impl Drop for HelperProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for task in std::fs::read_dir(self.home.join("hyperhq/tasks"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            for pid in noted_pids(&task.path()) {
+                // Only a `sleep` the test started: a reused pid is left alone.
+                let ps = Command::new("/bin/ps")
+                    .args(["-o", "command=", "-p", &pid.to_string()])
+                    .output();
+                if ps.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == SLEEP) {
+                    let _ = Command::new("/bin/kill").args(["-9", &pid.to_string()]).status();
+                }
+            }
+        }
+    }
+}
+
+const SLEEP: &str = "sleep 321";
+
+fn noted_pids(task_dir: &Path) -> Vec<u32> {
+    let text = std::fs::read_to_string(task_dir.join("pids")).unwrap_or_default();
+    text.lines().filter_map(|l| l.parse().ok()).collect()
+}
+
+/// A task for `agent` that asks for `command`, which an admin allows.
+async fn allowed_command(s: &Stack, agent: &str, command: &str) -> String {
+    let task = json!({"title": "Sudo", "description": command, "assignee_agent_id": agent});
+    let t = s.api("POST", "/tasks", task).await["id"].as_str().unwrap().to_owned();
+    let tr = &t;
+    let id = wait_for("the request", || async move {
+        let (_, list) = s.front_get("/api/company/approvals").await;
+        let a = list
+            .as_array()?
+            .iter()
+            .find(|a| a["task_id"] == tr.as_str() && a["status"] == "pending")?;
+        assert_eq!(a["input"]["command"], command);
+        Some(a["id"].as_str()?.to_owned())
+    })
+    .await;
+    s.api("POST", &format!("/approvals/{id}/decide"), json!({"allow": true}))
+        .await;
+    t
+}
+
+/// The pids a command noted, once there are `n`.
+async fn command_pids(home: &Path, task: &str, n: usize) -> Vec<u32> {
+    let dir = runner_task_dir(home, task);
+    wait_for("the command's pids", || {
+        let pids = noted_pids(&dir);
+        async move { (pids.len() == n).then_some(pids) }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_approved_command_runs_in_the_task_folder_and_its_output_returns() {
+    let s = Stack::start("").await;
+    let (home, mut runner) = start_runner(&s, "mac", "").await;
+    let mut helper = HelperProcess::online(home.path(), &s).await;
+    let a = mac_agent(&s, "ios", "request_sudo").await;
+    let t = allowed_command(&s, &a, "pwd; echo out; echo err >&2; env; exit 3").await;
+    let run = s.wait_run_outcome(&t).await;
+    assert_eq!(run["outcome"], "success", "{run}");
+    let answer = std::fs::read_to_string(s.task_dir(&t).join("results/sudo.txt")).unwrap();
+    let folder = runner_task_dir(&home.path().canonicalize().unwrap(), &t);
+    assert!(answer.contains("Exit code: 3"), "{answer}");
+    assert!(
+        answer.contains(&format!("{}\nout\nerr\n", folder.display())),
+        "{answer}"
+    );
+    assert!(answer.contains("HOME=/var/root"), "{answer}");
+    assert!(!answer.contains("from-the-helper"), "{answer}");
+    support::terminate(&mut helper.child);
+    support::terminate(&mut runner);
+}
+
+#[tokio::test]
+async fn stopping_the_run_ends_its_command() {
+    let s = Stack::start("").await;
+    let (home, mut runner) = start_runner(&s, "mac", "").await;
+    let _helper = HelperProcess::online(home.path(), &s).await;
+    let a = mac_agent(&s, "ios", "request_sudo").await;
+    let command = format!("echo $$ > pids; {SLEEP} & echo $! >> pids; wait");
+    let t = allowed_command(&s, &a, &command).await;
+    let pids = command_pids(home.path(), &t, 2).await;
+    assert!(pids.iter().all(|p| alive(*p)));
+    let run = s.runs(&t).await[0]["id"].as_str().unwrap().to_owned();
+    let begun = std::time::Instant::now();
+    s.api("POST", &format!("/runs/{run}/stop"), Value::Null).await;
+    let pids = &pids;
+    wait_for("the command's processes to end", || async move {
+        (!pids.iter().any(|p| alive(*p))).then_some(())
+    })
+    .await;
+    assert!(begun.elapsed() < Duration::from_secs(15), "{:?}", begun.elapsed());
+    assert_eq!(s.wait_run_outcome(&t).await["outcome"], "stopped");
+    support::terminate(&mut runner);
+}
+
+#[tokio::test]
+async fn a_restarted_helper_does_not_run_a_command_again() {
+    let s = Stack::start("").await;
+    let (home, mut runner) = start_runner(&s, "mac", "").await;
+    let mut helper = HelperProcess::online(home.path(), &s).await;
+    let a = mac_agent(&s, "ios", "request_sudo").await;
+    let command = format!("echo ran >> ran; {SLEEP} & echo $! > pids; wait");
+    let t = allowed_command(&s, &a, &command).await;
+    command_pids(home.path(), &t, 1).await;
+    helper.child.kill().unwrap();
+    helper.child.wait().unwrap();
+    let _next = HelperProcess::start(home.path());
+    let run = s.wait_run_outcome(&t).await;
+    assert_eq!(run["outcome"], "success", "{run}");
+    let answer = std::fs::read_to_string(s.task_dir(&t).join("results/sudo.txt")).unwrap();
+    assert!(answer.contains("It may have run, fully or in part."), "{answer}");
+    // Long enough for a few polls.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let ran = std::fs::read_to_string(runner_task_dir(home.path(), &t).join("ran")).unwrap();
+    assert_eq!(ran, "ran\n");
+    support::terminate(&mut runner);
+}
+
+#[tokio::test]
+async fn a_stopped_helper_ends_and_reports_its_command() {
+    let s = Stack::start("").await;
+    let (home, mut runner) = start_runner(&s, "mac", "").await;
+    let mut helper = HelperProcess::online(home.path(), &s).await;
+    let a = mac_agent(&s, "ios", "request_sudo").await;
+    let command = format!("{SLEEP} & echo $! > pids; echo begun; wait");
+    let t = allowed_command(&s, &a, &command).await;
+    let pids = command_pids(home.path(), &t, 1).await;
+    support::terminate(&mut helper.child);
+    assert!(!alive(pids[0]));
+    s.wait_run_outcome(&t).await;
+    let answer = std::fs::read_to_string(s.task_dir(&t).join("results/sudo.txt")).unwrap();
+    assert!(answer.contains("stopped: the helper was stopped"), "{answer}");
+    support::terminate(&mut runner);
 }
 
 async fn mac_agent(s: &Stack, name: &str, scenario: &str) -> String {

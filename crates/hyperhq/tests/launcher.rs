@@ -261,7 +261,12 @@ fn the_property_lists_and_the_signature_are_valid() {
             String::from_utf8_lossy(&out.stderr)
         );
     };
-    for plist in ["Info.plist", "entitlements.plist", "dev.hyperhq.runner.plist"] {
+    for plist in [
+        "Info.plist",
+        "entitlements.plist",
+        "dev.hyperhq.runner.plist",
+        "../root-helper/dev.hyperhq.root-helper.plist",
+    ] {
         ok("/usr/bin/plutil", &["-lint".as_ref(), source(plist).as_os_str()]);
     }
     ok(

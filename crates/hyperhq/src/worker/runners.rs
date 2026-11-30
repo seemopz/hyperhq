@@ -47,6 +47,8 @@ pub struct Runner {
     /// What the runner reported in its last poll.
     pub state: Option<Value>,
     pub last_poll_ms: Option<i64>,
+    /// When its root helper last polled.
+    pub root_last_poll_ms: Option<i64>,
     /// Whether a pairing went through (it has a token).
     pub paired: bool,
 }
@@ -140,10 +142,11 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Runner> {
         state: state.and_then(|s| serde_json::from_str(&s).ok()),
         last_poll_ms: r.get(5)?,
         paired: r.get(6)?,
+        root_last_poll_ms: r.get(7)?,
     })
 }
 
-const COLUMNS: &str = "name, labels, max_runs, paused, state, last_poll_ms, token_hash IS NOT NULL";
+const COLUMNS: &str = "name, labels, max_runs, paused, state, last_poll_ms, token_hash IS NOT NULL, root_last_poll_ms";
 
 pub fn get(c: &Connection, name: &str) -> anyhow::Result<Option<Runner>> {
     Ok(
@@ -525,6 +528,7 @@ pub(crate) mod tests {
             paused: false,
             state: Some(serde_json::json!({"protocol": PROTOCOL, "home": "/Users/admin", "sandbox": {"ok": true}})),
             last_poll_ms: Some(now),
+            root_last_poll_ms: None,
             paired: true,
         }
     }

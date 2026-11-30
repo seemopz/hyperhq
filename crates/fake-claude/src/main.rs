@@ -51,6 +51,7 @@ scenarios!(
     "escape_write",
     "approval_then_finish",
     "attachments",
+    "request_sudo",
 );
 
 /// What to do when a signal arrives.
@@ -292,6 +293,17 @@ async fn main() {
         } else if let Some(call) = step.get("mcp_call") {
             let text = mcp_call(&args, call["name"].as_str().unwrap_or(""), call["arguments"].clone());
             emit_tool_pair(call["name"].as_str().unwrap_or(""), &text);
+        } else if let Some(path) = step.get("request_sudo").and_then(Value::as_str) {
+            // The task's description is the command; the answer goes into a file.
+            let briefing = String::from_utf8_lossy(&stdin);
+            let command = briefing
+                .split_once("\nTask id: ")
+                .and_then(|(_, task)| task.split("\n\n").nth(2))
+                .expect("a description in the briefing");
+            let arguments = json!({"command": command, "reason": "the test needs it"});
+            let text = mcp_call(&args, "request_sudo", arguments);
+            std::fs::write(path, &text).expect("write the answer");
+            emit_tool_pair("request_sudo", &text);
         } else if let Some(f) = step.get("write_file") {
             // Relative to the working directory, which is the task folder.
             let path = f["path"].as_str().expect("write_file path");

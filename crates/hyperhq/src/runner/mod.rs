@@ -10,6 +10,7 @@
 
 mod cleanup;
 mod job;
+pub mod root;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
