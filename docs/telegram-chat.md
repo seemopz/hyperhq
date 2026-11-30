@@ -99,9 +99,9 @@ A front background loop:
   above 25 s; the shared client's 15 s timeout does not fit. On an error it logs without the URL
   (it carries the token) and backs off 5 s → 60 s. `409 Conflict` (another poller or a webhook)
   is logged once as a warning with that cause.
-- Keeps `offset` in memory. Telegram keeps unconfirmed updates for 24 h, so a restart picks up
-  where it left off. If the front crashes between handling an update and confirming it, that
-  update is handled again once. This is accepted for slice 1 (worst case: a duplicate comment).
+- Stores the next `offset` per bot in `telegram_poll` (instance database) before an update is
+  handled, and starts from it after a restart (0 for a bot never polled). If the front crashes
+  while handling an update, that update is skipped rather than handled twice.
 
 For each `message`:
 
@@ -142,7 +142,8 @@ For each `message`:
 
 - Spoofing: Telegram authenticates `from.id`; only private chats with a verified link count. The
   link is proved by a code that only the logged-in person could get.
-- Replay: `update_id` and offset. At worst one duplicate after a crash.
+- Replay: `update_id` and the stored offset. No duplicate after a crash; at worst one update is
+  skipped.
 - Rights: unchanged. Every action goes through the worker as the person, and Telegram adds no
   rights.
 - Which actions: only "comment on a task" in slice 1.
@@ -345,4 +346,4 @@ of a chat in HyperHQ. Not included: `/task`, group chats, formatted answers.
 2. ~~Messages without a reply: answer the person's single open question, or ask which one.~~
    Slice 4.
 3. ~~Chat with an agent from Telegram (`chat_send`), one chat per Telegram conversation.~~ Slice 5.
-4. Persisting the poll offset, if duplicates after a crash show up in practice.
+4. ~~Persisting the poll offset.~~ `telegram_poll`, migration 014.

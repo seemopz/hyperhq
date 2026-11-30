@@ -6,7 +6,7 @@ import { useHotkeys } from "../hotkeys";
 import { Avatar, Button, Empty, ErrorLine, hasDraft, Key, Leader, Modal, Pane, Spinner, useAction, useDraft, useToast, when, useShell } from "./common";
 import { AgentEditor, NAME, useJsonDraft, type Doc } from "./AgentEditor";
 import { TemplateSources } from "./company/Templates";
-import { newSeed } from "../bot";
+import { agentState, newSeed } from "../bot";
 import "./Agents.css";
 
 interface Usage { key: string | null; name: string | null; tokens: number; cost_usd: number; runs: number }
@@ -497,7 +497,7 @@ export function AgentView({ id }: { id: string }) {
       <Pane name="main" title="agent" className="grow">
         <div className="row wrap ag-top">
           <div className="stack ag-face">
-            <Avatar name={a.name} agent bot={a} status={live.some((r) => r.agent_id === a.id) ? "running" : undefined} size={64} />
+            <Avatar name={a.name} agent bot={a} status={agentState({ ...a, blocked: data.agents.find((x) => x.id === a.id)?.blocked }, live.some((r) => r.agent_id === a.id))} size={64} />
             <Button size="sm" variant="ghost" disabled={act.busy} onClick={reroll} title="Roll a new avatar">↻ reroll</Button>
           </div>
           <div className="stack ag-who">

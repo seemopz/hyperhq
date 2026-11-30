@@ -1164,11 +1164,28 @@ struct NewAgent {
     department_id: Option<String>,
 }
 
-async fn list_agents(State(st): S, actor: Actor) -> ApiResult<Json<Vec<store::Agent>>> {
+/// A listed agent with whether it waits on someone (the avatar's blocked state).
+#[derive(serde::Serialize)]
+struct ListedAgent {
+    #[serde(flatten)]
+    agent: store::Agent,
+    /// It is assigned a task in status `blocked`: a question, plan or gate request waits on a
+    /// person, or the agent set it so itself.
+    blocked: bool,
+}
+
+async fn list_agents(State(st): S, actor: Actor) -> ApiResult<Json<Vec<ListedAgent>>> {
     db(&st, move |c| {
         see(&actor, &Object::Company)?;
-        let mut all = store::list_agents(c)?;
-        all.retain(|a| visible(&actor, &Object::Agent(&a.id)));
+        let blocked = store::blocked_agents(c)?;
+        let all = store::list_agents(c)?
+            .into_iter()
+            .filter(|a| visible(&actor, &Object::Agent(&a.id)))
+            .map(|a| ListedAgent {
+                blocked: blocked.contains(&a.id),
+                agent: a,
+            })
+            .collect();
         Ok(Json(all))
     })
     .await
@@ -5921,6 +5938,29 @@ mod tests {
         assert_eq!(queued(&st).await, 1);
         let (s, _) = call(&app, "POST", "/tasks", json!({"title":"t","assignee_agent_id":"nope"})).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn an_agent_with_a_blocked_task_is_listed_blocked() {
+        let (app, _st, _d) = app();
+        let a = agent_id(&app, "a").await;
+        agent_id(&app, "b").await;
+        let (_, task) = call(&app, "POST", "/tasks", json!({"title":"t","assignee_agent_id": a})).await;
+        let blocked = |list: serde_json::Value| -> Vec<(String, bool)> {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .map(|a| (a["name"].as_str().unwrap().to_owned(), a["blocked"].as_bool().unwrap()))
+                .collect()
+        };
+        let uri = format!("/tasks/{}", task["id"].as_str().unwrap());
+        let (s, _) = call(&app, "PATCH", &uri, json!({"status": "blocked"})).await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, list) = call(&app, "GET", "/agents", json!(null)).await;
+        assert_eq!(blocked(list), [("a".into(), true), ("b".into(), false)]);
+        call(&app, "PATCH", &uri, json!({"status": "in_progress"})).await;
+        let (_, list) = call(&app, "GET", "/agents", json!(null)).await;
+        assert_eq!(blocked(list), [("a".into(), false), ("b".into(), false)]);
     }
 
     #[tokio::test]
