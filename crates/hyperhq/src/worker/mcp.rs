@@ -36,6 +36,13 @@ pub struct RunCaller {
     pub triaging: bool,
     /// A live chat: no task of its own (`task_id` is empty), so only `CHAT_TOOLS`.
     pub chat: bool,
+    /// The remote runner this run is on; `None` on the server.
+    pub runner: Option<String>,
+}
+
+/// Whether a run with this trigger only answers a mention.
+pub fn mentioned(trigger: &str) -> bool {
+    matches!(trigger, "mention" | "agent_mention" | "mention_retry")
 }
 
 /// What an agent may do from a chat: read, and answer its own permission prompts. Everything that
@@ -43,7 +50,12 @@ pub struct RunCaller {
 const CHAT_TOOLS: &[&str] = &["get_task", "get_comments", "read_knowledge", "approve"];
 
 impl RunCaller {
-    fn actor(&self) -> Actor {
+    /// The runner whose root helper this run may ask for a command.
+    fn sudo_runner(&self) -> Option<&str> {
+        self.runner.as_deref().filter(|_| !self.chat && !self.mentioned)
+    }
+
+    pub(super) fn actor(&self) -> Actor {
         Actor {
             kind: ActorKind::Agent,
             id: self.agent_id.clone(),
@@ -70,7 +82,7 @@ impl FromRequestParts<Arc<WorkerState>> for RunCaller {
         let via_front = st.is_front_secret(parts.headers.get("x-hyperhq-front").and_then(|v| v.to_str().ok()));
         let caller = db(st, move |c| {
             Ok(c.query_row(
-                "SELECT r.id, r.agent_id, a.name, r.task_id, r.trigger, r.kind FROM runs r JOIN agents a ON a.id=r.agent_id
+                "SELECT r.id, r.agent_id, a.name, r.task_id, r.trigger, r.kind, r.runner FROM runs r JOIN agents a ON a.id=r.agent_id
                  WHERE r.token_hash=?1 AND r.status='running' AND (r.task_id IS NOT NULL OR r.kind='chat')
                    AND (?2 = 0 OR r.runner IS NOT NULL)",
                 params![hash, via_front],
@@ -80,13 +92,11 @@ impl FromRequestParts<Arc<WorkerState>> for RunCaller {
                         agent_id: r.get(1)?,
                         agent_name: r.get(2)?,
                         task_id: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                        mentioned: matches!(
-                            r.get::<_, String>(4)?.as_str(),
-                            "mention" | "agent_mention" | "mention_retry"
-                        ),
+                        mentioned: mentioned(&r.get::<_, String>(4)?),
                         reviewing: r.get::<_, String>(4)? == "review",
                         triaging: r.get::<_, String>(4)? == "triage",
                         chat: r.get::<_, String>(5)? == "chat",
+                        runner: r.get(6)?,
                     })
                 },
             )
@@ -138,6 +148,9 @@ pub fn tools() -> Vec<Value> {
                "inputSchema": schema(json!({"action": {"type": "string", "description": "What you need, e.g. ssh:backup-host"}, "detail": {"type": "string", "description": "What you will do with it and why"}, "gate": {"type": "string", "description": "Only if the company has several gates"}}), &["action", "detail"])}),
         json!({"name": "get_approval", "description": "The state of your approval request, with its credential once approved (until it expires).",
                "inputSchema": schema(json!({"request_id": {"type": "string"}}), &[])}),
+        json!({"name": "request_sudo", "description": "Run one command as root on this Mac (Homebrew as its own user). An admin sees the exact command and decides; the call waits for that and for the command, and returns its output. If nobody decides in time, this run ends and you are woken with the decision; then make exactly the same call again. Each yes is for one run of the command, in your working directory, for at most 10 minutes. It does not see your environment. Put anything longer than one line into a script in your task folder.",
+               "inputSchema": schema(json!({"command": {"type": "string", "description": "One line of plain ASCII, run with /bin/sh. A line starting with brew runs as admin, anything else as root, so do not write sudo."},
+                   "reason": {"type": "string", "description": "Why it is needed, for the person deciding (one short line)"}}), &["command", "reason"])}),
         json!({"name": "list_inbox", "description": "Department leads: the tasks waiting in your department's inbox for someone to assign them.",
                "inputSchema": schema(json!({}), &[])}),
         json!({"name": "triage", "description": "Department leads: give a task from your department's inbox to an agent or a person of your department, optionally in one of its projects.",
@@ -150,13 +163,14 @@ pub fn tools() -> Vec<Value> {
 }
 
 pub async fn list_tools(caller: RunCaller) -> Json<Value> {
-    let all = tools();
-    if !caller.chat {
-        return Json(json!(all));
-    }
+    let offered = |name: &str| match name {
+        "request_sudo" => caller.sudo_runner().is_some(),
+        n => !caller.chat || CHAT_TOOLS.contains(&n),
+    };
     Json(json!(
-        all.into_iter()
-            .filter(|t| t["name"].as_str().is_some_and(|n| CHAT_TOOLS.contains(&n)))
+        tools()
+            .into_iter()
+            .filter(|t| t["name"].as_str().is_some_and(offered))
             .collect::<Vec<_>>()
     ))
 }
@@ -268,6 +282,13 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
     }
     let task_id = arg_str(&args, "task_id").unwrap_or_else(|| caller.task_id.clone());
     match name {
+        "request_sudo" => {
+            let runner = caller
+                .sudo_runner()
+                .ok_or_else(|| ApiError::BadRequest("Only runs on a Mac that work on a task can use this.".into()))?;
+            let (command, reason) = (required(&args, "command")?, required(&args, "reason")?);
+            super::sudo::request(st, caller, runner, command, reason).await
+        }
         "get_task" => {
             let actor = caller.actor();
             db(st, move |c| {
@@ -1259,7 +1280,7 @@ fn propose_new_agent(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::adapter::claude::ClaudeCli;
     use crate::config::Limits;
@@ -1272,17 +1293,22 @@ mod tests {
     use std::time::Duration;
     use tower::ServiceExt;
 
-    struct Fx {
-        app: Router,
-        st: Arc<WorkerState>,
-        token: String,
-        task: String,
-        run: String,
+    pub(crate) struct Fx {
+        pub app: Router,
+        pub st: Arc<WorkerState>,
+        pub token: String,
+        pub task: String,
+        pub run: String,
         other_task: String,
         _dir: tempfile::TempDir,
     }
 
     async fn fx() -> Fx {
+        fx_with(Duration::from_secs(30)).await
+    }
+
+    /// `sudo_wait`: how long `request_sudo` waits.
+    pub(crate) async fn fx_with(sudo_wait: Duration) -> Fx {
         let dir = tempfile::tempdir().unwrap();
         let cfg = SchedulerConfig {
             limits: Limits::default(),
@@ -1307,7 +1333,9 @@ mod tests {
                 bin: "/nonexistent".into(),
             }),
         );
-        let st = Arc::new(WorkerState::new("lab", sched));
+        let mut st = WorkerState::new("lab", sched);
+        st.sudo_wait = sudo_wait;
+        let st = Arc::new(st);
         st.set_front_hash(Some(crate::auth::sha256_hex("front")));
         let (token, hash) = crate::auth::new_token();
         let (task, run, other_task) = st
@@ -1336,7 +1364,7 @@ mod tests {
         }
     }
 
-    async fn call(fx: &Fx, token: &str, name: &str, arguments: Value) -> (StatusCode, Value) {
+    pub(crate) async fn call(fx: &Fx, token: &str, name: &str, arguments: Value) -> (StatusCode, Value) {
         let req = Request::builder()
             .method("POST")
             .uri("/mcp/call")
@@ -1350,7 +1378,7 @@ mod tests {
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     }
 
-    fn text(v: &Value) -> String {
+    pub(crate) fn text(v: &Value) -> String {
         v["content"][0]["text"].as_str().unwrap_or("").to_owned()
     }
 
@@ -1694,7 +1722,7 @@ mod tests {
     }
 
     /// A request from a person (instance admin) through the front.
-    async fn human(fx: &Fx, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+    pub(crate) async fn human(fx: &Fx, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
         let req = Request::builder()
             .method(method)
             .uri(uri)
@@ -1715,7 +1743,7 @@ mod tests {
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     }
 
-    async fn task_status(fx: &Fx) -> String {
+    pub(crate) async fn task_status(fx: &Fx) -> String {
         let t = fx.task.clone();
         fx.st
             .sched
@@ -1725,7 +1753,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn queued_triggers(fx: &Fx) -> Vec<String> {
+    pub(crate) async fn queued_triggers(fx: &Fx) -> Vec<String> {
         let t = fx.task.clone();
         fx.st
             .sched

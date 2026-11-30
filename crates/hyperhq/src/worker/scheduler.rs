@@ -120,6 +120,8 @@ pub struct Scheduler {
     pub hosts_changed: Notify,
     /// Remote runners: which run went where, their outboxes and live remote runs.
     pub(super) runners: super::remote::Board,
+    /// Fired when a sudo request was decided or its command finished: waiting calls look again.
+    pub(super) sudo_wake: Notify,
 }
 
 impl Scheduler {
@@ -137,6 +139,7 @@ impl Scheduler {
             last_tick_ms: AtomicI64::new(0),
             hosts: super::hosts::Board::default(),
             runners: super::remote::Board::default(),
+            sudo_wake: Notify::new(),
             hosts_changed: Notify::new(),
         })
     }
@@ -1330,6 +1333,9 @@ impl Scheduler {
         prompt.push_str(&setup.prompt_note);
         if remote.is_some() {
             prompt.push_str(briefing::MAC_NOTE);
+            if !super::mcp::mentioned(&run.trigger) {
+                prompt.push_str(briefing::SUDO_NOTE);
+            }
         }
         let pid = task.project_id.clone();
         let language = self
@@ -1504,7 +1510,7 @@ impl Scheduler {
                 // A run that asked a person and then failed before the stop arrived is waiting,
                 // not failing: no retry loop, no failure count.
                 let asked: bool = c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM inbox WHERE run_id=?1 AND resolved_ms IS NULL AND kind IN ('question','approval'))",
+                    "SELECT EXISTS(SELECT 1 FROM inbox WHERE run_id=?1 AND resolved_ms IS NULL AND kind IN ('question','approval','sudo'))",
                     [&run.id],
                     |r| r.get(0),
                 )?;
@@ -1596,7 +1602,7 @@ impl Scheduler {
                                 "SELECT a.name, t.status FROM tasks t JOIN agents a ON a.id=?2
                                  WHERE t.id=?1 AND t.status IN ('in_review', 'blocked')
                                    AND NOT EXISTS(SELECT 1 FROM inbox WHERE task_id=t.id AND resolved_ms IS NULL
-                                                  AND kind IN ('review', 'question', 'approval'))",
+                                                  AND kind IN ('review', 'question', 'approval', 'sudo'))",
                                 [tid, &run.agent_id],
                                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                             ))?

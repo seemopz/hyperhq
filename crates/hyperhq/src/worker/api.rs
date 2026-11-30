@@ -31,6 +31,8 @@ pub struct WorkerState {
     pub sched: Arc<Scheduler>,
     /// sha256 of the front's secret, learned from the front; identity headers need the secret.
     pub front_hash: std::sync::RwLock<Option<String>>,
+    /// How long a `request_sudo` call waits (tests shorten it).
+    pub sudo_wait: std::time::Duration,
 }
 
 impl WorkerState {
@@ -39,6 +41,7 @@ impl WorkerState {
             company: company.into(),
             sched,
             front_hash: std::sync::RwLock::new(None),
+            sudo_wait: super::sudo::WAIT,
         }
     }
 
@@ -2420,7 +2423,7 @@ async fn dismiss_inbox(State(st): S, actor: Actor, Path(id): Path<String>) -> Ap
         see(&actor, &Object::Inbox { to: user.as_deref() })?;
         if matches!(
             kind.as_str(),
-            "question" | "approval" | "plan" | "delivery_review" | "agent_change"
+            "question" | "approval" | "sudo" | "plan" | "delivery_review" | "agent_change"
         ) {
             return Err(bad("answer or decide this one instead"));
         }
@@ -5007,12 +5010,21 @@ async fn list_approvals(State(st): S, actor: Actor) -> ApiResult<Json<serde_json
     db(&st, move |c| {
         see(&actor, &Object::Company)?;
         let mut q = c.prepare(
-            "SELECT a.id, a.task_id, a.agent_id, g.name, a.tool_name, a.input, a.status, a.reason, a.created_ms
-             FROM approvals a JOIN agents g ON g.id=a.agent_id ORDER BY a.created_ms DESC LIMIT 200",
+            "SELECT a.id, a.task_id, a.agent_id, g.name, a.tool_name, a.input, a.status, a.reason, a.created_ms,
+                    s.runner, s.run_as, s.reason
+             FROM approvals a JOIN agents g ON g.id=a.agent_id LEFT JOIN sudo_commands s ON s.id=a.id ORDER BY a.created_ms DESC LIMIT 200",
         )?;
+        let decidable = may_decide_sudo(&actor);
         let mut rows: Vec<serde_json::Value> = q
             .query_map([], |r| {
+                // Only its record makes it a sudo request: an agent can give `approve` any tool name.
+                let sudo = match r.get::<_, Option<String>>(9)? {
+                    Some(runner) => json!({"runner": runner, "run_as": r.get::<_, String>(10)?,
+                                           "reason": r.get::<_, String>(11)?, "decidable": decidable}),
+                    None => serde_json::Value::Null,
+                };
                 Ok(json!({
+                    "sudo": sudo,
                     "id": r.get::<_, String>(0)?, "task_id": r.get::<_, String>(1)?, "agent_id": r.get::<_, String>(2)?,
                     "agent": r.get::<_, String>(3)?, "tool_name": r.get::<_, String>(4)?,
                     "input": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(5)?).unwrap_or_default(),
@@ -5033,14 +5045,21 @@ struct Decision {
     reason: Option<String>,
 }
 
-/// A person allows or denies an agent's request; the agent is woken to continue.
+/// Root in a runner's VM reaches every project's runs there: only an admin decides about it, and
+/// never a service key.
+fn may_decide_sudo(actor: &Actor) -> bool {
+    actor.kind == ActorKind::Human && actor.can(Permission::ManageCompany, None)
+}
+
+/// A person allows or denies an agent's request; the agent is woken to continue, unless its call
+/// is waiting for the decision.
 async fn decide_approval(
     State(st): S,
     actor: Actor,
     Path(id): Path<String>,
     Json(d): Json<Decision>,
 ) -> ApiResult<StatusCode> {
-    let (agent, task) = db(&st, move |c| {
+    let wake = db(&st, move |c| {
         let row: Option<(String, String, String)> = c
             .query_row(
                 "SELECT task_id, agent_id, status FROM approvals WHERE id=?1",
@@ -5053,17 +5072,22 @@ async fn decide_approval(
         check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
         // A personal agent's requests are its person's to decide.
         may_use_agent(c, &actor, &agent_id)?;
+        let tx = c.transaction()?;
+        let sudo = super::sudo::waiting(&tx, &id)?;
+        if sudo.is_some() && !may_decide_sudo(&actor) {
+            return Err(ApiError::Forbidden);
+        }
         if status != "pending" {
             return Err(bad("this request was already decided"));
         }
-        let tx = c.transaction()?;
         let verdict = if d.allow { "allowed" } else { "denied" };
         tx.execute(
             "UPDATE approvals SET status=?2, reason=?3, decided_by=?4, decided_ms=?5 WHERE id=?1",
             params![id, verdict, d.reason, actor.id, now_ms()],
         )?;
         let still_pending: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM approvals WHERE task_id=?1 AND status='pending')",
+            "SELECT EXISTS(SELECT 1 FROM approvals WHERE task_id=?1 AND status='pending'
+                           AND id NOT IN (SELECT id FROM sudo_commands))",
             [&task_id],
             |r| r.get(0),
         )?;
@@ -5073,6 +5097,12 @@ async fn decide_approval(
                 params![task_id, now_ms()],
             )?;
         }
+        if sudo.is_some() {
+            if !d.allow {
+                super::sudo::deny(&tx, &id)?;
+            }
+            super::sudo::settle_inbox(&tx, &task_id)?;
+        }
         audit::record(
             &tx,
             actor.who(),
@@ -5081,10 +5111,13 @@ async fn decide_approval(
             &json!({"allow": d.allow, "reason": d.reason}),
         )?;
         tx.commit()?;
-        Ok((agent_id, task_id))
+        Ok((sudo != Some(true)).then_some((agent_id, task_id)))
     })
     .await?;
-    st.sched.enqueue(&agent, &task, "approval").await?;
+    st.sched.sudo_wake.notify_waiters();
+    if let Some((agent, task)) = wake {
+        st.sched.enqueue(&agent, &task, "approval").await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

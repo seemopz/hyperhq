@@ -24,7 +24,8 @@ const ESCALATE_AFTER_MS: i64 = 24 * REPEAT_WINDOW_MS;
 /// asks for a decision (a question, approval, plan, mail, agent change), for the person who
 /// created its task. Run failures and sync conflicts are the admins' to handle. An approval goes
 /// to the person leading the task's department instead of the admins, who hear of it at once only
-/// when nobody leads it (and after a day otherwise, see `escalate`).
+/// when nobody leads it (and after a day otherwise, see `escalate`). A sudo request is always
+/// the admins' alone: only they can decide it.
 pub fn queue(c: &Connection, user: Option<&str>, kind: &str, task: Option<&str>, message: &str) -> anyhow::Result<()> {
     queue_ref(c, user, kind, task, None, message)
 }
@@ -106,7 +107,11 @@ pub fn escalate(c: &Connection, now: i64) -> anyhow::Result<usize> {
     for (id, kind, task, message) in &due {
         // The oldest open one, so the admins get buttons too.
         let open = match kind.as_str() {
-            "approval" => Some("SELECT id FROM approvals WHERE task_id=?1 AND status='pending' ORDER BY created_ms"),
+            // Never a sudo request: its buttons would allow a command this message does not show.
+            "approval" => Some(
+                "SELECT id FROM approvals WHERE task_id=?1 AND status='pending'
+                 AND id NOT IN (SELECT id FROM sudo_commands) ORDER BY created_ms",
+            ),
             "plan" => Some("SELECT id FROM plans WHERE task_id=?1 AND status='pending' ORDER BY created_ms"),
             "mail" => Some("SELECT id FROM mails WHERE task_id=?1 AND status='draft' ORDER BY created_ms"),
             "delivery_review" => Some("SELECT id FROM tasks WHERE id=?1 AND held=1"),

@@ -6,7 +6,9 @@ import { useHotkeys } from "../hotkeys";
 import { inMine } from "../board";
 import { Avatar, Button, Empty, ErrorLine, Key, Pane, useAction, useDraft, usePhone, useShell, useToast, when } from "./common";
 
-interface Approval { id: string; task_id: string; agent: string; tool_name: string; input: Record<string, unknown>; status: string; created_ms: number }
+interface Approval { id: string; task_id: string; agent: string; tool_name: string; input: Record<string, unknown>; status: string; created_ms: number; sudo?: Sudo | null }
+/// Set by the server only for a real sudo request; the tool name alone proves nothing.
+interface Sudo { runner: string; run_as: string; reason: string; decidable: boolean }
 interface PlanStep { title: string; description: string; assignee_agent_id: string | null; assignee_user_id: string | null; after: number[] }
 interface Plan { id: string; task_id: string; task_title: string; agent: string; summary: string; steps: PlanStep[]; status: string; created_ms: number }
 interface GateRequest { id: string; gate: string; task_id: string; action: string; detail: string; state: string; decidable: boolean; created_ms: number }
@@ -50,10 +52,13 @@ export function toEntries(s: Sources, call: Call): Entry[] {
   return [
     ...s.approvals.map((a): Entry => ({
       id: `approval:${a.id}`, kind: "approval", label: "Approval", from: a.agent, ms: a.created_ms, task: a.task_id,
-      title: `${a.agent} wants to use ${a.tool_name}`,
+      title: a.sudo ? `${a.agent} wants to run a command as ${a.sudo.run_as} on ${a.sudo.runner}` : `${a.agent} wants to use ${a.tool_name}`,
       code: typeof a.input.command === "string" ? a.input.command : JSON.stringify(a.input),
-      reason: true, yes: "Allow", no: "Deny",
-      decide: (allow, r) => call("POST", `/approvals/${a.id}/decide`, { allow, reason: reason(r) }),
+      ...(a.sudo && { body: a.sudo.reason, note: a.sudo.decidable ? "Files this command uses can change until it runs." : "Only a company admin can decide this." }),
+      ...(a.sudo?.decidable !== false && {
+        reason: true, yes: "Allow", no: "Deny",
+        decide: (allow: boolean, r: string) => call("POST", `/approvals/${a.id}/decide`, { allow, reason: reason(r) }),
+      }),
     })),
     ...s.plans.map((p): Entry => ({
       id: `plan:${p.id}`, kind: "plan", label: "Plan", from: p.agent, ms: p.created_ms, task: p.task_id,
@@ -151,7 +156,7 @@ export async function loadInbox(call: Call = co) {
   ]);
   const entries = toEntries({
     // A handover notice is the same card as the task in its department's inbox (`triageEntries`).
-    items: items.filter((i) => !["approval", "agent_change", "plan", "mail", "gate", "handover"].includes(i.kind)),
+    items: items.filter((i) => !["approval", "sudo", "agent_change", "plan", "mail", "gate", "handover"].includes(i.kind)),
     gates: gateRequests.filter((g) => g.state === "pending"),
     mails: mails.filter((m) => m.status === "draft"),
     approvals: approvals.filter((a) => a.status === "pending"),

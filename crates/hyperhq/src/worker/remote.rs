@@ -238,6 +238,11 @@ impl Board {
         Some(job)
     }
 
+    /// The folder a live run works in, as its VM sees it.
+    pub fn workdir(&self, run: &str) -> Option<String> {
+        self.lock().live.get(run)?.job["workdir"].as_str().map(str::to_owned)
+    }
+
     /// Stream lines from the runner into the run's stdout. False: not this runner's live run.
     pub async fn events(&self, runner: &str, run: &str, body: &[u8]) -> bool {
         let out = {

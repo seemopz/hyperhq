@@ -231,6 +231,17 @@ pub fn by_root_token(c: &Connection, token: &str) -> anyhow::Result<Option<Strin
     .optional()?)
 }
 
+/// Whether `name`'s root helper polled within `ONLINE_MS`.
+pub fn root_online(c: &Connection, name: &str, now: i64) -> anyhow::Result<bool> {
+    let last: Option<i64> = c
+        .query_row("SELECT root_last_poll_ms FROM runners WHERE name=?1", [name], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .flatten();
+    Ok(last.is_some_and(|t| now - t <= ONLINE_MS))
+}
+
 pub fn record_root_poll(c: &Connection, name: &str, now: i64) -> anyhow::Result<()> {
     c.execute(
         "UPDATE runners SET root_last_poll_ms=?2 WHERE name=?1",
