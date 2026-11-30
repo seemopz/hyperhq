@@ -1403,6 +1403,23 @@ mod tests {
         assert!(text(&v).contains("uid=0"), "{v}");
         let by: Option<String> = one(&fx, "SELECT decided_by FROM approvals WHERE status='allowed'").await;
         assert_eq!(by, None, "no person did");
+        let (s, list) = human(&fx, "GET", "/approvals", Value::Null).await;
+        assert_eq!((s, &list[0]["status"]), (StatusCode::OK, &json!("allowed")), "{list}");
+        let (s, line) = human(
+            &fx,
+            "GET",
+            &format!("/timeline?from=0&to={}", now_ms() + 1000),
+            Value::Null,
+        )
+        .await;
+        assert!(s != StatusCode::INTERNAL_SERVER_ERROR, "{line}");
+        let decided = fx
+            .st
+            .sched
+            .db()
+            .call(|c| store::timeline_decisions(c, 0, now_ms() + 1000))
+            .await;
+        assert!(decided.unwrap().is_empty(), "in nobody's timeline");
         let asked: i64 = one(
             &fx,
             "SELECT (SELECT COUNT(*) FROM inbox) + (SELECT COUNT(*) FROM notifications)",

@@ -53,6 +53,10 @@
    - [x] S4b-1 fixes from the spike (profile, fixed tool paths, PATH and caches of runs, one runner, leftover CLIs, agent note)
    - [x] S4b-2 launcher app, clean runner stop, cleanup after a run (`hyperhq-procs`, off unless `runner.toml` turns it on), a limit on repeated host-loss requeues, results over 2 MB, macOS release asset; tested on hq-ios with the real runner (a script stood in for the `claude` CLI)
    - [x] S5 sudo approvals: `request_sudo` on runners (an admin allows one run of one command, the call waits 4 minutes, a later yes wakes the agent), root helper `hyperhq runner --root` with its own token (`ghq_rr_`), a command goes out at most once and stops with its run, the cleanup waits for it, "agents may sudo" (one run at a time, no sudoers rule). Not yet run on the VM (plan 5.8)
+   - [ ] S5 open points (before "agents may sudo" is switched on anywhere: the first)
+     - A result counts as delivered before the agent has it. If the answer is lost on the way and the agent repeats the call, it is a new request, and with "agents may sudo" the command runs again without a person. Either the bridge confirms that it has the answer, or a repeated command is never allowed automatically.
+     - A poll that arrives late can make the server give up a newer command, which is then stopped partway (nothing runs twice).
+     - After a denial an agent can ask again at once, and the admins are notified each time.
    - [ ] S5b click command for agents · S6 `hyperhq mac` · S7 runners page and docs
 
 ## From the Paperclip comparison (2026-11-17)
