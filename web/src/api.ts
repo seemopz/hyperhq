@@ -204,6 +204,8 @@ export interface Agent {
   department_id: string;
   /// Seed of the pixel avatar (AGENT.md `avatar`); null: the name is the seed.
   avatar: string | null;
+  /// Assigned a task in status blocked: it waits on someone. Only the agent list sends it.
+  blocked?: boolean;
 }
 
 export interface InboxItem {

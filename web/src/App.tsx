@@ -1,3 +1,4 @@
+import { agentState } from "./bot";
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { api, ApiError, co, getLive, NEW_VERSION, SESSION_ENDED, type Agent, type SearchHits, type Task, type User } from "./api";
 import { ADMIN_GROUPS, ADMIN_SECTIONS, adminGroup, groupSections, href, useRoute, type AdminSection, type Route } from "./router";
@@ -417,12 +418,21 @@ function TeamBar({ agents, runs, working }: { agents: Agent[]; runs: Map<string 
     setFit(n);
   }, [fit, ids]);
   const shown = fit ?? list.length;
-  const glyph = (a: Agent) => (working.has(a.id) ? <Spinner className="sky" /> : <span className="muted" aria-hidden="true">{a.paused ? "‖" : "○"}</span>);
-  const link = (a: Agent) => (
-    <a key={a.id} href={href({ view: "agent", id: a.id })} aria-label={working.has(a.id) ? `${a.name}, working` : a.paused ? `${a.name}, paused` : a.name}>
-      <Avatar name={a.name} agent bot={a} status={working.has(a.id) ? "running" : undefined} size={16} /><span className="name" aria-hidden="true">{a.name}</span>{glyph(a)}
-    </a>
-  );
+  const glyph = (a: Agent) => {
+    const s = agentState(a, working.has(a.id));
+    if (s === "running") return <Spinner className="sky" />;
+    if (s === "blocked") return <span className="danger" aria-hidden="true">!</span>;
+    return <span className="muted" aria-hidden="true">{s === "paused" ? "‖" : "○"}</span>;
+  };
+  const label = { running: "working", blocked: "blocked", paused: "paused", idle: "" };
+  const link = (a: Agent) => {
+    const s = agentState(a, working.has(a.id));
+    return (
+      <a key={a.id} href={href({ view: "agent", id: a.id })} aria-label={label[s] ? `${a.name}, ${label[s]}` : a.name}>
+        <Avatar name={a.name} agent bot={a} status={s} size={16} /><span className="name" aria-hidden="true">{a.name}</span>{glyph(a)}
+      </a>
+    );
+  };
   return (
     <nav className="team" aria-label="Team" ref={ref}>
       {list.slice(0, shown).map((a) => link(a))}
