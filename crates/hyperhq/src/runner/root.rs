@@ -863,8 +863,7 @@ mod tests {
         helper
             .handle(&job, &watch::Sender::new(None), &watch::Sender::new(false))
             .await;
-        let got = results.lock().unwrap().clone();
-        got
+        results.lock().unwrap().clone()
     }
 
     #[tokio::test]
