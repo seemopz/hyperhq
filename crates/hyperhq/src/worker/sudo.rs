@@ -779,6 +779,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_yes_during_the_call_starts_no_second_run() {
+        let fx = mac(LONG).await;
+        let (v, _) = tokio::join!(ask(&fx, &fx.token, "id"), async {
+            allow(&fx).await;
+            // Before the output is there: the waiting call gets the answer, not a new run.
+            assert!(queued_triggers(&fx).await.is_empty());
+            helper(&fx, "uid=0").await
+        });
+        assert!(text(&v).contains("uid=0"), "{v}");
+        assert!(queued_triggers(&fx).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_request_whose_run_ended_is_parked_and_blocks_its_task() {
         for (status, want) in [("in_progress", "blocked"), ("done", "done"), ("cancelled", "cancelled")] {
             let fx = mac(LONG).await;
