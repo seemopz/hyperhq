@@ -1035,7 +1035,20 @@ async fn poll_once(st: &Arc<FrontState>, http: &reqwest::Client, pos: &mut (Stri
     // Update ids are per bot: another bot's pending updates may sit below the old offset.
     let bot = crate::notify::bot_id(&token);
     if pos.0 != bot {
-        *pos = (bot.to_owned(), 0);
+        // Goes on where the last process left off; a bot never polled starts at 0.
+        let b = bot.to_owned();
+        let stored = st
+            .db
+            .call(move |c| {
+                Ok(
+                    c.query_row("SELECT next_offset FROM telegram_poll WHERE bot_id=?1", [&b], |r| {
+                        r.get(0)
+                    })
+                    .optional()?,
+                )
+            })
+            .await?;
+        *pos = (bot.to_owned(), stored.unwrap_or(0));
     }
     let offset = &mut pos.1;
     // The URL carries the token: errors leave without it.
@@ -1068,6 +1081,7 @@ async fn poll_once(st: &Arc<FrontState>, http: &reqwest::Client, pos: &mut (Stri
         // A failed reply is not retried either, since that would post the comment twice.
         if let Some(id) = u["update_id"].as_i64() {
             *offset = (*offset).max(id + 1);
+            save_offset(st, bot, *offset).await;
         }
         let q = &u["callback_query"];
         if let Some(id) = q["id"].as_str() {
@@ -1114,6 +1128,26 @@ async fn poll_once(st: &Arc<FrontState>, http: &reqwest::Client, pos: &mut (Stri
         bot_call(http, &api, &token, "sendMessage", body).await;
     }
     Ok(true)
+}
+
+/// Stores where polling goes on, before the update is handled: after a crash an update is skipped
+/// rather than handled twice. A failed write is logged, polling goes on from memory.
+async fn save_offset(st: &FrontState, bot: &str, offset: i64) {
+    let b = bot.to_owned();
+    let r = st
+        .db
+        .call(move |c| {
+            c.execute(
+                "INSERT INTO telegram_poll(bot_id, next_offset) VALUES(?1, ?2)
+                 ON CONFLICT(bot_id) DO UPDATE SET next_offset=excluded.next_offset",
+                params![b, offset],
+            )?;
+            Ok(())
+        })
+        .await;
+    if let Err(e) = r {
+        tracing::warn!("telegram: storing the poll offset failed: {e:#}");
+    }
 }
 
 /// Calls a Bot API method; a failure is logged without the URL, which carries the token.
@@ -1618,6 +1652,33 @@ mod tests {
             (calls[1].0.as_str(), calls[1].1["offset"].as_i64()),
             ("bot456:OTHER", Some(0))
         );
+    }
+
+    #[tokio::test]
+    async fn a_restart_goes_on_at_the_stored_offset() {
+        let offsets: Arc<Mutex<Vec<Option<i64>>>> = Default::default();
+        let o = offsets.clone();
+        let api = Router::new().route(
+            "/bot123:TOKEN/getUpdates",
+            post(move |Json(b): Json<Value>| async move {
+                o.lock().unwrap().push(b["offset"].as_i64());
+                let mut u = upd("group", 42, Some("x"), None);
+                u["update_id"] = 500.into();
+                Json(json!({"ok": true, "result": [u]}))
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, api).await });
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with_telegram(dir.path(), format!("http://{addr}")).await;
+        let http = poll_client();
+        poll_once(&st, &http, &mut (String::new(), 0)).await.unwrap();
+        // A new process starts with an empty position, as poll_loop does.
+        let mut pos = (String::new(), 0);
+        poll_once(&st, &http, &mut pos).await.unwrap();
+        assert_eq!(*offsets.lock().unwrap(), [Some(0), Some(501)]);
+        assert_eq!(pos, ("123".to_string(), 501));
     }
 
     #[tokio::test]

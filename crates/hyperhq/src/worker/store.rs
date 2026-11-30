@@ -264,6 +264,15 @@ pub fn list_agents(c: &Connection) -> anyhow::Result<Vec<Agent>> {
     ids.iter().filter_map(|id| get_agent(c, id).transpose()).collect()
 }
 
+/// The agents assigned at least one task in status `blocked`.
+pub fn blocked_agents(c: &Connection) -> anyhow::Result<std::collections::HashSet<String>> {
+    Ok(c.prepare(
+        "SELECT DISTINCT assignee_agent_id FROM tasks WHERE status='blocked' AND assignee_agent_id IS NOT NULL",
+    )?
+    .query_map([], |r| r.get(0))?
+    .collect::<Result<_, _>>()?)
+}
+
 pub fn insert_task(c: &Connection, n: &NewTask) -> anyhow::Result<Task> {
     let now = now_ms();
     let id = new_id();

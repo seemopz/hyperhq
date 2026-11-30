@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffe
 import { createPortal } from "react-dom";
 import { keyText, useHotkeys } from "../hotkeys";
 import type { Agent } from "../api";
-import { paint, personColours, type BotState } from "../bot";
+import { agentState, paint, personColours, type BotState } from "../bot";
 
 /// Links go somewhere, buttons do something: every action is one of these four.
 export function Button(
@@ -320,17 +320,17 @@ export function Badge({ value }: { value: string | null | undefined }) {
 }
 
 /// Agents get their pixel bot (web/src/bot.ts), people their initial in a circle in a colour of their name. `bot` is the agent when
-/// the caller has it fresh, else it is looked up by name in the shell's list; `status` is the hook for
-/// live status (running, blocked), which no route delivers yet, so agents show idle or paused.
+/// the caller has it fresh, else it is looked up by name in the shell's list; `status` is the live
+/// status where the caller knows of a run. Without it, the agent's own fields give blocked, paused or idle.
 export function Avatar(
   { name, agent, size = 24, bot, status }:
-  { name: string; agent?: boolean; size?: number; bot?: Pick<Agent, "avatar" | "role" | "paused">; status?: BotState },
+  { name: string; agent?: boolean; size?: number; bot?: Pick<Agent, "avatar" | "role" | "paused" | "blocked">; status?: BotState },
 ) {
   const { agents } = useShell();
   if (agent) {
     const plain = name.replace(/^@/, "");
     const a = bot ?? agents.find((x) => x.name === plain);
-    return <BotAvatar seed={a?.avatar ?? plain} role={a?.role ?? null} state={status ?? (a?.paused ? "paused" : "idle")} size={size} />;
+    return <BotAvatar seed={a?.avatar ?? plain} role={a?.role ?? null} state={status ?? (a ? agentState(a, false) : "idle")} size={size} />;
   }
   const plain = name.replace(/^@/, "");
   const initial = plain.charAt(0).toUpperCase() || "?";
