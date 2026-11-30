@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use super::api::{ApiError, ApiResult, WorkerState, db};
 use super::audit;
 use super::mcp::RunCaller;
+use super::remote::Board;
 use super::scheduler::Scheduler;
 use super::{runners, store};
 use crate::db::{new_id, now_ms};
@@ -25,6 +26,9 @@ const COMMAND_MAX: usize = 1000;
 const REASON_MAX: usize = 300;
 /// Telegram offers buttons only for a command up to this long: its message shows all of it.
 const BUTTONS_MAX: usize = 300;
+/// The helper cuts these too, but its limits are not trusted.
+const OUTPUT_MAX: usize = 32 * 1024;
+const NOTE_MAX: usize = 500;
 
 /// Whether a person reading a text does not see this character, or sees the text in another order.
 fn hidden(ch: char) -> bool {
@@ -388,6 +392,93 @@ pub fn settle_inbox(c: &Connection, task_id: &str) -> anyhow::Result<()> {
         params![task_id, now_ms()],
     )?;
     Ok(())
+}
+
+/// Ends a command its helper no longer knows (its poll answer was lost, or it restarted). It may
+/// have run, so it is never handed out again. `running`: what the helper says it runs.
+pub fn lose(c: &Connection, runner: &str, running: Option<&str>) -> anyhow::Result<bool> {
+    let lost = c.execute(
+        "UPDATE sudo_commands SET state='done', finished_ms=?3,
+           note='The helper lost track of this command. It may have run, fully or in part.'
+         WHERE runner=?1 AND state='running' AND id IS NOT ?2",
+        params![runner, running, now_ms()],
+    )?;
+    Ok(lost > 0)
+}
+
+/// Whether the helper must stop `id`: its run is ending or over, or it is not this runner's
+/// running command any more.
+pub fn cancelled(c: &Connection, board: &Board, runner: &str, id: &str) -> anyhow::Result<bool> {
+    let run: Option<String> = c
+        .query_row(
+            "SELECT s.run_id FROM sudo_commands s JOIN runs r ON r.id=s.run_id
+             WHERE s.id=?1 AND s.runner=?2 AND s.state='running' AND r.status='running'",
+            params![id, runner],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(run.is_none_or(|run| board.ending(&run)))
+}
+
+/// Hands the oldest `ready` command out to `runner`'s helper, at most once, and only while none
+/// runs there and the run that asked is running there.
+pub fn take(c: &mut Connection, board: &Board, runner: &str) -> anyhow::Result<Option<Value>> {
+    let tx = c.transaction()?;
+    let ready: Vec<(String, String)> = tx
+        .prepare(
+            "SELECT s.id, s.run_id FROM sudo_commands s
+             JOIN approvals a ON a.id=s.id JOIN runs r ON r.id=s.run_id
+             WHERE s.runner=?1 AND s.state='ready' AND a.status='allowed' AND r.status='running' AND r.runner=?1
+             ORDER BY s.created_ms",
+        )?
+        .query_map([runner], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let Some((id, _)) = ready.into_iter().find(|(_, run)| !board.ending(run)) else {
+        return Ok(None);
+    };
+    let command = tx
+        .query_row(
+            "UPDATE sudo_commands SET state='running' WHERE id=?1 AND state='ready'
+               AND NOT EXISTS(SELECT 1 FROM sudo_commands WHERE runner=?2 AND state='running')
+             RETURNING run_as, command, workdir",
+            params![id, runner],
+            |r| {
+                let (run_as, command, workdir): (String, String, Option<String>) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                Ok(json!({"id": id, "run_as": run_as, "command": command, "workdir": workdir}))
+            },
+        )
+        .optional()?;
+    tx.commit()?;
+    Ok(command)
+}
+
+/// How a command ended, as its helper reports it.
+#[derive(serde::Deserialize)]
+pub struct Report {
+    exit_code: Option<i64>,
+    signal: Option<i64>,
+    note: Option<String>,
+    #[serde(default)]
+    output: String,
+}
+
+/// Stores a report. False: `id` is not this runner's running command.
+pub fn finish(c: &mut Connection, runner: &str, id: &str, r: &Report) -> anyhow::Result<bool> {
+    let output = &r.output[r.output.ceil_char_boundary(r.output.len().saturating_sub(OUTPUT_MAX))..];
+    let note: Option<String> = r.note.as_ref().map(|n| n.chars().take(NOTE_MAX).collect());
+    let tx = c.transaction()?;
+    let done = tx.execute(
+        "UPDATE sudo_commands SET state='done', exit_code=?3, signal=?4, note=?5, output=?6, finished_ms=?7
+         WHERE id=?1 AND runner=?2 AND state='running'",
+        params![id, runner, r.exit_code, r.signal, note, output, now_ms()],
+    )?;
+    if done == 0 {
+        return Ok(false);
+    }
+    let detail = json!({"runner": runner, "exit_code": r.exit_code, "signal": r.signal, "note": note});
+    audit::record(&tx, audit::Who::SYSTEM, "sudo.done", id, &detail)?;
+    tx.commit()?;
+    Ok(true)
 }
 
 /// Closes every unfinished command of `runner`: a new VM must not run the old one's. An agent
@@ -1017,5 +1108,272 @@ mod tests {
             let (s, _) = human(&fx, "POST", &format!("/inbox/{item}/dismiss"), Value::Null).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "it needs a decision");
         }
+    }
+
+    /// A call of `runner`'s root helper (its token is `root-<runner>`).
+    async fn root(fx: &Fx, runner: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/runner/root/{uri}"))
+            .header("content-type", "application/json")
+            .header("authorization", format!("Runner root-{runner}"))
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn poll(fx: &Fx, running: Option<&str>, wait_ms: u64) -> Value {
+        let (s, b) = root(fx, "mac", "poll", json!({"running": running, "wait_ms": wait_ms})).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        b
+    }
+
+    /// Like `mac`, with a helper that can call, and runner `other` with its own.
+    async fn mac_root(wait: Duration) -> Fx {
+        let fx = mac(wait).await;
+        let hash = crate::auth::sha256_hex;
+        sql(
+            &fx,
+            &format!(
+                "INSERT INTO runners(name, created_ms, root_token_hash) VALUES('other', 0, '{}');
+                 UPDATE runners SET root_token_hash='{}' WHERE name='mac'",
+                hash("root-other"),
+                hash("root-mac")
+            ),
+        )
+        .await;
+        fx
+    }
+
+    /// An allowed request for `id` that is `ready` for the running run; returns its id.
+    async fn ready(fx: &Fx) -> String {
+        ask(fx, &fx.token, "id").await;
+        let id = allow(fx).await;
+        sql(
+            fx,
+            &format!(
+                "DELETE FROM runs WHERE status='queued';
+                 UPDATE runs SET status='running';
+                 UPDATE sudo_commands SET state='ready', run_id='{}', workdir='{WORKDIR}' WHERE id='{id}'",
+                fx.run
+            ),
+        )
+        .await;
+        on_mac(fx, &fx.run).await;
+        id
+    }
+
+    #[tokio::test]
+    async fn a_command_is_handed_out_once() {
+        let fx = mac_root(LONG).await;
+        let (v, _) = tokio::join!(ask(&fx, &fx.token, "brew install jq"), async {
+            pending(&fx).await;
+            // Both helpers wait already when the yes comes.
+            let (a, b, id) = tokio::join!(poll(&fx, None, 2500), poll(&fx, None, 2500), allow(&fx));
+            let got: Vec<&Value> = [&a, &b].into_iter().filter(|p| !p["command"].is_null()).collect();
+            assert_eq!(got.len(), 1, "{a} {b}");
+            assert_eq!(
+                *got[0],
+                json!({"command": {"id": id, "run_as": "admin", "command": "brew install jq", "workdir": WORKDIR},
+                       "cancel": false})
+            );
+            assert_eq!(poll(&fx, Some(&id), 0).await, json!({"command": null, "cancel": false}));
+            let done = json!({"exit_code": 0, "signal": null, "note": null, "output": "installed"});
+            let (s, _) = root(&fx, "mac", &format!("commands/{id}/result"), done).await;
+            assert_eq!(s, StatusCode::NO_CONTENT);
+        });
+        assert!(
+            text(&v).contains("installed") && text(&v).contains("Exit code: 0"),
+            "{v}"
+        );
+        assert_eq!(poll(&fx, None, 0).await["command"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn one_command_runs_at_a_time() {
+        let fx = mac_root(SHORT).await;
+        let first = ready(&fx).await;
+        assert_eq!(poll(&fx, None, 0).await["command"]["id"], first.as_str());
+        sql(
+            &fx,
+            "INSERT INTO approvals(id, task_id, agent_id, run_id, key, tool_name, input, status, created_ms)
+               SELECT 'second', task_id, agent_id, run_id, 'second', tool_name, input, 'allowed', 1 FROM approvals LIMIT 1;
+             INSERT INTO sudo_commands(id, runner, run_id, command, reason, run_as, state, workdir, created_ms)
+               SELECT 'second', runner, run_id, 'id -u', reason, run_as, 'ready', workdir, 1 FROM sudo_commands LIMIT 1",
+        )
+        .await;
+        assert_eq!(poll(&fx, Some(&first), 0).await["command"], Value::Null);
+        let uri = format!("commands/{first}/result");
+        assert_eq!(
+            root(&fx, "mac", &uri, json!({"exit_code": 0})).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(poll(&fx, None, 0).await["command"]["id"], "second");
+    }
+
+    #[tokio::test]
+    async fn a_command_whose_run_ended_is_not_handed_out() {
+        for change in [
+            "UPDATE runs SET status='finished'",
+            "UPDATE runs SET runner='other'",
+            "UPDATE approvals SET status='denied'",
+            "UPDATE sudo_commands SET runner='other'",
+        ] {
+            let fx = mac_root(SHORT).await;
+            ready(&fx).await;
+            sql(&fx, change).await;
+            assert_eq!(poll(&fx, None, 0).await["command"], Value::Null, "{change}");
+        }
+        let fx = mac_root(SHORT).await;
+        let id = ready(&fx).await;
+        fx.st.sched.runners.forget(&fx.run);
+        assert_eq!(poll(&fx, None, 0).await["command"], Value::Null, "not live");
+        let p = fx
+            .st
+            .sched
+            .runners
+            .start_remote(&fx.run, "mac", json!({"workdir": WORKDIR}));
+        (p.signal)(nix::sys::signal::Signal::SIGINT);
+        assert_eq!(poll(&fx, None, 0).await["command"], Value::Null, "being stopped");
+        on_mac(&fx, &fx.run).await;
+        assert_eq!(poll(&fx, None, 0).await["command"]["id"], id.as_str());
+    }
+
+    #[tokio::test]
+    async fn a_lost_command_is_done_and_says_so() {
+        for now_running in [None, Some("something-else")] {
+            let fx = mac_root(SHORT).await;
+            let id = ready(&fx).await;
+            assert_eq!(poll(&fx, None, 0).await["command"]["id"], id.as_str());
+            assert_eq!(poll(&fx, now_running, 0).await["command"], Value::Null);
+            let v = ask(&fx, &fx.token, "id").await;
+            assert!(
+                text(&v).contains("lost track of this command. It may have run, fully or in part."),
+                "{v}"
+            );
+            assert_eq!(poll(&fx, None, 0).await["command"], Value::Null, "never again");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_running_command_is_cancelled_when_its_run_is_stopped() {
+        let fx = mac_root(SHORT).await;
+        let id = ready(&fx).await;
+        let p = fx
+            .st
+            .sched
+            .runners
+            .start_remote(&fx.run, "mac", json!({"workdir": WORKDIR}));
+        poll(&fx, None, 0).await;
+        assert_eq!(poll(&fx, Some(&id), 0).await["cancel"], false);
+        // The waiting poll hears of it before the runner reports the exit.
+        let started = std::time::Instant::now();
+        let (b, _) = tokio::join!(poll(&fx, Some(&id), 10_000), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            (p.signal)(nix::sys::signal::Signal::SIGINT);
+        });
+        assert_eq!(b, json!({"command": null, "cancel": true}));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let status: String = one(&fx, "SELECT status FROM runs").await;
+        assert_eq!(status, "running");
+    }
+
+    #[tokio::test]
+    async fn a_running_command_is_cancelled_when_its_run_ends() {
+        let fx = mac_root(SHORT).await;
+        let id = ready(&fx).await;
+        poll(&fx, None, 0).await;
+        assert_eq!(poll(&fx, Some(&id), 0).await["cancel"], false);
+        // The CLI ended by itself and the runner reported it.
+        let exit = crate::run::supervisor::Exit::default();
+        assert!(fx.st.sched.runners.exit("mac", &fx.run, exit, "").await);
+        assert_eq!(poll(&fx, Some(&id), 0).await["cancel"], true, "exit reported");
+        on_mac(&fx, &fx.run).await;
+        assert_eq!(poll(&fx, Some(&id), 0).await["cancel"], false);
+        sql(&fx, "UPDATE runs SET status='finished'").await;
+        assert_eq!(poll(&fx, Some(&id), 0).await["cancel"], true, "finished");
+        sql(&fx, "UPDATE runs SET status='running'").await;
+        sql(&fx, "UPDATE sudo_commands SET state='done'").await;
+        assert_eq!(
+            poll(&fx, Some(&id), 0).await["cancel"],
+            true,
+            "closed, e.g. paired again"
+        );
+    }
+
+    #[tokio::test]
+    async fn results_come_only_from_the_runner_that_runs_it() {
+        let fx = mac_root(SHORT).await;
+        let id = ready(&fx).await;
+        let uri = format!("commands/{id}/result");
+        let body = json!({"exit_code": 3, "signal": null, "note": "a note", "output": "secret-output"});
+        let send = |runner: &'static str| root(&fx, runner, &uri, body.clone());
+        assert_eq!(send("mac").await.0, StatusCode::NOT_FOUND, "not started");
+        poll(&fx, None, 0).await;
+        assert_eq!(send("other").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(send("nobody").await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(send("mac").await.0, StatusCode::NO_CONTENT);
+        assert_eq!(send("mac").await.0, StatusCode::NOT_FOUND, "a second one");
+        let detail: String = one(&fx, "SELECT detail FROM audit WHERE action='sudo.done'").await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&detail).unwrap(),
+            json!({"runner": "mac", "exit_code": 3, "signal": null, "note": "a note"}),
+            "never the output"
+        );
+        let v = ask(&fx, &fx.token, "id").await;
+        for part in ["Exit code: 3", "a note", "secret-output"] {
+            assert!(text(&v).contains(part), "{v}");
+        }
+
+        // One that comes after the command was given up.
+        let fx = mac_root(SHORT).await;
+        let id = ready(&fx).await;
+        poll(&fx, None, 0).await;
+        poll(&fx, None, 0).await;
+        let (s, _) = root(&fx, "mac", &format!("commands/{id}/result"), json!({"exit_code": 0})).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "late");
+    }
+
+    #[tokio::test]
+    async fn long_output_is_cut_to_its_end() {
+        let fx = mac_root(SHORT).await;
+        let id = ready(&fx).await;
+        poll(&fx, None, 0).await;
+        // Two bytes each, so a cut at a fixed byte would fall inside one.
+        let output = format!("START{}END", "ü".repeat(40_000));
+        let body = json!({"exit_code": 0, "note": "n".repeat(600), "output": output});
+        let (s, _) = root(&fx, "mac", &format!("commands/{id}/result"), body).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let kept: String = one(&fx, "SELECT output FROM sudo_commands").await;
+        assert!(kept.len() <= 32 * 1024 && kept.len() > 32 * 1024 - 4, "{}", kept.len());
+        assert!(kept.ends_with("üEND") && !kept.contains("START"));
+        let note: String = one(&fx, "SELECT note FROM sudo_commands").await;
+        assert_eq!(note.len(), 500);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_poll_ends_when_its_token_does() {
+        let fx = mac_root(SHORT).await;
+        ready(&fx).await;
+        sql(&fx, "UPDATE sudo_commands SET state='parked'").await;
+        let (got, _) = tokio::join!(
+            root(&fx, "mac", "poll", json!({"running": null, "wait_ms": 10_000})),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                // Paired again; then a command is ready for the new VM.
+                sql(
+                    &fx,
+                    "UPDATE runners SET root_token_hash='new' WHERE name='mac';
+                     UPDATE sudo_commands SET state='ready'",
+                )
+                .await;
+            }
+        );
+        assert_eq!(got.0, StatusCode::UNAUTHORIZED, "{}", got.1);
+        let state: String = one(&fx, "SELECT state FROM sudo_commands").await;
+        assert_eq!(state, "ready");
     }
 }

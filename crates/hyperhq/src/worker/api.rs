@@ -430,6 +430,7 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/runner/pair", post(runner_pair))
         .route("/runner/poll", post(runner_poll))
         .route("/runner/root/poll", post(root_poll))
+        .route("/runner/root/commands/{id}/result", post(root_result))
         .route("/runner/jobs/{run}", post(runner_job))
         .route(
             "/runner/runs/{run}/events",
@@ -3868,6 +3869,7 @@ impl FromRequestParts<Arc<WorkerState>> for RunnerCaller {
 /// token is not valid here: `admin` can read that one.
 pub struct RootCaller {
     pub name: String,
+    token: String,
 }
 
 impl FromRequestParts<Arc<WorkerState>> for RootCaller {
@@ -3875,9 +3877,11 @@ impl FromRequestParts<Arc<WorkerState>> for RootCaller {
 
     async fn from_request_parts(parts: &mut Parts, st: &Arc<WorkerState>) -> Result<Self, Self::Rejection> {
         let token = runner_credential(parts).ok_or(ApiError::Unauthorized)?;
-        let name = db(st, move |c| Ok(runners::by_root_token(c, &token)?)).await?;
+        let t = token.clone();
+        let name = db(st, move |c| Ok(runners::by_root_token(c, &t)?)).await?;
         Ok(RootCaller {
             name: name.ok_or(ApiError::Unauthorized)?,
+            token,
         })
     }
 }
@@ -4072,10 +4076,67 @@ async fn runner_poll(
     Ok(Json(json!({"jobs": jobs, "control": control})))
 }
 
-/// The root helper's heartbeat.
-async fn root_poll(State(st): S, root: RootCaller) -> ApiResult<Json<serde_json::Value>> {
-    db(&st, move |c| Ok(runners::record_root_poll(c, &root.name, now_ms())?)).await?;
-    Ok(Json(json!({"command": null, "cancel": false})))
+#[derive(Deserialize)]
+struct RootPoll {
+    running: Option<String>,
+    #[serde(default)]
+    wait_ms: u64,
+}
+
+/// The root helper's heartbeat. It answers with a command to run, or with `cancel` for the one
+/// that runs, waiting up to `wait_ms` (≤ 30 s) for either.
+async fn root_poll(State(st): S, root: RootCaller, Json(b): Json<RootPoll>) -> ApiResult<Json<serde_json::Value>> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(b.wait_ms.min(POLL_WAIT_MAX_MS));
+    let (name, running) = (root.name.clone(), b.running.clone());
+    // Only at the start: what another poll takes while this one waits is not lost.
+    let lost = db(&st, move |c| {
+        runners::record_root_poll(c, &name, now_ms())?;
+        Ok(super::sudo::lose(c, &name, running.as_deref())?)
+    })
+    .await?;
+    if lost {
+        st.sched.sudo_wake.notify_waiters();
+    }
+    loop {
+        let woken = st.sched.sudo_wake.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        let (name, token, running) = (root.name.clone(), root.token.clone(), b.running.clone());
+        let board = st.sched.runners.clone();
+        let (command, cancel) = db(&st, move |c| {
+            // The runner may have been paired again or removed while this waited.
+            if runners::by_root_token(c, &token)?.as_deref() != Some(name.as_str()) {
+                return Err(ApiError::Unauthorized);
+            }
+            Ok(match &running {
+                Some(id) => (None, super::sudo::cancelled(c, &board, &name, id)?),
+                None => (super::sudo::take(c, &board, &name)?, false),
+            })
+        })
+        .await?;
+        let now = tokio::time::Instant::now();
+        if command.is_some() || cancel || now >= deadline {
+            return Ok(Json(json!({"command": command, "cancel": cancel})));
+        }
+        // A stop or a command that became ready does not wake this, so it looks again every second.
+        let next = deadline.min(now + std::time::Duration::from_secs(1));
+        let _ = tokio::time::timeout_at(next, woken).await;
+    }
+}
+
+/// The helper reports how a command ended.
+async fn root_result(
+    State(st): S,
+    root: RootCaller,
+    Path(id): Path<String>,
+    Json(b): Json<super::sudo::Report>,
+) -> ApiResult<StatusCode> {
+    let cmd = id.clone();
+    if !db(&st, move |c| Ok(super::sudo::finish(c, &root.name, &cmd, &b)?)).await? {
+        return Err(ApiError::NotFound(format!("command {id}")));
+    }
+    st.sched.sudo_wake.notify_waiters();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

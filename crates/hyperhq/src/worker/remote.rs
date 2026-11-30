@@ -243,6 +243,14 @@ impl Board {
         self.lock().live.get(run)?.job["workdir"].as_str().map(str::to_owned)
     }
 
+    /// Whether a run is being stopped, its exit was reported, or it is not live at all.
+    pub fn ending(&self, run: &str) -> bool {
+        self.lock()
+            .live
+            .get(run)
+            .is_none_or(|l| l.signalled || l.exit.is_none())
+    }
+
     /// Stream lines from the runner into the run's stdout. False: not this runner's live run.
     pub async fn events(&self, runner: &str, run: &str, body: &[u8]) -> bool {
         let out = {
