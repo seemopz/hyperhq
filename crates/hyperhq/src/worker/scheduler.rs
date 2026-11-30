@@ -1834,6 +1834,21 @@ impl Scheduler {
         });
     }
 
+    /// Counts `run` as running here; returns why it is stopped, once it is.
+    #[cfg(test)]
+    pub(super) async fn watch_stop(&self, run: &str) -> watch::Receiver<Option<StopReason>> {
+        let (stop, stopped) = watch::channel(None);
+        let running = Running {
+            stop,
+            handle: tokio::spawn(async {}),
+            agent_id: String::new(),
+            task_id: None,
+            trigger: String::new(),
+        };
+        self.running.lock().await.insert(run.to_owned(), running);
+        stopped
+    }
+
     pub async fn running_count(&self) -> usize {
         self.running.lock().await.len()
     }

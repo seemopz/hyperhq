@@ -178,7 +178,11 @@ pub fn list(c: &Connection) -> anyhow::Result<Vec<Runner>> {
 /// Removes the runner, its password and its task bindings; its tokens stop working at once, and
 /// commands waiting for its root helper are closed.
 pub fn delete(c: &Connection, name: &str, who: Who) -> anyhow::Result<bool> {
-    super::sudo::close_open(c, name, "The runner was removed. This command will not run.")?;
+    super::sudo::close_open(
+        c,
+        name,
+        "The runner was removed. If this command had already started, it may have run.",
+    )?;
     super::secrets::delete(c, &password_secret(name), who)?;
     c.execute("DELETE FROM task_runners WHERE runner=?1", [name])?;
     Ok(c.execute("DELETE FROM runners WHERE name=?1", [name])? > 0)
@@ -496,10 +500,14 @@ pub(crate) mod tests {
         assert_eq!(woken, 1, "no decision will wake the agent of the parked one");
 
         add("late", "mac", "ready");
+        add("started", "mac", "running");
         assert!(delete(&c, "mac", Who::SYSTEM).unwrap());
-        let (state, note, _) = read("late");
-        assert_eq!(state, "done");
-        assert!(note.unwrap().contains("removed"));
+        for id in ["late", "started"] {
+            let (state, note, _) = read(id);
+            let note = note.unwrap();
+            assert_eq!(state, "done");
+            assert!(note.contains("removed") && note.contains("may have run"), "{note}");
+        }
     }
 
     #[test]

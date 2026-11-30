@@ -697,6 +697,28 @@ mod tests {
         );
     }
 
+    /// A `hyperhq-procs` that lists only launchd and this test, and while `dir/helper` exists also
+    /// root's helper and its command. Use it without notes: nothing is signalled then.
+    fn write_procs(dir: &Path, exe: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let script = format!(
+            r#"#!/bin/sh
+printf '[{{"pid":1,"ppid":0,"uid":0,"start":"1.0"}},{{"pid":{me},"ppid":1,"uid":501,"start":"1.0"}}'
+if [ -e '{dir}/helper' ]; then
+  printf ',{{"pid":2000000000,"ppid":1,"uid":0,"start":"1.0","path":"{exe}"}}'
+  printf ',{{"pid":2000000001,"ppid":2000000000,"uid":0,"start":"2.0","path":"/bin/sh"}}'
+fi
+echo ']'
+"#,
+            me = std::process::id(),
+            dir = dir.display(),
+            exe = exe.display()
+        );
+        let procs = dir.join("hyperhq-procs");
+        std::fs::write(&procs, script).unwrap();
+        std::fs::set_permissions(&procs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     #[tokio::test]
     async fn a_cleanup_that_failed_keeps_new_work_out() {
         let d = tempfile::tempdir().unwrap();
@@ -724,7 +746,54 @@ mod tests {
 
         std::fs::remove_file(note).unwrap();
         r.clean_up().await;
+        assert!(
+            !r.state()["blocked"].is_null(),
+            "without the list, an approved command may still run"
+        );
+        write_procs(d.path(), &d.path().join("hyperhq"));
+        r.clean_up().await;
         assert!(r.state()["blocked"].is_null());
+        assert_eq!(r.handle(&answer).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_command_that_starts_before_the_exit_report_arrives_keeps_new_work_out() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().canonicalize().unwrap();
+        let exe = dir.join("hyperhq");
+        std::fs::write(&exe, "").unwrap();
+        write_procs(&dir, &exe);
+
+        let mut r = runner();
+        r.cleanup = Some(cleanup::Cleanup::new(&dir, &exe, None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        r.server = format!("http://{}", listener.local_addr().unwrap());
+        let r = Arc::new(r);
+        let answer = json!({"jobs": ["r2"], "control": []});
+        let (me, helper, offer) = (r.clone(), dir.join("helper"), answer.clone());
+        let exit = move || async move {
+            // The cleanup is over; the helper starts its command only now.
+            std::fs::write(&helper, "").unwrap();
+            assert!(me.unclean().is_none());
+            assert!(
+                me.handle(&offer).is_empty(),
+                "no new work before the check after the report"
+            );
+            axum::http::StatusCode::NO_CONTENT
+        };
+        let app = axum::Router::new().route("/api/company/runner/runs/r1/exit", axum::routing::post(exit));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        job::report(&r, "r1", &json!({}), &json!({"code": 0})).await;
+        assert_eq!(r.pending.load(Ordering::SeqCst), 0);
+        for _ in 0..2 {
+            let why = r.state()["blocked"].as_str().unwrap_or_default().to_owned();
+            assert!(why.contains("an approved command is still running"), "{why}");
+            assert!(r.handle(&answer).is_empty(), "no new work");
+            r.clean_up().await;
+        }
+        std::fs::remove_file(dir.join("helper")).unwrap();
+        r.clean_up().await;
         assert_eq!(r.handle(&answer).len(), 1);
     }
 

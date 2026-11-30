@@ -57,6 +57,8 @@ export function toEntries(s: Sources, call: Call): Entry[] {
       ...(a.sudo && { body: a.sudo.reason, note: a.sudo.decidable ? "Files this command uses can change until it runs." : "Only a company admin can decide this." }),
       ...(a.sudo?.decidable !== false && {
         reason: true, yes: "Allow", no: "Deny",
+        // Only admins can decide it, and the agent waits 4 minutes: shown whatever their department.
+        ...(a.sudo && { personal: true }),
         decide: (allow: boolean, r: string) => call("POST", `/approvals/${a.id}/decide`, { allow, reason: reason(r) }),
       }),
     })),

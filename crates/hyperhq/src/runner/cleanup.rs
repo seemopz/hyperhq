@@ -314,7 +314,10 @@ impl Cleanup {
     /// Cleans up after all noted runs. Only call it while no run is active. An error means that
     /// something may still run; the notes stay for the next try.
     pub(super) async fn clean(&self) -> anyhow::Result<()> {
-        let Some(base) = self.oldest()? else { return Ok(()) };
+        let Some(base) = self.oldest()? else {
+            // Nothing to end, but a command can have started after the notes were deleted.
+            return self.idle_processes().await.map(drop);
+        };
         let now = self.idle_processes().await?;
         if !now
             .iter()
@@ -967,6 +970,22 @@ fi
         s.cleanup.clean().await.unwrap();
         assert!(!alive(command));
         assert_eq!(s.notes(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_approved_command_blocks_the_cleanup_without_notes_too() {
+        // It started after the cleanup had deleted them.
+        let s = Scene::new();
+        s.touch("helper");
+        let command = s.start("exec sleep 47");
+        for _ in 0..2 {
+            let e = s.cleanup.clean().await.unwrap_err();
+            assert!(e.to_string().contains("an approved command is still running"), "{e}");
+        }
+        assert!(alive(command));
+        std::fs::remove_file(s.dir.path().join("helper")).unwrap();
+        s.cleanup.clean().await.unwrap();
+        assert!(alive(command), "without a note there is nothing to end");
     }
 
     /// The real tool, read only: nothing here is signalled.

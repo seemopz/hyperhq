@@ -266,6 +266,11 @@ async fn wait(sched: Arc<Scheduler>, caller: RunCaller, id: String, limit: Durat
             .db()
             .call(move |c| step(c, &me, &sid, workdir.as_deref(), late))
             .await?;
+        if now == Step::Unanswered {
+            // Here, not in `request`, which ends with its connection: a parked request must never
+            // leave its run going, or a later yes would start a second one.
+            sched.stop_run_soon(caller.run_id.clone(), StopReason::WaitingHuman);
+        }
         if now != Step::Wait {
             return Ok(now);
         }
@@ -302,14 +307,11 @@ pub async fn request(
                 .ok_or_else(|| ApiError::Conflict("This was already returned to another call of yours.".into()))
         }
         Step::Ended | Step::Wait => Err(ApiError::Unauthorized),
-        Step::Unanswered => {
-            st.sched.stop_run_soon(caller.run_id.clone(), StopReason::WaitingHuman);
-            Ok(json!(
-                "No admin has decided yet. The request stays in their inbox; stop now, this run ends and you will be \
-                 woken with the decision. Then make exactly the same call again: if they allowed it, it runs the \
-                 command and returns its output."
-            ))
-        }
+        Step::Unanswered => Ok(json!(
+            "No admin has decided yet. The request stays in their inbox; stop now, this run ends and you will be \
+             woken with the decision. Then make exactly the same call again: if they allowed it, it runs the \
+             command and returns its output."
+        )),
         Step::Unfetched => Err(ApiError::Conflict(
             "This was allowed, but the root helper did not start it in time, so it did not run. The yes counts for a \
              day: make the same call again."
@@ -1437,5 +1439,31 @@ mod tests {
         pending(&fx).await;
         let detail: String = one(&fx, "SELECT detail FROM audit WHERE action='sudo.request'").await;
         assert!(!detail.contains("auto"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_call_still_ends_its_run_when_nobody_answers() {
+        for again in [false, true] {
+            let fx = mac(Duration::from_millis(1500)).await;
+            let mut stopped = fx.st.sched.watch_stop(&fx.run).await;
+            // The connection is gone while the call waits.
+            let first = tokio::time::timeout(Duration::from_millis(500), ask(&fx, &fx.token, "id")).await;
+            assert!(first.is_err());
+            pending(&fx).await;
+            // The same call again, whose own wait would go on for longer.
+            let second = async {
+                if again {
+                    ask(&fx, &fx.token, "id").await;
+                }
+            };
+            let end = tokio::time::timeout(Duration::from_secs(10), stopped.wait_for(Option::is_some));
+            let (end, ()) = tokio::join!(end, second);
+            assert_eq!(
+                *end.expect("stopped").unwrap(),
+                Some(StopReason::WaitingHuman),
+                "{again}"
+            );
+            assert_eq!(task_status(&fx).await, "blocked", "{again}");
+        }
     }
 }

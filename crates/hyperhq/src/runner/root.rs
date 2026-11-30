@@ -232,7 +232,7 @@ async fn execute(
     use std::os::unix::process::ExitStatusExt;
     let early = *stop.borrow();
     if let Some(why) = early {
-        return report(None, None, Some(why.to_owned()), "");
+        return report(None, None, Some(format!("not started: {why}")), "");
     }
     let (mut child, mut reader) = match start(command, spec, dir) {
         Ok(started) => started,
@@ -261,7 +261,7 @@ async fn execute(
     let why = tokio::select! {
         _ = child.wait() => None,
         () = tokio::time::sleep(limit) => Some(format!("stopped after {} s", limit.as_secs())),
-        Ok(why) = stop.wait_for(Option::is_some) => why.map(str::to_owned),
+        Ok(why) = stop.wait_for(Option::is_some) => why.map(|why| format!("stopped: {why}")),
     };
     if why.is_some() {
         signal(Some(Signal::SIGTERM));
@@ -291,6 +291,11 @@ async fn execute(
     }
 }
 
+/// Says why the command must stop; the first reason stays.
+fn set(stop: &watch::Sender<Option<&'static str>>, why: &'static str) {
+    stop.send_if_modified(|s| s.is_none() && s.replace(why).is_none());
+}
+
 struct Helper {
     server: String,
     token: String,
@@ -313,8 +318,7 @@ impl Helper {
     /// One poll. `running` must name the command from the moment it was received until the server
     /// took or refused its result: the server gives up one that is missing from a poll. `Ok(None)`:
     /// the token is not valid any more.
-    async fn poll(&self, running: Option<&str>) -> anyhow::Result<Option<Value>> {
-        let wait_ms = if running.is_some() { 2_000 } else { 25_000 };
+    async fn poll(&self, running: Option<&str>, wait_ms: u64) -> anyhow::Result<Option<Value>> {
         let body = json!({"running": running, "wait_ms": wait_ms});
         let r = self
             .post("poll", &body, Duration::from_millis(wait_ms + 15_000))
@@ -329,7 +333,7 @@ impl Helper {
     async fn next(&self) -> Job {
         loop {
             let asked = tokio::time::Instant::now();
-            match self.poll(None).await {
+            match self.poll(None, 25_000).await {
                 Ok(Some(answer)) if !answer["command"].is_null() => {
                     match serde_json::from_value(answer["command"].clone()) {
                         Ok(job) => return job,
@@ -348,20 +352,43 @@ impl Helper {
         }
     }
 
+    /// Polls for `id` once and sets `stop` if it must not run. False: the server said nothing.
+    async fn check(&self, id: &str, wait_ms: u64, stop: &watch::Sender<Option<&'static str>>) -> bool {
+        match self.poll(Some(id), wait_ms).await {
+            Ok(Some(answer)) if answer["cancel"] == true => set(stop, "its run ended"),
+            Ok(Some(_)) => {}
+            // Paired again or removed: this command is no longer this helper's to run.
+            Ok(None) => set(stop, "the helper's token is not valid any more"),
+            Err(e) => {
+                tracing::warn!("poll failed: {e:#}");
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Asks whether `id` may still start, until the server answers or `stop` is set: the answer
+    /// that handed it out can be old, for example when the VM slept.
+    // shortcut: the VM can also sleep between this answer and the start; the next poll then stops
+    // the command.
+    async fn confirm(&self, id: &str, stop: &watch::Sender<Option<&'static str>>) {
+        let mut stopped = stop.subscribe();
+        let ask = async {
+            while !self.check(id, 0, stop).await {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        tokio::select! {
+            () = ask => {}
+            _ = stopped.wait_for(Option::is_some) => {}
+        }
+    }
+
     /// Keeps listing `id` as running, and stops it when the server says so.
     async fn watch(&self, id: &str, stop: &watch::Sender<Option<&'static str>>) {
-        let set = |why| {
-            stop.send_if_modified(|s| s.is_none() && s.replace(why).is_none());
-        };
         loop {
             let asked = tokio::time::Instant::now();
-            match self.poll(Some(id)).await {
-                Ok(Some(answer)) if answer["cancel"] == true => set("stopped: its run ended"),
-                Ok(Some(_)) => {}
-                // Paired again or removed: this command is no longer this helper's to run.
-                Ok(None) => set("stopped: the helper's token is not valid any more"),
-                Err(e) => tracing::warn!("poll failed: {e:#}"),
-            }
+            self.check(id, 2_000, stop).await;
             if asked.elapsed() < Duration::from_secs(1) {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
@@ -397,7 +424,8 @@ impl Helper {
 
     /// Runs `job` and reports it. The log gets ids, exit codes and notes, never commands or output.
     async fn handle(&self, job: &Job, stop: &watch::Sender<Option<&'static str>>, stopping: &watch::Sender<bool>) {
-        tracing::info!(command = %job.id, run_as = %job.run_as, "starting");
+        self.confirm(&job.id, stop).await;
+        tracing::info!(command = %job.id, run_as = %job.run_as, "confirmed");
         let work = async {
             let result = self.run(job, stop.subscribe()).await;
             tracing::info!(
@@ -487,7 +515,7 @@ pub async fn run(unprivileged: Option<&Path>, shutdown: impl Future<Output = ()>
         shutdown.await;
         stopping.send_replace(true);
         if let Some(stop) = &*lock() {
-            stop.send_if_modified(|s| s.is_none() && s.replace("stopped: the helper was stopped").is_none());
+            set(stop, "the helper was stopped");
         }
         std::future::pending::<()>().await
     };
@@ -717,12 +745,12 @@ mod tests {
         let stop = watch::Sender::new(None);
         let (r, _) = tokio::join!(sh("sleep 30", LONG, &stop), async {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            stop.send_replace(Some("stopped: its run ended"));
+            stop.send_replace(Some("its run ended"));
         });
         assert_eq!(r["note"], "stopped: its run ended");
         let file = d.path().join("ran");
         let r = sh(&format!("touch '{}'", file.display()), LONG, &stop).await;
-        assert_eq!(r["note"], "stopped: its run ended");
+        assert_eq!(r["note"], "not started: its run ended");
         assert!(!file.exists() && r["exit_code"].is_null());
     }
 
@@ -749,5 +777,124 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("sleep {pid} is still running");
+    }
+
+    /// Runs the test `name` again as a process of its own, where it may change its folder: in this
+    /// one, other tests run at the same time. True in that process.
+    fn in_own_process(name: &str) -> bool {
+        if std::env::var("HYPERHQ_OWN_PROCESS").as_deref() == Ok(name) {
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&format!("runner::root::tests::{name}"), "--exact", "--nocapture"])
+            .env("HYPERHQ_OWN_PROCESS", name)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
+    #[tokio::test]
+    async fn a_command_starts_in_the_folder_that_was_opened() {
+        if !in_own_process("a_command_starts_in_the_folder_that_was_opened") {
+            return;
+        }
+        let (_d, home) = home();
+        let repo = home.join("hyperhq/tasks/t/repo");
+        let dir = open_workdir(&home, &repo).unwrap();
+        let (old, other) = (home.join("old"), home.join("other"));
+        std::fs::create_dir(&other).unwrap();
+        std::fs::rename(&repo, &old).unwrap();
+        symlink(&other, &repo).unwrap();
+        let spec = Spec {
+            ids: None,
+            env: vec![("PATH", "/usr/bin:/bin".into())],
+        };
+        let stop = watch::Sender::new(None);
+        let r = execute("touch here; pwd -P", &spec, Some(&dir), LONG, stop.subscribe()).await;
+        assert_eq!(r["output"], format!("{}\n", old.display()), "{r}");
+        assert!(old.join("here").exists() && !other.join("here").exists());
+        assert_eq!(
+            std::env::current_dir().unwrap(),
+            Path::new("/"),
+            "and the helper left it"
+        );
+    }
+
+    /// A server that answers each poll with the next of `polls` (then with the last one), and a
+    /// helper for it. Returns the results it got.
+    async fn against(polls: Vec<(u16, Value)>, job: Job, home: &Path) -> Vec<Value> {
+        use axum::http::StatusCode;
+        use axum::{Json, Router, routing::post};
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let (polls, got) = (Arc::new(Mutex::new((0, polls))), results.clone());
+        let poll = move |Json(b): Json<Value>| async move {
+            assert_eq!(b["running"], "c1", "listed in every poll");
+            let mut g = polls.lock().unwrap();
+            let (code, answer) = g.1[g.0.min(g.1.len() - 1)].clone();
+            g.0 += 1;
+            (StatusCode::from_u16(code).unwrap(), Json(answer))
+        };
+        let result = move |Json(b): Json<Value>| async move {
+            got.lock().unwrap().push(b);
+            StatusCode::NO_CONTENT
+        };
+        let app = Router::new()
+            .route("/api/company/runner/root/poll", post(poll))
+            .route("/api/company/runner/root/commands/c1/result", post(result));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let helper = Helper {
+            server,
+            token: "t".into(),
+            user: Account {
+                name: "me".into(),
+                ids: None,
+                home: home.to_owned(),
+            },
+            http: reqwest::Client::new(),
+        };
+        helper
+            .handle(&job, &watch::Sender::new(None), &watch::Sender::new(false))
+            .await;
+        let got = results.lock().unwrap().clone();
+        got
+    }
+
+    #[tokio::test]
+    async fn a_command_starts_only_after_the_server_said_it_still_may() {
+        if !in_own_process("a_command_starts_only_after_the_server_said_it_still_may") {
+            return;
+        }
+        let (_d, home) = home();
+        let workdir = home.join("hyperhq/tasks/t");
+        let job = || Job {
+            id: "c1".into(),
+            run_as: "admin".into(),
+            command: "/usr/bin/touch ran".into(),
+            workdir: workdir.clone(),
+        };
+        let answer = |cancel: bool| (200, json!({"command": null, "cancel": cancel}));
+        for (polls, why) in [
+            (vec![answer(true)], "its run ended"),
+            (vec![(401, json!({}))], "token"),
+            // An error says nothing: it asks again.
+            (vec![(502, json!({})), answer(true)], "its run ended"),
+        ] {
+            let got = against(polls, job(), &home).await;
+            assert_eq!(got.len(), 1, "{got:?}");
+            let note = got[0]["note"].as_str().unwrap();
+            assert!(note.starts_with("not started: ") && note.contains(why), "{note}");
+            assert!(!workdir.join("ran").exists(), "{why}");
+        }
+        let got = against(vec![(502, json!({})), answer(false)], job(), &home).await;
+        assert_eq!(got[0]["exit_code"], 0, "{got:?}");
+        assert!(workdir.join("ran").exists());
     }
 }
