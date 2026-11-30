@@ -1141,7 +1141,9 @@ async fn a_runner_pairs_and_polls_through_the_front() {
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), 200);
-    let token = r.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_owned();
+    let pair = r.json::<Value>().await.unwrap();
+    let token = pair["token"].as_str().unwrap().to_owned();
+    let root = pair["root_token"].as_str().unwrap().to_owned();
     let r = send("POST", "runner/poll", &token, json!({"protocol": 1}))
         .await
         .unwrap();
@@ -1152,6 +1154,19 @@ async fn a_runner_pairs_and_polls_through_the_front() {
     for (method, path) in [("GET", "tasks"), ("GET", "mcp/tools"), ("GET", "runners")] {
         let r = send(method, path, &token, Value::Null).await.unwrap();
         assert_eq!(r.status().as_u16(), 404, "{method} {path}");
+    }
+    // So does root's, which is another one.
+    for (path, bearer, want) in [
+        ("runner/root/poll", &root, 200),
+        ("runner/root/poll", &token, 401),
+        ("runner/poll", &root, 401),
+    ] {
+        let r = send("POST", path, bearer, json!({"running": null})).await.unwrap();
+        assert_eq!(r.status().as_u16(), want, "{path}");
+    }
+    for (method, path) in [("GET", "tasks"), ("GET", "mcp/tools"), ("GET", "runners")] {
+        let r = send(method, path, &root, Value::Null).await.unwrap();
+        assert_eq!(r.status().as_u16(), 404, "root's token: {method} {path}");
     }
     let (code_status, _) = s.front_request("POST", "/api/company/runner/poll", json!({})).await;
     assert_eq!(code_status, 404, "a session on the runner routes");

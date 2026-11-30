@@ -426,6 +426,7 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/runners/{name}/code", post(runner_code))
         .route("/runner/pair", post(runner_pair))
         .route("/runner/poll", post(runner_poll))
+        .route("/runner/root/poll", post(root_poll))
         .route("/runner/jobs/{run}", post(runner_job))
         .route(
             "/runner/runs/{run}/events",
@@ -3860,6 +3861,24 @@ impl FromRequestParts<Arc<WorkerState>> for RunnerCaller {
     }
 }
 
+/// The root helper in a runner's VM, calling with its own token (`Runner ghq_rr_…`). The runner's
+/// token is not valid here: `admin` can read that one.
+pub struct RootCaller {
+    pub name: String,
+}
+
+impl FromRequestParts<Arc<WorkerState>> for RootCaller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, st: &Arc<WorkerState>) -> Result<Self, Self::Rejection> {
+        let token = runner_credential(parts).ok_or(ApiError::Unauthorized)?;
+        let name = db(st, move |c| Ok(runners::by_root_token(c, &token)?)).await?;
+        Ok(RootCaller {
+            name: name.ok_or(ApiError::Unauthorized)?,
+        })
+    }
+}
+
 fn runner_json(r: &runners::Runner) -> serde_json::Value {
     let mut v = serde_json::to_value(r).unwrap_or_default();
     v["online"] = json!(r.online(now_ms()));
@@ -3973,9 +3992,11 @@ async fn delete_runner(State(st): S, actor: Actor, Path(name): Path<String>) -> 
         }
         audit::record(&tx, actor.who(), "runner.delete", &name, &json!({}))?;
         tx.commit()?;
-        Ok(StatusCode::NO_CONTENT)
+        Ok(())
     })
-    .await
+    .await?;
+    st.sched.poke();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -3983,7 +4004,8 @@ struct PairBody {
     password: String,
 }
 
-/// The Mac client trades the pairing code (as the credential) and the VM's password for the token.
+/// The Mac client trades the pairing code (as the credential) and the VM's password for the
+/// runner's token and its root helper's.
 async fn runner_pair(State(st): S, parts: Parts, Json(b): Json<PairBody>) -> ApiResult<Json<serde_json::Value>> {
     let code = runner_credential(&parts).ok_or(ApiError::Unauthorized)?;
     if b.password.is_empty() {
@@ -3995,16 +4017,20 @@ async fn runner_pair(State(st): S, parts: Parts, Json(b): Json<PairBody>) -> Api
         .cloned()
         .ok_or_else(|| bad("runners need the secrets vault"))?;
     let slug = st.company.clone();
-    db(&st, move |c| {
+    let out = db(&st, move |c| {
         let tx = c.transaction()?;
-        let Some((name, token)) = runners::pair(&tx, &vault, &code, &b.password, &slug, now_ms())? else {
+        let Some(p) = runners::pair(&tx, &vault, &code, &b.password, &slug, now_ms())? else {
             return Err(ApiError::Unauthorized);
         };
-        audit::record(&tx, audit::Who::SYSTEM, "runner.pair", &name, &json!({}))?;
+        audit::record(&tx, audit::Who::SYSTEM, "runner.pair", &p.name, &json!({}))?;
         tx.commit()?;
-        Ok(Json(json!({"name": name, "token": token})))
+        Ok(Json(
+            json!({"name": p.name, "token": p.token, "root_token": p.root_token}),
+        ))
     })
-    .await
+    .await;
+    st.sched.poke();
+    out
 }
 
 /// The longest a poll waits for work; the runner's heartbeat is at least this frequent.
@@ -4041,6 +4067,12 @@ async fn runner_poll(
         .take(&runner.name, std::time::Duration::from_millis(wait))
         .await;
     Ok(Json(json!({"jobs": jobs, "control": control})))
+}
+
+/// The root helper's heartbeat.
+async fn root_poll(State(st): S, root: RootCaller) -> ApiResult<Json<serde_json::Value>> {
+    db(&st, move |c| Ok(runners::record_root_poll(c, &root.name, now_ms())?)).await?;
+    Ok(Json(json!({"command": null, "cancel": false})))
 }
 
 #[derive(Deserialize)]
@@ -7186,8 +7218,50 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn the_root_token_opens_only_the_root_routes() {
+        let (app, st, _d) = app();
+        let (token, root) = paired_both(&app, "mac").await;
+        let poll = |token: &str, uri: &'static str| {
+            let (app, auth) = (app.clone(), format!("Runner {token}"));
+            async move { call_auth(&app, &auth, "POST", uri, json!({"running": null})).await }
+        };
+        let (s, b) = poll(&root, "/runner/root/poll").await;
+        assert_eq!((s, b), (StatusCode::OK, json!({"command": null, "cancel": false})));
+        let online: Option<i64> = st
+            .sched
+            .db()
+            .call(|c| Ok(c.query_row("SELECT root_last_poll_ms FROM runners", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert!(online.is_some());
+        assert_eq!(poll(&token, "/runner/root/poll").await.0, StatusCode::UNAUTHORIZED);
+        for uri in ["/runner/poll", "/runner/jobs/r1", "/runner/runs/r1/exit"] {
+            assert_eq!(poll(&root, uri).await.0, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        assert_eq!(
+            call_auth(&app, &format!("Runner {root}"), "GET", "/tasks", json!(null))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED,
+            "nobody on the people API"
+        );
+        assert_eq!(
+            call(&app, "POST", "/runner/root/poll", json!({})).await.0,
+            StatusCode::UNAUTHORIZED,
+            "a person is no helper"
+        );
+        let (_, list) = call(&app, "GET", "/runners", json!(null)).await;
+        assert!(!list.to_string().contains("ghq_rr_"), "{list}");
+    }
+
     /// A runner `name` that paired; returns its token.
     async fn paired(app: &Router, name: &str) -> String {
+        paired_both(app, name).await.0
+    }
+
+    /// Like `paired`, also with its helper's token.
+    async fn paired_both(app: &Router, name: &str) -> (String, String) {
         let code = call(app, "POST", "/runners", json!({"name": name})).await.1["code"]
             .as_str()
             .unwrap()
@@ -7200,7 +7274,8 @@ mod tests {
             json!({"password": "pw"}),
         )
         .await;
-        b["token"].as_str().unwrap().to_owned()
+        let s = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
+        (s("token"), s("root_token"))
     }
 
     async fn call_raw(app: &Router, auth: &str, uri: &str, body: &'static str) -> StatusCode {

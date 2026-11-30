@@ -29,6 +29,7 @@ pub mod search;
 pub mod secrets;
 pub mod skills;
 pub mod store;
+pub mod sudo;
 pub mod templates;
 pub mod usage;
 pub mod workspace;

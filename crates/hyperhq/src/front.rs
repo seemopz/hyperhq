@@ -215,9 +215,9 @@ async fn authenticate(
         let prefix = format!("ghq_sk_{slug}_");
         return if bearer.starts_with(&prefix) {
             Ok(Caller::ServiceKey(bearer.to_owned()))
-        } else if [format!("ghq_rk_{slug}_"), format!("ghq_rp_{slug}_")]
+        } else if ["rk", "rr", "rp"]
             .iter()
-            .any(|p| bearer.starts_with(p))
+            .any(|kind| bearer.starts_with(&format!("ghq_{kind}_{slug}_")))
         {
             Ok(Caller::Runner(bearer.to_owned()))
         } else {
