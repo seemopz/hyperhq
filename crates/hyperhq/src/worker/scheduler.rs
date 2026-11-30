@@ -4268,6 +4268,7 @@ mod tests {
                 labels,
                 max_runs: 1,
                 paused: false,
+                sudo: false,
             };
             let code = crate::worker::runners::create(c, &name, &st, "lab")?;
             crate::worker::runners::pair(c, &vault, &code, "pw", "lab", now_ms())?;

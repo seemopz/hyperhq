@@ -107,7 +107,7 @@ impl Board {
             })
             .filter(|r| usable(r))
             .map(|r| (busy(&g, &r.name), r))
-            .filter(|(n, r)| *n < r.max_runs)
+            .filter(|(n, r)| *n < r.room())
             .min_by(|(a, x), (b, y)| a.cmp(b).then(x.name.cmp(&y.name)))
             .map(|(_, r)| r.name.clone())?;
         g.picks.insert(run_id.to_owned(), best.clone());
@@ -508,6 +508,22 @@ pub fn pack(root: &std::path::Path) -> anyhow::Result<(std::collections::BTreeMa
 mod tests {
     use super::*;
     use crate::worker::runners::tests::ready;
+
+    #[test]
+    fn agents_may_sudo_leaves_room_for_one_run() {
+        let b = Board::default();
+        let mut mac = crate::worker::runners::tests::ready("mac", &[], 0);
+        mac.max_runs = 3;
+        let claim = |run: &str, mac: &Runner| b.claim(run, std::slice::from_ref(mac), Some("mac"), None, &|_| true);
+        assert!(claim("a", &mac).is_some());
+        mac.sudo = true;
+        assert!(claim("b", &mac).is_none());
+        b.release("a");
+        assert!(claim("b", &mac).is_some());
+        mac.sudo = false;
+        assert!(claim("c", &mac).is_some() && claim("d", &mac).is_some());
+        assert!(claim("e", &mac).is_none(), "the stored number counts again");
+    }
 
     #[test]
     fn claim_respects_label_bound_max_runs_and_usable() {

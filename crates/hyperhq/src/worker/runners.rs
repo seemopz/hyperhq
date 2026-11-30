@@ -36,14 +36,19 @@ pub struct Settings {
     pub max_runs: u32,
     #[serde(default)]
     pub paused: bool,
+    /// "Agents may sudo": `request_sudo` asks nobody. Only one run at a time fits then.
+    #[serde(default)]
+    pub sudo: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Runner {
     pub name: String,
     pub labels: Vec<String>,
+    /// As set; `room` is what counts.
     pub max_runs: u32,
     pub paused: bool,
+    pub sudo: bool,
     /// What the runner reported in its last poll.
     pub state: Option<Value>,
     pub last_poll_ms: Option<i64>,
@@ -57,6 +62,12 @@ impl Runner {
     /// A runner's name counts as one of its labels.
     pub fn has_label(&self, l: &str) -> bool {
         self.name == l || self.labels.iter().any(|x| x == l)
+    }
+
+    /// How many runs may be here at once.
+    pub fn room(&self) -> u32 {
+        // Root's commands reach every run here.
+        if self.sudo { 1 } else { self.max_runs }
     }
 
     pub fn online(&self, now: i64) -> bool {
@@ -97,8 +108,8 @@ pub fn create(c: &Connection, name: &str, s: &Settings, slug: &str) -> anyhow::R
     let (code, hash) = secret_of("rp", slug);
     let now = now_ms();
     c.execute(
-        "INSERT INTO runners(name, labels, max_runs, paused, code_hash, code_expires_ms, created_ms)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO runners(name, labels, max_runs, paused, code_hash, code_expires_ms, created_ms, sudo)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             name,
             serde_json::to_string(&s.labels)?,
@@ -106,7 +117,8 @@ pub fn create(c: &Connection, name: &str, s: &Settings, slug: &str) -> anyhow::R
             s.paused,
             hash,
             now + CODE_TTL_MS,
-            now
+            now,
+            s.sudo
         ],
     )?;
     Ok(code)
@@ -126,8 +138,8 @@ pub fn new_code(c: &Connection, name: &str, slug: &str) -> anyhow::Result<String
 pub fn set(c: &Connection, name: &str, s: &Settings) -> anyhow::Result<bool> {
     validate(name, s)?;
     Ok(c.execute(
-        "UPDATE runners SET labels=?2, max_runs=?3, paused=?4 WHERE name=?1",
-        params![name, serde_json::to_string(&s.labels)?, s.max_runs, s.paused],
+        "UPDATE runners SET labels=?2, max_runs=?3, paused=?4, sudo=?5 WHERE name=?1",
+        params![name, serde_json::to_string(&s.labels)?, s.max_runs, s.paused, s.sudo],
     )? == 1)
 }
 
@@ -143,10 +155,12 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Runner> {
         last_poll_ms: r.get(5)?,
         paired: r.get(6)?,
         root_last_poll_ms: r.get(7)?,
+        sudo: r.get(8)?,
     })
 }
 
-const COLUMNS: &str = "name, labels, max_runs, paused, state, last_poll_ms, token_hash IS NOT NULL, root_last_poll_ms";
+const COLUMNS: &str =
+    "name, labels, max_runs, paused, state, last_poll_ms, token_hash IS NOT NULL, root_last_poll_ms, sudo";
 
 pub fn get(c: &Connection, name: &str) -> anyhow::Result<Option<Runner>> {
     Ok(
@@ -330,6 +344,7 @@ pub(crate) mod tests {
             labels: labels.iter().map(|s| s.to_string()).collect(),
             max_runs: 1,
             paused: false,
+            sudo: false,
         }
     }
 
@@ -526,6 +541,7 @@ pub(crate) mod tests {
             labels: labels.iter().map(|s| s.to_string()).collect(),
             max_runs: 1,
             paused: false,
+            sudo: false,
             state: Some(serde_json::json!({"protocol": PROTOCOL, "home": "/Users/admin", "sandbox": {"ok": true}})),
             last_poll_ms: Some(now),
             root_last_poll_ms: None,

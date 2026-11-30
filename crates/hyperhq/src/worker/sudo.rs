@@ -62,9 +62,11 @@ pub fn check(command: &str, reason: &str) -> Result<&'static str, String> {
 }
 
 /// The request this call is about: the agent's open one for the same command on this task and
-/// runner (or its result nobody fetched yet), else a new one a person is asked about.
+/// runner (or its result nobody fetched yet), else a new one a person is asked about, or which
+/// is allowed at once with "agents may sudo" while this is the only run there.
 fn find_or_create(
     c: &mut Connection,
+    board: &Board,
     caller: &RunCaller,
     runner: &str,
     command: &str,
@@ -121,19 +123,23 @@ fn find_or_create(
         tx.commit()?;
         return Ok(id);
     }
+    // Others may still run here from before the setting was switched on.
+    let auto = runners::get(&tx, runner)?.is_some_and(|r| r.sudo) && board.in_use(runner) <= 1;
     let id = new_id();
     let input = json!({"command": command, "reason": reason, "run_as": run_as, "runner": runner});
     // Its own id as the key: the unique index must never join two requests.
     tx.execute(
-        "INSERT INTO approvals(id, task_id, agent_id, run_id, key, tool_name, input, status, created_ms)
-         VALUES(?1, ?2, ?3, ?4, ?1, 'request_sudo', ?5, 'pending', ?6)",
+        "INSERT INTO approvals(id, task_id, agent_id, run_id, key, tool_name, input, status, created_ms, decided_ms)
+         VALUES(?1, ?2, ?3, ?4, ?1, 'request_sudo', ?5, ?7, ?6, ?8)",
         params![
             id,
             caller.task_id,
             caller.agent_id,
             caller.run_id,
             input.to_string(),
-            now
+            now,
+            if auto { "allowed" } else { "pending" },
+            auto.then_some(now)
         ],
     )?;
     tx.execute(
@@ -141,18 +147,23 @@ fn find_or_create(
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'asked', ?7)",
         params![id, runner, caller.run_id, command, reason, run_as, now],
     )?;
-    store::upsert_inbox_ref(
-        &tx,
-        "sudo",
-        Some(&caller.task_id),
-        Some(&caller.run_id),
-        (command.len() <= BUTTONS_MAX).then_some(id.as_str()),
-        &format!(
-            "{} wants to run as {run_as} on {runner}: {command}\nReason: {reason}",
-            caller.agent_name
-        ),
-    )?;
+    if !auto {
+        store::upsert_inbox_ref(
+            &tx,
+            "sudo",
+            Some(&caller.task_id),
+            Some(&caller.run_id),
+            (command.len() <= BUTTONS_MAX).then_some(id.as_str()),
+            &format!(
+                "{} wants to run as {run_as} on {runner}: {command}\nReason: {reason}",
+                caller.agent_name
+            ),
+        )?;
+    }
     let mut detail = input;
+    if auto {
+        detail["auto"] = json!(true);
+    }
     detail["task"] = json!(caller.task_id);
     audit::record(&tx, caller.actor().who(), "sudo.request", &id, &detail)?;
     tx.commit()?;
@@ -275,7 +286,11 @@ pub async fn request(
 ) -> ApiResult<Value> {
     let run_as = check(&command, &reason).map_err(ApiError::BadRequest)?;
     let (me, on) = (caller.clone(), runner.to_owned());
-    let id = db(st, move |c| find_or_create(c, &me, &on, &command, &reason, run_as)).await?;
+    let board = st.sched.runners.clone();
+    let id = db(st, move |c| {
+        find_or_create(c, &board, &me, &on, &command, &reason, run_as)
+    })
+    .await?;
     // A task of its own: a dropped connection must not leave the request half done.
     let waiting = tokio::spawn(wait(st.sched.clone(), caller.clone(), id.clone(), st.sudo_wait));
     match waiting.await.map_err(anyhow::Error::from)?? {
@@ -1375,5 +1390,52 @@ mod tests {
         assert_eq!(got.0, StatusCode::UNAUTHORIZED, "{}", got.1);
         let state: String = one(&fx, "SELECT state FROM sudo_commands").await;
         assert_eq!(state, "ready");
+    }
+
+    #[tokio::test]
+    async fn with_agents_may_sudo_nobody_is_asked() {
+        let fx = mac(LONG).await;
+        sql(&fx, "UPDATE runners SET sudo=1; DELETE FROM notifications").await;
+        let (v, got) = tokio::join!(ask(&fx, &fx.token, "id"), helper(&fx, "uid=0"));
+        assert_eq!((got.1.as_str(), got.2.as_str()), ("id", "root"));
+        assert!(text(&v).contains("uid=0"), "{v}");
+        let by: Option<String> = one(&fx, "SELECT decided_by FROM approvals WHERE status='allowed'").await;
+        assert_eq!(by, None, "no person did");
+        let asked: i64 = one(
+            &fx,
+            "SELECT (SELECT COUNT(*) FROM inbox) + (SELECT COUNT(*) FROM notifications)",
+        )
+        .await;
+        assert_eq!(asked, 0);
+        let detail: String = one(&fx, "SELECT detail FROM audit WHERE action='sudo.request'").await;
+        assert_eq!(serde_json::from_str::<Value>(&detail).unwrap()["auto"], true);
+        // Each request is still one run of one command, and off means asking again.
+        sql(&fx, "UPDATE runners SET sudo=0").await;
+        let (v, _) = tokio::join!(ask(&fx, &fx.token, "id"), async {
+            let id = pending(&fx).await;
+            decide(&fx, &id, json!({"allow": false})).await
+        });
+        assert!(text(&v).contains("denied"), "{v}");
+    }
+
+    #[tokio::test]
+    async fn with_a_second_run_active_a_person_is_asked() {
+        let fx = mac(SHORT).await;
+        sql(&fx, "UPDATE runners SET sudo=1").await;
+        // Both were here before the setting was switched on.
+        let mut runner = runners::tests::ready("mac", &[], 0);
+        runner.max_runs = 2;
+        for run in [fx.run.as_str(), "other"] {
+            let got = fx
+                .st
+                .sched
+                .runners
+                .claim(run, std::slice::from_ref(&runner), Some("mac"), None, &|_| true);
+            assert!(got.is_some());
+        }
+        assert!(text(&ask(&fx, &fx.token, "id").await).contains("No admin"));
+        pending(&fx).await;
+        let detail: String = one(&fx, "SELECT detail FROM audit WHERE action='sudo.request'").await;
+        assert!(!detail.contains("auto"), "{detail}");
     }
 }

@@ -3927,7 +3927,7 @@ async fn create_runner(
             actor.who(),
             "runner.create",
             &name,
-            &json!({"labels": settings.labels, "max_runs": settings.max_runs}),
+            &json!({"labels": settings.labels, "max_runs": settings.max_runs, "sudo": settings.sudo}),
         )?;
         tx.commit()?;
         Ok((StatusCode::CREATED, Json(json!({"code": code}))))
@@ -3942,6 +3942,7 @@ struct RunnerPatch {
     labels: Option<Vec<String>>,
     max_runs: Option<u32>,
     paused: Option<bool>,
+    sudo: Option<bool>,
 }
 
 async fn patch_runner(
@@ -3958,6 +3959,7 @@ async fn patch_runner(
             labels: p.labels.unwrap_or(old.labels),
             max_runs: p.max_runs.unwrap_or(old.max_runs),
             paused: p.paused.unwrap_or(old.paused),
+            sudo: p.sudo.unwrap_or(old.sudo),
         };
         runners::validate(&name, &s).map_err(|e| bad(format!("{e:#}")))?;
         runners::set(&tx, &name, &s)?;
@@ -3966,7 +3968,7 @@ async fn patch_runner(
             actor.who(),
             "runner.set",
             &name,
-            &json!({"labels": s.labels, "max_runs": s.max_runs, "paused": s.paused}),
+            &json!({"labels": s.labels, "max_runs": s.max_runs, "paused": s.paused, "sudo": s.sudo}),
         )?;
         tx.commit()?;
         Ok(StatusCode::NO_CONTENT)
@@ -7249,6 +7251,52 @@ mod tests {
                 "runner.delete"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn only_admins_change_agents_may_sudo() {
+        let (app, st, _d) = app();
+        member(&app, "m", "member").await;
+        call(&app, "POST", "/runners", json!({"name": "mac", "max_runs": 3})).await;
+        let sudo = async || {
+            let (_, list) = call(&app, "GET", "/runners", json!(null)).await;
+            (list[0]["sudo"].clone(), list[0]["max_runs"].clone())
+        };
+        assert_eq!(
+            sudo().await,
+            (json!(false), json!(3)),
+            "off unless an admin turns it on"
+        );
+        let on = json!({"sudo": true});
+        let s = call_as(&app, Some(("m", false)), "PATCH", "/runners/mac", on.clone())
+            .await
+            .0;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert_eq!(sudo().await.0, false);
+        assert_eq!(call(&app, "PATCH", "/runners/mac", on).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(sudo().await, (json!(true), json!(3)));
+        // Another change leaves it as it is.
+        call(&app, "PATCH", "/runners/mac", json!({"paused": true})).await;
+        assert_eq!(sudo().await.0, true);
+        let detail: String = st
+            .sched
+            .db()
+            .call(|c| {
+                Ok(c.query_row(
+                    "SELECT detail FROM audit WHERE action='runner.set' ORDER BY rowid LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert!(detail.contains(r#""sudo":true"#), "{detail}");
+        call(&app, "PATCH", "/runners/mac", json!({"sudo": false})).await;
+        assert_eq!(sudo().await, (json!(false), json!(3)));
+        let (s, _) = call(&app, "POST", "/runners", json!({"name": "two", "sudo": true})).await;
+        assert_eq!(s, StatusCode::CREATED);
+        let (_, list) = call(&app, "GET", "/runners", json!(null)).await;
+        assert_eq!(list[1]["sudo"], true);
     }
 
     #[tokio::test]
