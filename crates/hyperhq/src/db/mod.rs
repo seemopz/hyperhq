@@ -58,6 +58,7 @@ pub const INSTANCE_MIGRATIONS: &[&str] = &[
     include_str!("migrations/instance/011_telegram_sent.sql"),
     include_str!("migrations/instance/012_telegram_sent_ref.sql"),
     include_str!("migrations/instance/013_telegram_chats.sql"),
+    include_str!("migrations/instance/014_telegram_poll.sql"),
 ];
 
 pub fn open(path: &Path, migrations: &[&str]) -> anyhow::Result<Connection> {

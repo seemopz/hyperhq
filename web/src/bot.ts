@@ -4,6 +4,11 @@
 
 export type BotState = "idle" | "running" | "blocked" | "paused";
 
+/// What an agent's avatar shows: a run beats a blocked task, which beats paused.
+export function agentState(a: { paused: boolean; blocked?: boolean }, running: boolean): BotState {
+  return running ? "running" : a.blocked ? "blocked" : a.paused ? "paused" : "idle";
+}
+
 /// Colour keys; `bot-colors` in Avatar turns them into the palette from `styles.css`.
 export type Key =
   | "m" | "l" | "d" | "dd" | "b" | "bm" | "bdd" | "acc"

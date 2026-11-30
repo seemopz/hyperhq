@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { botPixels, HUES, parts, personHue } from "./bot";
+import { agentState, botPixels, HUES, parts, personHue } from "./bot";
 
 describe("bot avatars", () => {
+  it("shows a run before a blocked task and a blocked task before paused", () => {
+    expect(agentState({ paused: true, blocked: true }, true)).toBe("running");
+    expect(agentState({ paused: true, blocked: true }, false)).toBe("blocked");
+    expect(agentState({ paused: true }, false)).toBe("paused");
+    expect(agentState({ paused: false, blocked: false }, false)).toBe("idle");
+  });
+
   it("gives a person the same hue every time and spreads names over the hues", () => {
     expect(personHue("simon")).toBe(personHue("simon"));
     const hues = new Set(["simon", "eve", "ada", "mo", "sam", "lena", "omar", "kim"].map(personHue));
