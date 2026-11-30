@@ -1,6 +1,6 @@
 # Remote runner on macOS – design
 
-Date: 2026-11-20, revised 2026-11-22 and 2026-11-29 (after the spike, `docs/spikes/mac-runner-vm.md`; sudo for S5, proposed until the owner agrees to the plan) · Branch: `vakium/mac-runner-design-a25045` · TODO item 7
+Date: 2026-11-20, revised 2026-11-22 and 2026-11-29 (after the spike, `docs/spikes/mac-runner-vm.md`; sudo for S5, agreed 2026-11-30) · Branch: `vakium/mac-runner-design-a25045` · TODO item 7
 ("Remote runner on macOS"). Builds on remote hosts (#98, `2026-11-19-remote-hosts-design.md`)
 and the task-to-host binding (#105, `task_hosts`).
 
@@ -103,20 +103,21 @@ can do anything inside the VM. The VM stays the boundary to the owner's Mac.
   `/etc/hosts`, certificates). The agent calls the MCP tool `request_sudo(command, reason)`. A
   person sees the exact command as an approval in HyperHQ. After a yes, a small root helper in the
   VM runs it, and the output goes back to the agent. A yes covers one run of that command, not the
-  contents of the files it uses, which a run can still change. **Proposed for S5, the owner
-  decides** (plan, "Decisions for the owner"): only company admins may say yes; the call waits up
-  to 4 minutes for them, then the run ends and a later yes wakes the agent; a command still
-  running when its run ends is stopped.
+  contents of the files it uses, which a run can still change. **Owner's decisions
+  (2026-11-30):** only people who are company admins may say yes; the call waits up to 4 minutes
+  for them, then the run ends and a later yes wakes the agent; a command still running when its
+  run is stopped or has ended is stopped.
 - **"Agents may sudo"** is a runner setting (runners page or `hyperhq mac sudo on|off`). While it is
   on, `max_runs` counts as 1, because parallel runs with root collide (`xcode-select`, `simctl
   erase all`, a `.pkg` over the app the other run tests) and one prompt-injected run could read the
   other's secrets. There is no way around that limit. The way back from any damage is
-  `hyperhq mac reset`. **How it works is open (S5):** the first idea, a `NOPASSWD` rule that the
-  helper writes and removes, would only help what has left the sandbox: on the owner's Mac,
+  `hyperhq mac reset`. **While it is on, `request_sudo` runs
+  without asking a person** (owner, 2026-11-30). Commands still go through the helper, with its
+  log, time limit and stop, and nothing changes in `/etc`. Scripts that call `sudo` themselves do
+  not work; the agent asks for the whole script instead. The first idea, a `NOPASSWD` rule that
+  the helper writes and removes, would only help what has left the sandbox: on the owner's Mac,
   Seatbelt does not start setuid programs such as `sudo` (see Evidence; not checked in the VM,
-  where SIP is off). Either `request_sudo` runs without asking a person
-  (recommended), or the rule is combined with a profile rule that starts `sudo` outside the
-  sandbox. "With 'agents may sudo' on" elsewhere in this document holds for both.
+  where SIP is off).
 - **All runs of a task bound to a runner go to that runner**, including agents without `run_on`
   (reviewers, mentioned agents, leads) (owner left it to this recommendation, 2026-11-22). There
   is one working copy, in the VM, and a reviewer can try the app in the Simulator itself. A task is bound by its first runner run and stays bound until it is closed or the runner is
@@ -391,7 +392,7 @@ Exception: Homebrew refuses `brew install` as root. If the first word is `brew`,
 runs as `admin` (with the group `admin`), outside the run's sandbox. A run can kill such a command
 (SIGKILL leaves the sandbox), but not root's commands or the helper.
 
-**When its run is stopped or has ended, the command is stopped** (proposed; if the CLI exits by
+**When its run is stopped or has ended, the command is stopped** (if the CLI exits by
 itself, only after the exit report): SIGTERM to its group, SIGKILL after 10 s.
 The cleanup after a run never ends a command that still runs below the helper. It fails instead, so
 the runner takes no new work until the helper has stopped the command. After that, what `brew` left
@@ -415,7 +416,7 @@ lists those processes in the runner's log, so it never closes the owner's window
 from a marker (owner, 2026-11-29): `/usr/local/hyperhq/in-use`, which `hyperhq mac open` sets and
 which counts for 8 hours. Input or a Screen Sharing connection may be faked by a run. The marker
 has to belong to root: the processes to end run as `admin` outside the sandbox and could create
-one that `admin` can write. With "agents may sudo" on, they can create it anyway. The cleanup is
+one that `admin` can write. A command that runs as root can create it anyway. The cleanup is
 off unless `runner.toml` says `cleanup = true`, which only setup writes, so a runner started on a
 developer's Mac never ends their programs. The
 runner token only lets its holder take this runner's jobs, and the owner can revoke it. The VM is

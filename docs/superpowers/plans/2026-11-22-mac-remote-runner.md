@@ -510,42 +510,29 @@ Branched from `fix/runner-after-spike`. Not pushed before S4b-1 is merged.
   does not keep injected libraries out), and the worker takes runner uploads and events up to
   16 MiB. Axum's default of 2 MB had lost larger results since S2b/S3.
 
-## S5: sudo (`feat/runner-sudo`) – detailed, waits for the owner's OK
+## S5: sudo (`feat/runner-sudo`) – detailed
 
 An agent on a runner asks for one command as root (`brew` as `admin`). An admin says yes, a root
 helper in the VM runs exactly that command, and the tool call returns its output.
 
-### Decisions for the owner
+### Decisions (owner, 2026-11-30)
 
-The plan follows the recommendation. Another choice changes only the named tasks.
-
-1. **What "agents may sudo" does (5.6).** On the developer's Mac, the agreed sudoers rule alone
-   would not help a run in the sandbox: **Seatbelt does not start setuid programs, and `sudo` is
-   one.** It would only give root to what has left the sandbox. Tried there (macOS 27.0.1, SIP on)
-   with `top` and `ps`, without running `sudo`: both fail with "Operation not permitted" even under
-   `(allow default)`. `top` starts with an extra rule, `(allow process-exec (literal
-   "/usr/bin/top") (with no-sandbox))`. Not tried with `sudo`, **nor in the VM (27.2, SIP off)**. If
-   `top` starts there under `(allow default)`, B needs no extra rule. The
-   recommendation stays A, for the reasons below.
-   - **A, recommended:** `request_sudo` runs without asking a person while the setting is on.
-     Every command still goes through the helper (log, time limit, stop), and the helper never
-     touches `/etc`. Scripts that call `sudo` themselves do not work; the agent asks for the whole
-     script instead.
-   - **B, as agreed, plus that extra rule for `sudo`:** `sudo` works in runs and scripts, but also
-     for programs that left the sandbox. The sandbox then no longer holds for what `sudo` starts,
-     and nothing is logged. Turning it off undoes nothing done before. With it off, the helper
-     would remove the rule on `hq-ios` that our maintenance there still needs.
-2. **Who may say yes (5.2).** Recommended: only people who are company admins. Root in the VM
-   reaches every project's runs there and the runner token. Today's approvals can also be decided by
-   anyone who may work on the task.
-3. **How long the call waits for a person (5.2).** Recommended: up to 4 minutes, then the run ends
-   (`WaitingHuman`) and a later yes wakes the agent, which makes the same call again. A woken run
-   starts fresh: its context, its `tmp` and the apps it opened are gone. Ending the run at once
-   (like `approve`) is simpler but always costs that. Waiting longer keeps the runner busy
-   (`max_runs` is 1).
-4. **A command still going when its run ends (5.3, 5.5).** Recommended: stop it, as the Stop button
-   does with everything else. That can leave an install half done. The alternative lets it run to
-   its time limit, up to 10 minutes after Stop, while the runner takes no new work.
+1. **"Agents may sudo" lets `request_sudo` run without asking a person (5.6).** Every command still
+   goes through the helper (log, time limit, stop), and the helper never touches `/etc`. Scripts
+   that call `sudo` themselves do not work; the agent asks for the whole script instead. This
+   replaces the agreed sudoers rule, for this reason: on the developer's Mac (macOS 27.0.1, SIP
+   on), **Seatbelt does not start setuid programs, and `sudo` is one.** Tried with `top` and `ps`,
+   not with `sudo`: both fail with "Operation not permitted" even under `(allow default)`. There
+   the rule alone would only give root to what has left the sandbox. Not checked in the VM (27.2,
+   SIP off).
+2. **Only people who are company admins may say yes (5.2).** Root in the VM reaches every project's
+   runs there and the runner token. Other approvals can still be decided by anyone who may work
+   on the task.
+3. **The call waits up to 4 minutes for a person (5.2).** Then the run ends (`WaitingHuman`), and a
+   later yes wakes the agent, which makes the same call again. The woken run starts fresh: its
+   context, its `tmp` and the apps it opened are gone.
+4. **A command still running when its run is stopped or has ended is stopped (5.3, 5.5).** That can
+   leave an install half done.
 
 Not decided here, still open: whether private code may stay in the shared Cargo and npm caches.
 
@@ -828,32 +815,20 @@ program.
 
 ### Task 5.6: "Agents may sudo"
 **Files:** `worker/runners.rs`, `worker/remote.rs`, `worker/api.rs`, `worker/sudo.rs`.
-- For A and B: `sudo: bool` (default false) in `runners::Settings`, `Runner` and `RunnerPatch`, with
+- `sudo: bool` (default false) in `runners::Settings`, `Runner` and `RunnerPatch`, with
   the audit entry `runner.set`. Only admins can change it, as with all runner settings.
   `Runner::room() -> u32` is 1 while it is on, else `max_runs`, and `Board::claim` uses it. The
   stored `max_runs` stays and counts again after switching off. The outline's "higher only with a
   warning" is dropped: nothing needs it, and it would be a way around the limit. API only until S6/S7.
-- **A:** the `approvals` row starts as `allowed` with `decided_by` NULL (so it is not in anyone's
+- **While it is on,** the `approvals` row starts as `allowed` with `decided_by` NULL (so it is not in anyone's
   timeline), without an inbox item. The audit entry `sudo.request` says `"auto": true`. This only
   happens with at most one run on the runner (`Board::in_use`); if others were already running when
   the setting was switched on, a person is asked. Everything else is as in 5.2–5.5. Switching it
   off affects new requests; a command already allowed may still run (within 24 hours).
-- **B instead of A:** the poll answer gets `agents_may_sudo`, and is only true with at most one run
-  on the runner. The helper compares `/etc/sudoers.d/admin-nopasswd` with the wanted content on each
-  answer (`<user> ALL=(ALL) NOPASSWD: ALL`, root:wheel, `0440`), never without an answer. It writes
-  a new file next to it whose name has a dot (check in `sudoers(5)` that sudo skips it), checks it
-  with `/usr/sbin/visudo -cf` and renames it. Off removes the file. The path is a field, and tests
-  use a temp folder without the owner check or `visudo`. `MacPaths` gets `sudo: bool`, which adds
-  the rule for `/usr/bin/sudo` at the end of the profile. A macOS test shows the same rule shape with
-  `/usr/bin/top`, never `sudo`. `MAC_NOTE` depends on the setting. On `hq-ios`, "off" takes away
-  our own root access, so there the setting is on before the helper first starts and at the end,
-  and the original file is kept aside.
 
 - [ ] Tests first: `agents_may_sudo_leaves_room_for_one_run` (3 → 1 → 3) and
-  `only_admins_change_agents_may_sudo`. For A: `with_agents_may_sudo_nobody_is_asked` (output
-  returned, audit has `auto`, no inbox item) and `with_a_second_run_active_a_person_is_asked`. For B:
-  `the_sudoers_file_follows_the_setting` (write, unchanged, changed by someone, remove, no answer),
-  `the_profile_lets_only_sudo_out` and the macOS test.
+  `only_admins_change_agents_may_sudo`, `with_agents_may_sudo_nobody_is_asked` (output
+  returned, audit has `auto`, no inbox item) and `with_a_second_run_active_a_person_is_asked`.
 - [ ] See them fail, build it, see them pass. Commit `feat(runner): agents may sudo`
 
 ### Task 5.7: Review and docs
@@ -870,11 +845,10 @@ Ask for the VM first, then separately for the install as root, for the test pack
 installs, and for a run with the real `claude` CLI (it uses the owner's subscription). Stop below
 10 GB free on the Mac. Test server as in 4b2.5, with `allow_http = true`. Keep the old runner binary
 aside, do not change the launcher or the privacy database, delete nothing, and shut down from
-inside. Note the hash, mode and owner of `/etc/sudoers.d/admin-nopasswd` before and after: with A
-they must be the same.
-- [ ] **First, read only:** `top` under `(allow default)`, and again with the extra rule. This can
-  also be done before decision 1. With B: `sudo -n id -u` in a run gives 0 with
-  the setting on and fails with it off.
+inside. Note the hash, mode and owner of `/etc/sudoers.d/admin-nopasswd` before and after: they
+must be the same.
+- [ ] **First, read only:** `top` under `(allow default)` (does Seatbelt refuse setuid programs
+  here too?).
 - [ ] `id -u; pwd` gives 0 and the task folder. A denied command is refused. `admin` can neither read
   the token nor signal the helper.
 - [ ] `brew install` of a small formula runs as uid 501 and works without the other groups; `brew`
