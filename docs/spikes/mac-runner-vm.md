@@ -141,7 +141,8 @@ session during a cleanup, `launchctl submit`, code loaded into an Apple service 
 The release build of `7229061` as runner and as root helper (a LaunchDaemon, really root), against
 a test server on the Mac that listened only on the VM network's address (`192.168.64.1`, plain HTTP
 with `allow_http = true`). A script stood in for the `claude` CLI: it ran the task's description in
-the run's Seatbelt sandbox and called `request_sudo` through the real `mcp-stdio`. The LaunchAgent
+the run's Seatbelt sandbox and called `request_sudo` through the real `mcp-stdio` (the last row
+before the sudoers one is a single run with the real CLI). The LaunchAgent
 stayed disabled; the launcher was opened by hand. macOS 27.2 (26B123), SIP off.
 
 | Question | Result |
@@ -162,7 +163,8 @@ stayed disabled; the launcher was opened by hand. macOS 27.2 (26B123), SIP off.
 | `cd . && /opt/homebrew/bin/brew install hello` | runs as root; Homebrew refuses (exit 1) |
 | Stop during an `admin` command that ignores SIGTERM (its line starts with `brew --version`) | gone after 11.2 s (SIGKILL), with the same "blocked" message after 0.7 s. It ended at 11:07:27.74 UTC, and the next run's script ran at 11:07:28 |
 | `kill -9` from a run on an `admin` command | it ends, and the agent is told "Ended by signal 9". Nothing is left running, and the runner is not blocked |
-| `/etc/sudoers.d/admin-nopasswd` before and after, on both tests | the same: `root:wheel`, 0640, 30 bytes, SHA-256 `e95ba43a50c364ccaf480a070938bf46665fbc39c61351ba1460ddb774ab43d1` |
+| One run with the real CLI (Claude Code 2.1.309 from the image, `haiku`, a subscription token), allowed after 230.5 s | **the output came back in the same call**, 232 s after the CLI's start, and was confirmed as delivered 2 ms after the command ended. The CLI sent a `tool_progress` event every 30 s, nothing moved to the background, and no permission prompt was needed. One run, one request |
+| `/etc/sudoers.d/admin-nopasswd` before and after, on each test | the same: `root:wheel`, 0640, 30 bytes, SHA-256 `e95ba43a50c364ccaf480a070938bf46665fbc39c61351ba1460ddb774ab43d1` |
 
 **`brew install` does more than install.** The approved `brew install hello` also updated Homebrew
 itself (7.0.11 to 7.0.18) and 6 taps, put local changes in the `tuist` tap into a git stash (left
@@ -173,21 +175,21 @@ clears the environment, so `HOMEBREW_NO_AUTO_UPDATE` and `HOMEBREW_NO_INSTALL_CL
 
 After the first tests, the helper's log contained none of the test commands searched for.
 
-Not tested: a stop during a real `brew` download or install, a process's groups as `admin`, the real
-`claude` CLI with a call that waits 4 minutes, `repo` itself as the link, a lost answer on the VM,
-"agents may sudo" and HTTPS.
+Not tested: a stop during a real `brew` download or install, a process's groups as `admin`, `repo`
+itself as the link, a lost answer on the VM, "agents may sudo", HTTPS, and with the real CLI
+anything but that one run (a request nobody answers, a denial, a stop).
 
 ## Left in the VM
 
 After S5: the new runner in `/usr/local/hyperhq/bin/hyperhq` (the one before is
 `/usr/local/hyperhq-vmtest/backup-s5/hyperhq`) and the stand-in in `/usr/local/hyperhq-vmtest/s5`.
-**The root helper starts at every boot**
-(`/Library/LaunchDaemons/dev.hyperhq.root-helper.plist`, its files in `/usr/local/hyperhq/root`, its
-log in `/var/log/hyperhq-root-helper.log`). It polls the test server's address over plain HTTP, so
-whatever answers on `192.168.64.1:8471` on the Mac could have commands run as root in the VM. Run
-nothing else on that port. To switch it off: `sudo launchctl bootout system/dev.hyperhq.root-helper`
-and `sudo launchctl disable system/dev.hyperhq.root-helper`. `~admin/hyperhq` has a new
-`runner.toml` and token; the old ones are next to them as `*.before-s5`. `~admin/hyperhq-install/s5`
+**The root helper is switched off** (`launchctl bootout` and `disable`), but still installed:
+`/Library/LaunchDaemons/dev.hyperhq.root-helper.plist`, its files in `/usr/local/hyperhq/root`, its
+log in `/var/log/hyperhq-root-helper.log`. Its `root.toml` still names the test server over plain
+HTTP: whatever answers on `192.168.64.1:8471` on the Mac could have commands run as root in the VM.
+Pair it with a real server over HTTPS before `sudo launchctl enable system/dev.hyperhq.root-helper`.
+`~admin/hyperhq` has a new `runner.toml` (with the stand-in, also as `runner.toml.s5-standin`) and
+token; the old ones are next to them as `*.before-s5`. `~admin/hyperhq-install/s5`
 has the copied files. `/private/tmp/s5-target` and the link `/private/tmp/s5-link-…` are from the
 swap test (macOS may remove them). The Homebrew test added `hello`, the newer Homebrew and taps and the stash
 in the `tuist` tap. The LaunchAgent is still disabled, and `/etc` was not changed.

@@ -52,7 +52,7 @@
    - [x] Spike on hq-ios (`docs/spikes/mac-runner-vm.md`, 2026-11-29): the launcher concept works. Four results contradicted the spec; the owner decided and the spec is updated
    - [x] S4b-1 fixes from the spike (profile, fixed tool paths, PATH and caches of runs, one runner, leftover CLIs, agent note)
    - [x] S4b-2 launcher app, clean runner stop, cleanup after a run (`hyperhq-procs`, off unless `runner.toml` turns it on), a limit on repeated host-loss requeues, results over 2 MB, macOS release asset; tested on hq-ios with the real runner (a script stood in for the `claude` CLI)
-   - [x] S5 sudo approvals: `request_sudo` on runners (an admin allows one run of one command, the call waits 4 minutes, a later yes wakes the agent), root helper `hyperhq runner --root` with its own token (`ghq_rr_`), a command goes out at most once and stops with its run, the cleanup waits for it, "agents may sudo" (one run at a time, no sudoers rule). Tested on the VM except with the real `claude` CLI (plan 5.8)
+   - [x] S5 sudo approvals: `request_sudo` on runners (an admin allows one run of one command, the call waits 4 minutes, a later yes wakes the agent), root helper `hyperhq runner --root` with its own token (`ghq_rr_`), a command goes out at most once and stops with its run, the cleanup waits for it, "agents may sudo" (one run at a time, no sudoers rule). Tested on the VM, with one run of the real `claude` CLI (plan 5.8)
    - [ ] S5 open points
      - A poll that arrives late can make the server give up a newer command, which is then stopped partway (nothing runs twice).
      - After a denial an agent can ask again at once, and the admins are notified each time.

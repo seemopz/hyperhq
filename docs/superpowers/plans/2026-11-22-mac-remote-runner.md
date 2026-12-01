@@ -873,16 +873,16 @@ must be the same.
   run ends the `admin` command (the result says so), but not root's.
 - [x] `launchctl bootout` of the helper during a command, then start it again: the command is
   gone, nothing runs twice, and the agent is told.
-- [ ] No answer for 4 minutes: the run waits, and a later yes wakes it and runs the command. Once
+- [x] No answer for 4 minutes: the run waits, and a later yes wakes it and runs the command. Once
   with the real CLI: a call that waits about 4 minutes returns its result and does not move to
   the background.
-- [ ] Write the results, also what was not tested, into `docs/spikes/mac-runner-vm.md`, with what is
+- [x] Write the results, also what was not tested, into `docs/spikes/mac-runner-vm.md`, with what is
   left in the VM. Commit `docs(runner): sudo approvals on the VM`
 
-**State (2026-12-01):** the results are in `docs/spikes/mac-runner-vm.md`. Done with a stand-in for the
-CLI, also the 4 minutes without an answer. The long `admin` commands only started with
-`brew --version`, and the groups of a process as `admin` were not checked. Open: the run with the
-real `claude` CLI. After that, the helper in the VM is switched off.
+**Done (2026-12-01),** with a stand-in for the CLI and one run with the real one (allowed after
+230.5 s). The long `admin` commands only started with `brew --version`, and the groups of a process
+as `admin` were not checked. The helper in the VM is switched off but still installed. Results, also
+what was not tested: `docs/spikes/mac-runner-vm.md`.
 
 **Estimate:** about 1.5 days, not 1 (5.1–5.3 half a day, 5.4–5.5 half a day, 5.6–5.8 half a day),
 without waiting times.
