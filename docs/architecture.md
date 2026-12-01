@@ -928,6 +928,22 @@ worker: mark sent / back off 10 s·2^n up to 1 h; give up after 20 attempts (inb
   admins are asked at once only when no person leads it. `notify::escalate` (every tick) notifies
   the admins once about such an item, or a `delivery_review`, that is still open after 24 hours.
   Who may decide is unchanged.
+- Sub-tasks: with the setting `subtask_notices: lead` (default `all`; a project may override it),
+  `notify::tell_coordinator` handles two notices about a sub-task: `run_failing` (retries go on)
+  and the `review` of a run that ended without a status. The inbox item stays, but nobody is sent
+  it. A system comment on the parent names the sub-task, and the parent's assignee agent is woken
+  (`agent_comment`). People get the notice as before when that agent would not run now: none or a
+  paused one, the sub-task's own agent, or a parent that is finished, blocked or waiting for
+  dependencies. `children_done` alone is not enough, because a sub-task that is stuck never causes
+  it. Every other kind never goes this way: decisions, the review gate's reviews, and whatever
+  blocks a task.
+- Roll-up (`lead` only): a successful run that owes it (`scheduler::roll_up_due`) sends its report
+  as a personal `roll_up` item to the person who created the parent task, unless that task is
+  itself a sub-task or no person created it. A run owes it when all sub-tasks were finished before
+  it started and no successful run of that agent has started since. This does not depend on the
+  trigger `children_done`, which retries, answered questions and coalesced wakes lose. If the run
+  set no status, the `review` notice carries the report instead. Such a run's briefing asks for
+  the roll-up (`briefing::ROLL_UP_NOTE`).
 - Channels (`src/notify.rs:55`), one per (person, kind) in `user_channels`: `webhook` (https,
   public host name, HMAC with the person's secret), `telegram` (instance bot token file),
   `email` (instance SMTP), `push` (Web Push with the instance VAPID key `vapid.key`; a 404/410

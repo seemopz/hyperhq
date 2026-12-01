@@ -1222,16 +1222,21 @@ impl Scheduler {
                     String::new()
                 };
                 let answer = if answer { briefing::ANSWER_NOTE } else { "" };
+                let roll_up = if roll_up_due(c, &tid, &rid)? {
+                    briefing::ROLL_UP_NOTE
+                } else {
+                    ""
+                };
                 let dept: String = c.query_row(
                     "SELECT name FROM departments WHERE id=?1",
                     [&agent.department_id],
                     |r| r.get(0),
                 )?;
                 let me = briefing::identity(&agent.name, agent.title.as_deref(), &dept);
-                Ok(Some((agent, task, comments, why, names, team, answer, me)))
+                Ok(Some((agent, task, comments, why, names, team, answer, roll_up, me)))
             })
             .await?;
-        let Some((agent, task, comments, why, names, team, answer, me)) = ready else {
+        let Some((agent, task, comments, why, names, team, answer, roll_up, me)) = ready else {
             return Ok(());
         };
 
@@ -1307,6 +1312,7 @@ impl Scheduler {
             answer,
             briefing::title_note(&run.trigger, &task.title, &task.description),
             &team,
+            roll_up,
             briefing::REPORT_NOTE,
         ]
         .concat();
@@ -1588,11 +1594,33 @@ impl Scheduler {
                             [tid, &run.agent_id],
                             |r| Ok((r.get(0)?, r.get(1)?)),
                         ))?;
+                        // What the person who created a parent task hears of its sub-tasks. A
+                        // sub-task's own roll-up is for the agent coordinating it.
+                        let roll_up = if roll_up_due(&tx, tid, &run.id)? {
+                            rusqlite::OptionalExtension::optional(tx.query_row(
+                                "SELECT a.name, t.title FROM tasks t JOIN agents a ON a.id=?2
+                                 WHERE t.id=?1 AND t.parent_task_id IS NULL",
+                                [tid, &run.agent_id],
+                                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                            ))?
+                        } else {
+                            None
+                        };
+                        let said = text.as_deref().map(|t| crate::notify::cut(t.trim(), 500)).filter(|t| !t.is_empty());
+                        let said = said.map(|t| format!("\n\n{t}")).unwrap_or_default();
+                        if let Some((agent, title)) = roll_up.as_ref().filter(|_| left.is_none()) {
+                            let msg = format!("@{agent} finished the sub-tasks of {title:?}.{said}");
+                            store::notify_roll_up(&tx, tid, &run.id, &msg)?;
+                        }
                         if let Some((agent, title)) = left {
                             store::set_task_status(&tx, Who::SYSTEM, tid, "in_review")?;
                             store::insert_comment(&tx, tid, "system", None, "The run ended without setting a status; the task waits for a person's review.")?;
                             let msg = format!("{agent} ended its run on {title:?} without setting a status; check the result and set it to done or back to open.");
-                            store::notify_review(&tx, tid, Some(&run.id), &msg)?;
+                            // One notice, not two: this one carries the roll-up.
+                            let msg = if roll_up.is_some() { msg + &said } else { msg };
+                            if !super::notify::tell_coordinator(&tx, "review", tid, &run.id, &msg)? {
+                                store::notify_review(&tx, tid, Some(&run.id), &msg)?;
+                            }
                         }
                         // The same for a reviewer without a verdict, on review or on the task its own
                         // answered question blocked; an open item means a person was already told.
@@ -1674,7 +1702,9 @@ impl Scheduler {
                                 }
                                 if retry::should_notify(&policy, n) {
                                     let msg = format!("Run was interrupted {n} times in a row because its runner or host went away; it tries again later.");
-                                    store::upsert_inbox(&tx, "run_failing", Some(tid), Some(&run.id), &msg)?;
+                                    if !super::notify::tell_coordinator(&tx, "run_failing", tid, &run.id, &msg)? {
+                                        store::upsert_inbox(&tx, "run_failing", Some(tid), Some(&run.id), &msg)?;
+                                    }
                                 }
                             }
                         }
@@ -1698,7 +1728,9 @@ impl Scheduler {
                                 store::enqueue_run(&tx, &run.agent_id, tid, requeue_trigger(&run.trigger, "retry"), run.attempt + 1, at)?;
                                 if retry::should_notify(&policy, n) {
                                     let msg = format!("Run failed {n} times in a row (last: {why}); retries continue.");
-                                    store::upsert_inbox(&tx, "run_failing", Some(tid), Some(&run.id), &msg)?;
+                                    if !super::notify::tell_coordinator(&tx, "run_failing", tid, &run.id, &msg)? {
+                                        store::upsert_inbox(&tx, "run_failing", Some(tid), Some(&run.id), &msg)?;
+                                    }
                                 }
                             }
                             Next::Block => {
@@ -1969,6 +2001,29 @@ fn answered(c: &rusqlite::Connection, task: &str, agent: &str, run: &str) -> any
         [task, agent, run],
         |r| r.get(0),
     )?)
+}
+
+/// Whether `run` owes its task's roll-up (`subtask_notices: lead`): its agent does the task, all
+/// sub-tasks were finished when it started, and no successful run of the agent has started since.
+/// Not by the trigger `children_done`: a retry, an answered question or a coalesced wake has another.
+// shortcut: editing a finished sub-task counts as finishing it again (updated_ms), a finished_ms
+// column would tell them apart if repeated roll-ups annoy people.
+fn roll_up_due(c: &rusqlite::Connection, task: &str, run: &str) -> anyhow::Result<bool> {
+    let project: Option<Option<String>> = rusqlite::OptionalExtension::optional(c.query_row(
+        "SELECT t.project_id FROM tasks t JOIN runs me ON me.id=?2 AND me.agent_id=t.assignee_agent_id
+         WHERE t.id=?1
+           AND NOT EXISTS(SELECT 1 FROM tasks WHERE parent_task_id=t.id AND status NOT IN ('done', 'cancelled'))
+           AND (SELECT MAX(updated_ms) FROM tasks WHERE parent_task_id=t.id)
+               BETWEEN 1 + COALESCE((SELECT MAX(n.started_ms) FROM runs n WHERE n.task_id=t.id AND n.agent_id=me.agent_id
+                                     AND n.id<>me.id AND n.outcome='success'), 0)
+               AND me.started_ms",
+        [task, run],
+        |r| r.get(0),
+    ))?;
+    Ok(match project {
+        Some(p) => domain::setting(c, "subtask_notices", p.as_deref())? == "lead",
+        None => false,
+    })
 }
 
 /// For a lead choosing who does a task: who is in its department, by the names `triage` takes.
@@ -2388,6 +2443,97 @@ mod tests {
                 .unwrap();
         assert!(ev.len() >= 3, "init, assistant, result stored");
         assert_eq!(ev[0].seq, 0);
+    }
+
+    #[tokio::test]
+    async fn with_lead_notices_a_parents_roll_up_reaches_its_creator() {
+        let f = fixture(Limits::default());
+        let lead = agent(&f.s, "lead", "fake:success", RetryPolicy::default()).await;
+        let dev = agent(&f.s, "dev", "fake:success", RetryPolicy::default()).await;
+        let (parent, child) = (task(&f.s, &lead).await, task(&f.s, &dev).await);
+        let sql = |q: String| {
+            let q = q
+                .replace("'P'", &format!("'{parent}'"))
+                .replace("'C'", &format!("'{child}'"));
+            let s = f.s.clone();
+            async move { s.db.call(move |c| Ok(c.execute_batch(&q)?)).await.unwrap() }
+        };
+        let sent = || async {
+            f.s.db
+                .call(|c| {
+                    let mut q = c.prepare("SELECT user_id || ' ' || kind || ' ' || message FROM notifications")?;
+                    Ok(q.query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?)
+                })
+                .await
+                .unwrap()
+        };
+        let work = |agent: &str, task: &str, trigger: &'static str| {
+            let (agent, task, s) = (agent.to_owned(), task.to_owned(), f.s.clone());
+            async move {
+                // Later than what happened before: times count in milliseconds.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                s.enqueue(&agent, &task, trigger).await.unwrap();
+                s.tick().await.unwrap();
+                wait_idle(&s).await;
+            }
+        };
+        sql("INSERT INTO members(user_id, name, role, created_ms) VALUES('adm', 'Adm', 'admin', 0), ('cem', 'Cem', 'member', 0);
+             INSERT INTO settings(key, project_id, value) VALUES('subtask_notices', '', 'lead');
+             UPDATE tasks SET status='in_progress', created_by_kind='human', created_by_id='cem' WHERE id='P';
+             UPDATE tasks SET parent_task_id='P' WHERE id='C';".into())
+        .await;
+
+        // The sub-task ends without a status: its coordinator is woken, nobody is sent anything.
+        work(&dev, &child, "assignment").await;
+        assert_eq!(sent().await, Vec::<String>::new());
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let r = runs(&f.s, &parent).await;
+        assert_eq!((r.len(), r[0].trigger.as_str()), (1, "agent_comment"));
+        assert_eq!(
+            sent().await,
+            Vec::<String>::new(),
+            "a sub-task is still open: no roll-up yet"
+        );
+
+        // Whatever the run is called after a retry or an answer, it owes the roll-up. Only one notice.
+        let done = format!("UPDATE tasks SET status='done', updated_ms={} WHERE id='C'", now_ms());
+        sql(done).await;
+        work(&lead, &parent, "rate_limit_resume").await;
+        let got = sent().await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(
+            got[0].starts_with("cem review ") && got[0].ends_with("Done."),
+            "{got:?}"
+        );
+        work(&lead, &parent, "comment").await;
+        assert_eq!(sent().await.len(), 1, "it was told already");
+
+        // The manager set a status itself: a notice of its own, for each round of sub-tasks.
+        for n in 1..=2 {
+            sql(format!(
+                "UPDATE tasks SET status='in_review' WHERE id='P'; UPDATE tasks SET updated_ms={} WHERE id='C'",
+                now_ms()
+            ))
+            .await;
+            work(&lead, &parent, "children_done").await;
+            let got = sent().await;
+            assert_eq!(got.len(), 1 + n, "{got:?}");
+            assert!(
+                got[n].starts_with("cem roll_up @lead ") && got[n].ends_with("Done."),
+                "{got:?}"
+            );
+        }
+        // Off, or on a sub-task (its own coordinator hears of it): none.
+        for off in [
+            "UPDATE settings SET value='all'",
+            "UPDATE settings SET value='lead'; INSERT INTO tasks(id, title, description, status, created_ms, updated_ms, department_id) VALUES('top', 't', '', 'open', 0, 0, 'general'); UPDATE tasks SET parent_task_id='top' WHERE id='P'",
+        ] {
+            sql(format!("{off}; UPDATE tasks SET updated_ms={} WHERE id='C'", now_ms())).await;
+            work(&lead, &parent, "children_done").await;
+            assert_eq!(sent().await.len(), 3, "{off}");
+        }
     }
 
     #[tokio::test]

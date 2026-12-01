@@ -8,6 +8,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
+use super::store;
 use crate::db::{Db, new_id, now_ms};
 use crate::uds::{Client, Response};
 
@@ -76,6 +77,41 @@ pub fn queue_ref(
         }
     }
     Ok(())
+}
+
+/// With `subtask_notices: lead`, a notice about a sub-task that its coordinator (the agent doing
+/// the parent task) can look into goes to that agent instead of to people: a comment on the parent
+/// and a wake. The inbox item stays, but nobody is sent it. False, with nothing done, when the
+/// setting is off or no such agent would run now: people must hear of it then, since sub-tasks
+/// that are stuck never wake the parent by themselves. Never for what only a person can decide.
+pub fn tell_coordinator(c: &Connection, kind: &str, task: &str, run: &str, message: &str) -> anyhow::Result<bool> {
+    let found: Option<(String, String, String, Option<String>)> = c
+        .query_row(
+            "SELECT p.id, a.id, t.title, t.project_id FROM tasks t
+             JOIN tasks p ON p.id=t.parent_task_id JOIN agents a ON a.id=p.assignee_agent_id
+             WHERE t.id=?1 AND a.paused=0 AND t.assignee_agent_id IS NOT a.id
+               AND p.status NOT IN ('done', 'cancelled', 'blocked')",
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((parent, agent, title, project)) = found else {
+        return Ok(false);
+    };
+    if super::domain::setting(c, "subtask_notices", project.as_deref())? != "lead"
+        || super::domain::has_open_dependencies(c, &parent)?
+    {
+        return Ok(false);
+    }
+    store::upsert_item(c, kind, Some(task), Some(run), message)?;
+    let body = format!(
+        "Sub-task {title:?} ({task}): {message}\n\nFor the agent coordinating this task: look into it with get_task \
+         and get_comments. If its result is good, set that sub-task to done; otherwise comment there what is \
+         missing, or ask a person with ask_human. Do not set this task to done while sub-tasks are open."
+    );
+    store::insert_comment(c, &parent, "system", None, &body)?;
+    store::enqueue_run(c, &agent, &parent, "agent_comment", 1, now_ms())?;
+    Ok(true)
 }
 
 /// Ends the repeat window of `kind` on `task` for everyone, so the next item of that kind is sent
@@ -246,6 +282,120 @@ fn settle(c: &Connection, ids: Vec<String>, retry: Option<Vec<String>>, now: i64
 mod tests {
     use super::*;
     use crate::db::{COMPANY_MIGRATIONS, open_memory};
+
+    #[test]
+    fn a_subtasks_notice_goes_to_its_coordinator_only_when_that_agent_hears_it() {
+        use crate::worker::store;
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let sql = |q: &str| c.execute_batch(q).unwrap();
+        sql("INSERT INTO members(user_id, name, role, created_ms) VALUES('a1', 'Ada', 'admin', 0);
+             INSERT INTO projects(id, name, description, created_ms, department_id) VALUES('p', 'P', '', 0, 'general');");
+        let agent = |n: &str| {
+            store::insert_agent(&c, n, "m", "medium", "p", &Default::default())
+                .unwrap()
+                .id
+        };
+        let (lead, dev) = (agent("lead"), agent("dev"));
+        let parent = store::insert_simple_task(&c, "Release", "", Some(&lead)).unwrap().id;
+        let child = store::insert_simple_task(&c, "Build", "", Some(&dev)).unwrap().id;
+        sql(&format!(
+            "UPDATE tasks SET status='in_progress'; UPDATE tasks SET parent_task_id='{parent}', project_id='p' WHERE id='{child}';"
+        ));
+        let run = store::enqueue_run(&c, &dev, &child, "assignment", 1, 0)
+            .unwrap()
+            .unwrap();
+        let tell = |task: &str| tell_coordinator(&c, "run_failing", task, &run, "failed 3 times").unwrap();
+        let set = |project: &str, value: &str| {
+            sql(&format!(
+                "INSERT OR REPLACE INTO settings(key, project_id, value) VALUES('subtask_notices', '{project}', '{value}')"
+            ))
+        };
+        assert!(!tell(&child), "`all` is the default");
+        set("p", "lead");
+        assert!(tell(&child), "a project may differ from the company");
+        set("", "lead");
+        set("p", "all");
+        assert!(!tell(&child), "in both directions");
+        sql("DELETE FROM settings WHERE project_id='p'");
+        assert!(tell(&child));
+
+        // Still in the inbox, but sent to nobody; the coordinator is told and woken once.
+        let items = store::open_inbox(&c).unwrap();
+        assert_eq!(
+            (items.len(), items[0].kind.as_str(), items[0].count),
+            (1, "run_failing", 2)
+        );
+        assert!(pending(&c, now_ms()).unwrap().is_empty());
+        let told = store::recent_comments(&c, &parent, 10).unwrap();
+        assert!(
+            told[0].author_kind == "system" && told[0].body.contains("\"Build\"") && told[0].body.contains(&child),
+            "{}",
+            told[0].body
+        );
+        let woken = store::runs_for_task(&c, &parent).unwrap();
+        assert_eq!((woken.len(), woken[0].agent_id == lead), (1, true));
+        assert_eq!(woken[0].trigger, "agent_comment");
+
+        // Nobody would hear it there, so people do.
+        assert!(!tell(&parent), "not a sub-task");
+        for (breaks, restores) in [
+            (
+                "UPDATE tasks SET status='blocked' WHERE id='P'",
+                "UPDATE tasks SET status='in_progress' WHERE id='P'",
+            ),
+            (
+                "UPDATE tasks SET status='done' WHERE id='P'",
+                "UPDATE tasks SET status='in_progress' WHERE id='P'",
+            ),
+            (
+                "UPDATE tasks SET assignee_agent_id=NULL WHERE id='P'",
+                "UPDATE tasks SET assignee_agent_id='L' WHERE id='P'",
+            ),
+            (
+                "UPDATE agents SET paused=1 WHERE id='L'",
+                "UPDATE agents SET paused=0 WHERE id='L'",
+            ),
+            (
+                "UPDATE tasks SET assignee_agent_id='L' WHERE id='C'",
+                "UPDATE tasks SET assignee_agent_id='D' WHERE id='C'",
+            ),
+            (
+                "INSERT INTO task_deps(task_id, depends_on) VALUES('P', 'C')",
+                "DELETE FROM task_deps",
+            ),
+        ] {
+            let fill = |q: &str| {
+                q.replace("'P'", &format!("'{parent}'"))
+                    .replace("'C'", &format!("'{child}'"))
+                    .replace("'L'", &format!("'{lead}'"))
+                    .replace("'D'", &format!("'{dev}'"))
+            };
+            sql(&fill(breaks));
+            assert!(!tell(&child), "{breaks}");
+            sql(&fill(restores));
+            assert!(tell(&child), "{restores}");
+        }
+
+        // Whatever a person has to act on is sent as ever.
+        for kind in [
+            "question",
+            "approval",
+            "sudo",
+            "plan",
+            "mail",
+            "gate",
+            "agent_change",
+            "delivery_review",
+            "review",
+            "run_failed",
+            "auth_failure",
+            "dependency_cancelled",
+            "handover",
+        ] {
+            store::upsert_inbox(&c, kind, Some(&child), Some(&run), "decide").unwrap();
+            assert!(pending(&c, now_ms()).unwrap().iter().any(|o| o.kind == kind), "{kind}");
+        }
+    }
 
     #[test]
     fn repeats_within_an_hour_are_queued_once_and_failures_back_off() {

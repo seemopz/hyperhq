@@ -118,6 +118,11 @@ in your task folder: your private folders are deleted when this run ends.";
 pub const REPORT_NOTE: &str = "\n# Your report\n\nYour final message is posted to the thread as your report; \
                                do not post the same text with the comment tool.\n";
 
+/// For a manager whose sub-tasks are all finished, with `subtask_notices: lead`.
+pub const ROLL_UP_NOTE: &str = "\n# Your roll-up\n\nAll sub-tasks of this task are finished, and people were not told \
+                                about each one. Once you have checked their results, post one short roll-up \
+                                with the report tool: what was done, what is open, and what needs a decision.\n";
+
 /// For an agent whose question a person answered since its last run.
 pub const ANSWER_NOTE: &str = "\n# Your question\n\nA person answered your question; the answer is the latest comment \
                                in the thread. Do not ask it again; continue with the answer.\n";

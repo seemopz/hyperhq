@@ -266,7 +266,10 @@ function ProjectEdit({ project, members, close, done }: { project: Project; memb
 }
 
 // Not `board`: it only hides the company's board view, which has no per-project form.
-const OVERRIDABLE = ["review_before_delivery", "review_after_completion", "plan_approval", "review_gate", "documents"];
+const OVERRIDABLE = ["review_before_delivery", "review_after_completion", "plan_approval", "review_gate", "subtask_notices", "documents"];
+// Values other than on and off.
+const VALUES: Record<string, string[]> = { review_gate: ["none", "human"], subtask_notices: ["all", "lead"] };
+const HINTS: Record<string, string> = { subtask_notices: "lead: the coordinating agent looks into failing or unfinished sub-tasks, and people get its summary. Decisions are always sent." };
 
 /// A project may differ from the company in these settings; "company" removes the override. Saves on change.
 function ProjectSettings(
@@ -285,10 +288,10 @@ function ProjectSettings(
         <ErrorLine error={act.error} />
         {OVERRIDABLE.map((key) => (
           <label key={key} className="row wrap co-line">
-            <span className="fill">{key.replace(/_/g, " ")}</span>
+            <span className="fill">{key.replace(/_/g, " ")}{HINTS[key] && <span className="hint">{HINTS[key]}</span>}</span>
             <select value={own.get(key) ?? ""} disabled={act.busy} onChange={(e) => set(key, e.target.value)}>
               <option value="">company ({company[key]})</option>
-              {(key === "review_gate" ? ["none", "human"] : ["on", "off"]).map((v) => <option key={v} value={v}>{v}</option>)}
+              {(VALUES[key] ?? ["on", "off"]).map((v) => <option key={v} value={v}>{v}</option>)}
               {key === "review_gate" && own.get(key)?.startsWith("agent:") && <option value={own.get(key)}>{own.get(key)}</option>}
             </select>
           </label>

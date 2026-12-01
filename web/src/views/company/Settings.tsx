@@ -58,6 +58,14 @@ export function Settings(
                 </select>
               </Field>
             )}
+            {i === 0 && (
+              <Field label="Notices about sub-tasks" hint="With the coordinating agent, it looks into failing or unfinished sub-tasks, and you get its summary at the end. Questions, approvals and blocked tasks still reach people at once. Projects can set their own.">
+                <select value={val("subtask_notices")} onChange={(e) => put("subtask_notices", e.target.value)}>
+                  <option value="all">to people</option>
+                  <option value="lead">to the coordinating agent</option>
+                </select>
+              </Field>
+            )}
             {i === 2 && val("personal_agents") === "on" && (
               <div className="grid2">
                 <Field label="Personal agents per person">
