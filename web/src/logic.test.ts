@@ -10,7 +10,7 @@ import { annotate, newVersion, type Agent, type DocComment, type Project, type T
 import { findKey, keyList, keyText } from "./hotkeys";
 import { draftTitle, landsIn } from "./views/NewTask";
 import { Pane } from "./views/common";
-import { fyi, toEntries } from "./views/Inbox";
+import { forMe, fyi, toEntries } from "./views/Inbox";
 import { jumpGroups, jumpHits, liveText, navBlocks, ReloadHint, shellState, snippetParts, type JumpItem } from "./App";
 
 suite("router", () => {
@@ -215,6 +215,20 @@ suite("inbox entries", () => {
     expect(a).toMatchObject({ id: "approval:a1", from: "coder", code: "ls", yes: "Allow", no: "Deny", reason: true });
     await a.decide!(false, "no");
     expect(calls.pop()).toEqual(["POST", "/approvals/a1/decide", { allow: false, reason: "no" }]);
+  });
+  it("a sudo request shows who runs what, where and why", () => {
+    const ask = (sudo: unknown) => ({ id: "a1", task_id: "t", agent: "ios", tool_name: "request_sudo", input: { command: "id", reason: "r", run_as: "root" }, status: "pending", created_ms: 1, sudo }) as never;
+    const sudo = { runner: "mac", run_as: "root", reason: "to test the package", decidable: true };
+    const [mine, theirs, plain] = toEntries({ ...none, approvals: [ask(sudo), ask({ ...sudo, run_as: "admin", decidable: false }), ask(null)] }, call);
+    expect(mine).toMatchObject({ title: "ios wants to run a command as root on mac", body: "to test the package", code: "id", yes: "Allow", no: "Deny", note: "Files this command uses can change until it runs.", personal: true });
+    expect(theirs).toMatchObject({ title: "ios wants to run a command as admin on mac", code: "id", note: "Only a company admin can decide this." });
+    expect([theirs.yes, theirs.no, theirs.decide, theirs.personal]).toEqual([undefined, undefined, undefined, undefined]);
+    // An admin of another department still sees the one they can decide.
+    const tasks = new Map([["t", { department_id: "b" }]]) as never;
+    expect(forMe([mine, theirs, plain], tasks, ["a"], false)).toEqual([mine]);
+    // The tool's name alone proves nothing: an agent can ask for any name.
+    expect(plain).toMatchObject({ title: "ios wants to use request_sudo", yes: "Allow" });
+    expect([plain.body, plain.note]).toEqual([undefined, undefined]);
   });
   it("sorts gates, questions and notices by what they let you do", () => {
     const gate = (decidable: boolean) => ({ id: "g", gate: "deploy", task_id: "t", action: "x", detail: "", state: "pending", decidable, created_ms: 1 });

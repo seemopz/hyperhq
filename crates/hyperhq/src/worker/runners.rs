@@ -1,7 +1,8 @@
 //! Remote runners (mac remote runner design 2026-11-20): machines, first a macOS VM on the
 //! owner's Mac, where a runner program dials out to HyperHQ and runs agents' CLIs itself. An admin
 //! creates a runner and gets a one-time pairing code; the runner trades it (with the VM's
-//! password, which goes to the vault) for its own token and then polls for work.
+//! password, which goes to the vault) for its own token and then polls for work. Its root helper
+//! has a second token, valid only on `runner/root/*` (see `sudo`).
 
 use anyhow::ensure;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -35,17 +36,24 @@ pub struct Settings {
     pub max_runs: u32,
     #[serde(default)]
     pub paused: bool,
+    /// "Agents may sudo": `request_sudo` asks nobody. Only one run at a time fits then.
+    #[serde(default)]
+    pub sudo: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Runner {
     pub name: String,
     pub labels: Vec<String>,
+    /// As set; `room` is what counts.
     pub max_runs: u32,
     pub paused: bool,
+    pub sudo: bool,
     /// What the runner reported in its last poll.
     pub state: Option<Value>,
     pub last_poll_ms: Option<i64>,
+    /// When its root helper last polled.
+    pub root_last_poll_ms: Option<i64>,
     /// Whether a pairing went through (it has a token).
     pub paired: bool,
 }
@@ -54,6 +62,12 @@ impl Runner {
     /// A runner's name counts as one of its labels.
     pub fn has_label(&self, l: &str) -> bool {
         self.name == l || self.labels.iter().any(|x| x == l)
+    }
+
+    /// How many runs may be here at once.
+    pub fn room(&self) -> u32 {
+        // Root's commands reach every run here.
+        if self.sudo { 1 } else { self.max_runs }
     }
 
     pub fn online(&self, now: i64) -> bool {
@@ -94,8 +108,8 @@ pub fn create(c: &Connection, name: &str, s: &Settings, slug: &str) -> anyhow::R
     let (code, hash) = secret_of("rp", slug);
     let now = now_ms();
     c.execute(
-        "INSERT INTO runners(name, labels, max_runs, paused, code_hash, code_expires_ms, created_ms)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO runners(name, labels, max_runs, paused, code_hash, code_expires_ms, created_ms, sudo)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             name,
             serde_json::to_string(&s.labels)?,
@@ -103,7 +117,8 @@ pub fn create(c: &Connection, name: &str, s: &Settings, slug: &str) -> anyhow::R
             s.paused,
             hash,
             now + CODE_TTL_MS,
-            now
+            now,
+            s.sudo
         ],
     )?;
     Ok(code)
@@ -123,8 +138,8 @@ pub fn new_code(c: &Connection, name: &str, slug: &str) -> anyhow::Result<String
 pub fn set(c: &Connection, name: &str, s: &Settings) -> anyhow::Result<bool> {
     validate(name, s)?;
     Ok(c.execute(
-        "UPDATE runners SET labels=?2, max_runs=?3, paused=?4 WHERE name=?1",
-        params![name, serde_json::to_string(&s.labels)?, s.max_runs, s.paused],
+        "UPDATE runners SET labels=?2, max_runs=?3, paused=?4, sudo=?5 WHERE name=?1",
+        params![name, serde_json::to_string(&s.labels)?, s.max_runs, s.paused, s.sudo],
     )? == 1)
 }
 
@@ -139,10 +154,13 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Runner> {
         state: state.and_then(|s| serde_json::from_str(&s).ok()),
         last_poll_ms: r.get(5)?,
         paired: r.get(6)?,
+        root_last_poll_ms: r.get(7)?,
+        sudo: r.get(8)?,
     })
 }
 
-const COLUMNS: &str = "name, labels, max_runs, paused, state, last_poll_ms, token_hash IS NOT NULL";
+const COLUMNS: &str =
+    "name, labels, max_runs, paused, state, last_poll_ms, token_hash IS NOT NULL, root_last_poll_ms, sudo";
 
 pub fn get(c: &Connection, name: &str) -> anyhow::Result<Option<Runner>> {
     Ok(
@@ -157,14 +175,28 @@ pub fn list(c: &Connection) -> anyhow::Result<Vec<Runner>> {
         .collect::<Result<_, _>>()?)
 }
 
-/// Removes the runner, its password and its task bindings; its token stops working at once.
+/// Removes the runner, its password and its task bindings; its tokens stop working at once, and
+/// commands waiting for its root helper are closed.
 pub fn delete(c: &Connection, name: &str, who: Who) -> anyhow::Result<bool> {
+    super::sudo::close_open(
+        c,
+        name,
+        "The runner was removed. If this command had already started, it may have run.",
+    )?;
     super::secrets::delete(c, &password_secret(name), who)?;
     c.execute("DELETE FROM task_runners WHERE runner=?1", [name])?;
     Ok(c.execute("DELETE FROM runners WHERE name=?1", [name])? > 0)
 }
 
-/// Trades a valid pairing code for the runner's token (one use, within `CODE_TTL_MS`) and keeps
+/// What a pairing hands out, once: only the tokens' hashes are kept.
+pub struct Paired {
+    pub name: String,
+    pub token: String,
+    /// The root helper's own token.
+    pub root_token: String,
+}
+
+/// Trades a valid pairing code for the runner's tokens (one use, within `CODE_TTL_MS`) and keeps
 /// the VM password in the vault. `None` for a wrong, used or expired code.
 pub fn pair(
     c: &Connection,
@@ -173,20 +205,31 @@ pub fn pair(
     password: &str,
     slug: &str,
     now: i64,
-) -> anyhow::Result<Option<(String, String)>> {
+) -> anyhow::Result<Option<Paired>> {
     let (token, hash) = secret_of("rk", slug);
+    let (root_token, root_hash) = secret_of("rr", slug);
     // One statement: two racing calls with the same code cannot both get a token.
     let name: Option<String> = c
         .query_row(
-            "UPDATE runners SET token_hash=?2, code_hash=NULL, code_expires_ms=NULL
+            "UPDATE runners SET token_hash=?2, root_token_hash=?4, root_last_poll_ms=NULL,
+                    code_hash=NULL, code_expires_ms=NULL
              WHERE code_hash=?1 AND code_expires_ms>=?3 RETURNING name",
-            params![sha256_hex(code), hash, now],
+            params![sha256_hex(code), hash, now, root_hash],
             |r| r.get(0),
         )
         .optional()?;
     let Some(name) = name else { return Ok(None) };
     vault.put(c, &password_secret(&name), password, Who::SYSTEM)?;
-    Ok(Some((name, token)))
+    super::sudo::close_open(
+        c,
+        &name,
+        "The runner was paired again. If this command had already started, it may have run on the old one.",
+    )?;
+    Ok(Some(Paired {
+        name,
+        token,
+        root_token,
+    }))
 }
 
 /// The runner a token belongs to.
@@ -197,6 +240,35 @@ pub fn by_token(c: &Connection, token: &str) -> anyhow::Result<Option<String>> {
         |r| r.get(0),
     )
     .optional()?)
+}
+
+/// The runner a root helper's token belongs to.
+pub fn by_root_token(c: &Connection, token: &str) -> anyhow::Result<Option<String>> {
+    Ok(c.query_row(
+        "SELECT name FROM runners WHERE root_token_hash=?1",
+        [sha256_hex(token)],
+        |r| r.get(0),
+    )
+    .optional()?)
+}
+
+/// Whether `name`'s root helper polled within `ONLINE_MS`.
+pub fn root_online(c: &Connection, name: &str, now: i64) -> anyhow::Result<bool> {
+    let last: Option<i64> = c
+        .query_row("SELECT root_last_poll_ms FROM runners WHERE name=?1", [name], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .flatten();
+    Ok(last.is_some_and(|t| now - t <= ONLINE_MS))
+}
+
+pub fn record_root_poll(c: &Connection, name: &str, now: i64) -> anyhow::Result<()> {
+    c.execute(
+        "UPDATE runners SET root_last_poll_ms=?2 WHERE name=?1",
+        params![name, now],
+    )?;
+    Ok(())
 }
 
 pub fn record_poll(c: &Connection, name: &str, state: &Value, now: i64) -> anyhow::Result<()> {
@@ -276,6 +348,7 @@ pub(crate) mod tests {
             labels: labels.iter().map(|s| s.to_string()).collect(),
             max_runs: 1,
             paused: false,
+            sudo: false,
         }
     }
 
@@ -300,7 +373,7 @@ pub(crate) mod tests {
         assert!(code.starts_with("ghq_rp_lab_"), "{code}");
         assert!(create(&c, "mac", &settings(&[]), "lab").is_err(), "names are unique");
         let now = now_ms();
-        let (name, token) = pair(&c, &vault, &code, "pw", "lab", now).unwrap().unwrap();
+        let Paired { name, token, .. } = pair(&c, &vault, &code, "pw", "lab", now).unwrap().unwrap();
         assert_eq!(name, "mac");
         assert!(token.starts_with("ghq_rk_lab_"), "{token}");
         assert_eq!(by_token(&c, &token).unwrap().as_deref(), Some("mac"));
@@ -324,10 +397,117 @@ pub(crate) mod tests {
             "expired"
         );
         let again = new_code(&c, "mac", "lab").unwrap();
-        let (_, token2) = pair(&c, &vault, &again, "pw2", "lab", now_ms()).unwrap().unwrap();
+        let token2 = pair(&c, &vault, &again, "pw2", "lab", now_ms()).unwrap().unwrap().token;
         assert_eq!(by_token(&c, &token).unwrap(), None, "a new pairing ends the old token");
         assert_eq!(by_token(&c, &token2).unwrap().as_deref(), Some("mac"));
         assert!(new_code(&c, "nope", "lab").is_err());
+    }
+
+    #[test]
+    fn pair_gives_two_tokens_and_a_new_pairing_ends_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let vault = Vault::open(&dir.path().join("k")).unwrap();
+        let code = create(&c, "mac", &settings(&[]), "lab").unwrap();
+        let old = pair(&c, &vault, &code, "pw", "lab", now_ms()).unwrap().unwrap();
+        assert!(old.root_token.starts_with("ghq_rr_lab_"), "{}", old.root_token);
+        assert_eq!(by_root_token(&c, &old.root_token).unwrap().as_deref(), Some("mac"));
+        assert_eq!(
+            by_root_token(&c, &old.token).unwrap(),
+            None,
+            "the runner token is not root's"
+        );
+        assert_eq!(
+            by_token(&c, &old.root_token).unwrap(),
+            None,
+            "root's is not the runner's"
+        );
+        let code = new_code(&c, "mac", "lab").unwrap();
+        let new = pair(&c, &vault, &code, "pw", "lab", now_ms()).unwrap().unwrap();
+        assert_eq!(by_token(&c, &old.token).unwrap(), None);
+        assert_eq!(by_root_token(&c, &old.root_token).unwrap(), None);
+        assert_eq!(by_root_token(&c, &new.root_token).unwrap().as_deref(), Some("mac"));
+        assert!(delete(&c, "mac", Who::SYSTEM).unwrap());
+        assert_eq!(by_root_token(&c, &new.root_token).unwrap(), None);
+    }
+
+    #[test]
+    fn pairing_again_and_deleting_close_open_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        let vault = Vault::open(&dir.path().join("k")).unwrap();
+        let agent = crate::worker::store::insert_agent(&c, "ios", "m", "medium", "p", &Default::default())
+            .unwrap()
+            .id;
+        let t = crate::worker::store::insert_simple_task(&c, "t", "d", Some(&agent))
+            .unwrap()
+            .id;
+        let add = |id: &str, runner: &str, state: &str| {
+            c.execute(
+                "INSERT INTO approvals(id, task_id, agent_id, key, tool_name, input, status, created_ms)
+                 VALUES(?1, ?2, ?3, ?1, 'request_sudo', '{}', 'pending', 1)",
+                params![id, t, agent],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO sudo_commands(id, runner, run_id, command, reason, run_as, state, created_ms)
+                 VALUES(?1, ?2, 'r', 'id', 'why', 'root', ?3, 1)",
+                params![id, runner, state],
+            )
+            .unwrap();
+        };
+        let read = |id: &str| -> (String, Option<String>, bool) {
+            c.query_row(
+                "SELECT state, note, finished_ms IS NOT NULL FROM sudo_commands WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        create(&c, "mac", &settings(&[]), "lab").unwrap();
+        for state in ["asked", "parked", "ready", "running", "done"] {
+            add(state, "mac", state);
+        }
+        add("other", "other", "ready");
+        let code = new_code(&c, "mac", "lab").unwrap();
+        pair(&c, &vault, &code, "pw", "lab", now_ms()).unwrap().unwrap();
+        for state in ["asked", "parked", "ready", "running"] {
+            let (now, note, finished) = read(state);
+            assert_eq!(now, "done", "{state}");
+            assert!(note.unwrap().contains("paired again") && finished, "{state}");
+        }
+        assert_eq!(
+            read("done"),
+            ("done".into(), None, false),
+            "a finished one keeps its result"
+        );
+        assert_eq!(read("other").0, "ready", "another runner's stays");
+        let pending: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM approvals WHERE status='pending' AND id IN ('asked', 'parked')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, 0, "nobody can say yes to a closed one");
+        let woken: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM runs WHERE trigger='approval' AND status='queued'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(woken, 1, "no decision will wake the agent of the parked one");
+
+        add("late", "mac", "ready");
+        add("started", "mac", "running");
+        assert!(delete(&c, "mac", Who::SYSTEM).unwrap());
+        for id in ["late", "started"] {
+            let (state, note, _) = read(id);
+            let note = note.unwrap();
+            assert_eq!(state, "done");
+            assert!(note.contains("removed") && note.contains("may have run"), "{note}");
+        }
     }
 
     #[test]
@@ -369,8 +549,10 @@ pub(crate) mod tests {
             labels: labels.iter().map(|s| s.to_string()).collect(),
             max_runs: 1,
             paused: false,
+            sudo: false,
             state: Some(serde_json::json!({"protocol": PROTOCOL, "home": "/Users/admin", "sandbox": {"ok": true}})),
             last_poll_ms: Some(now),
+            root_last_poll_ms: None,
             paired: true,
         }
     }

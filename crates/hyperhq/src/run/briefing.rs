@@ -55,8 +55,8 @@ pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
              exist now (get_task lists them): do not propose the plan again, do not do the sub-tasks here and do \
              not set a status. End this run; you are woken when they are all done. If it was rejected, read the \
              reason and act on it.\n\
-             - A tool you were waiting to use: call it again with exactly the same input; it now runs or tells \
-             you it was denied and why.\n\
+             - A tool you were waiting to use (also request_sudo): call it again with exactly the same input; it \
+             now runs (request_sudo returns the command's output) or tells you it was denied and why.\n\
              - A gate request: get_approval has the outcome (and a credential if approved).\n\n\
              Unless an approved plan is under way, set the status to done with the set_status tool when the work \
              is finished.\n",
@@ -108,6 +108,12 @@ You cannot click or type in apps yet: `osascript` with System Events fails in th
 Homebrew is read-only, so `brew install` and a plain `npm install -g` fail: use `npx` or \
 `npm install -g --prefix \"$HOME/.npm-global\"` (then call the tool by its path in `$HOME/.npm-global/bin`, \
 which is not on your PATH), and say in your report if you need a tool that is missing.";
+
+/// Added to `MAC_NOTE` for runs that may use `request_sudo`.
+pub const SUDO_NOTE: &str = " `sudo` itself does not start in your sandbox. For one command as root, or for \
+`brew install`, use the request_sudo tool: an admin decides, and it returns the output. If a call ended \
+before the output was there, make exactly the same call again to fetch it. Keep the files the command needs \
+in your task folder: your private folders are deleted when this run ends.";
 
 pub const REPORT_NOTE: &str = "\n# Your report\n\nYour final message is posted to the thread as your report; \
                                do not post the same text with the comment tool.\n";

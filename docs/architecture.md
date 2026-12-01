@@ -83,7 +83,7 @@ user's socket).
 |---|---|---|---|---|
 | `run_dir/front.sock` | front (`src/front.rs:667`) | 0660, chown to `front_socket_group` | workers | `internal_router` (`src/front.rs:653`): `/internal/companies/{slug}/link`, `/internal/companies/{slug}/notify` |
 | `run_dir/<slug>.sock` | worker (`src/worker/mod.rs:53`) | 0660, group `hq-<slug>` | front, `admin` commands | `api::router` (`src/worker/api.rs:256`) — the whole company API |
-| `run_dir/<slug>.mcp.sock` | worker (`src/worker/mod.rs:54`) | 0660, group `hq-<slug>` | `mcp-stdio` inside runs | `api::mcp_router` (`src/worker/api.rs:249`): `/mcp/tools`, `/mcp/call` only |
+| `run_dir/<slug>.mcp.sock` | worker (`src/worker/mod.rs:54`) | 0660, group `hq-<slug>` | `mcp-stdio` inside runs | `api::mcp_router` (`src/worker/api.rs:249`): `/mcp/tools`, `/mcp/call`, `/mcp/ack` only |
 
 All sockets are bound with `uds::bind_exclusive` (`src/uds.rs:14`): a live socket means another
 process serves it, so a second worker for the same company refuses to start; a stale file is
@@ -217,7 +217,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `comments` | 001 | Task thread (human, agent or system). |
 | `runs` | 001, 006, 008, 010, 011 | One row per CLI process: kind `task`/`chat`, trigger, `queued`/`running`/`finished`, attempt, `not_before_ms`, pid, outcome, usage, report, `token_hash` (MCP token while running), `agent_report`, tokens/cost/model, `department_id` (set at start: the task's department, a chat: the agent's; what budgets, costs by department and the run limit count), `session_id`, `resumed_from`, `chat_id`. |
 | `run_events` | 001 | The run's protocol: every stdout line with sequence number. Pruned after `protocol_keep_days`. |
-| `inbox` | 001, 012, 035 | Items for people: shared (`user_id` NULL) or personal, coalesced with a `count`; `choices` holds a question's options and the recommended one (JSON, `store::Choices`; NULL: open-ended); `escalated` marks approvals the admins were told about after a day. |
+| `inbox` | 001, 012, 036 | Items for people: shared (`user_id` NULL) or personal, coalesced with a `count`; `choices` holds a question's options and the recommended one (JSON, `store::Choices`; NULL: open-ended); `escalated` marks approvals the admins were told about after a day. |
 | `meta` | 001 | Key/value scratch. |
 | `members` | 002, 012 | Company members: role `member`/`admin`, `reports_to` (org chart only; approvals follow the department lead). |
 | `projects` | 002, 025 | Projects: optional `repo_url` or `folder`, default `connectors`. |
@@ -226,6 +226,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `audit` | 002 | Append-only company audit log (triggers forbid UPDATE/DELETE). |
 | `service_keys` | 005 | Scoped API keys: name, scopes JSON, `sha256(token)`, last used, revoked. |
 | `approvals` | 006 | CLI permission prompts waiting for / decided by a person, keyed per task by `sha256(agent, tool, input)`. |
+| `sudo_commands` | 035 | Commands agents on a runner ask to run as root (§8.10): the runner, the run that asked last, the state (`asked`, `parked`, `ready`, `running`, `done`) and the result. Same id as its `approvals` row, which holds the yes or no. |
 | `proposals` | 006 | Proposed AGENT.md changes waiting for a person. |
 | `secrets` | 007 | Encrypted secrets: name, nonce, ciphertext. |
 | `budgets` | 008 | Monthly token budgets per project, per department or for the company (agent budgets live in AGENT.md). |
@@ -311,6 +312,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/worker/agents.rs` | AGENT.md parse/validate/render, revisions, permission flags → CLI permission rules, `grants_beyond`. |
 | `src/worker/secrets.rs` | The vault (XChaCha20-Poly1305), hard-lock names, per-run materialisation. |
 | `src/worker/connectors.rs` | Connector library; which connectors a run gets; render into `mcp.json` with `secret:` values resolved. |
+| `src/worker/sudo.rs` | Commands as root on a runner (§8.10): `request_sudo`, its wait, what the root helper fetches and reports. The helper itself is `src/runner/root.rs`. |
 | `src/worker/hosts.rs` | Remote hosts (§8.9): table and validation, the in-memory `Board` (health, which run holds which host, `claim`/`release`), the run's ssh files, key generation, the probe loop. |
 | `src/worker/skills.rs` | Skill library; copy an agent's skills into the run's private dir. |
 | `src/worker/grants.rs` | Grants of secrets and connectors to departments and projects; `for_run` gives what one run may receive. |
@@ -791,6 +793,7 @@ API, and `speaks_for`/the member filter keep it from other companies on `front.s
 | **Merge** | For agents without `may_merge`, `secrets::locked_name` (`src/worker/secrets.rs:175`) hands out `GITHUB_TOKEN_NO_MERGE` under the name `GITHUB_TOKEN` (as a run secret file and as a connector `secret:` value); if the twin is missing they get nothing. Settings also deny `gh pr merge *` and `git merge *` (`agents::permission_rules`). |
 | **Mail** | Agents only call `send_mail`, which stores a draft, comments and files a `mail` inbox item. Sending is a person's `POST /mails/{id}/decide` (humans only, `src/worker/api.rs:2767`): claim `draft→sending`, send over `MAIL_SMTP_URL` (TLS required) from `MAIL_FROM`, then `sent` or back to `draft` with the error. Both secrets are worker-only. |
 | **Approvals** | Tool use that the CLI's permission rules mark `ask` goes to `mcp__hyperhq__approve` (`src/worker/mcp.rs:798`): a pending `approvals` row keyed per task by `sha256(agent, tool, input)`, an inbox item, the task blocked, the run ended. A decision wakes the agent (`approval`); an allowance holds 24 h. `AskUserQuestion` becomes `ask_human`. |
+| **Commands as root** | Only on a remote runner, through `request_sudo` (§8.10). A company admin says yes to one run of one command. Only a `sudo_commands` row makes an approval a sudo request, never its tool name. |
 | **Approval gates** | `request_approval` submits to an external gate (§8.4); the gate's bearer token is worker-only (`secrets::worker_only` checks `gates.token_secret`); the credential is stored encrypted and readable only through `get_approval` by that agent on that task until it expires. |
 | **Agent self-edit** | `propose_agent_change` applies directly only with `may_edit_agents`, for itself or a direct report, and never when `agents::grants_beyond` finds rights, budget or limits beyond the editor's; otherwise a `proposals` row for a person. A new agent (a name no agent has) is always a `proposals` row with no `target_agent_id`, refused when it would get more than its proposer; applying it creates the agent in the proposer's department. |
 | **Delivery to people** | With `review_before_delivery` (default on), a task an agent creates for a person is `held` until the person leading the task's department (else an admin) releases it (`src/worker/api.rs:1183`). |
@@ -1068,6 +1071,44 @@ script ran again.
   grants do not cover hosts.
 
 ---
+
+### 8.10 Commands as root on a runner (`src/worker/sudo.rs`, `src/runner/root.rs`, design `docs/superpowers/specs/2026-11-20-mac-remote-runner-design.md`)
+
+An agent on a remote runner (a macOS VM) calls `request_sudo(command, reason)`. Root's commands
+never go through the runner, whose user and token runs may reach.
+
+- **What a yes covers**: one run of one command text, for this agent, task and runner, within 24
+  hours. It does not cover the files the command uses: a run can change a script in its folder
+  after the yes, and the inbox says so. Only a person with `ManageCompany` can decide. The command
+  is one line of printable ASCII. A line whose first word is `brew` runs as the runner's user, any
+  other as root.
+- **The call** waits up to 4 minutes. Without an answer the run ends (`WaitingHuman`), a later
+  decision wakes the agent, and the same call goes on with the request. A command starts only
+  while its run is running and that run has called `request_sudo`.
+- **At most once**: handing a command out and marking it `running` is one statement. A command the
+  helper does not list in a poll is `done` with "may have run" and never goes out again. Right
+  before it starts a command, the helper asks the server once more whether it still may.
+- **The result** counts as delivered only when `mcp-stdio` has written it to the CLI and confirmed
+  it (`POST /mcp/ack`, with the id from the result's `_meta`). Until then (for a day) the same call
+  returns the stored result and runs nothing, also with "agents may sudo". Two calls at once get the same one.
+  If the CLI ends, or drops the call, after that but before it uses the result, the same call is a
+  new request.
+- **The root helper** (`hyperhq runner --root`, a LaunchDaemon) has its own token (`ghq_rr_…`, from
+  the pairing, valid only on `runner/root/*`) in the root-only folder `/usr/local/hyperhq/root`. It
+  listens on nothing, takes only `https://` (unless `allow_http` is set, for tests) and never writes
+  to `/etc`. It opens the working directory folder by folder without following links, below
+  `<home>/hyperhq/tasks/`, and starts `/bin/sh -c` there with a fixed environment, its own process
+  group and a limit of 10 minutes. It keeps the last 32 KiB of output.
+- **Ending**: when the run is stopped or over, the runner is paired again or the helper stops, the
+  command's group gets SIGTERM, and SIGKILL up to 10 s later. A process that left the group goes
+  on. The cleanup after a run ends nothing and does not count as done while a command runs.
+  The runner looks again after the server has taken the exit report, before it starts new work. A
+  command that starts after that look, or a job already fetched, can still overlap with the other for
+  a short time.
+- **"Agents may sudo"** (`sudo` in `PATCH /runners/{name}`, off by default, admins only): a request
+  is allowed without asking a person (audit entry `sudo.request` with `"auto": true`), and the runner
+  takes one run at a time. If others still run there, a person is asked. It adds no sudoers rule.
+- **Audit**: `sudo.request` and `sudo.done` (exit code, signal and note, never the output).
 
 ## 9. Operations internals
 

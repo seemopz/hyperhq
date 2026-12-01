@@ -137,6 +137,18 @@ fn leftovers(before: &Ids, now: &[Proc], me: i32, uid: u32) -> Vec<Proc> {
         .collect()
 }
 
+/// A command a person approved, or a process of one: any user's below root's helper, which is the
+/// runner's own program (`exe`). A run cannot fake the helper: it would need to be root.
+fn helper_command<'a>(now: &'a [Proc], exe: &str) -> Option<&'a Proc> {
+    let by_pid: HashMap<i32, &Proc> = now.iter().map(|p| (p.pid, p)).collect();
+    now.iter().find(|p| {
+        // Its parents; `take`: no endless loop (see `leftovers`).
+        std::iter::successors(by_pid.get(&p.ppid), |a| by_pid.get(&a.ppid))
+            .take(now.len())
+            .any(|a| a.uid == 0 && a.path.as_deref() == Some(exe))
+    })
+}
+
 /// What the owner's marker and its folder look like.
 #[derive(Debug, Clone, Copy)]
 struct Marker {
@@ -190,6 +202,8 @@ pub(super) struct Cleanup {
     /// `hyperhq-procs` (`mac/procs`), root-owned next to the runner.
     procs: PathBuf,
     simctl: PathBuf,
+    /// The runner's own program by its real path; the root helper is the same one.
+    exe: String,
     /// Set by `hyperhq mac open` while the owner uses the VM: nothing is ended then.
     marker: PathBuf,
     launcher: Option<i32>,
@@ -203,6 +217,11 @@ impl Cleanup {
             // CoreSimulator's own: the one in the PATH asks `xcrun` (see `git_path`).
             simctl: "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl"
                 .into(),
+            exe: exe
+                .canonicalize()
+                .unwrap_or_else(|_| exe.to_owned())
+                .display()
+                .to_string(),
             marker: "/usr/local/hyperhq/in-use".into(),
             launcher,
         }
@@ -227,6 +246,17 @@ impl Cleanup {
             result = list().await;
         }
         result.context("listing the processes")
+    }
+
+    /// Every process, unless an approved command runs: only the helper ends those, and the
+    /// cleanup must neither kill one halfway nor count as done before its end. The server stops
+    /// it once the run's exit was reported, which does not wait for the cleanup.
+    async fn idle_processes(&self) -> anyhow::Result<Vec<Proc>> {
+        let now = self.processes().await?;
+        if let Some(p) = helper_command(&now, &self.exe) {
+            anyhow::bail!("an approved command is still running (pid {})", p.pid);
+        }
+        Ok(now)
     }
 
     async fn booted(&self) -> Option<HashSet<String>> {
@@ -284,8 +314,11 @@ impl Cleanup {
     /// Cleans up after all noted runs. Only call it while no run is active. An error means that
     /// something may still run; the notes stay for the next try.
     pub(super) async fn clean(&self) -> anyhow::Result<()> {
-        let Some(base) = self.oldest()? else { return Ok(()) };
-        let now = self.processes().await?;
+        let Some(base) = self.oldest()? else {
+            // Nothing to end, but a command can have started after the notes were deleted.
+            return self.idle_processes().await.map(drop);
+        };
+        let now = self.idle_processes().await?;
         if !now
             .iter()
             .any(|p| p.pid == 1 && base.procs.contains(&(1, p.start.clone())))
@@ -309,7 +342,7 @@ impl Cleanup {
         }
         let (me, uid) = (std::process::id() as i32, nix::unistd::getuid().as_raw());
         for round in 0..ROUNDS {
-            let left = leftovers(&base.procs, &self.processes().await?, me, uid);
+            let left = leftovers(&base.procs, &self.idle_processes().await?, me, uid);
             if left.is_empty() {
                 return self.done();
             }
@@ -335,7 +368,7 @@ impl Cleanup {
             }
             tokio::time::sleep(wait).await;
         }
-        let left = leftovers(&base.procs, &self.processes().await?, me, uid);
+        let left = leftovers(&base.procs, &self.idle_processes().await?, me, uid);
         match left.first() {
             None => self.done(),
             Some(p) => anyhow::bail!(
@@ -360,6 +393,9 @@ mod tests {
     type Row = (i32, i32, u32, &'static str, &'static str);
 
     const GUEST_AGENT: &str = "/opt/homebrew/Cellar/tart-guest-agent/0.15.0/bin/tart-guest-agent";
+    const HELPER: &str = "/usr/local/hyperhq/bin/hyperhq";
+    /// Only in made-up lists; root's processes are never signalled.
+    const HELPER_PID: i32 = 2_000_000_000;
     const LAUNCHER: &str = "/Library/HyperHQ/HyperHQ Runner.app/Contents/MacOS/launcher";
 
     /// Recorded on the VM (macOS 27.2) before a run; the runner is a stand-in there. The start
@@ -555,6 +591,52 @@ mod tests {
         assert_eq!(ends(&[rows]), [2010, 2011, 2013, 2014, 2015]);
     }
 
+    /// The pid of the approved command found when only `rows` run.
+    fn command(rows: &[Row]) -> Option<i32> {
+        helper_command(&procs(&[OLD, rows]), HELPER).map(|p| p.pid)
+    }
+
+    #[test]
+    fn only_roots_helper_counts() {
+        let helper = (2000, 1, 0, BEFORE, HELPER);
+        // Root's command, the runner's user's, and one below a shell.
+        assert_eq!(command(&[helper, (2001, 2000, 0, DURING, "/bin/sh")]), Some(2001));
+        assert_eq!(command(&[helper, (2001, 2000, 501, DURING, "/bin/sh")]), Some(2001));
+        let deep = [
+            (2002, 2001, 501, DURING, "/usr/bin/ruby"),
+            helper,
+            (2001, 2000, 501, DURING, "/bin/sh"),
+        ];
+        assert_eq!(command(&deep), Some(2002));
+        assert_eq!(command(&[helper]), None, "without a command");
+        assert_eq!(command(&[]), None);
+        for not_it in [
+            (2000, 1, 501, BEFORE, HELPER),
+            (2000, 1, 0, BEFORE, "/Users/admin/hyperhq"),
+            (2000, 1, 0, BEFORE, ""),
+        ] {
+            assert_eq!(
+                command(&[not_it, (2001, 2000, 501, DURING, "/bin/sh")]),
+                None,
+                "{not_it:?}"
+            );
+        }
+        // The runner's own children are not below root's helper.
+        let runner: Row = (RUNNER, 1, 501, DURING, HELPER);
+        assert_eq!(command(&[runner, (2001, RUNNER, 501, DURING, "/bin/sh")]), None);
+    }
+
+    #[test]
+    fn what_brew_leaves_behind_is_ended() {
+        let rows: &[Row] = &[
+            (2000, 1, 0, BEFORE, HELPER),
+            (2001, 1, 501, DURING, "/opt/homebrew/opt/redis/bin/redis-server"),
+            (2002, 1, 0, DURING, "/opt/homebrew/opt/dnsmasq/sbin/dnsmasq"),
+        ];
+        assert_eq!(command(rows), None);
+        assert_eq!(ends(&[rows]), [2001], "root's stays");
+    }
+
     #[test]
     fn an_old_guest_agent_at_another_path_protects_nothing() {
         let mut old = OLD.to_vec();
@@ -664,10 +746,15 @@ if [ -e broken ]; then kill -9 $$; fi
 echo x >> listed
 printf '[{{"pid":1,"ppid":0,"uid":0,"start":"%s"}},' "$(cat boot)"
 printf '{{"pid":{me},"ppid":{parent},"uid":{uid},"start":"1.0"}}'
+parent=1
+if [ -e helper ]; then
+  parent={HELPER_PID}
+  printf ',{{"pid":{HELPER_PID},"ppid":1,"uid":0,"start":"1.0","path":"{HELPER}"}}'
+fi
 for f in started/*; do
   pid=${{f#started/}}
   if [ "$pid" != '*' ] && kill -0 "$pid" 2>/dev/null; then
-    printf ',{{"pid":%s,"ppid":1,"uid":{uid},"start":"2.0","path":"/bin/sleep"}}' "$pid"
+    printf ',{{"pid":%s,"ppid":%s,"uid":{uid},"start":"2.0","path":"/bin/sleep"}}' "$pid" "$parent"
   fi
 done
 echo ']'
@@ -694,6 +781,7 @@ fi
                 notes: d.join("baselines"),
                 procs: d.join("procs"),
                 simctl: d.join("simctl"),
+                exe: HELPER.into(),
                 marker: d.join("in-use"),
                 launcher: None,
             };
@@ -852,6 +940,52 @@ fi
         assert!(alive(window));
         assert!(!s.simctl_log().contains("shutdown"));
         assert_eq!(s.notes(), 0, "what runs now counts as the owner's");
+    }
+
+    #[tokio::test]
+    async fn an_approved_command_blocks_the_cleanup() {
+        let mut s = Scene::new();
+        s.cleanup.note("r1").await.unwrap();
+        s.touch("booted");
+        s.touch("helper");
+        let command = s.start("exec sleep 47");
+        for marker in ["/nonexistent", "/usr/bin/env"] {
+            // Also while the owner's marker is set (root's file; the note is made as old).
+            s.cleanup.marker = marker.into();
+            if let Ok(set) = std::fs::metadata(marker).and_then(|m| m.modified()) {
+                let note = s.cleanup.notes.join("r1");
+                let mut base: Baseline = serde_json::from_slice(&std::fs::read(&note).unwrap()).unwrap();
+                base.at = set;
+                std::fs::write(&note, serde_json::to_vec(&base).unwrap()).unwrap();
+            }
+            let e = s.cleanup.clean().await.unwrap_err();
+            assert!(e.to_string().contains("an approved command is still running"), "{e}");
+            assert!(alive(command));
+            assert_eq!(s.notes(), 1, "the note stays for the next try");
+        }
+        assert!(!s.simctl_log().contains("shutdown"), "the command may use it");
+        // The helper is gone and what its command left is not.
+        s.cleanup.marker = "/nonexistent".into();
+        std::fs::remove_file(s.dir.path().join("helper")).unwrap();
+        s.cleanup.clean().await.unwrap();
+        assert!(!alive(command));
+        assert_eq!(s.notes(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_approved_command_blocks_the_cleanup_without_notes_too() {
+        // It started after the cleanup had deleted them.
+        let s = Scene::new();
+        s.touch("helper");
+        let command = s.start("exec sleep 47");
+        for _ in 0..2 {
+            let e = s.cleanup.clean().await.unwrap_err();
+            assert!(e.to_string().contains("an approved command is still running"), "{e}");
+        }
+        assert!(alive(command));
+        std::fs::remove_file(s.dir.path().join("helper")).unwrap();
+        s.cleanup.clean().await.unwrap();
+        assert!(alive(command), "without a note there is nothing to end");
     }
 
     /// The real tool, read only: nothing here is signalled.
