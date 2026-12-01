@@ -98,9 +98,9 @@ fn parse_config(text: &str) -> anyhow::Result<Config> {
 
 /// Refuses what belongs to someone else or is open to them.
 fn check_private(stat: &FileStat, kind: SFlag, owner: u32) -> anyhow::Result<()> {
-    let mode = u32::from(stat.st_mode);
+    let mode = stat.st_mode;
     ensure!(
-        mode & u32::from(SFlag::S_IFMT.bits()) == u32::from(kind.bits()),
+        mode & SFlag::S_IFMT.bits() == kind.bits(),
         "it is not of the expected type"
     );
     ensure!(stat.st_uid == owner, "it belongs to uid {}, not {owner}", stat.st_uid);
