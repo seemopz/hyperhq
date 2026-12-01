@@ -864,11 +864,11 @@ must be the same.
   here too?).
 - [x] `id -u; pwd` gives 0 and the task folder. A denied command is refused. `admin` can neither read
   the token nor signal the helper.
-- [ ] `brew install` of a small formula runs as uid 501 and works without the other groups; `brew`
+- [x] `brew install` of a small formula runs as uid 501 and works without the other groups; `brew`
   after `cd … &&` runs as root and refuses. Not planned: a cask.
 - [x] `repo` replaced by a link after the yes but before the command starts: refused. (Done with the
   task folder instead of `repo`.)
-- [ ] Stop during a root command, then during one that runs as `admin` (a long `brew` command): both
+- [x] Stop during a root command, then during one that runs as `admin` (a long `brew` command): both
   end. The runner says it is blocked until then, cleans up and takes the next run. `kill -9` from a
   run ends the `admin` command (the result says so), but not root's.
 - [x] `launchctl bootout` of the helper during a command, then start it again: the command is
@@ -879,9 +879,10 @@ must be the same.
 - [ ] Write the results, also what was not tested, into `docs/spikes/mac-runner-vm.md`, with what is
   left in the VM. Commit `docs(runner): sudo approvals on the VM`
 
-**State (2026-12-01):** the results are in `docs/spikes/mac-runner-vm.md`. Root's half of the stop and
-`kill -9` item and the 4 minutes without an answer are done with a stand-in for the CLI. Open, each
-with its own OK: everything with `brew` and the real `claude` CLI.
+**State (2026-12-01):** the results are in `docs/spikes/mac-runner-vm.md`. Done with a stand-in for the
+CLI, also the 4 minutes without an answer. The long `admin` commands only started with
+`brew --version`, and the groups of a process as `admin` were not checked. Open: the run with the
+real `claude` CLI. After that, the helper in the VM is switched off.
 
 **Estimate:** about 1.5 days, not 1 (5.1–5.3 half a day, 5.4–5.5 half a day, 5.6–5.8 half a day),
 without waiting times.

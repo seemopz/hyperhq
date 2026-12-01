@@ -155,13 +155,27 @@ stayed disabled; the launcher was opened by hand. macOS 27.2 (26B123), SIP off.
 | `kill -9` from a run on root's command | "Operation not permitted"; the command finished normally |
 | `launchctl bootout` of the helper during a command, then `bootstrap` | the command is gone after 0.1 s, and the agent is told "stopped: the helper was stopped". It ran once, and the new helper did not start it again |
 | Nobody answers for 4 minutes | the run ends after 240 s (`waiting_human`) and the task is `blocked`. The later yes wakes the agent, and the same call runs the command and returns its output |
-| `/etc/sudoers.d/admin-nopasswd` before and after | the same: `root:wheel`, 0640, 30 bytes, SHA-256 `e95ba43a50c364ccaf480a070938bf46665fbc39c61351ba1460ddb774ab43d1` |
+| The helper after a boot | runs by itself, as root |
+| A line whose first word is `brew` | runs as `admin`: uid 501, effective gid 80 (`admin`), with `HOME=/Users/admin` and the fixed `PATH`. `id` printed real gid 20 and `admin`'s usual groups; whether the process still has those groups was not checked |
+| `brew install hello` | works (19 s), and `hello` runs. Its folder belongs to `admin:admin` |
+| `cd . && brew --version` | runs as root; `brew` is not found (exit 127), because Homebrew is not in root's `PATH` |
+| `cd . && /opt/homebrew/bin/brew install hello` | runs as root; Homebrew refuses (exit 1) |
+| Stop during an `admin` command that ignores SIGTERM (its line starts with `brew --version`) | gone after 11.2 s (SIGKILL), with the same "blocked" message after 0.7 s. It ended at 11:07:27.74 UTC, and the next run's script ran at 11:07:28 |
+| `kill -9` from a run on an `admin` command | it ends, and the agent is told "Ended by signal 9". Nothing is left running, and the runner is not blocked |
+| `/etc/sudoers.d/admin-nopasswd` before and after, on both tests | the same: `root:wheel`, 0640, 30 bytes, SHA-256 `e95ba43a50c364ccaf480a070938bf46665fbc39c61351ba1460ddb774ab43d1` |
 
-The helper's log contained none of the test commands searched for.
+**`brew install` does more than install.** The approved `brew install hello` also updated Homebrew
+itself (7.0.11 to 7.0.18) and 6 taps, put local changes in the `tuist` tap into a git stash (left
+there), and ran its periodic cleanup. That deleted 17 entries, all in `~admin`'s Homebrew cache and
+logs, over 800 MB (among them the downloads of `claude-code`, `codex` and `kiro-cli`; the programs
+stayed). The only package that was added is `hello`. A yes to `brew install` covers all of this. The helper
+clears the environment, so `HOMEBREW_NO_AUTO_UPDATE` and `HOMEBREW_NO_INSTALL_CLEANUP` are not set.
 
-Not tested: commands that run as `admin` (`brew`: uid 501, groups, stop, `kill -9` from a run, and
-`cd … && brew` as root), the real `claude` CLI with a call that waits 4 minutes, `repo` itself as
-the link, a lost answer on the VM, "agents may sudo", HTTPS, and the helper's start at boot.
+After the first tests, the helper's log contained none of the test commands searched for.
+
+Not tested: a stop during a real `brew` download or install, a process's groups as `admin`, the real
+`claude` CLI with a call that waits 4 minutes, `repo` itself as the link, a lost answer on the VM,
+"agents may sudo" and HTTPS.
 
 ## Left in the VM
 
@@ -175,7 +189,8 @@ nothing else on that port. To switch it off: `sudo launchctl bootout system/dev.
 and `sudo launchctl disable system/dev.hyperhq.root-helper`. `~admin/hyperhq` has a new
 `runner.toml` and token; the old ones are next to them as `*.before-s5`. `~admin/hyperhq-install/s5`
 has the copied files. `/private/tmp/s5-target` and the link `/private/tmp/s5-link-…` are from the
-swap test (macOS may remove them). The LaunchAgent is still disabled, and `/etc` was not changed.
+swap test (macOS may remove them). The Homebrew test added `hello`, the newer Homebrew and taps and the stash
+in the `tuist` tap. The LaunchAgent is still disabled, and `/etc` was not changed.
 
 After S4b-2: `/Library/HyperHQ` has the new launcher (cdhash `4b753ab0…`, with both grants). The two
 earlier ones are in `/usr/local/hyperhq-spike/launcher-backup` and `launcher-backup2`. The runner
