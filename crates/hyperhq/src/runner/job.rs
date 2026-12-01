@@ -326,8 +326,9 @@ fn percent(s: &str) -> String {
 
 /// Results and memory, then the cleanup (the server may send the next run after the exit report)
 /// and the exit report; retried until the server takes them (it may be out of
-/// reach), and no new work meanwhile.
-async fn report(r: &Runner, run: &str, job: &Value, exit: &Value) {
+/// reach), and no new work meanwhile. Until it has the report, the server can still hand out a
+/// command the run asked for. So no new work starts between the cleanup and a second look.
+pub(super) async fn report(r: &Runner, run: &str, job: &Value, exit: &Value) {
     let mut counted = false;
     loop {
         let sent = async {
@@ -336,6 +337,10 @@ async fn report(r: &Runner, run: &str, job: &Value, exit: &Value) {
             }
             if let Some(dir) = job["memory"]["dir"].as_str() {
                 upload(r, run, "memory", Path::new(dir)).await?;
+            }
+            if !counted {
+                r.pending.fetch_add(1, Ordering::SeqCst);
+                counted = true;
             }
             r.clean_up().await;
             let resp = r
@@ -347,6 +352,7 @@ async fn report(r: &Runner, run: &str, job: &Value, exit: &Value) {
                 "exit report: {}",
                 resp.status()
             );
+            r.clean_up().await;
             anyhow::Ok(())
         }
         .await;

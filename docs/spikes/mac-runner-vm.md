@@ -136,7 +136,63 @@ Not tested: the real `claude` CLI, cloning a real repository, Rust, pnpm, MCP un
 session during a cleanup, `launchctl submit`, code loaded into an Apple service with SIP off, and
 `--request accessibility` (`--request screen` opened macOS' prompt process).
 
+## Sudo approvals on the VM (S5, 2026-12-01)
+
+The release build of `7229061` as runner and as root helper (a LaunchDaemon, really root), against
+a test server on the Mac that listened only on the VM network's address (`192.168.64.1`, plain HTTP
+with `allow_http = true`). A script stood in for the `claude` CLI: it ran the task's description in
+the run's Seatbelt sandbox and called `request_sudo` through the real `mcp-stdio` (the last row
+before the sudoers one is a single run with the real CLI). The LaunchAgent
+stayed disabled; the launcher was opened by hand. macOS 27.2 (26B123), SIP off.
+
+| Question | Result |
+|---|---|
+| A setuid program under `(allow default)` | **`top` does not start** ("Operation not permitted", exit 71). Without the sandbox it does, and `/usr/bin/true` starts with the same profile. `sudo` itself was not tried |
+| `id -u; pwd`, allowed | `0` and the run's task folder; the result was confirmed as delivered |
+| Denied | the agent gets the reason, nothing ran |
+| `admin` against the helper | can neither read the token, nor list its folder, nor signal the helper (`kill -9`: not permitted) |
+| Task folder replaced by a link after the yes, before the start | refused ("could not start: … ENOTDIR"), nothing ran in either folder. The helper was held with SIGSTOP for the swap. This was the task folder, not `repo` |
+| Stop during a root command that ignores SIGTERM | gone after 11.2 s (SIGKILL). 0.7 s after the stop, the runner said "an approved command is still running". The command ended at 06:41:45.015 UTC, and the next run's `results` folder is from 06:41:45 (whole seconds). The server already showed that run as `running`: that only means it was assigned |
+| `kill -9` from a run on root's command | "Operation not permitted"; the command finished normally |
+| `launchctl bootout` of the helper during a command, then `bootstrap` | the command is gone after 0.1 s, and the agent is told "stopped: the helper was stopped". It ran once, and the new helper did not start it again |
+| Nobody answers for 4 minutes | the run ends after 240 s (`waiting_human`) and the task is `blocked`. The later yes wakes the agent, and the same call runs the command and returns its output |
+| The helper after a boot | runs by itself, as root |
+| A line whose first word is `brew` | runs as `admin`: uid 501, effective gid 80 (`admin`), with `HOME=/Users/admin` and the fixed `PATH`. `id` printed real gid 20 and `admin`'s usual groups; whether the process still has those groups was not checked |
+| `brew install hello` | works (19 s), and `hello` runs. Its folder belongs to `admin:admin` |
+| `cd . && brew --version` | runs as root; `brew` is not found (exit 127), because Homebrew is not in root's `PATH` |
+| `cd . && /opt/homebrew/bin/brew install hello` | runs as root; Homebrew refuses (exit 1) |
+| Stop during an `admin` command that ignores SIGTERM (its line starts with `brew --version`) | gone after 11.2 s (SIGKILL), with the same "blocked" message after 0.7 s. It ended at 11:07:27.74 UTC, and the next run's script ran at 11:07:28 |
+| `kill -9` from a run on an `admin` command | it ends, and the agent is told "Ended by signal 9". Nothing is left running, and the runner is not blocked |
+| One run with the real CLI (Claude Code 2.1.309 from the image, `haiku`, a subscription token), allowed after 230.5 s | **the output came back in the same call**, 232 s after the CLI's start, and was confirmed as delivered 2 ms after the command ended. The CLI sent a `tool_progress` event every 30 s, nothing moved to the background, and no permission prompt was needed. One run, one request |
+| `/etc/sudoers.d/admin-nopasswd` before and after, on each test | the same: `root:wheel`, 0640, 30 bytes, SHA-256 `e95ba43a50c364ccaf480a070938bf46665fbc39c61351ba1460ddb774ab43d1` |
+
+**`brew install` does more than install.** The approved `brew install hello` also updated Homebrew
+itself (7.0.11 to 7.0.18) and 6 taps, put local changes in the `tuist` tap into a git stash (left
+there), and ran its periodic cleanup. That deleted 17 entries, all in `~admin`'s Homebrew cache and
+logs, over 800 MB (among them the downloads of `claude-code`, `codex` and `kiro-cli`; the programs
+stayed). The only package that was added is `hello`. A yes to `brew install` covers all of this. The helper
+clears the environment, so `HOMEBREW_NO_AUTO_UPDATE` and `HOMEBREW_NO_INSTALL_CLEANUP` are not set.
+
+After the first tests, the helper's log contained none of the test commands searched for.
+
+Not tested: a stop during a real `brew` download or install, a process's groups as `admin`, `repo`
+itself as the link, a lost answer on the VM, "agents may sudo", HTTPS, and with the real CLI
+anything but that one run (a request nobody answers, a denial, a stop).
+
 ## Left in the VM
+
+After S5: the new runner in `/usr/local/hyperhq/bin/hyperhq` (the one before is
+`/usr/local/hyperhq-vmtest/backup-s5/hyperhq`) and the stand-in in `/usr/local/hyperhq-vmtest/s5`.
+**The root helper is switched off** (`launchctl bootout` and `disable`), but still installed:
+`/Library/LaunchDaemons/dev.hyperhq.root-helper.plist`, its files in `/usr/local/hyperhq/root`, its
+log in `/var/log/hyperhq-root-helper.log`. Its `root.toml` still names the test server over plain
+HTTP: whatever answers on `192.168.64.1:8471` on the Mac could have commands run as root in the VM.
+Pair it with a real server over HTTPS before `sudo launchctl enable system/dev.hyperhq.root-helper`.
+`~admin/hyperhq` has a new `runner.toml` (with the stand-in, also as `runner.toml.s5-standin`) and
+token; the old ones are next to them as `*.before-s5`. `~admin/hyperhq-install/s5`
+has the copied files. `/private/tmp/s5-target` and the link `/private/tmp/s5-link-…` are from the
+swap test (macOS may remove them). The Homebrew test added `hello`, the newer Homebrew and taps and the stash
+in the `tuist` tap. The LaunchAgent is still disabled, and `/etc` was not changed.
 
 After S4b-2: `/Library/HyperHQ` has the new launcher (cdhash `4b753ab0…`, with both grants). The two
 earlier ones are in `/usr/local/hyperhq-spike/launcher-backup` and `launcher-backup2`. The runner

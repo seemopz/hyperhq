@@ -13,12 +13,13 @@
 ## Global Constraints
 
 - Runner token `ghq_rk_<slug>_<hex>`; only the hash is stored; valid only on `runner/*` routes. The front forwards it to the worker as `authorization: Runner <token>` (never `Bearer`, which the worker treats as a service key).
+- Root token `ghq_rr_<slug>_<hex>` (from S5, a second one per runner): only its hash is stored, and it is valid only on `runner/root/*`. The runner token is not valid there.
 - Run tokens reach the front as `authorization: Run <token>` and are valid only on `GET mcp/tools` and `POST mcp/call`, which the front forwards to the worker's MCP socket (`cfg.worker_mcp_socket(slug)`). `internal` and `health` stay blocked.
 - Pairing code: one-time, 15 min; the VM password goes to the vault as worker-only `RUNNER_PASSWORD_<LABEL>`.
 - `runner/poll` long-poll ≤ 30 s; server: no poll for 60 s while the runner has a run → `StopReason::HostLost`, requeue without attempt; runner: no successful poll for 120 s → SIGTERM to the group, 10 s, SIGKILL, keep task folders, upload first on reconnect.
 - Event batches ≤ 1 s; every request body below the front's 16 MiB limit.
 - Protocol version: server accepts its own and the previous one.
-- `max_runs` default 1; with "agents may sudo" forced to 1.
+- `max_runs` default 1; with "agents may sudo" forced to 1 (no way around it; the stored value counts again when it is off).
 - An unsandboxed runner (`--no-sandbox`, test switch) gets jobs only when the worker runs with `dev = true`.
 - VM paths: `~/hyperhq/{runner.toml,token,tasks/<task>,chats/<chat>,memory/<agent>,runs/<run>}`; binary `/usr/local/hyperhq/bin/hyperhq`; CLIs `/usr/local/hyperhq/cli/<version>/`.
 - Company migrations from `033_runners.sql` on (claimed in the shared notes); shipped migrations are never edited.
@@ -48,11 +49,11 @@ Each slice is one branch and one PR, in this order. Slices S1–S3 are proven by
 | S2b | `feat/runner-remote-runs` | Claim, job bundle, events, exit, file uploads, stop/input as control messages, lost runner, `Crashed` without exit, task binding to runners, chats, version window, dev gate, folder-project refusal. Tested with a scripted runner client. | 2 d |
 | S3 | `feat/runner-binary` | `hyperhq runner` (OS-neutral): poll loop, run dir, clone, spawn, stream, control, exit, uploads, 120 s rule, cleanup. E2E against the real front with `fake-claude` and `--no-sandbox`. | 1.5 d |
 | S4 | `feat/runner-seatbelt` | `seatbelt_profile`, `sandbox-exec` launch, self-check, CLI version report, post-run process cleanup, briefing notes, macOS CI job, release asset + `HyperHQ Runner.app`. | 1.5 d |
-| S5 | `feat/runner-sudo` | `request_sudo` MCP tool, approval, root helper (`hyperhq runner --root`, own token), "agents may sudo". | 1 d |
+| S5 | `feat/runner-sudo` | `request_sudo` MCP tool, approval, root helper (`hyperhq runner --root`, own token), "agents may sudo". | 1.5 d |
 | S6 | `feat/mac-client` | `hyperhq mac setup|open|start|stop|pause|status|reset|upgrade|remove|sudo|password`, Softnet, privacy step. Tested against fake `tart`/`ssh`/`security` scripts. | 2.5 d |
 | S7 | `feat/runners-page` | Runners page (add/pairing code, pause, revoke, sudo, show password, open screen), docs (`architecture.md`, `ops/README.md`, `manual.md`), TODO follow-ups. | 1 d |
 
-Total ≈ 11.5 days plus the spike on `hq-ios`. Until S7, pairing on the real VM goes through the API (`POST runners`).
+Total ≈ 12 days plus the spike on `hq-ios`. Until S7, pairing on the real VM goes through the API (`POST runners`).
 
 ### Spec "Testing" checklist → slice
 
@@ -171,7 +172,7 @@ Stacked on S1 (`feat/runner-seams`) while #113 is open. Inert: no run starts on 
 Decisions (rulings, also in the ledger):
 - A runner mirrors a host: a unique `name` (`hosts::valid_label`) plus `labels`; the name counts as a label. Two runners may share a label (spec "two runners with one label"). The VM password is the worker-only secret `RUNNER_PASSWORD_<NAME>`.
 - The pairing code is a credential of its own, `ghq_rp_<slug>_<hex>`, sent as `Bearer` like the token. The front treats both prefixes as `Caller::Runner`, so no route goes unauthenticated.
-- Removing a runner deletes it (like hosts); there is no `revoked_ms`. `may_sudo` comes with S5 (migration 034).
+- Removing a runner deletes it (like hosts); there is no `revoked_ms`. The `sudo` setting comes with S5 (migration 035).
 - `runner/poll` answers at once in S2a (`{"jobs": [], "control": []}`); the ≤ 30 s long-poll arrives with jobs in S2b.
 
 ### Task 2a.1: Runners table and module
@@ -509,13 +510,394 @@ Branched from `fix/runner-after-spike`. Not pushed before S4b-1 is merged.
   does not keep injected libraries out), and the worker takes runner uploads and events up to
   16 MiB. Axum's default of 2 MB had lost larger results since S2b/S3.
 
-## S5: sudo (`feat/runner-sudo`) – outline
+## S5: sudo (`feat/runner-sudo`) – detailed
 
-- Migration: the next free company number (034 is `runs.runner`), `…_runner_sudo.sql`: `sudo_requests (id, runner_id, run_id, command, reason, status, output, created_ms, decided_ms)` (approval rows reuse the inbox).
-- MCP tool `request_sudo(command, reason)` (runner runs only) → approval → on approve the root helper fetches it (`POST runner/root/poll`, own token `ghq_rr_<slug>_…`), runs it as root in the run's workdir with a timeout, posts output; the tool call waits up to the approval timeout.
-- Homebrew refuses `brew install` as root (`check-run-command-as-root` in `brew.sh`, checked in 7.0.17), and runs have it read-only. The helper therefore has to run an approved `brew` command as `admin`, outside the run's sandbox. Test: an approved `brew install` runs as `admin`, other commands as root.
-- "agents may sudo": runner setting; the root helper writes/removes `/etc/sudoers.d/admin-nopasswd`; `max_runs` forced to 1 (higher only with a warning flag).
-- Tests: approve → output returned; deny → refusal; sudo on → `max_runs` 1; root token cannot poll jobs and vice versa.
+An agent on a runner asks for one command as root (`brew` as `admin`). An admin says yes, a root
+helper in the VM runs exactly that command, and the tool call returns its output.
+
+### Decisions (owner, 2026-11-30)
+
+1. **"Agents may sudo" lets `request_sudo` run without asking a person (5.6).** Every command still
+   goes through the helper (log, time limit, stop), and the helper never touches `/etc`. Scripts
+   that call `sudo` themselves do not work; the agent asks for the whole script instead. This
+   replaces the agreed sudoers rule, for this reason: on the developer's Mac (macOS 27.0.1, SIP
+   on), **Seatbelt does not start setuid programs, and `sudo` is one.** Tried with `top` and `ps`,
+   not with `sudo`: both fail with "Operation not permitted" even under `(allow default)`. There
+   the rule alone would only give root to what has left the sandbox. Not checked in the VM (27.2,
+   SIP off).
+2. **Only people who are company admins may say yes (5.2).** Root in the VM reaches every project's
+   runs there and the runner token. Other approvals can still be decided by anyone who may work
+   on the task.
+3. **The call waits up to 4 minutes for a person (5.2).** Then the run ends (`WaitingHuman`), and a
+   later yes wakes the agent, which makes the same call again. The woken run starts fresh: its
+   context, its `tmp` and the apps it opened are gone.
+4. **A command still running when its run is stopped or has ended is stopped (5.3, 5.5).** That can
+   leave an install half done.
+
+Not decided here, still open: whether private code may stay in the shared Cargo and npm caches.
+
+### Rules for this slice
+
+- **A yes covers one run of one command**, for this agent, task and runner, and counts for 24 hours.
+  Unlike with `approve`, the same command needs a new yes afterwards. Nothing is ever run twice
+  or retried automatically. If it is not known whether a command ran, the agent is told so.
+- **A command starts only while its agent's run is running and that run has called
+  `request_sudo`**, never by the yes alone.
+- **The helper trusts only its own files and the server.** The server URL, the user and the token
+  come from `/usr/local/hyperhq/root/` (root-owned, `0700`; files `0600`), never from
+  `~admin/hyperhq/runner.toml`, which `admin` can write. The user's uid and home come from the
+  user database, not from the runner's poll, which anyone with the runner token can fake. It listens on nothing.
+- **The yes covers the text of the command, not the files it uses.** A run can change a script or
+  a `.pkg` in its folder after the yes. The inbox says so.
+- **Tests never run as root, use `sudo` or write to `/etc`.** `--unprivileged` runs the helper in
+  tests as the current user and refuses to run as root. Without it, the helper refuses to run as
+  anyone else. Tests stop only processes they started, and the cleanup stays off.
+- No change to `mac/launcher`, no new crate, no `unsafe`.
+- **Numbers:** a call takes up to 240 s (our `mcp-stdio --url` gives up after 300 s), a command
+  600 s, then SIGTERM and SIGKILL 10 s later. The last 32 KiB of output are kept. The helper
+  counts as online for 60 s after a poll, which waits up to 25 s (2 s while a command runs).
+  According to Anthropic's docs, the CLI's own limits for stdio servers are longer, and `-p` does
+  not move the call to the background. Not tried (5.8).
+
+### Review focus for S5
+
+1. A root token on the runner's routes, or a runner token on the root routes: 401. → 5.1
+2. A request made to look like something else (line breaks, hidden characters, a tail that does
+   not show), or an `approve` call that claims to be `request_sudo`: never runs as root. → 5.2
+3. A yes used twice: two calls at once, a lost poll answer, a helper restart. At most one run of
+   the command. → 5.2, 5.3
+4. `repo` replaced by a link, before or after the check: refused, or the folder that was opened is
+   used. → 5.4
+5. A run that ends while its command waits or runs: a waiting one never starts, a running one is
+   stopped, and the cleanup does not count as done before that. → 5.3, 5.5
+
+### Task 5.1: Root token and records
+**Files:** new `db/migrations/company/035_runner_sudo.sql` (add to `db/mod.rs`) and
+`worker/sudo.rs`; `worker/runners.rs`, `worker/api.rs`, `front.rs`. 035 is claimed in the shared
+notes. It is free on `main`, in the open PRs and on every branch and worktree here.
+
+**Produces:**
+- `runners` gets `root_token_hash TEXT` (unique index), `root_last_poll_ms INTEGER` and `sudo
+  INTEGER NOT NULL DEFAULT 0`.
+- `sudo_commands`: `id` (primary key, references `approvals(id)` with `ON DELETE CASCADE`),
+  `runner`, `run_id` (the run that asked last), `command`, `reason`, `run_as` (`root`|`admin`),
+  `state` (`asked`|`parked`|`ready`|`running`|`done`), `workdir`, `exit_code`, `signal`, `note`,
+  `output`, `created_ms`, `finished_ms`, `delivered_ms`. The yes or no stays in the `approvals` row.
+- `runners::pair(…) -> Option<Paired { name, token, root_token }>`. `POST runner/pair` also returns
+  `root_token`, `ghq_rr_<slug>_<hex>`; only its hash is stored. `runners::by_root_token(c, token)`.
+  A new pairing replaces both tokens. A runner paired before S5 has no root token and has to be
+  paired again.
+- `RootCaller { name }`, read from `authorization: Runner <token>`. The front passes `ghq_rr_` on
+  like `ghq_rk_`, so only to `runner/*`. The worker tells them apart by the hash column.
+- `sudo::close_open(c, runner, note)`: every unfinished command becomes `done` with that note.
+  `pair` and `delete` call it (a new VM must not run the old one's commands).
+
+- [ ] Tests first: `pair_gives_two_tokens_and_a_new_pairing_ends_both`;
+  `the_root_token_opens_only_the_root_routes` (401 both ways, also through the front; 403/404 as
+  today outside `runner/*`); `pairing_again_and_deleting_close_open_commands`.
+- [ ] Run `cargo test --workspace sudo` and `… root_token`, see them fail, build it, see them pass.
+- [ ] Commit `feat(runner): root token and records for sudo commands`
+
+### Task 5.2: `request_sudo` and the decision
+**Files:** `worker/sudo.rs`, `worker/mcp.rs`, `worker/api.rs`, `worker/notify.rs`,
+`worker/scheduler.rs`, `telegram.rs`, `run/briefing.rs`, `web/src/views/Inbox.tsx`,
+`web/src/logic.test.ts`.
+
+**Consumes:** 5.1. **Produces:** `sudo::check(command, reason) -> Result<RunAs, String>`,
+`sudo::request(st, caller, command, reason) -> ApiResult<Value>` and `Scheduler::sudo_wake:
+Arc<tokio::sync::Notify>`.
+
+- **Offered** in `tools/list` only when the run has a runner (`RunCaller` gets `runner:
+  Option<String>`, from `runs.runner`). `dispatch` checks this too. Chats and mentioned agents do
+  not get it. If the helper is not online, the call fails at once and asks nobody.
+- **Text:** `command` is one line of printable ASCII, 1–1000 characters. Longer or other commands
+  go into a script. `reason` is 1–300 characters without control, zero-width or
+  direction-changing characters. `run_as` is `admin` if the first word is `brew` or
+  `/opt/homebrew/bin/brew`, else `root`. The whole line runs as that user, so a mistake here never
+  adds rights: `cd x && brew …` runs as root, and `brew` refuses.
+- **Find or create:** an undelivered row for the same task, agent, runner and command is used
+  again. If it is `asked`, `parked` or `ready`, its `run_id` becomes this run, and a `parked` one
+  without a decision is `asked` again. A `running` one keeps its `run_id`: otherwise a new run
+  would undo the cancel of the old run's command. A result from an earlier run says when the
+  command ran. An unused yes and a result nobody fetched are closed after 24 hours. Otherwise, in one transaction: an `approvals` row (`tool_name` `request_sudo`, `input`
+  `{command, reason, run_as, runner}`, `key` = its own id, so the unique index never joins two),
+  the `sudo_commands` row (`asked`), an inbox item of kind `sudo` and the audit entry `sudo.request`.
+  **Only a `sudo_commands` row makes it a sudo request,** never the tool name: an agent can give
+  `approve` any name.
+- **The wait** runs in a task of its own, so a dropped connection cannot leave it half done. It
+  looks again on `sudo_wake`, at least once a second. Each step is one transaction that checks the
+  old state:
+  - denied → "A person denied this." and the reason.
+  - allowed, and the run still running → `ready`, with the run's `workdir` from its job.
+  - `done` → exit code, signal, note and output, until `mcp-stdio` confirms that the CLI has them
+    (changed after the review, see below). Two calls at the same time get the same result.
+  - the run has ended → a pending row becomes `parked` and the task `blocked`, unless the task is
+    already done or cancelled.
+  - after 240 s: still pending → the same, and the run ends with `WaitingHuman`. If the
+    decision came first, the wait handles that instead. `ready` → `parked` and an error (the helper
+    did not take it; the yes stays valid). `running` → "still running, make the same call again for
+    the output"; the run goes on.
+- **When the worker stops,** a waiting call does not hold it up: `worker/mod.rs` drains the runs as
+  usual and then aborts the MCP server. The row stays `asked`. The requeued run makes the same
+  call and goes on with it.
+- **Deciding** stays `POST approvals/{id}/decide`. With a `sudo_commands` row, it needs a person
+  (`ActorKind::Human`) with `ManageCompany`, as well as today's checks. It wakes `sudo_wake`. It
+  starts a new run only when nobody waits (not `asked`, or the asking run is no longer running).
+  Otherwise the answer would start a second run. It closes the task's `sudo` inbox item once none
+  is pending, separately from `approval`.
+- **Inbox and messages:** kind `sudo`, so that `notify` asks the company's admins, not the
+  department lead or the task's creator. Text: `{agent} wants to run as {run_as} on {runner}:
+  {command}`, then the reason on its own line. Telegram buttons (`BUTTONS` and `DECISIONS` get
+  `sudo`, same route) only if the command is at most 300 characters and so shows in full. Add
+  `sudo` next to `approval` in the scheduler's check for a run that asked a person, in the check for
+  a review without a verdict, and in the rule for which inbox items cannot be dismissed
+  (`api.rs`, `"question" | "approval" | …`).
+- **Other readers of `approvals`** leave out rows that have a `sudo_commands` row: the query in
+  `notify::escalate` (otherwise a reminder about a Bash request could carry buttons that allow a
+  root command) and the one in `decide_approval` that decides whether to close the `approval` item.
+  Kind `sudo` is not escalated: the admins were asked at once.
+- **Web:** `list_approvals` adds `sudo: {runner, run_as, reason}` from the joined row, or null.
+  `toEntries` uses it, never `tool_name`: title `{agent} wants to run a command as root on mac`,
+  the reason, the command in full, and the note "Files this command uses can change until it
+  runs." The plain `sudo` inbox item is left out of the list, as `approval` is.
+- **Briefing:** the approval note's "call it again with exactly the same input" also fits here; say
+  that `request_sudo` then runs the command and returns its output. `MAC_NOTE` points to
+  `request_sudo` for root and `brew install`, says that `sudo` itself does not start, that files
+  for the command belong in the task folder, and that the same call fetches a missing output.
+
+- [ ] Tests first, in `mcp.rs` and `sudo.rs` (the test plays the helper through the database and
+  sets a short wait through a `WorkerState` field, default 240 s):
+  - `request_sudo_is_offered_only_on_a_runner` (not on the server, in a chat or when mentioned)
+  - `request_sudo_needs_an_online_helper` (no approval is created)
+  - `sudo_text_is_one_visible_line` (newline, tab, ESC, U+202E, U+200B, `é`, empty, 1001 chars)
+  - `brew_runs_as_admin_and_the_rest_as_root` (`brew install jq`, `/opt/homebrew/bin/brew x` →
+    admin; `brewx`, `cd x && brew y`, `sudo brew x` → root)
+  - `an_allowed_command_returns_its_output`, `a_denied_one_returns_the_refusal`
+  - `one_yes_is_one_run_of_the_command` (two calls at once: one result; a third call needs a new yes)
+  - `a_yes_is_bound_to_agent_task_runner_and_command_and_ends_after_a_day`
+  - `without_an_answer_the_run_ends_and_a_later_yes_wakes_it` (`waiting_human`, one queued run, its
+    call runs the command) and `a_yes_during_the_call_starts_no_second_run`
+  - `only_an_admin_decides_a_sudo_request` (member with `WriteTasks` 403, service key 403, admin ok)
+  - `a_new_run_gets_the_old_runs_result_but_does_not_keep_its_command_alive` (also: a result older
+    than a day is not returned)
+  - `an_approve_call_named_request_sudo_never_runs_as_root`
+  - `a_reminder_for_an_approval_never_carries_a_sudo_request` and
+    `a_pending_sudo_request_does_not_keep_the_approval_item_open`
+  - `sudo_requests_notify_the_admins` (not the lead; a `ref_id` only up to 300 characters)
+- [ ] Vitest: `a sudo request shows who runs what, where and why`; a plain approval named
+  `request_sudo` without `sudo` looks like any other.
+- [ ] See them fail, build it, see them pass: `cargo test --workspace sudo`, `pnpm test`. Look at
+  the inbox entry in the browser, with a 1000-character command and a long reason.
+- [ ] Commit `feat(runner): agents can ask for a command as root`
+
+### Task 5.3: Routes for the helper
+**Files:** `worker/api.rs`, `worker/sudo.rs`. **Produces** (both need `RootCaller`):
+- `POST runner/root/poll` `{"running": id|null, "wait_ms": n}` → `{"command": null | {"id",
+  "run_as", "command", "workdir"}, "cancel": bool}`, and sets `root_last_poll_ms`. A command goes out only
+  when none is `running` on this runner, the row is `ready` and its run is still running with this
+  runner. The same statement makes it `running`, so it is handed out at most once.
+- If the poll does not list the command that is `running` here, the command becomes `done` with the note
+  "The helper lost track of this command. It may have run, fully or in part." It is never sent again.
+- **`cancel`** is true once a stop was sent to the command's run (`Live.signalled`, read through a
+  new `Board::ending(run) -> bool`, which is also true when the run is not live), when the run is
+  no longer `running`, or when the command is not this runner's running one (paired again). Not
+  only after the exit report: that comes after all uploads and the cleanup. If the CLI exits by
+  itself, the command is stopped only after the exit report. `ready` commands use the same check.
+- `POST runner/root/commands/{id}/result` `{"exit_code", "signal", "note", "output"}` → 204, or 404
+  unless it is `running` on this runner. Adds the audit entry `sudo.done` (exit code, signal, note;
+  never the output) and wakes `sudo_wake`. The worker cuts `output` and `note` as well (32 KiB
+  and 500 characters): the helper's limits are not trusted.
+
+- [ ] Tests first: `a_command_is_handed_out_once` (two polls at once),
+  `a_command_whose_run_ended_is_not_handed_out`, `a_lost_command_is_done_and_says_so`,
+  `a_running_command_is_cancelled_when_its_run_is_stopped` (before the exit report) and
+  `…_when_its_run_ends`,
+  `results_come_only_from_the_runner_that_runs_it` (another runner, a late or second result: 404),
+  `long_output_is_cut_to_its_end`.
+- [ ] See them fail, build it, see them pass. Commit `feat(runner): routes for the root helper`
+
+### Task 5.4: The root helper
+**Files:** new `runner/root.rs`, new `mac/root-helper/dev.hyperhq.root-helper.plist`, `main.rs`,
+`runner/mod.rs`, `scripts/package-macos.sh`, `tests/runner.rs`, `tests/launcher.rs`.
+
+**Produces:** `hyperhq runner --root`, and `--root --unprivileged --home <dir>` for tests.
+`--root` cannot be combined with `--no-sandbox` or `--launcher-pid`. Code:
+`runner::root::run(unprivileged: Option<&Path>, shutdown) -> anyhow::Result<()>`.
+
+- **Files:** `/usr/local/hyperhq/root/{root.toml,token}` (with `--unprivileged`
+  `<home>/hyperhq-root/`). `root.toml`: `server`, `user`, `allow_http` (default false), unknown
+  keys refused. The folder and both files must belong to the helper's user, be no links and be
+  closed to group and others; each file is checked on the opened file. Without `allow_http`, only
+  `https://` is taken (otherwise anyone on the way could send commands as root). No redirects.
+  `user` must exist and must not be root.
+- **Working directory:** `fn open_workdir(home: &Path, workdir: &Path) -> anyhow::Result<OwnedFd>`.
+  It must be below `<home>/hyperhq/tasks/`, with plain names only. At its start, the helper resolves
+  the home from the user database once (`canonicalize`; the parent of a real home belongs to root,
+  and the tests' homes lie below `/tmp`, which is a link on macOS). It opens every folder of
+  that path and below it with `openat` and `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`. The helper calls `fchdir` on the
+  result, starts the command (which inherits the folder) and goes back to `/`. A path passed to
+  `current_dir` would be looked up again, and a run could swap it in between. The helper runs one
+  command at a time, so changing its own folder is safe; that is why tests run it as its own process.
+- **Command:** `/bin/sh -c <command>`, environment cleared, stdin `/dev/null`, its own process group,
+  stdout and stderr in one pipe.
+  - root: `HOME=/var/root`, `USER` and `LOGNAME` `root`, `PATH=/usr/bin:/bin:/usr/sbin:/sbin`. No
+    Homebrew and no `/usr/local/bin` (both `admin`'s), no `TMPDIR`.
+  - admin: uid of `user`, gid of the group `admin` (casks write to `/Applications`;
+    according to std's docs, `uid` drops all other groups, and `groups` is not stable; checked in 5.8), `HOME`, `USER` and `LOGNAME` of `user`, the same `PATH` plus
+    `/opt/homebrew/bin` at the end. No `sudo` or `su` in between: signals reach the command
+    directly, and no login file is read. It is outside the sandbox. `fn spec(run_as, user) -> Spec
+    { ids: Option<(u32, u32)>, env }` is pure, so both cases can be tested without root.
+- **Ending:** on the time limit, on `cancel` and when the helper stops: SIGTERM to the group, 10 s,
+  SIGKILL. After every command, SIGKILL to what is left of its group. Then the output is read for
+  at most 2 s more, because a process that left the group can keep the pipe open. The note says
+  what happened ("stopped after 600 s", "stopped: its run ended", "ended by signal 9", "could not
+  start: …"). Polls go on while a command runs, so `cancel` arrives within about 2 s.
+- **Result:** sent until the server takes it or answers 4xx; until then, polls still list the
+  command and no new one starts. When the helper stops, it ends the command and tries to send the
+  result for up to 5 s. After that, the next helper's first poll reports it as lost.
+- **LaunchDaemon:** `dev.hyperhq.root-helper`, `RunAtLoad`, `KeepAlive`, `ExitTimeOut` 30, log in
+  `/var/log/hyperhq-root-helper.log`. No `Umask`: approved commands would inherit it. The log gets
+  ids, exit codes and notes, not commands or output. The package script includes the plist. S6
+  installs it; until then, that is done by hand.
+- **Known limits (in the code and the spec):**
+  - A process that leaves the command's group (a daemon, for example) is not stopped. If it runs as
+    root, it stays; a person approved its start. If it runs as `admin`, the cleanup ends it.
+  - If the helper is killed (only root can do that) or crashes, its command may go on. The agent is told that it
+    may have run.
+  - A run can kill commands that run as `admin` (SIGKILL leaves the sandbox). The result then says
+    "ended by signal 9". A run cannot signal root's commands or the helper.
+  - A command that runs as root can set the owner's marker, change the runner or get its token.
+    That is part of saying yes to it.
+
+- [ ] Unit tests first: `the_workdir_is_opened_without_following_links` (a link as `repo`, the task
+  folder or `tasks`; `..`; outside `tasks/`; another home; a plain folder is accepted),
+  `a_folder_swapped_after_opening_is_not_used` (rename the opened folder and put a link in its
+  place; the open folder still has the old inode), `admin_and_root_get_their_own_ids_and_environment`,
+  `files_others_can_read_or_replace_are_refused` (mode, link, folder mode),
+  `only_https_unless_allowed`, `helper_refuses_the_wrong_user` (pure: `(uid, unprivileged)`).
+- [ ] E2E in `tests/runner.rs`, with the real front, worker and runner and the helper as its own
+  process with `--unprivileged`:
+  - `an_approved_command_runs_in_the_task_folder_and_its_output_returns`: `pwd; echo out; echo err
+    >&2; exit 3`, returned with its folder, both outputs and exit code 3. `env` shows nothing of the
+    helper's environment (a canary variable set on the helper is missing).
+  - `stopping_the_run_ends_its_command`: the command writes its pid and starts a `sleep` in its
+    group; after Stop, both are gone within 15 s. The test looks at and ends only these pids.
+  - `a_restarted_helper_does_not_run_a_command_again`: the command adds a line to a file and
+    sleeps; after the helper is killed and started again, there is one line and the agent is told
+    that it may have run. The test ends the leftover sleep it started itself.
+  - The time limit is a unit test of `execute(…, limit)` with a `sleep` and a short limit, not a
+    flag. `fake-claude` gets a new scenario that calls `request_sudo` with the task description as
+    the command (code in `crates/fake-claude/src`; recorded fixtures stay as they are).
+- [ ] `plutil -lint` checks the new plist. The other tests run on Linux and macOS. The macOS job gets
+  a little longer (estimate under 10 s, plus building); tell the owner the measured time before
+  the push.
+- [ ] See them fail, build it, see them pass. Commit `feat(runner): root helper for approved commands`
+
+### Task 5.5: The cleanup waits for approved commands
+**Files:** `runner/cleanup.rs`. **Produces:** `fn helper_command(now: &[Proc], exe: &str) ->
+Option<&Proc>`: a process of any user below a process with uid 0 whose real path is the runner's own
+program.
+- `clean()` checks this for every list, **before** "nothing is left", the owner's marker and any
+  signal. If it finds one, it fails with "an approved command is still running": the notes stay,
+  the runner takes no new work and tries again before each poll. The exit report still goes out,
+  which is what makes the server cancel the command, so the two do not wait for each other.
+- So the cleanup never kills an approved `brew` halfway; only the helper stops it. What `brew`
+  leaves running as `admin` outside the helper (`brew services start`, for example) is ended like
+  everything else the run left. What root leaves running stays (as today). Files stay in both cases.
+- A run cannot fake such a helper: it would need a process with uid 0. Programs of the same name
+  that belong to `admin` do not count.
+
+- [ ] Tests first (made-up lists, no signals): `an_approved_command_blocks_the_cleanup` (root's and
+  `admin`'s, a grandchild too, and also with the owner's marker set),
+  `only_roots_helper_counts` (the same path with uid 501, another path with uid 0, the helper
+  without children), `what_brew_leaves_behind_is_ended` (parent launchd).
+- [ ] See them fail, build it, see them pass. Commit `fix(runner): clean up only after approved commands ended`
+
+### Task 5.6: "Agents may sudo"
+**Files:** `worker/runners.rs`, `worker/remote.rs`, `worker/api.rs`, `worker/sudo.rs`.
+- `sudo: bool` (default false) in `runners::Settings`, `Runner` and `RunnerPatch`, with
+  the audit entry `runner.set`. Only admins can change it, as with all runner settings.
+  `Runner::room() -> u32` is 1 while it is on, else `max_runs`, and `Board::claim` uses it. The
+  stored `max_runs` stays and counts again after switching off. The outline's "higher only with a
+  warning" is dropped: nothing needs it, and it would be a way around the limit. API only until S6/S7.
+- **While it is on,** the `approvals` row starts as `allowed` with `decided_by` NULL (so it is not in anyone's
+  timeline), without an inbox item. The audit entry `sudo.request` says `"auto": true`. This only
+  happens with at most one run on the runner (`Board::in_use`); if others were already running when
+  the setting was switched on, a person is asked. Everything else is as in 5.2–5.5. Switching it
+  off affects new requests; a command already allowed may still run (within 24 hours).
+
+- [ ] Tests first: `agents_may_sudo_leaves_room_for_one_run` (3 → 1 → 3) and
+  `only_admins_change_agents_may_sudo`, `with_agents_may_sudo_nobody_is_asked` (output
+  returned, audit has `auto`, no inbox item) and `with_a_second_run_active_a_person_is_asked`.
+- [ ] See them fail, build it, see them pass. Commit `feat(runner): agents may sudo`
+
+### Task 5.7: Review and docs
+- [ ] Independent review of the whole branch against "Rules for this slice" and "Review focus for
+  S5". Fix the findings, each with a test.
+- [ ] `docs/architecture.md`: the root helper and what an approval covers. `TODO.md` item 7: S5 done.
+  Then `cargo test --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace
+  --all-targets -- -D warnings`, and in `web/` `pnpm test`, `pnpm typecheck` and `pnpm build`.
+- [ ] Commit `docs(runner): root helper and sudo approvals`. Ask before the push (with the macOS
+  job's time), then open the PR.
+
+**Changed after the review:** the helper asks the server once more before each start. The runner
+looks for an approved command again after its exit report, also without notes. An unanswered request
+ends its run even when the call's connection is gone. Removing a runner says that a started command
+may have run. Sudo requests show in an admin's inbox whatever their department.
+
+**Decided by the owner (2026-12-01):** `delivered_ms` is set only when `mcp-stdio` has written the
+result to the CLI and confirmed it (`POST mcp/ack`). Before, a lost answer and the same call again
+made a new request, which "agents may sudo" ran without a person. The PR is opened before 5.8,
+which has to be done before the merge.
+
+**Known limits:**
+- "Confirmed" means written to the CLI, not used by it. If the CLI ends before it uses the result,
+  or cancels or drops the call but goes on, the same call is a new request. "Agents may sudo" then
+  runs it without a person. What the CLI does on a cancel was not tested.
+- New work can start beside an approved command for a short time, until the helper's next poll
+  stops it (plus up to 10 s): when the run ends between the helper's last question and the start,
+  or when a job that was already fetched starts its CLI. With `max_runs` above 1, a run's second
+  look is also skipped while another run's cleanup is going on. Nothing runs twice or without a yes.
+- If the agent makes the same call again in the 300 ms before its unanswered run is stopped, a yes
+  in that time can still start the command in that run, which is then not started or stopped partway.
+
+**Changed after the second review (2026-12-01, `44d9bb3..9a96821`, nothing critical or important):** a
+yes after a request was parked no longer makes its command ready for another call of the ending run.
+Two tests that hung when their rule was broken now fail.
+
+### Task 5.8: On the VM (only with the owner's OK, before the merge)
+Ask for the VM first, then separately for the install as root, for the test package that `brew`
+installs, and for a run with the real `claude` CLI (it uses the owner's subscription). Stop below
+10 GB free on the Mac. Test server as in 4b2.5, with `allow_http = true`. Keep the old runner binary
+aside, do not change the launcher or the privacy database, delete nothing, and shut down from
+inside. Note the hash, mode and owner of `/etc/sudoers.d/admin-nopasswd` before and after: they
+must be the same.
+- [x] **First, read only:** `top` under `(allow default)` (does Seatbelt refuse setuid programs
+  here too?).
+- [x] `id -u; pwd` gives 0 and the task folder. A denied command is refused. `admin` can neither read
+  the token nor signal the helper.
+- [x] `brew install` of a small formula runs as uid 501 and works without the other groups; `brew`
+  after `cd … &&` runs as root and refuses. Not planned: a cask.
+- [x] `repo` replaced by a link after the yes but before the command starts: refused. (Done with the
+  task folder instead of `repo`.)
+- [x] Stop during a root command, then during one that runs as `admin` (a long `brew` command): both
+  end. The runner says it is blocked until then, cleans up and takes the next run. `kill -9` from a
+  run ends the `admin` command (the result says so), but not root's.
+- [x] `launchctl bootout` of the helper during a command, then start it again: the command is
+  gone, nothing runs twice, and the agent is told.
+- [x] No answer for 4 minutes: the run waits, and a later yes wakes it and runs the command. Once
+  with the real CLI: a call that waits about 4 minutes returns its result and does not move to
+  the background.
+- [x] Write the results, also what was not tested, into `docs/spikes/mac-runner-vm.md`, with what is
+  left in the VM. Commit `docs(runner): sudo approvals on the VM`
+
+**Done (2026-12-01),** with a stand-in for the CLI and one run with the real one (allowed after
+230.5 s). The long `admin` commands only started with `brew --version`, and the groups of a process
+as `admin` were not checked. The helper in the VM is switched off but still installed. Results, also
+what was not tested: `docs/spikes/mac-runner-vm.md`.
+
+**Estimate:** about 1.5 days, not 1 (5.1–5.3 half a day, 5.4–5.5 half a day, 5.6–5.8 half a day),
+without waiting times.
 
 ## S5b: Click command (`feat/runner-ui`) – outline, before S6
 
@@ -524,6 +906,11 @@ Accessibility API (System Events fails in the sandbox). Write a short design fir
 output and how to address elements. Test typing on the VM. Then update `MAC_NOTE`.
 
 ## S6: Mac client (`feat/mac-client`) – outline
+
+From S5: setup installs `dev.hyperhq.root-helper.plist` in `/Library/LaunchDaemons` and
+`/usr/local/hyperhq/root/{root.toml,token}` (root-owned, folder `0700`, files `0600`, without
+`allow_http`). The token is `root_token` from the pairing answer. `status` shows whether the helper
+is online.
 
 From S4b-2: setup writes `cleanup = true` into `runner.toml`, makes sure `/usr/local/hyperhq` belongs
 to root, and `open` sets the marker `/usr/local/hyperhq/in-use` (as root, `touch`) before it opens

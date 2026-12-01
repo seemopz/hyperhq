@@ -1,6 +1,6 @@
 # Remote runner on macOS – design
 
-Date: 2026-11-20, revised 2026-11-22 and 2026-11-29 (after the spike, `docs/spikes/mac-runner-vm.md`) · Branch: `vakium/mac-runner-design-a25045` · TODO item 7
+Date: 2026-11-20, revised 2026-11-22 and 2026-11-29 (after the spike, `docs/spikes/mac-runner-vm.md`; sudo for S5, agreed 2026-11-30) · Branch: `vakium/mac-runner-design-a25045` · TODO item 7
 ("Remote runner on macOS"). Builds on remote hosts (#98, `2026-11-19-remote-hosts-design.md`)
 and the task-to-host binding (#105, `task_hosts`).
 
@@ -95,18 +95,29 @@ can do anything inside the VM. The VM stays the boundary to the owner's Mac.
   `HOST_KEY_*`: no run ever receives it), which the runners page shows to admins ("Show
   password") for Screen Sharing from the browser. The client sends it along with the pairing
   code; the runner token cannot read it, because a process escaped from a run could read that
-  token. Screen Sharing logs in as `admin` with it. Without this a run could `sudo` its way out of
-  every sandbox.
+  token. Screen Sharing logs in as `admin` with it. Without this, anything that runs outside
+  the sandbox could become root. (Seatbelt kept runs from starting
+  setuid programs on the owner's Mac, see Evidence; not checked in the VM.)
 - **sudo for agents goes through an approval by default.** Agents sometimes need root (install a
   built `.pkg`, a LaunchDaemon or system extension of the app under test, `xcode-select`,
-  `/etc/hosts`, certificates). The agent calls the MCP tool `request_sudo(command, reason)`; the
-  owner sees the exact command as an approval in HyperHQ; once approved, a small root helper in the
-  VM runs it and the output goes back to the agent. A runner setting **"agents may sudo"**
-  (runners page or `hyperhq mac sudo on|off`) makes the root helper put the `NOPASSWD` rule back
-  instead, and take it away again when switched off – no password involved; then `max_runs` is forced to 1 (higher only with a warning),
-  because parallel runs with root collide (`xcode-select`, `simctl erase all`, a `.pkg` over the
-  app the other run tests) and one prompt-injected run could read the other's secrets. The way
-  back from any damage is `hyperhq mac reset`.
+  `/etc/hosts`, certificates). The agent calls the MCP tool `request_sudo(command, reason)`. A
+  person sees the exact command as an approval in HyperHQ. After a yes, a small root helper in the
+  VM runs it, and the output goes back to the agent. A yes covers one run of that command, not the
+  contents of the files it uses, which a run can still change. **Owner's decisions
+  (2026-11-30):** only people who are company admins may say yes; the call waits up to 4 minutes
+  for them, then the run ends and a later yes wakes the agent; a command still running when its
+  run is stopped or has ended is stopped.
+- **"Agents may sudo"** is a runner setting (runners page or `hyperhq mac sudo on|off`). While it is
+  on, `max_runs` counts as 1, because parallel runs with root collide (`xcode-select`, `simctl
+  erase all`, a `.pkg` over the app the other run tests) and one prompt-injected run could read the
+  other's secrets. There is no way around that limit. The way back from any damage is
+  `hyperhq mac reset`. **While it is on, `request_sudo` runs
+  without asking a person** (owner, 2026-11-30). Commands still go through the helper, with its
+  log, time limit and stop, and nothing changes in `/etc`. Scripts that call `sudo` themselves do
+  not work; the agent asks for the whole script instead. The first idea, a `NOPASSWD` rule that
+  the helper writes and removes, would only help what has left the sandbox: on the owner's Mac,
+  Seatbelt does not start setuid programs such as `sudo` (see Evidence; not checked in the VM,
+  where SIP is off).
 - **All runs of a task bound to a runner go to that runner**, including agents without `run_on`
   (reviewers, mentioned agents, leads) (owner left it to this recommendation, 2026-11-22). There
   is one working copy, in the VM, and a reviewer can try the app in the Simulator itself. A task is bound by its first runner run and stays bound until it is closed or the runner is
@@ -321,7 +332,9 @@ change does: stream it (`tar | ssh 'sudo tar -x'`); a `--dir` share breaks Xcode
 /usr/local/hyperhq/bin/hyperhq-procs  lists processes for the cleanup (root-owned)
 /usr/local/hyperhq/in-use             the owner's marker (root-owned)
 /usr/local/hyperhq/cli/<version>/     pinned claude CLI versions (root-owned)
-/Library/LaunchDaemons/…root-helper   root helper for approved sudo commands (root-owned)
+/usr/local/hyperhq/root/              root.toml and the root token (root-owned, 0700/0600)
+/Library/LaunchDaemons/dev.hyperhq.root-helper.plist
+                                      root helper for approved sudo commands (root-owned)
 ~admin/hyperhq/runner.toml            server URL, label (0600)
 ~admin/hyperhq/token                  runner token (0600)
 ~admin/hyperhq/tasks/<task>/          task folder: repo/ (clone from origin), results/
@@ -361,13 +374,33 @@ outside the sandbox could replace it and become root (from reading the files, no
 more files like this one. Until then the VM gets only test tasks without real secrets.
 
 **Root helper.** A LaunchDaemon (`hyperhq runner --root`) with its own token (root-only file,
-scope: this runner's approved sudo commands). It does not listen locally: it fetches approved
-commands from the server itself, so nothing in the VM can hand it a command. It runs each as root
-in the run's working directory with a timeout and posts the output, which the server returns to
-the agent's `request_sudo` call (the call waits up to the approval timeout). It also applies the "agents may sudo" setting it
-receives from the server: writes or removes `/etc/sudoers.d/admin-nopasswd`. Exception: Homebrew
-refuses `brew install` as root, so the helper runs an approved `brew` command as `admin`, still
-outside the run's sandbox.
+valid only on `runner/root/*`). It does not listen locally: it fetches approved commands from the
+server itself, so nothing in the VM can hand it a command. The server URL, the user and the token
+come from its own root-only folder. The user's home comes from the user database, because
+`admin` can write `runner.toml` and whoever has the runner token can fake the home it reports. It
+takes only `https://`.
+
+It runs one command at a time with `/bin/sh -c`, a fixed environment, the system `PATH` and a limit
+of 10 minutes, as root in the run's working directory. Runs can write that folder. So the helper
+opens every folder below the resolved home without following links and starts the command in the folder it
+opened. A folder swapped after that has no effect. A command starts only while its run is
+still running and has called `request_sudo`, and the server hands it out at most once. Right before
+the start, the helper asks the server once more, because its answer can be old (the VM slept). If the
+helper restarts or an answer is lost, the command is not run again, and the agent is told that it
+may have run.
+
+Exception: Homebrew refuses `brew install` as root. If the first word is `brew`, the whole line
+runs as `admin` (with the group `admin`), outside the run's sandbox. A run can kill such a command
+(SIGKILL leaves the sandbox), but not root's commands or the helper.
+
+**When its run is stopped or has ended, the command is stopped** (if the CLI exits by
+itself, only after the exit report): SIGTERM to its group, SIGKILL after 10 s.
+The cleanup after a run never ends a command that still runs below the helper. It fails instead, so
+the runner takes no new work until the helper has stopped the command. It looks again after the
+server has taken the exit report, because a command can be handed out until then. After that, what `brew` left
+running as `admin` is ended like everything else the run left. Processes of root that left the
+command's group stay, and so do all changed files. A command that runs as root can also set the
+owner's marker, change the runner or read its token: that is part of saying yes to it.
 
 **Known limit:** a process a run starts through LaunchServices (`open App.app`) or `launchctl
 submit` is started by launchd, outside the run's Seatbelt profile, as `admin`. Opening the built
@@ -385,7 +418,7 @@ lists those processes in the runner's log, so it never closes the owner's window
 from a marker (owner, 2026-11-29): `/usr/local/hyperhq/in-use`, which `hyperhq mac open` sets and
 which counts for 8 hours. Input or a Screen Sharing connection may be faked by a run. The marker
 has to belong to root: the processes to end run as `admin` outside the sandbox and could create
-one that `admin` can write. With "agents may sudo" on, they can create it anyway. The cleanup is
+one that `admin` can write. A command that runs as root can create it anyway. The cleanup is
 off unless `runner.toml` says `cleanup = true`, which only setup writes, so a runner started on a
 developer's Mac never ends their programs. The
 runner token only lets its holder take this runner's jobs, and the owner can revoke it. The VM is
@@ -397,8 +430,11 @@ New routes under the company API, behind the front's existing proxy, authenticat
 runner token (`ghq_rk_<slug>_…`, a new key kind next to service keys, scoped to runner routes
 only, revocable on the runners page):
 
-- `POST runner/pair` – called by the Mac client: pairing code and VM password → runner token
-  (code: one-time, 15 min; the password goes to the vault).
+- `POST runner/pair` – called by the Mac client: pairing code and VM password → runner token and
+  root token (code: one-time, 15 min; the password goes to the vault).
+- `POST runner/root/poll` and `POST runner/root/commands/{id}/result` – for the root helper, with
+  its root token (`ghq_rr_<slug>_…`): the next approved command, whether to stop the current one,
+  and the result. The runner token does not work there, nor the root token elsewhere.
 - `POST runner/poll` – long-poll (≤ 30 s). Body: version, OS, CLI versions, sandbox self-check,
   VM IP, free disk, current runs. Answer: nothing, a new job, or control messages for current
   runs (stop with signal, chat input). Every poll is the heartbeat.
@@ -411,7 +447,7 @@ only, revocable on the runners page):
 
 The CLI reaches HyperHQ's MCP tools through `hyperhq mcp-stdio --url <front>/api/company/mcp
 --token-file <run dir>/token`: the same bridge as today, over HTTPS instead of the worker socket.
-The front opens `mcp/tools` and `mcp/call` to the outside for run tokens only (the worker checks
+The front opens `mcp/tools`, `mcp/call` and `mcp/ack` (a result arrived) to the outside for run tokens only (the worker checks
 them as today); `internal` and `health` stay blocked.
 
 **Lost connection.** Server: no poll for 60 s while the runner has a run → `StopReason::HostLost`,
@@ -473,9 +509,14 @@ refused, of the signals only SIGKILL reaches processes outside.
   agent's `run_on`; it waits for that runner, never runs on the server meanwhile. Two runs of one
   agent at once (a chat and a task, or two runners with one label) both upload memory: last upload
   wins, as for two concurrent local runs today.
-- **sudo approvals**: `request_sudo` is a new MCP tool, offered only on runners. It creates an
-  approval with the command, reason, run and runner (the existing approval flow and inbox); on
-  approve the root helper gets it on its next poll.
+- **sudo approvals**: `request_sudo` is a new MCP tool, offered only in task runs on runners, not
+  in chats. It creates an approval with the command, reason, run and runner. It uses the existing
+  decision route, but an inbox kind of its own, so that the admins are asked. A command is one line
+  of printable ASCII (up to 1000 characters), so nothing in it can be hidden. The root helper gets
+  it on its next poll. If the helper is not online, the call fails at once. Only a row in
+  `sudo_commands` makes an approval a sudo request, never the tool name, which an agent can choose
+  when it calls `approve`.
+- **Paths**:
   `process_setup` and `write_mcp_config` take a `Place` (`Local` or `Runner { home }`) and render
   every path the run sees for that place; `stdio` connectors are dropped with a
   `connector_missing` inbox item; the briefing gets the Xcode note and "you have a screen: use
@@ -521,6 +562,11 @@ Seatbelt, on the owner's MacBook Air M4 (macOS 27.0.1, Xcode 27.2, iOS 26.5 runt
 - SBPL: last matching rule wins; paths must be real (`/private/var/folders/…`).
 - SSH: a silent remote process survives a killed client (ppid 1); `ClientAliveInterval` off; the
   owner's `sshd_config.d` forbids forwarding (reasons against SSH-in, see Approaches).
+
+- Setuid programs do not start under Seatbelt (macOS 27.0.1, SIP on, 2026-11-29; tried with `top` and `ps`,
+  never with `sudo`): "Operation not permitted", even under `(allow default)`. With `(allow
+  process-exec (literal "/usr/bin/top") (with no-sandbox))`, `top` starts. SBPL does not know
+  `forbidden-exec-sugid`. Not checked in the VM yet (S5).
 
 VM, 2026-11-22, Tart 2.42, `macos-tahoe-vanilla:26.6.2`, 6 vCPU, 10 GB, on the same MacBook:
 
@@ -576,13 +622,16 @@ attempt and the task waits for it; a reconnecting runner uploads before it takes
 without exit report on a healthy runner counts as `Crashed`; a runner one protocol version behind
 still runs, two behind waits; a missing CLI version waits; a folder-project task is refused; a
 reviewer without `run_on` on a bound task runs on that runner; `request_sudo` creates an approval
-and returns the helper's output, a denied one returns the refusal; "agents may sudo" forces
-`max_runs` to 1. macOS CI: the real profile test.
+and returns the helper's output, a denied one returns the refusal; a yes runs the command at most
+once; the runner token and the root token do not work on each other's routes; the helper does not
+follow links to the working directory; a command is stopped when its run ends; "agents may sudo"
+forces `max_runs` to 1. No test runs as root, uses `sudo` or writes to `/etc`. macOS CI: the real
+profile test.
 
 ## Estimate
 
-About 10 days: runner protocol and worker integration incl. task binding 3, runner in the VM
-(launcher, sandbox, clone, upload, cleanup) 2, root helper and sudo approvals 1, Mac client incl.
+About 10.5 days: runner protocol and worker integration incl. task binding 3, runner in the VM
+(launcher, sandbox, clone, upload, cleanup) 2, root helper and sudo approvals 1.5, Mac client incl.
 Softnet 2.5, runners page and open-screen link 0.5, tests and docs 1. Plus the spike.
 
 Depends on #105 (`task_hosts`), still an open PR when this was written; the runner binding
