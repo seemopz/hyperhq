@@ -231,7 +231,7 @@ Notices show a kind, a message, a count if it happened several times, **Open tas
 
 | Notice | Meaning | What to do |
 |---|---|---|
-| **question** | An agent asked a question. Its task is `blocked`. | Open the task and answer with a comment. Your comment closes the question and wakes the agent. |
+| **question** | An agent asked a question. Its task is `blocked`. | If the question has options, click one: each says what it leads to, and the agent's recommendation is highlighted. In the inbox you can undo the click for 6 seconds. The click posts **Answer: …** as your comment. Or open the task and answer with a comment in your own words. Your comment closes the question and wakes the agent. |
 | **delivery review** | An agent wants to give a task to a person (see [Review before delivery](#review-before-delivery)). | Click **Let through** or **Reject**. Rejecting cancels the task. |
 | **task assigned** | Someone gave you a task. | Open it. |
 | **reminder** | A task of yours is due within a day, or due now. | Open it. |
@@ -449,7 +449,7 @@ Report what you changed and why.
 | `limits.max_run_min` | no | minutes, default `60`, `0` = off | Longest run. |
 | `limits.chat_idle_min` | no | minutes, default `10` (`0` means 10) | A live chat closes after this much quiet. |
 | `retry` | no | `{ mode: backoff, notify_after: 3 }` (default) or `{ mode: fixed, attempts: N }` | What happens after a failed run, see below. |
-| `ask_human` | no | `block` (default) or `assume` | `block`: a question ends the run, blocks the task and waits for a person. `assume`: the question is recorded as an assumption and the agent goes on. |
+| `ask_human` | no | `block` (default) or `assume` | `block`: a question ends the run, blocks the task and waits for a person. `assume`: the question is recorded as an assumption and the agent goes on, with its recommended option if it gave options. |
 | `budget.monthly_tokens` | no | number, at least 1 | The agent's monthly token budget. To stop an agent, pause it instead. |
 | `session` | no | `fresh` (default) or `resume` | `resume` continues the agent's previous CLI session on this task, and falls back to a fresh run if that fails. |
 | `avatar` | no | 1 to 64 characters | Seed of the agent's pixel avatar; without it the name is the seed. **↻ reroll** on the agent's page sets a new one. |
@@ -994,6 +994,7 @@ Replying in Telegram:
 - Reply (Telegram's reply function) to a notification about a task. Your text becomes a comment on that task, written as you, with your rights. If the agent has an open question on the task, the comment answers it, and the bot says so.
 - You can also answer without replying, unless a chat with an agent is open (see below). If one question sent to this chat is open, your next message answers it, and the bot says which question it was. If several are open (or the question is newer than your message or was asked again in other words), the bot lists up to eight with a numbered button each: press the number your message answers. For an older question, reply to its notification. Nothing is posted before you press, or when no question is open. Commands such as `/help` are never posted; a path such as `/dev/sda1` is a normal answer.
 - Approvals, plans, mail drafts, gate requests, agent changes and delivery reviews come with two buttons (**Allow**/**Deny**, **Approve**/**Reject**, **Send**/**Discard**, **Approve**/**Deny**, **Apply**/**Reject**, **Let through**/**Reject**). A press decides as you, with your rights, exactly like the inbox; the bot answers and removes the buttons once it is decided. A reason cannot be given from Telegram. The buttons need a connected (not typed-in) chat. The message shows a plan's summary but not its steps, a mail's recipients and subject but not its text, a gate request's action but not its detail, and a delivery review's task title: open the link to read them first. A request too long for the message comes without buttons, and so do an agent change that gives the agent anything new (a right, secret, host, connector, skill, more budget or limits, another model, role or manager) and a proposed new agent: decide those in HyperHQ, where you see the AGENT.md. A gate that decides for itself answers a press with "decided at the gate itself".
+- A question with options has one button per option; ★ marks the agent's recommendation. A press posts **Answer: …** as your comment, and the buttons go. If the question was answered or asked again in the meantime, nothing is posted. You can still answer in your own words. A question too long for the message comes without buttons.
 - A reply decides nothing: use the buttons, or decide in HyperHQ. The bot says so and links to it.
 - Changing your password removes the Telegram link, like your other sessions, and ends an open chat with an agent in Telegram. Connect again afterwards.
 - If you sign in through LDAP, each reply or other message checks the directory first: someone no longer in the company's groups cannot comment or chat from Telegram either. If the directory cannot be reached, it goes ahead with your roles as they were.
@@ -1081,7 +1082,7 @@ A `blocked` task only runs again after a person acts (comment, reopen, assignmen
 | `propose_plan` | Propose 1 to 30 sub-tasks at once for approval. A step may name a `department` to hand it over. The run ends; the agent is woken with the decision. | Not for mentioned agents. |
 | `list_inbox` | List the tasks waiting in its department's inbox. | Only for the agent that leads a department. |
 | `triage` | Give an inbox task to an agent or a person of its department, optionally in one of its projects. | Only the lead agent, only untriaged tasks of its own department. |
-| `ask_human` | Ask a person. With `block`: the run ends, the task is `blocked`, the answer wakes the agent. With `assume`: recorded as an assumption. | A mentioned agent only posts the question in the thread. |
+| `ask_human` | Ask a person, optionally with 2 to 4 options and a recommended one. With `block`: the run ends, the task is `blocked`, the answer wakes the agent. With `assume`: recorded as an assumption (the recommended option, if there are options). | A mentioned agent only posts the question in the thread. |
 | `report` | Set the short report posted to the thread when the run ends. | |
 | `send_mail` | Write an e-mail draft. A person sends or discards it. | Not for mentioned agents. Never sends by itself. |
 | `request_approval` | Ask the company's approval gate for something risky. The run ends; the agent is woken with the decision. | Not for mentioned agents. Needs a gate. |

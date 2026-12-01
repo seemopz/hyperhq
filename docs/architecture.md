@@ -201,7 +201,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `instance_audit` | 002 | Append-only (triggers abort UPDATE/DELETE) log of instance actions. |
 | `cli_versions` | 003 | Installed CLI versions: `candidate` / `active` / `previous` / `failed`. |
 | `user_channels` | 004 | Each person's notification channels, one JSON config per kind. |
-| `telegram_sent` | 011, 012 | Every Telegram message sent: `(bot_id, chat_id, message_id)` → company, task, kind, person, and the item its buttons decide (`ref_id`: approval, plan, mail, gate request, proposal or held task); for an agent's answer (kind `chat`), `ref_id` is its HyperHQ chat. Maps a reply to its task or chat and a press to its item; rows older than 30 days are deleted on insert. |
+| `telegram_sent` | 011, 012 | Every Telegram message sent: `(bot_id, chat_id, message_id)` → company, task, kind, person, and the item its buttons decide (`ref_id`: approval, plan, mail, gate request, proposal or held task) or answer (a question with options: `<inbox id>:<updated_ms>`); for an agent's answer (kind `chat`), `ref_id` is its HyperHQ chat. Maps a reply to its task or chat and a press to its item; rows older than 30 days are deleted on insert. |
 | `telegram_chats` | 013 | The agent chat each person has open in Telegram: bot, Telegram chat, company, HyperHQ chat, agent name, when their last message was sent while answers are passed on (`follow_ms`, else 0) and the last answer passed on (`last_id`). Deleted by `/stop` and when Telegram is unlinked or linked again. |
 | `system_notices` | 007 | System inbox: one row per subject (`key`, e.g. `cli_update:<v>`), open until dismissed, installed or superseded. |
 
@@ -217,7 +217,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `comments` | 001 | Task thread (human, agent or system). |
 | `runs` | 001, 006, 008, 010, 011 | One row per CLI process: kind `task`/`chat`, trigger, `queued`/`running`/`finished`, attempt, `not_before_ms`, pid, outcome, usage, report, `token_hash` (MCP token while running), `agent_report`, tokens/cost/model, `department_id` (set at start: the task's department, a chat: the agent's; what budgets, costs by department and the run limit count), `session_id`, `resumed_from`, `chat_id`. |
 | `run_events` | 001 | The run's protocol: every stdout line with sequence number. Pruned after `protocol_keep_days`. |
-| `inbox` | 001, 012 | Items for people: shared (`user_id` NULL) or personal, coalesced with a `count`; `escalated` marks approvals the admins were told about after a day. |
+| `inbox` | 001, 012, 036 | Items for people: shared (`user_id` NULL) or personal, coalesced with a `count`; `choices` holds a question's options and the recommended one (JSON, `store::Choices`; NULL: open-ended); `escalated` marks approvals the admins were told about after a day. |
 | `meta` | 001 | Key/value scratch. |
 | `members` | 002, 012 | Company members: role `member`/`admin`, `reports_to` (org chart only; approvals follow the department lead). |
 | `projects` | 002, 025 | Projects: optional `repo_url` or `folder`, default `connectors`. |
@@ -236,7 +236,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `documents`, `document_revisions`, `document_comments`, `task_documents` | 014 | Wiki pages with full revisions, passage comments, task attachments. |
 | `plans` | 015 | A manager agent's proposed sub-tasks awaiting approval. |
 | `template_sources`, `template_approvals` | 016 | Git sources of agent templates pinned to a commit; templates approved for personal agents. |
-| `notifications` | 017, 032 | Outbox of messages to people (written with the inbox item); `ref_id` names the item it is about (approval, plan, mail, gate request, harmless proposal or held task), so Telegram can offer buttons. |
+| `notifications` | 017, 032 | Outbox of messages to people (written with the inbox item); `ref_id` names the item it is about (approval, plan, mail, gate request, harmless proposal or held task; for a question with options `<inbox id>:<updated_ms>`, which is that wording of it), so Telegram can offer buttons. |
 | `connectors` | 018 | Connector library (MCP servers) as JSON. |
 | `grants` | 018 | What a department or project may use: `(scope, scope_id, kind, name)` with scope `department`/`project` and kind `secret`/`connector`. |
 | `mails` | 019 | Agent mail drafts and their fate (`draft`/`sending`/`sent`/`discarded`). |
@@ -477,6 +477,16 @@ Tools (`src/worker/mcp.rs:96`): `get_task`, `get_comments`, `comment`, `set_stat
 `send_mail`, `request_approval`, `get_approval`, `read_knowledge`, `write_knowledge`. A chat run
 gets only `get_task`, `get_comments`, `read_knowledge`, `approve` (`CHAT_TOOLS`, line 40), and
 `approve` in a chat always denies.
+
+`ask_human` takes 2–4 `options` (`label` of at most 40 characters without `@`, optional
+`consequence`) and then needs `recommended`, an index from 0. The thread comment lists them and
+`inbox.choices` stores them (`store::upsert_question`; a new question on the task replaces them).
+A click in the Inbox or Task view posts the comment "Answer: <label>" through
+`POST /tasks/{id}/comments`, so it resolves the question and wakes the agent like a typed answer.
+With `ask_human: assume` the agent is told to go on with the recommended option.
+`AskUserQuestion` (through `approve`) keeps its options when it asks a single, single-choice
+question whose options pass the same checks; "(Recommended)" at the end of a label marks the
+recommended one, else it is the first. Otherwise only its text is asked.
 
 ---
 
@@ -940,7 +950,11 @@ worker: mark sent / back off 10 s·2^n up to 1 h; give up after 20 attempts (inb
   The worker answers `answered` when the comment resolved an open `ask_human`. Replies decide
   nothing; items with a `ref_id` get Allow/Deny-style inline buttons on a verified chat, and a
   press (`callback_query`, answered at once) goes to the item's decide route (`BUTTONS`) as the
-  person after the same checks. A directory
+  person after the same checks. A question with options gets one button per option instead
+  (`o:<index>`, unless its text is too long to be shown in full); a press comments
+  "Answer: <label>" if that wording of the question is still open. `notify::pending` joins the
+  options from the inbox, so a question answered or reworded before sending has no buttons.
+  A directory
   person is looked up in LDAP again before either acts (role pushed when it changed). Old rows
   without `verified` still get notifications. One bot token, one poller: a
   webhook or second poller makes Telegram answer 409 (logged once).

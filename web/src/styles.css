@@ -260,6 +260,10 @@ td { padding: 9px 10px; border-bottom: 1px solid var(--line-soft); vertical-alig
 .ibx-grp .btn { margin-left: auto; }
 .ibx-task { display: flex; gap: 10px; align-items: center; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--raised); text-decoration: none; }
 .ibx-task:hover { border-color: var(--line2); }
+.choices { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.choices li { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; }
+.choices .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.choices .fill { flex-basis: 24ch; }
 .ibx-body { gap: 16px; }
 .ibx-body h3 { color: var(--fg); font-size: 16px; }
 /* List and detail stay side by side from 721px (list fixed, detail takes the rest); the detail stays in view. */

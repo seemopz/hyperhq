@@ -557,6 +557,7 @@ async fn relay(
                     task_id: None,
                     link: None,
                     ref_id: Some(o.hq_chat.clone()),
+                    choices: None,
                 };
                 crate::notify::record_sent(st, bot.to_owned(), o.chat_id.clone(), message_id, &o.user_id, &m).await;
             }

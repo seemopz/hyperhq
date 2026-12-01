@@ -565,6 +565,7 @@ mod tests {
             task_id: None,
             link: None,
             ref_id: None,
+            choices: None,
         };
         assert_eq!(crate::notify::deliver(&st, &ada_id, &m).await, (false, false));
     }

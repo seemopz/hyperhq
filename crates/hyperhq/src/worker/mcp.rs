@@ -18,7 +18,7 @@ use super::audit::{self, Who};
 use super::authz::{Actor, ActorKind, Object};
 use super::documents;
 use super::domain;
-use super::store::{self, NewTask};
+use super::store::{self, Choice, Choices, NewTask};
 use crate::run::outcome::StopReason;
 
 /// The run a tool call belongs to.
@@ -126,8 +126,13 @@ pub fn tools() -> Vec<Value> {
                "inputSchema": schema(json!({"title": {"type": "string"}, "task_id": task_id}), &["title"])}),
         json!({"name": "create_subtask", "description": "Delegate: create a sub-task of this run's task, optionally assigned to another agent by name. You are woken when all sub-tasks are finished.",
                "inputSchema": schema(json!({"title": {"type": "string"}, "description": {"type": "string"}, "assignee": {"type": "string", "description": "Agent name"}, "person": {"type": "string", "description": "A person (member name) instead of an agent"}, "department": {"type": "string", "description": "Hand the sub-task to another department (its name): it lands in that department's inbox, so name no assignee"}, "depends_on": {"type": "array", "items": {"type": "string"}}}), &["title"])}),
-        json!({"name": "ask_human", "description": "Ask a person a question you cannot answer yourself. Depending on your settings either this run ends and you are woken with the answer, or you record an assumption and continue.",
-               "inputSchema": schema(json!({"question": {"type": "string"}}), &["question"])}),
+        json!({"name": "ask_human", "description": "Ask a person a question you cannot answer yourself. Depending on your settings either this run ends and you are woken with the answer, or you record an assumption and continue. If a few clear answers are possible, give them as options: the person then answers with one click (or writes something else).",
+               "inputSchema": schema(json!({"question": {"type": "string"},
+                   "options": {"type": "array", "minItems": 2, "maxItems": 4, "items": {"type": "object", "properties": {
+                       "label": {"type": "string", "maxLength": MAX_LABEL, "description": "The answer itself, short and without @mentions"},
+                       "consequence": {"type": "string", "maxLength": MAX_CONSEQUENCE, "description": "What picking it leads to, in one sentence"}},
+                       "required": ["label"]}},
+                   "recommended": {"type": "integer", "minimum": 0, "description": "Required with options: the index (from 0) of the one you recommend"}}), &["question"])}),
         json!({"name": "propose_agent_change", "description": "Propose a new AGENT.md for an agent (yourself or one reporting to you). Applied directly only if you may edit agents and it does not widen your own permissions; otherwise a person decides. A name no agent has yet proposes a new agent: a person always decides, it starts in your department, and it gets no permission, secret or connector you lack.",
                "inputSchema": schema(json!({"agent": {"type": "string", "description": "Agent name (an existing one, or a new one for a new agent)"}, "agent_md": {"type": "string"}, "reason": {"type": "string"}}), &["agent", "agent_md", "reason"])}),
         json!({"name": "approve", "description": "Permission prompts of the claude CLI (internal; not for agents).",
@@ -679,7 +684,8 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
         }
         "ask_human" => {
             let question = required(&args, "question")?;
-            ask_human(st, caller, question).await
+            let choices = choices_arg(&args).map_err(ApiError::BadRequest)?;
+            ask_human(st, caller, question, choices).await
         }
         "approve" => approve(st, caller, args).await,
         "propose_plan" => propose_plan(st, caller, args).await,
@@ -1019,43 +1025,143 @@ async fn asks_block(st: &WorkerState, caller: &RunCaller) -> ApiResult<bool> {
     Ok(a.is_none_or(|a| a.config.ask_human == store::AskHuman::Block))
 }
 
+const MAX_LABEL: usize = 40;
+const MAX_CONSEQUENCE: usize = 200;
+
+/// The `options` and `recommended` of `ask_human`; none when the question is open-ended.
+fn choices_arg(args: &Value) -> Result<Option<Choices>, String> {
+    let Some(options) = args.get("options").filter(|o| !o.is_null()) else {
+        return Ok(None);
+    };
+    let options: Vec<Choice> = serde_json::from_value(options.clone()).map_err(|e| {
+        format!("`options` must be a list of objects with a `label` and an optional `consequence`: {e}")
+    })?;
+    let recommended = args.get("recommended").and_then(Value::as_u64);
+    let recommended = recommended.ok_or("`recommended` (an index from 0) is required with `options`")?;
+    checked_choices(options, recommended as usize).map(Some)
+}
+
+/// Options as they are stored: each text on one line. A label becomes a comment by the person who
+/// picks it, so it must not be able to wake other agents.
+fn checked_choices(mut options: Vec<Choice>, recommended: usize) -> Result<Choices, String> {
+    if !(2..=4).contains(&options.len()) {
+        return Err("give 2 to 4 `options`, or none".into());
+    }
+    if recommended >= options.len() {
+        return Err("`recommended` must be the index (from 0) of one of the `options`".into());
+    }
+    let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut seen = std::collections::HashSet::new();
+    for o in &mut options {
+        o.label = one_line(&o.label);
+        o.consequence = o.consequence.as_deref().map(one_line).filter(|c| !c.is_empty());
+        if o.label.is_empty() || o.label.chars().count() > MAX_LABEL {
+            return Err(format!("each option needs a `label` of 1 to {MAX_LABEL} characters"));
+        }
+        if o.label.contains('@') {
+            return Err("an option's `label` must not contain @".into());
+        }
+        if o.consequence
+            .as_ref()
+            .is_some_and(|c| c.chars().count() > MAX_CONSEQUENCE)
+        {
+            return Err(format!("a `consequence` has at most {MAX_CONSEQUENCE} characters"));
+        }
+        if !seen.insert(o.label.to_lowercase()) {
+            return Err(format!("the label {:?} is there twice", o.label));
+        }
+    }
+    Ok(Choices { recommended, options })
+}
+
+/// The options of the CLI's own question tool. None (the question is then asked without them) if
+/// there are several questions, one click can't answer it, or they don't fit `checked_choices`.
+fn cli_choices(questions: &[Value]) -> Option<Choices> {
+    const MARK: &str = "(Recommended)";
+    let [q] = questions else { return None };
+    if q["multiSelect"] == true {
+        return None;
+    }
+    let raw = q["options"].as_array()?;
+    let label = |o: &Value| o["label"].as_str().unwrap_or_default().trim().to_owned();
+    let recommended = raw.iter().position(|o| label(o).ends_with(MARK)).unwrap_or(0);
+    let options = raw
+        .iter()
+        .map(|o| Choice {
+            label: label(o).trim_end_matches(MARK).to_owned(),
+            consequence: o["description"].as_str().map(|d| {
+                let short: String = d.chars().take(MAX_CONSEQUENCE - 1).collect();
+                if short.len() < d.len() { short + "…" } else { short }
+            }),
+        })
+        .collect();
+    checked_choices(options, recommended).ok()
+}
+
+/// The question with its options as a numbered list.
+fn with_choices(question: &str, choices: Option<&Choices>) -> String {
+    let Some(c) = choices else { return question.to_owned() };
+    let mut text = format!("{question}\n");
+    for (i, o) in c.options.iter().enumerate() {
+        text.push_str(&format!("\n{}. {}", i + 1, o.label));
+        if i == c.recommended {
+            text.push_str(" (recommended)");
+        }
+        if let Some(why) = &o.consequence {
+            text.push_str(&format!(": {why}"));
+        }
+    }
+    text
+}
+
 /// Spec §6.9: waiting for a person never holds a run slot. The question goes to the thread and the
 /// inbox, the task is blocked, and this run ends; the answer wakes a fresh run.
-async fn ask_human(st: &WorkerState, caller: &RunCaller, question: String) -> ApiResult<Value> {
+async fn ask_human(
+    st: &WorkerState,
+    caller: &RunCaller,
+    question: String,
+    choices: Option<Choices>,
+) -> ApiResult<Value> {
+    let full = with_choices(&question, choices.as_ref());
     if caller.mentioned {
         // Not this agent's task to block: the question goes to the thread for the people in it.
-        api::comment_as(
-            st,
-            caller.actor(),
-            caller.task_id.clone(),
-            format!("Question: {question}"),
-        )
-        .await?;
+        api::comment_as(st, caller.actor(), caller.task_id.clone(), format!("Question: {full}")).await?;
         return Ok(json!(
             "Posted your question in the thread. You were only mentioned here, so finish without waiting for it."
         ));
     }
     if !asks_block(st, caller).await? {
-        api::comment_as(
-            st,
-            caller.actor(),
-            caller.task_id.clone(),
-            format!("Assumption (no answer needed): {question}"),
-        )
-        .await?;
+        let pick = choices.as_ref().map(|c| &c.options[c.recommended].label);
+        let body = match pick {
+            Some(label) => format!("Question (no answer needed): {full}\n\nAssumption: {label}"),
+            None => format!("Assumption (no answer needed): {question}"),
+        };
+        api::comment_as(st, caller.actor(), caller.task_id.clone(), body).await?;
+        if let Some(label) = pick {
+            return Ok(json!(format!(
+                "Recorded as an assumption. Continue with the recommended option: {label}"
+            )));
+        }
         return Ok(json!("Recorded as an assumption. Continue on that basis."));
     }
-    let (c2, q) = (caller.clone(), question.clone());
+    let c2 = caller.clone();
     db(st, move |c| {
         let tx = c.transaction()?;
-        store::insert_comment(&tx, &c2.task_id, "agent", Some(&c2.agent_id), &format!("Question: {q}"))?;
-        store::set_task_status(&tx, c2.actor().who(), &c2.task_id, "blocked")?;
-        store::upsert_inbox(
+        store::insert_comment(
             &tx,
-            "question",
-            Some(&c2.task_id),
-            Some(&c2.run_id),
-            &format!("{} asks: {q}", c2.agent_name),
+            &c2.task_id,
+            "agent",
+            Some(&c2.agent_id),
+            &format!("Question: {full}"),
+        )?;
+        store::set_task_status(&tx, c2.actor().who(), &c2.task_id, "blocked")?;
+        store::upsert_question(
+            &tx,
+            &c2.task_id,
+            &c2.run_id,
+            &format!("{} asks: {question}", c2.agent_name),
+            &format!("{} asks: {full}", c2.agent_name),
+            choices.as_ref(),
         )?;
         tx.commit()?;
         Ok(())
@@ -1077,16 +1183,9 @@ async fn approve(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult
     let deny = |m: &str| Ok(json!(json!({"behavior": "deny", "message": m}).to_string()));
     if tool == "AskUserQuestion" {
         // Questions a person must answer go the same way as `ask_human`.
-        let text: Vec<String> = input
-            .get("questions")
-            .and_then(Value::as_array)
-            .map(|qs| {
-                qs.iter()
-                    .filter_map(|q| q.get("question").and_then(Value::as_str).map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let reply = ask_human(st, caller, text.join(" / ")).await?;
+        let questions = input["questions"].as_array().map_or(&[][..], Vec::as_slice);
+        let text: Vec<&str> = questions.iter().filter_map(|q| q["question"].as_str()).collect();
+        let reply = ask_human(st, caller, text.join(" / "), cli_choices(questions)).await?;
         return deny(reply.as_str().unwrap_or("Question recorded."));
     }
     if caller.mentioned {
@@ -1845,6 +1944,134 @@ pub(crate) mod tests {
         assert_ne!(task_status(&fx).await, "blocked");
     }
 
+    fn disks() -> Value {
+        json!([{"label": "sdb", "consequence": "Wipes the old backups."}, {"label": "sdc"}])
+    }
+
+    async fn bodies(fx: &Fx) -> Vec<String> {
+        let (_, t) = human(fx, "GET", &format!("/tasks/{}", fx.task), Value::Null).await;
+        let list = t["comments"].as_array().unwrap();
+        list.iter().map(|c| c["body"].as_str().unwrap().to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_question_with_options_becomes_a_decision_card() {
+        let fx = fx().await;
+        add_admin(&fx).await;
+        let ask = json!({"question": "Which disk?", "options": disks(), "recommended": 1});
+        let (_, v) = call(&fx, &fx.token, "ask_human", ask).await;
+        assert_eq!(v["isError"], false, "{v}");
+        assert_eq!(task_status(&fx).await, "blocked");
+        let (_, inbox) = human(&fx, "GET", "/inbox", Value::Null).await;
+        assert_eq!(
+            inbox[0]["choices"],
+            json!({"recommended": 1, "options": [
+                {"label": "sdb", "consequence": "Wipes the old backups."}, {"label": "sdc", "consequence": null}]})
+        );
+        assert_eq!(inbox[0]["message"], "lead asks: Which disk?");
+        let list = "Which disk?\n\n1. sdb: Wipes the old backups.\n2. sdc (recommended)";
+        assert!(bodies(&fx).await.contains(&format!("Question: {list}")));
+        // The notification names this wording of the question and carries its options.
+        let sent = fx
+            .st
+            .sched
+            .db()
+            .call(|c| crate::worker::notify::pending(c, crate::db::now_ms()))
+            .await
+            .unwrap();
+        let o = sent.iter().find(|o| o.kind == "question").unwrap();
+        let token = format!("{}:{}", inbox[0]["id"].as_str().unwrap(), inbox[0]["updated_ms"]);
+        assert_eq!(o.ref_id.as_deref(), Some(token.as_str()));
+        assert_eq!(o.choices.as_ref().unwrap().options[1].label, "sdc");
+        assert_eq!(o.message, format!("lead asks: {list}"));
+
+        // Asked again without options: the old ones are gone, also from the unsent notification.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        call(&fx, &fx.token, "ask_human", json!({"question": "How big?"})).await;
+        let (_, inbox) = human(&fx, "GET", "/inbox", Value::Null).await;
+        assert_eq!(
+            (inbox.as_array().unwrap().len(), &inbox[0]["choices"]),
+            (1, &Value::Null)
+        );
+        let sent = fx
+            .st
+            .sched
+            .db()
+            .call(|c| crate::worker::notify::pending(c, crate::db::now_ms()))
+            .await
+            .unwrap();
+        assert!(sent.iter().all(|o| o.choices.is_none()));
+    }
+
+    #[tokio::test]
+    async fn bad_options_are_refused_with_the_reason() {
+        let fx = fx().await;
+        let long = "x".repeat(41);
+        for (options, recommended, why) in [
+            (json!([{"label": "a"}]), json!(0), "2 to 4"),
+            (
+                json!([{"label": "a"}, {"label": "b"}, {"label": "c"}, {"label": "d"}, {"label": "e"}]),
+                json!(0),
+                "2 to 4",
+            ),
+            (disks(), Value::Null, "recommended"),
+            (disks(), json!(2), "recommended"),
+            (disks(), json!(-1), "recommended"),
+            (json!(["sdb", "sdc"]), json!(0), "label"),
+            (json!([{"label": "a"}, {"label": " "}]), json!(0), "label"),
+            (json!([{"label": "a"}, {"label": long}]), json!(0), "40"),
+            (json!([{"label": "a"}, {"label": "A "}]), json!(0), "twice"),
+            // The answer is posted as the person: it must not wake other agents.
+            (json!([{"label": "a"}, {"label": "ask @helper"}]), json!(0), "@"),
+        ] {
+            let ask = json!({"question": "Which?", "options": options, "recommended": recommended});
+            let (_, v) = call(&fx, &fx.token, "ask_human", ask.clone()).await;
+            assert!(v["isError"] == true && text(&v).contains(why), "{ask}: {v}");
+        }
+        assert_ne!(task_status(&fx).await, "blocked");
+        let (_, inbox) = human(&fx, "GET", "/inbox", Value::Null).await;
+        assert_eq!(inbox, json!([]));
+        // 40 characters, not bytes; a label is one line.
+        let options = json!([{"label": "ä".repeat(40)}, {"label": "two\nlines"}]);
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "ask_human",
+            json!({"question": "Which?", "options": options, "recommended": 0}),
+        )
+        .await;
+        assert_eq!(v["isError"], false, "{v}");
+        let (_, inbox) = human(&fx, "GET", "/inbox", Value::Null).await;
+        assert_eq!(inbox[0]["choices"]["options"][1]["label"], "two lines");
+    }
+
+    #[tokio::test]
+    async fn assume_goes_on_with_the_recommended_option() {
+        let fx = fx().await;
+        fx.st
+            .sched
+            .db()
+            .call(|c| {
+                Ok(c.execute(
+                    "UPDATE agents SET config=json_set(config, '$.ask_human', 'assume') WHERE name='lead'",
+                    [],
+                )?)
+            })
+            .await
+            .unwrap();
+        let ask = json!({"question": "Which disk?", "options": disks(), "recommended": 1});
+        let (_, v) = call(&fx, &fx.token, "ask_human", ask).await;
+        assert!(text(&v).contains("recommended option: sdc"), "{v}");
+        assert_ne!(task_status(&fx).await, "blocked");
+        let posted = bodies(&fx).await;
+        assert!(
+            posted
+                .iter()
+                .any(|b| b.contains("1. sdb") && b.ends_with("Assumption: sdc")),
+            "{posted:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_request_cut_short_in_its_message_gets_no_buttons() {
         let fx = fx().await;
@@ -1970,6 +2197,43 @@ pub(crate) mod tests {
                 .unwrap()
                 .contains("Which disk should I wipe?")
         );
+    }
+
+    #[tokio::test]
+    async fn one_cli_question_keeps_its_options() {
+        let q = |label: &str, multi: bool| {
+            json!({"question": "Which disk?", "multiSelect": multi, "options": [
+                {"label": "sdb", "description": "Wipes\nit. ".to_owned() + &"x".repeat(400)},
+                {"label": label, "description": "Keeps it."}]})
+        };
+        let (marked, plain) = (q("sdc (Recommended)", false), q("sdc", false));
+        let (long, multi) = (q(&"x".repeat(41), false), q("sdc", true));
+        // (questions, the recommended option and its label; none: the text alone, as without options)
+        for (questions, want) in [
+            (json!([marked]), Some((1, "sdc"))),
+            (json!([plain]), Some((0, "sdb"))),
+            (json!([plain, marked]), None),
+            (json!([long]), None),
+            (json!([multi]), None),
+        ] {
+            let fx = fx().await;
+            let req = json!({"tool_name": "AskUserQuestion", "input": {"questions": questions}});
+            let (_, v) = call(&fx, &fx.token, "approve", req).await;
+            let answer: Value = serde_json::from_str(&text(&v)).unwrap();
+            assert_eq!(answer["behavior"], "deny");
+            let (_, inbox) = human(&fx, "GET", "/inbox", Value::Null).await;
+            assert!(inbox[0]["message"].as_str().unwrap().contains("Which disk?"), "{inbox}");
+            let choices = &inbox[0]["choices"];
+            let Some((i, label)) = want else {
+                assert_eq!(choices, &Value::Null);
+                continue;
+            };
+            assert_eq!(choices["recommended"], i);
+            assert_eq!(choices["options"][i]["label"], label);
+            assert_eq!(choices["options"][1]["consequence"], "Keeps it.");
+            let cut = choices["options"][0]["consequence"].as_str().unwrap();
+            assert!(cut.starts_with("Wipes it. x") && cut.ends_with('…'), "{cut}");
+        }
     }
 
     /// An admin to notify, so shared items queue notifications.

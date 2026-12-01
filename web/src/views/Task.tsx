@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { apiText, co, type Agent, type Comment, type Department, type DocSummary, type Goal, type Member, type Project, type Run, type Task } from "../api";
+import { apiText, co, type Agent, type Comment, type Department, type DocSummary, type Goal, type InboxItem, type Member, type Project, type Run, type Task } from "../api";
 import { label } from "../board";
 import { describe, type Line } from "../events";
 import { useHotkeys } from "../hotkeys";
@@ -8,7 +8,7 @@ import { usePoll } from "../poll";
 import { Markdown } from "../markdown";
 import { splitLabels, STATUSES } from "./Board";
 import { Avatar, Button, Empty, ErrorLine, Key, Leader, Pane, Spinner, useAction, useDraft, usePhone, when } from "./common";
-import { Release } from "./Inbox";
+import { answerWith, Options, Release } from "./Inbox";
 import { tokens } from "./Agents";
 import "./Task.css";
 
@@ -149,7 +149,7 @@ export function TaskView({ id }: { id: string }) {
   const [back] = useState(() => backTo(cameFrom));
   const { data, error, reload } = usePoll(
     async () => {
-      const [detail, runs, agents, members, tasks, projects, goals, me, departments] = await Promise.all([
+      const [detail, runs, agents, members, tasks, projects, goals, me, departments, inbox] = await Promise.all([
         call("GET", `/tasks/${id}`) as Promise<TaskDetail>,
         call("GET", `/tasks/${id}/runs`) as Promise<Run[]>,
         call("GET", "/agents") as Promise<Agent[]>,
@@ -159,8 +159,10 @@ export function TaskView({ id }: { id: string }) {
         (call("GET", "/goals") as Promise<Goal[]>).catch(() => [] as Goal[]),
         (call("GET", "/me") as Promise<{ user_id: string }>).catch(() => null),
         call("GET", "/departments") as Promise<Department[]>,
+        (call("GET", "/inbox") as Promise<InboxItem[]>).catch(() => [] as InboxItem[]),
       ]);
-      return { ...detail, runs, agents, members, tasks, projects, goals, departments, me: me?.user_id ?? null };
+      const question = inbox.find((i) => i.kind === "question" && i.task_id === id);
+      return { ...detail, runs, agents, members, tasks, projects, goals, departments, question, me: me?.user_id ?? null };
     },
     5_000,
     [id],
@@ -262,6 +264,14 @@ export function TaskView({ id }: { id: string }) {
         {head}
         <Thread msgs={msgs} typing={liveName && `${liveName} is working on it…`}
           empty={<p className="muted">No comments yet.{!closed && " Write one below; @name wakes that agent."}</p>} />
+        {data.question?.choices && data.may_write && !closed && (
+          <div className="tk-ask" role="group" aria-label="Open question">
+            <p className="pre">{data.question.message}</p>
+            <Options choices={data.question.choices} disabled={act.busy}
+              pick={(label) => act.run(() => answerWith(call, id, label), reload)} />
+            <p className="muted">Or answer in your own words below.</p>
+          </div>
+        )}
         <Composer value={comment} onChange={setComment} to={closed ? null : agent && `@${agent.name}`}
           placeholder={closed ? `This task is ${task.status}: comments wake nobody. Reopen it to wake its agent.` : "Write a comment; @name wakes that agent"}
           send={(body) => call("POST", `/tasks/${id}/comments`, { body })} onSent={reload} />

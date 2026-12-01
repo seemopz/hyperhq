@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { co, type Agent, type InboxItem, type Task } from "../api";
+import { co, type Agent, type Choices, type InboxItem, type Task } from "../api";
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { useHotkeys } from "../hotkeys";
@@ -40,7 +40,14 @@ export interface Entry {
   personal?: boolean;
   /// Sends the decision; `yes` picks the yes or the no verb.
   decide?: (yes: boolean, reason: string) => Promise<unknown>;
+  /// A question's options, and what answers it with the label of one.
+  choices?: Choices;
+  answer?: (label: string) => Promise<unknown>;
 }
+
+/// Answers the open question on a task with one of its options: a comment by the person, like any other answer.
+export const answerWith = (call: Call, task: string, label: string) =>
+  call("POST", `/tasks/${task}/comments`, { body: `Answer: ${label}` });
 
 type Call = typeof co;
 /// `names`: agent id → name, for the sender of inbox items.
@@ -91,7 +98,13 @@ export function toEntries(s: Sources, call: Call): Entry[] {
         id: `item:${i.id}`, kind: i.kind, personal: !!i.user_id, from: (i.agent_id && s.names.get(i.agent_id)) || null, ms: i.updated_ms, task: i.task_id, title: i.message,
         label: i.kind.split(":")[0].replace(/_/g, " ") + (i.count > 1 ? ` ×${i.count}` : ""),
       };
-      if (i.kind === "question") return { ...base, label: "Question", note: "Answer in the task thread." };
+      if (i.kind === "question") {
+        const task = i.task_id;
+        return {
+          ...base, label: "Question", note: "Answer in the task thread.",
+          ...(i.choices && task && { choices: i.choices, answer: (label: string) => answerWith(call, task, label) }),
+        };
+      }
       if (i.kind === "delivery_review" && i.task_id) {
         const task = i.task_id;
         return { ...base, label: "Delivery review", yes: "Let through", no: "Reject", decide: (approve) => call("POST", `/tasks/${task}/release`, { approve }) };
@@ -225,8 +238,8 @@ export function Inbox() {
     };
   }, [queue]);
 
-  /// Decides at once in the list; the call goes out when the undo window has passed.
-  const send = (list: Entry[], yes: boolean, text: string, r = "") => {
+  /// Takes the entries off the list at once; `act` goes out when the undo window has passed.
+  const send = (list: Entry[], act: (e: Entry) => Promise<unknown>, text: string) => {
     const ids = list.map((e) => e.id);
     hide(ids, true);
     setOpen(false);
@@ -234,7 +247,7 @@ export function Inbox() {
     const undo = queue.add(async () => {
       const failed: string[] = [];
       // All at once: on pagehide only the requests started right away still go out.
-      await Promise.all(list.map((e) => e.decide!(yes, r).catch((err) => failed.push(`${e.title}: ${err.message ?? err}`))));
+      await Promise.all(list.map((e) => act(e).catch((err) => failed.push(`${e.title}: ${err.message ?? err}`))));
       await reloadRef.current();
       hide(ids, false);
       if (failed.length) toast(`Not sent: ${failed.join("; ")}`);
@@ -252,11 +265,11 @@ export function Inbox() {
     }
     const r = e.reason ? reason.trim() : "";
     setReason("");
-    send([e], yes, `${verb}: ${e.title}${r ? ` · reason: ${r}` : ""}`, r);
+    send([e], (x) => x.decide!(yes, r), `${verb}: ${e.title}${r ? ` · reason: ${r}` : ""}`);
   };
   const dismissAll = () => {
     const list = info.filter((e) => e.decide);
-    if (list.length) send(list, false, `Dismissed ${list.length} notices.`);
+    if (list.length) send(list, (e) => e.decide!(false, ""), `Dismissed ${list.length} notices.`);
   };
   const inList = () => {
     const p = document.activeElement?.closest<HTMLElement>("[data-pane]")?.dataset.pane;
@@ -324,7 +337,8 @@ export function Inbox() {
   const detailPane = cur ? (
     <Pane name="detail" title={`${cur.label}${cur.from ? ` · ${cur.from}` : ""}`} className="grow ibx-detail">
       <Detail key={cur.id} e={cur} task={cur.task ? data?.tasks.get(cur.task) : undefined}
-        reason={reason} setReason={setReason} decide={(yes) => decide(cur, yes)} back={phone ? () => setOpen(false) : undefined} />
+        reason={reason} setReason={setReason} decide={(yes) => decide(cur, yes)}
+        answer={(label) => send([cur], (e) => e.answer!(label), `Answer: ${label} · ${cur.title}`)} back={phone ? () => setOpen(false) : undefined} />
     </Pane>
   ) : !phone && data ? (
     <Pane name="detail" title="detail" className="grow ibx-detail"><Empty title="Nothing is waiting." hint="Questions, approvals and failing runs show up here." /></Pane>
@@ -343,8 +357,8 @@ export function Inbox() {
 }
 
 function Detail(
-  { e, task, reason, setReason, decide, back }:
-  { e: Entry; task?: Task; reason: string; setReason: (v: string) => void; decide: (yes: boolean) => void; back?: () => void },
+  { e, task, reason, setReason, decide, answer, back }:
+  { e: Entry; task?: Task; reason: string; setReason: (v: string) => void; decide: (yes: boolean) => void; answer: (label: string) => void; back?: () => void },
 ) {
   const taskUrl = e.task ? href({ view: "task", id: e.task }) : null;
   const head = useRef<HTMLHeadingElement>(null);
@@ -383,6 +397,7 @@ function Detail(
       )}
       {e.error && <p className="alert" role="alert">Last attempt failed: {e.error}</p>}
       {e.md && <details className="more"><summary>Show AGENT.md</summary><pre className="code">{e.md}</pre></details>}
+      {e.choices && <Options choices={e.choices} pick={answer} />}
       <form className="stack" onSubmit={(ev) => { ev.preventDefault(); decide(true); }}>
         {e.reason && e.yes && (
           <label>Reason (optional)
@@ -393,11 +408,29 @@ function Detail(
         <div className="row wrap">
           {e.yes && <Button variant="primary" type="submit">[a] {e.yes}</Button>}
           {e.no && <Button onClick={() => decide(false)}>[x] {e.no}</Button>}
-          {e.kind === "question" && taskUrl && <a className="btn primary" href={taskUrl}>Answer in the task thread</a>}
+          {e.kind === "question" && taskUrl && <a className={e.choices ? "btn" : "btn primary"} href={taskUrl}>{e.choices ? "Answer in your own words" : "Answer in the task thread"}</a>}
           {e.note && e.kind !== "question" && <p className="muted">{e.note}</p>}
         </div>
       </form>
     </div>
+  );
+}
+
+/// A question's options as buttons; the recommended one is the primary button.
+export function Options({ choices, pick, disabled }: { choices: Choices; pick: (label: string) => void; disabled?: boolean }) {
+  return (
+    <ul className="choices" aria-label="Options">
+      {choices.options.map((o, i) => (
+        <li key={o.label}>
+          <Button variant={i === choices.recommended ? "primary" : "secondary"} disabled={disabled} onClick={() => pick(o.label)}>{o.label}</Button>
+          {(i === choices.recommended || o.consequence) && (
+            <span className="fill">
+              {i === choices.recommended && <span className="vio">recommended{o.consequence ? " · " : ""}</span>}{o.consequence}
+            </span>
+          )}
+        </li>
+      ))}
+    </ul>
   );
 }
 

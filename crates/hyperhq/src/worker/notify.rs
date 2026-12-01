@@ -31,7 +31,8 @@ pub fn queue(c: &Connection, user: Option<&str>, kind: &str, task: Option<&str>,
 }
 
 /// `queue` for an item about one decidable thing (`ref_id`: an approval, plan, mail, gate
-/// request, agent change or held task), which Telegram offers to decide with buttons. Each one is sent: the repeat window is per item.
+/// request, agent change or held task, or `<inbox id>:<updated_ms>` for a question with options),
+/// which Telegram offers to decide with buttons. Each one is sent: the repeat window is per item.
 pub fn queue_ref(
     c: &Connection,
     user: Option<&str>,
@@ -144,12 +145,16 @@ pub struct Outgoing {
     pub task_id: Option<String>,
     pub ref_id: Option<String>,
     pub message: String,
+    /// The options of the question it is about, while that wording (`ref_id`) is still open.
+    pub choices: Option<super::store::Choices>,
 }
 
 pub fn pending(c: &Connection, now: i64) -> anyhow::Result<Vec<Outgoing>> {
     let mut q = c.prepare(
-        "SELECT id, user_id, kind, task_id, message, ref_id FROM notifications
-         WHERE sent_ms IS NULL AND next_ms<=?1 ORDER BY created_ms LIMIT ?2",
+        "SELECT n.id, n.user_id, n.kind, n.task_id, n.message, n.ref_id, i.choices
+         FROM notifications n LEFT JOIN inbox i
+           ON n.kind='question' AND n.ref_id = i.id || ':' || i.updated_ms AND i.resolved_ms IS NULL
+         WHERE n.sent_ms IS NULL AND n.next_ms<=?1 ORDER BY n.created_ms LIMIT ?2",
     )?;
     Ok(q.query_map(params![now, BATCH], |r| {
         Ok(Outgoing {
@@ -159,6 +164,7 @@ pub fn pending(c: &Connection, now: i64) -> anyhow::Result<Vec<Outgoing>> {
             task_id: r.get(3)?,
             message: r.get(4)?,
             ref_id: r.get(5)?,
+            choices: super::store::choices_of(r, 6)?,
         })
     })?
     .collect::<Result<_, _>>()?)

@@ -232,13 +232,21 @@ suite("inbox entries", () => {
   });
   it("sorts gates, questions and notices by what they let you do", () => {
     const gate = (decidable: boolean) => ({ id: "g", gate: "deploy", task_id: "t", action: "x", detail: "", state: "pending", decidable, created_ms: 1 });
-    const item = (kind: string) => ({ id: kind, kind, user_id: null, agent_id: kind === "question" ? "a1" : null, task_id: "t", message: "m", count: 1, updated_ms: 1 });
+    const item = (kind: string) => ({ id: kind, kind, user_id: null, agent_id: kind === "question" ? "a1" : null, task_id: "t", message: "m", count: 1, updated_ms: 1, choices: null });
     const [open, closed] = toEntries({ ...none, gates: [gate(true), gate(false)] }, call);
     expect([open.yes, closed.yes, closed.note]).toEqual(["Approve", undefined, "Decided at the gate itself."]);
     const [q, review, notice, auth] = toEntries({ ...none, items: [item("question"), item("delivery_review"), item("run_failed"), item("auth_failure")] }, call);
     expect([fyi(q), fyi(review), fyi(notice), fyi(auth)]).toEqual([false, false, true, false]);
     expect([q.decide, review.yes, notice.no]).toEqual([undefined, "Let through", "Dismiss"]);
     expect([q.from, notice.from]).toEqual(["nova", null]);
+  });
+  it("answers a question with one of its options, as a comment", async () => {
+    const item = { id: "q", kind: "question", user_id: null, agent_id: null, task_id: "t", message: "m", count: 1, updated_ms: 1 };
+    const choices = { recommended: 1, options: [{ label: "sdb", consequence: "Wipes it." }, { label: "sdc", consequence: null }] };
+    const [card, plain] = toEntries({ ...none, items: [{ ...item, choices }, { ...item, choices: null }] }, call);
+    expect([card.choices, card.decide, plain.choices, plain.answer]).toEqual([choices, undefined, undefined, undefined]);
+    await card.answer!("sdc");
+    expect(calls.pop()).toEqual(["POST", "/tasks/t/comments", { body: "Answer: sdc" }]);
   });
   it("tells a proposed new agent from a change", () => {
     const prop = (target: string | null, new_agent: string | null) => ({ id: "p", from: "lead", target, new_agent, agent_md: "", reason: "r", status: "pending" });

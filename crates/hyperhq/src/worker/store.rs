@@ -168,6 +168,23 @@ pub struct InboxItem {
     pub user_id: Option<String>,
     /// The agent whose run raised it; none for items from people or the system.
     pub agent_id: Option<String>,
+    /// A question's options; none when it is open-ended.
+    pub choices: Option<Choices>,
+}
+
+/// The options a person picks the answer to a question from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Choices {
+    /// The index of the option the agent would take.
+    pub recommended: usize,
+    pub options: Vec<Choice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Choice {
+    pub label: String,
+    /// What picking it leads to, in a sentence.
+    pub consequence: Option<String>,
 }
 
 /// Creates an agent from plain fields (it is stored as an AGENT.md document with revision 1).
@@ -857,6 +874,40 @@ pub fn upsert_inbox_ref(
     ref_id: Option<&str>,
     message: &str,
 ) -> anyhow::Result<()> {
+    upsert_item(c, kind, task_id, run_id, message)?;
+    super::notify::queue_ref(c, None, kind, task_id, ref_id, message)
+}
+
+/// An agent's question, which replaces its open one on the task. `text` is what the notification
+/// says. With options, the notification names this wording of the question, so a button on an
+/// earlier one answers nothing.
+pub fn upsert_question(
+    c: &Connection,
+    task_id: &str,
+    run_id: &str,
+    message: &str,
+    text: &str,
+    choices: Option<&Choices>,
+) -> anyhow::Result<()> {
+    upsert_item(c, "question", Some(task_id), Some(run_id), message)?;
+    let wording: String = c.query_row(
+        "UPDATE inbox SET choices=?2
+         WHERE kind='question' AND task_id=?1 AND user_id IS NULL AND resolved_ms IS NULL
+         RETURNING id || ':' || updated_ms",
+        params![task_id, choices.map(serde_json::to_string).transpose()?],
+        |r| r.get(0),
+    )?;
+    let ref_id = choices.map(|_| wording.as_str());
+    super::notify::queue_ref(c, None, "question", Some(task_id), ref_id, text)
+}
+
+fn upsert_item(
+    c: &Connection,
+    kind: &str,
+    task_id: Option<&str>,
+    run_id: Option<&str>,
+    message: &str,
+) -> anyhow::Result<()> {
     let now = now_ms();
     let updated = c.execute(
         "UPDATE inbox SET count=count+1, message=?3, run_id=?4, updated_ms=?5
@@ -869,7 +920,6 @@ pub fn upsert_inbox_ref(
             params![new_id(), kind, task_id, run_id, message, now],
         )?;
     }
-    super::notify::queue_ref(c, None, kind, task_id, ref_id, message)?;
     Ok(())
 }
 
@@ -935,7 +985,8 @@ pub fn notify_review(c: &Connection, task_id: &str, run_id: Option<&str>, messag
 /// Every open item; who sees which is `authz::visible`'s call.
 pub fn open_inbox(c: &Connection) -> anyhow::Result<Vec<InboxItem>> {
     let mut st = c.prepare(
-        "SELECT i.id,i.kind,i.task_id,i.run_id,i.message,i.count,i.created_ms,i.updated_ms,i.resolved_ms,i.user_id,r.agent_id
+        "SELECT i.id,i.kind,i.task_id,i.run_id,i.message,i.count,i.created_ms,i.updated_ms,i.resolved_ms,i.user_id,r.agent_id,
+                i.choices
          FROM inbox i LEFT JOIN runs r ON r.id=i.run_id
          WHERE i.resolved_ms IS NULL ORDER BY i.updated_ms DESC",
     )?;
@@ -953,9 +1004,18 @@ pub fn open_inbox(c: &Connection) -> anyhow::Result<Vec<InboxItem>> {
                 resolved_ms: r.get(8)?,
                 user_id: r.get(9)?,
                 agent_id: r.get(10)?,
+                choices: choices_of(r, 11)?,
             })
         })?
         .collect::<Result<_, _>>()?)
+}
+
+/// Reads an inbox row's `choices` column.
+pub fn choices_of(r: &rusqlite::Row, column: usize) -> rusqlite::Result<Option<Choices>> {
+    let json: Option<String> = r.get(column)?;
+    json.map(|j| serde_json::from_str(&j))
+        .transpose()
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, e.into()))
 }
 
 #[cfg(test)]
