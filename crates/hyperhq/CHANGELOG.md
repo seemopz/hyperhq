@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.4.0](https://github.com/seemopz/hyperhq/compare/v0.3.0...v0.4.0) (2026-12-01)
+
+
+### Features
+
+* **hosts:** remote host leftovers: queue reason, task-to-host binding, review minors ([#105](https://github.com/seemopz/hyperhq/issues/105)) ([63882d1](https://github.com/seemopz/hyperhq/commit/63882d13baaeb29d507734dcb3a166e2db9d3aa9))
+* **notify:** sub-task notices through the coordinator ([#126](https://github.com/seemopz/hyperhq/issues/126)) ([edef985](https://github.com/seemopz/hyperhq/commit/edef9859a7640a98f2293011b4001263a8bbd33c))
+* **questions:** decision cards with options for ask_human ([#125](https://github.com/seemopz/hyperhq/issues/125)) ([dd3d83d](https://github.com/seemopz/hyperhq/commit/dd3d83ddc909b81cb7e7b2f655b87d1e68db4c26))
+* **runner:** launcher, cleanup after a run and macOS release (S4b-2) ([#122](https://github.com/seemopz/hyperhq/issues/122)) ([d09d855](https://github.com/seemopz/hyperhq/commit/d09d855218bc896c132cac5e434db22fe2f554e1))
+* **runner:** remote runs on runners (S2b) ([#116](https://github.com/seemopz/hyperhq/issues/116)) ([e55126a](https://github.com/seemopz/hyperhq/commit/e55126a549daf9a8e612445fb22ae03400192e25))
+* **runner:** run agents under Seatbelt on the runner (S4a) ([#118](https://github.com/seemopz/hyperhq/issues/118)) ([98106e6](https://github.com/seemopz/hyperhq/commit/98106e6696839f094b2347eeda35d10bf55812a3))
+* **runner:** runner records, pairing and run_on (S2a) ([#115](https://github.com/seemopz/hyperhq/issues/115)) ([e81a2a4](https://github.com/seemopz/hyperhq/commit/e81a2a439be478042c80648817be48ed524ddc57))
+* **runner:** seams for remote runs (S1) ([#113](https://github.com/seemopz/hyperhq/issues/113)) ([0879f44](https://github.com/seemopz/hyperhq/commit/0879f441aabeb938709d463919fe6653b614368f))
+* **runner:** sudo approvals and the root helper (S5) ([#124](https://github.com/seemopz/hyperhq/issues/124)) ([4b8c51c](https://github.com/seemopz/hyperhq/commit/4b8c51cfd14c1f538bcfb984a07dabce856f8371))
+* **runner:** the hyperhq runner program (S3) ([#117](https://github.com/seemopz/hyperhq/issues/117)) ([d58fe0b](https://github.com/seemopz/hyperhq/commit/d58fe0bde645d73c282a419c9e7e6bc891d57868))
+* **telegram:** answer an open question without a reply ([#119](https://github.com/seemopz/hyperhq/issues/119)) ([5ea659c](https://github.com/seemopz/hyperhq/commit/5ea659c6e130c9b278a838c2ffc76ff2278fb50f))
+* **telegram:** buttons for gate requests, agent changes and delivery reviews ([#114](https://github.com/seemopz/hyperhq/issues/114)) ([5dfb6a0](https://github.com/seemopz/hyperhq/commit/5dfb6a092fc5359b73b0e49bdd225aacefaa3bc9))
+* **telegram:** chat with an agent ([#120](https://github.com/seemopz/hyperhq/issues/120)) ([70d89b5](https://github.com/seemopz/hyperhq/commit/70d89b5405a8073915f92487a8798f00ee1826ad))
+* **telegram:** decide approvals, plans and mail drafts with buttons ([#102](https://github.com/seemopz/hyperhq/issues/102)) ([ddaf546](https://github.com/seemopz/hyperhq/commit/ddaf546d00e962b0f993d9ba84623c74cc978b8c))
+* **web:** open questions on the task creator's timeline lane ([#109](https://github.com/seemopz/hyperhq/issues/109)) ([0d3adad](https://github.com/seemopz/hyperhq/commit/0d3adad5a90ef1c50e43f3d3c91390534f5ad3e5))
+
+
+### Bug Fixes
+
+* **credentials:** try a refused credential again after 30 minutes ([#104](https://github.com/seemopz/hyperhq/issues/104)) ([f987a3d](https://github.com/seemopz/hyperhq/commit/f987a3d1afb6a40aab815c8b40e308b774edf14e))
+* **runner:** fixes from the VM spike and review (S4b-1) ([#121](https://github.com/seemopz/hyperhq/issues/121)) ([3729c70](https://github.com/seemopz/hyperhq/commit/3729c70edebf0b7fae0dc7469f4cbbee51c382c4))
+* **telegram:** slice 1 leftovers ([#101](https://github.com/seemopz/hyperhq/issues/101)) ([149608e](https://github.com/seemopz/hyperhq/commit/149608e81d7c695564f0efc33ea41211113f5f0a))
+
 ## [0.3.0](https://github.com/seemopz/hyperhq/compare/v0.2.0...v0.3.0) (2026-11-20)
 
 
