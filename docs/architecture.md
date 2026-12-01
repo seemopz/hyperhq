@@ -1077,6 +1077,8 @@ never go through the runner, whose user and token runs may reach.
 - **The result** counts as delivered only when `mcp-stdio` has written it to the CLI and confirmed
   it (`POST /mcp/ack`, with the id from the result's `_meta`). Until then (for a day) the same call
   returns the stored result and runs nothing, also with "agents may sudo". Two calls at once get the same one.
+  If the CLI ends, or drops the call, after that but before it uses the result, the same call is a
+  new request.
 - **The root helper** (`hyperhq runner --root`, a LaunchDaemon) has its own token (`ghq_rr_…`, from
   the pairing, valid only on `runner/root/*`) in the root-only folder `/usr/local/hyperhq/root`. It
   listens on nothing, takes only `https://` (unless `allow_http` is set, for tests) and never writes
@@ -1086,7 +1088,9 @@ never go through the runner, whose user and token runs may reach.
 - **Ending**: when the run is stopped or over, the runner is paired again or the helper stops, the
   command's group gets SIGTERM, and SIGKILL up to 10 s later. A process that left the group goes
   on. The cleanup after a run ends nothing and does not count as done while a command runs.
-  The runner looks again after the server has taken the exit report, before it starts new work.
+  The runner looks again after the server has taken the exit report, before it starts new work. A
+  command that starts after that look, or a job already fetched, can still overlap with the other for
+  a short time.
 - **"Agents may sudo"** (`sudo` in `PATCH /runners/{name}`, off by default, admins only): a request
   is allowed without asking a person (audit entry `sudo.request` with `"auto": true`), and the runner
   takes one run at a time. If others still run there, a person is asked. It adds no sudoers rule.

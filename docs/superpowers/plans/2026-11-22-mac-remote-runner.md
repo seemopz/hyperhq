@@ -850,8 +850,20 @@ result to the CLI and confirmed it (`POST mcp/ack`). Before, a lost answer and t
 made a new request, which "agents may sudo" ran without a person. The PR is opened before 5.8,
 which has to be done before the merge.
 
-**Known limit:** if the CLI ends after it got the result but before it used it, the next run's call
-is a new request.
+**Known limits:**
+- "Confirmed" means written to the CLI, not used by it. If the CLI ends before it uses the result,
+  or cancels or drops the call but goes on, the same call is a new request. "Agents may sudo" then
+  runs it without a person. What the CLI does on a cancel was not tested.
+- New work can start beside an approved command for a short time, until the helper's next poll
+  stops it (plus up to 10 s): when the run ends between the helper's last question and the start,
+  or when a job that was already fetched starts its CLI. With `max_runs` above 1, a run's second
+  look is also skipped while another run's cleanup is going on. Nothing runs twice or without a yes.
+- If the agent makes the same call again in the 300 ms before its unanswered run is stopped, a yes
+  in that time can still start the command in that run, which is then not started or stopped partway.
+
+**Changed after the second review (2026-12-01, `44d9bb3..9a96821`, nothing critical or important):** a
+yes after a request was parked no longer makes its command ready for another call of the ending run.
+Two tests that hung when their rule was broken now fail.
 
 ### Task 5.8: On the VM (only with the owner's OK, before the merge)
 Ask for the VM first, then separately for the install as root, for the test package that `brew`
