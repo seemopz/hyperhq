@@ -196,6 +196,15 @@ pub async fn call_tool(State(st): State<Arc<WorkerState>>, caller: RunCaller, Js
         }
         (_, r) => r,
     };
+    // A result that `mcp-stdio` confirms once the CLI has it (see `sudo`).
+    let mut ack = Value::Null;
+    let res = match (b.name.as_str(), res) {
+        ("request_sudo", Ok(Value::Object(mut v))) => {
+            ack = v.remove("ack").unwrap_or_default();
+            Ok(v.remove("text").unwrap_or_default())
+        }
+        (_, r) => r,
+    };
     let (text, is_error) = match res {
         Ok(v) => (if let Value::String(s) = v { s } else { v.to_string() }, false),
         Err(ApiError::BadRequest(m))
@@ -209,7 +218,26 @@ pub async fn call_tool(State(st): State<Arc<WorkerState>>, caller: RunCaller, Js
             ("HyperHQ had an internal error; try again later.".to_owned(), true)
         }
     };
-    Json(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
+    let mut out = json!({ "content": [{ "type": "text", "text": text }], "isError": is_error });
+    if !ack.is_null() {
+        out["_meta"] = json!({ crate::mcp_stdio::ACK: ack });
+    }
+    Json(out)
+}
+
+#[derive(Deserialize)]
+pub struct AckBody {
+    id: String,
+}
+
+/// `mcp-stdio` handed a result to the CLI.
+pub async fn confirm_result(
+    State(st): State<Arc<WorkerState>>,
+    caller: RunCaller,
+    Json(b): Json<AckBody>,
+) -> ApiResult<axum::http::StatusCode> {
+    db(&st, move |c| Ok(super::sudo::confirm(c, &caller, &b.id)?)).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 fn arg_str(args: &Value, key: &str) -> Option<String> {

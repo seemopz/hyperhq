@@ -629,8 +629,8 @@ Arc<tokio::sync::Notify>`.
   old state:
   - denied → "A person denied this." and the reason.
   - allowed, and the run still running → `ready`, with the run's `workdir` from its job.
-  - `done` → exit code, signal, note and output. Whoever sets `delivered_ms` returns them; a second
-    call at the same time is told that the first one got them.
+  - `done` → exit code, signal, note and output, until `mcp-stdio` confirms that the CLI has them
+    (changed after the review, see below). Two calls at the same time get the same result.
   - the run has ended → a pending row becomes `parked` and the task `blocked`, unless the task is
     already done or cancelled.
   - after 240 s: still pending → the same, and the run ends with `WaitingHuman`. If the
@@ -845,11 +845,15 @@ looks for an approved command again after its exit report, also without notes. A
 ends its run even when the call's connection is gone. Removing a runner says that a started command
 may have run. Sudo requests show in an admin's inbox whatever their department.
 
-**Open, for the owner:** a result counts as delivered before the agent has it. If the answer is lost
-on the way, the same call asks again. With "agents may sudo" the command then runs a second time
-without a person.
+**Decided by the owner (2026-12-01):** `delivered_ms` is set only when `mcp-stdio` has written the
+result to the CLI and confirmed it (`POST mcp/ack`). Before, a lost answer and the same call again
+made a new request, which "agents may sudo" ran without a person. The PR is opened before 5.8,
+which has to be done before the merge.
 
-### Task 5.8: On the VM (only with the owner's OK, before the PR)
+**Known limit:** if the CLI ends after it got the result but before it used it, the next run's call
+is a new request.
+
+### Task 5.8: On the VM (only with the owner's OK, before the merge)
 Ask for the VM first, then separately for the install as root, for the test package that `brew`
 installs, and for a run with the real `claude` CLI (it uses the owner's subscription). Stop below
 10 GB free on the Mac. Test server as in 4b2.5, with `allow_http = true`. Keep the old runner binary

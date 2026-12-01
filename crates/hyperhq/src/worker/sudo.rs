@@ -299,12 +299,12 @@ pub async fn request(
     // A task of its own: a dropped connection must not leave the request half done.
     let waiting = tokio::spawn(wait(st.sched.clone(), caller.clone(), id.clone(), st.sudo_wait));
     match waiting.await.map_err(anyhow::Error::from)?? {
-        // Only here, so a result whose connection is gone stays for the next call.
+        // It stays for the next call until `mcp-stdio` confirms that the CLI has it: if the answer
+        // is lost, the same call must never run the command again.
         Step::Done => {
-            let me = caller.clone();
-            let text = db(st, move |c| Ok(deliver(c, &me, &id)?)).await?;
-            text.map(Value::String)
-                .ok_or_else(|| ApiError::Conflict("This was already returned to another call of yours.".into()))
+            let (me, cmd) = (caller.clone(), id.clone());
+            let text = db(st, move |c| Ok(result(c, &me, &cmd)?)).await?;
+            Ok(json!({"text": text, "ack": id}))
         }
         Step::Ended | Step::Wait => Err(ApiError::Unauthorized),
         Step::Unanswered => Ok(json!(
@@ -323,17 +323,21 @@ pub async fn request(
     }
 }
 
-/// The result for the agent, once. `None`: another call got it.
-fn deliver(c: &Connection, caller: &RunCaller, id: &str) -> anyhow::Result<Option<String>> {
-    let now = now_ms();
-    let taken = c.execute(
-        "UPDATE sudo_commands SET delivered_ms=?2 WHERE id=?1 AND state='done' AND delivered_ms IS NULL",
-        params![id, now],
+/// The agent has the result of `id`: the same call is a new request from now on. Only for the
+/// caller's own finished command; anything else changes nothing.
+pub fn confirm(c: &Connection, caller: &RunCaller, id: &str) -> anyhow::Result<()> {
+    c.execute(
+        "UPDATE sudo_commands SET delivered_ms=?2 WHERE id=?1 AND state='done' AND delivered_ms IS NULL
+         AND id IN (SELECT id FROM approvals WHERE agent_id=?3 AND task_id=?4)",
+        params![id, now_ms(), caller.agent_id, caller.task_id],
     )?;
-    if taken == 0 {
-        return Ok(None);
-    }
-    Ok(Some(c.query_row(
+    Ok(())
+}
+
+/// The result of `id` for the agent.
+fn result(c: &Connection, caller: &RunCaller, id: &str) -> anyhow::Result<String> {
+    let now = now_ms();
+    Ok(c.query_row(
         "SELECT s.run_id, s.exit_code, s.signal, s.note, s.output, s.finished_ms, a.status, a.reason, a.decided_by
          FROM sudo_commands s JOIN approvals a ON a.id=s.id WHERE s.id=?1",
         [id],
@@ -348,10 +352,12 @@ fn deliver(c: &Connection, caller: &RunCaller, id: &str) -> anyhow::Result<Optio
             }
             let mut lines = Vec::new();
             if r.get::<_, String>(0)? != caller.run_id {
-                let minutes = (now - r.get::<_, Option<i64>>(5)?.unwrap_or(now)) / 60_000;
-                lines.push(format!(
-                    "This is from an earlier run of yours: it ended {minutes} minutes ago."
-                ));
+                lines.push("This is from an earlier run of yours.".to_owned());
+            }
+            // Not for one that was closed or lost, which may not have run.
+            if code.is_some() || signal.is_some() {
+                let seconds = (now - r.get::<_, Option<i64>>(5)?.unwrap_or(now)) / 1000;
+                lines.push(format!("The command ran once and ended {seconds} seconds ago."));
             }
             lines.extend(note);
             lines.extend(code.map(|n| format!("Exit code: {n}")));
@@ -362,7 +368,7 @@ fn deliver(c: &Connection, caller: &RunCaller, id: &str) -> anyhow::Result<Optio
             }));
             Ok(lines.join("\n"))
         },
-    )?))
+    )?)
 }
 
 /// Whether `id` is a sudo request, and if so, whether a call is waiting for its decision (which
@@ -604,15 +610,30 @@ mod tests {
         (new, token)
     }
 
+    /// A call whose answer is lost on the way: nothing confirms it.
+    async fn ask_lost(fx: &Fx, token: &str, command: &str) -> Value {
+        let args = json!({"command": command, "reason": "to test the package"});
+        call(fx, token, "request_sudo", args).await.1
+    }
+
+    /// What `mcp-stdio` sends once the CLI has the answer `v`.
+    async fn confirm(fx: &Fx, token: &str, v: &Value) -> StatusCode {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp/ack")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Run {token}"))
+            .body(Body::from(json!({"id": v["_meta"]["hyperhq/ack"]}).to_string()))
+            .unwrap();
+        fx.app.clone().oneshot(req).await.unwrap().status()
+    }
+
     async fn ask(fx: &Fx, token: &str, command: &str) -> Value {
-        call(
-            fx,
-            token,
-            "request_sudo",
-            json!({"command": command, "reason": "to test the package"}),
-        )
-        .await
-        .1
+        let v = ask_lost(fx, token, command).await;
+        if v["_meta"]["hyperhq/ack"].is_string() {
+            assert_eq!(confirm(fx, token, &v).await, StatusCode::NO_CONTENT);
+        }
+        v
     }
 
     /// The id of the oldest request waiting for a person, once there is one.
@@ -829,8 +850,7 @@ mod tests {
             finish(&fx, &got.0, "uid=0").await;
         });
         let with_output = [&a, &b].iter().filter(|v| text(v).contains("uid=0")).count();
-        assert_eq!(with_output, 1, "{a} {b}");
-        assert!([&a, &b].iter().any(|v| text(v).contains("another call")), "{a} {b}");
+        assert_eq!(with_output, 2, "both get the one result: {a} {b}");
         // The same command again needs a new yes.
         let (c, _) = tokio::join!(ask(&fx, &fx.token, "id"), async {
             let id = pending(&fx).await;
@@ -1482,5 +1502,68 @@ mod tests {
             );
             assert_eq!(task_status(&fx).await, "blocked", "{again}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_is_fetched_again_and_the_command_does_not_run_again() {
+        let fx = mac(LONG).await;
+        sql(&fx, "UPDATE runners SET sudo=1").await;
+        let (first, _) = tokio::join!(ask_lost(&fx, &fx.token, "id"), helper(&fx, "uid=0"));
+        assert!(text(&first).contains("uid=0"), "{first}");
+        sql(&fx, "UPDATE sudo_commands SET finished_ms=finished_ms-90000").await;
+        let again = ask_lost(&fx, &fx.token, "id").await;
+        assert!(
+            text(&again).contains("uid=0") && text(&again).contains("ran once and ended 90 seconds ago"),
+            "{again}"
+        );
+        let n: i64 = one(&fx, "SELECT COUNT(*) FROM sudo_commands").await;
+        assert_eq!(n, 1, "nothing new, although nobody would be asked");
+        // Also for the next run of the agent.
+        let (_, token) = next_run(&fx).await;
+        let later = ask_lost(&fx, &token, "id").await;
+        assert!(
+            text(&later).contains("uid=0") && text(&later).contains("earlier run"),
+            "{later}"
+        );
+        // Once it has arrived, the same call is a new request.
+        assert_eq!(confirm(&fx, &token, &later).await, StatusCode::NO_CONTENT);
+        assert_eq!(
+            confirm(&fx, &token, &later).await,
+            StatusCode::NO_CONTENT,
+            "twice does no harm"
+        );
+        let (v, _) = tokio::join!(ask(&fx, &token, "id"), helper(&fx, "second"));
+        assert!(text(&v).contains("second"), "{v}");
+        let n: i64 = one(&fx, "SELECT COUNT(*) FROM sudo_commands").await;
+        assert_eq!(n, 2);
+    }
+
+    #[tokio::test]
+    async fn only_the_agent_that_asked_confirms_a_finished_command() {
+        let delivered = "SELECT COUNT(*) FROM sudo_commands WHERE delivered_ms IS NOT NULL";
+        for change in [
+            "UPDATE approvals SET agent_id=(SELECT id FROM agents WHERE name='helper')",
+            "UPDATE approvals SET task_id=(SELECT id FROM tasks WHERE title='other')",
+            "UPDATE sudo_commands SET state='running'",
+        ] {
+            let fx = mac(LONG).await;
+            let (v, _) = tokio::join!(ask_lost(&fx, &fx.token, "id"), async {
+                allow(&fx).await;
+                helper(&fx, "uid=0").await
+            });
+            sql(&fx, change).await;
+            confirm(&fx, &fx.token, &v).await;
+            assert_eq!(one::<i64>(&fx, delivered).await, 0, "{change}");
+            assert_eq!(confirm(&fx, "wrong", &v).await, StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_result_asks_for_a_confirmation() {
+        let fx = mac(SHORT).await;
+        let v = ask_lost(&fx, &fx.token, "id").await;
+        assert!(text(&v).contains("No admin") && v["_meta"].is_null(), "{v}");
+        let v = call(&fx, &fx.token, "get_task", json!({})).await.1;
+        assert!(v["_meta"].is_null(), "{v}");
     }
 }

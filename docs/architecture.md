@@ -83,7 +83,7 @@ user's socket).
 |---|---|---|---|---|
 | `run_dir/front.sock` | front (`src/front.rs:667`) | 0660, chown to `front_socket_group` | workers | `internal_router` (`src/front.rs:653`): `/internal/companies/{slug}/link`, `/internal/companies/{slug}/notify` |
 | `run_dir/<slug>.sock` | worker (`src/worker/mod.rs:53`) | 0660, group `hq-<slug>` | front, `admin` commands | `api::router` (`src/worker/api.rs:256`) — the whole company API |
-| `run_dir/<slug>.mcp.sock` | worker (`src/worker/mod.rs:54`) | 0660, group `hq-<slug>` | `mcp-stdio` inside runs | `api::mcp_router` (`src/worker/api.rs:249`): `/mcp/tools`, `/mcp/call` only |
+| `run_dir/<slug>.mcp.sock` | worker (`src/worker/mod.rs:54`) | 0660, group `hq-<slug>` | `mcp-stdio` inside runs | `api::mcp_router` (`src/worker/api.rs:249`): `/mcp/tools`, `/mcp/call`, `/mcp/ack` only |
 
 All sockets are bound with `uds::bind_exclusive` (`src/uds.rs:14`): a live socket means another
 process serves it, so a second worker for the same company refuses to start; a stale file is
@@ -1074,6 +1074,9 @@ never go through the runner, whose user and token runs may reach.
 - **At most once**: handing a command out and marking it `running` is one statement. A command the
   helper does not list in a poll is `done` with "may have run" and never goes out again. Right
   before it starts a command, the helper asks the server once more whether it still may.
+- **The result** counts as delivered only when `mcp-stdio` has written it to the CLI and confirmed
+  it (`POST /mcp/ack`, with the id from the result's `_meta`). Until then (for a day) the same call
+  returns the stored result and runs nothing, also with "agents may sudo". Two calls at once get the same one.
 - **The root helper** (`hyperhq runner --root`, a LaunchDaemon) has its own token (`ghq_rr_…`, from
   the pairing, valid only on `runner/root/*`) in the root-only folder `/usr/local/hyperhq/root`. It
   listens on nothing, takes only `https://` (unless `allow_http` is set, for tests) and never writes

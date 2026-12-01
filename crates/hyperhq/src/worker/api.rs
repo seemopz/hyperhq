@@ -276,6 +276,7 @@ pub fn mcp_router(state: Arc<WorkerState>) -> Router {
     Router::new()
         .route("/mcp/tools", get(super::mcp::list_tools))
         .route("/mcp/call", post(super::mcp::call_tool))
+        .route("/mcp/ack", post(super::mcp::confirm_result))
         .with_state(state)
 }
 

@@ -890,10 +890,10 @@ async fn proxy(State(st): S, Path(rest): Path<String>, req: Request) -> Response
     };
     let rest = rest.trim_start_matches('/');
     let first = rest.split('/').next().unwrap_or("");
-    // A run token reaches the two MCP routes and nothing else; they live on the worker's agent socket.
+    // A run token reaches the three MCP routes and nothing else; they live on the worker's agent socket.
     let mcp = matches!(
         (req.method(), rest),
-        (&Method::GET, "mcp/tools") | (&Method::POST, "mcp/call")
+        (&Method::GET, "mcp/tools") | (&Method::POST, "mcp/call" | "mcp/ack")
     );
     if matches!(caller, Caller::Run(_)) != mcp {
         return error(StatusCode::NOT_FOUND, "not found");

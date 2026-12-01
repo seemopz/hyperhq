@@ -447,7 +447,7 @@ only, revocable on the runners page):
 
 The CLI reaches HyperHQ's MCP tools through `hyperhq mcp-stdio --url <front>/api/company/mcp
 --token-file <run dir>/token`: the same bridge as today, over HTTPS instead of the worker socket.
-The front opens `mcp/tools` and `mcp/call` to the outside for run tokens only (the worker checks
+The front opens `mcp/tools`, `mcp/call` and `mcp/ack` (a result arrived) to the outside for run tokens only (the worker checks
 them as today); `internal` and `health` stay blocked.
 
 **Lost connection.** Server: no poll for 60 s while the runner has a run → `StopReason::HostLost`,

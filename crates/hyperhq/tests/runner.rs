@@ -243,6 +243,12 @@ async fn an_approved_command_runs_in_the_task_folder_and_its_output_returns() {
     );
     assert!(answer.contains("HOME=/var/root"), "{answer}");
     assert!(!answer.contains("from-the-helper"), "{answer}");
+    let db = s.dir.path().join("data/companies/lab/company.db");
+    let db = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let confirmed: bool = db
+        .query_row("SELECT delivered_ms IS NOT NULL FROM sudo_commands", [], |r| r.get(0))
+        .unwrap();
+    assert!(confirmed, "the bridge confirmed it through the front");
     support::terminate(&mut helper.child);
     support::terminate(&mut runner);
 }
