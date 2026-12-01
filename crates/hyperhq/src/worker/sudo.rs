@@ -218,10 +218,13 @@ fn step(c: &mut Connection, caller: &RunCaller, id: &str, workdir: Option<&str>,
             park(&tx, caller, id, &status)?;
             Step::Unfetched
         }
+        // Not a parked one, even if another call still waits for it: its run may be about to be
+        // stopped, and the yes has woken a new one. A new call makes it `asked` again.
+        // shortcut: a new call in the moment before the stop does so too, and its command is then
+        // not started or stopped partway; mark the run as ending here if that ever happens.
         (_, "allowed") => {
             tx.execute(
-                "UPDATE sudo_commands SET state='ready', run_id=?2, workdir=?3
-                 WHERE id=?1 AND state IN ('asked', 'parked')",
+                "UPDATE sudo_commands SET state='ready', run_id=?2, workdir=?3 WHERE id=?1 AND state='asked'",
                 params![id, caller.run_id, workdir],
             )?;
             Step::Wait
@@ -1502,6 +1505,29 @@ mod tests {
             );
             assert_eq!(task_status(&fx).await, "blocked", "{again}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_yes_after_the_request_was_parked_starts_nothing_in_the_ending_run() {
+        let fx = mac(Duration::from_secs(3)).await;
+        // The connection is gone while the call waits, and the same call comes again.
+        let first = tokio::time::timeout(Duration::from_millis(1500), ask(&fx, &fx.token, "id")).await;
+        assert!(first.is_err());
+        let yes = async {
+            while one::<String>(&fx, "SELECT state FROM sudo_commands").await != "parked" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            allow(&fx).await;
+        };
+        let (second, ()) = tokio::join!(ask(&fx, &fx.token, "id"), yes);
+        assert!(text(&second).contains("did not start it in time"), "{second}");
+        // Set when a command is made ready for the helper.
+        let workdir: Option<String> = one(&fx, "SELECT workdir FROM sudo_commands").await;
+        assert_eq!(workdir, None, "never ready");
+        // The yes counts for the run it woke.
+        let (_, token) = next_run(&fx).await;
+        let (v, _) = tokio::join!(ask(&fx, &token, "id"), helper(&fx, "uid=0"));
+        assert!(text(&v).contains("uid=0"), "{v}");
     }
 
     #[tokio::test]
