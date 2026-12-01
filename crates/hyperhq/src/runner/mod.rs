@@ -771,20 +771,28 @@ echo ']'
         let r = Arc::new(r);
         let answer = json!({"jobs": ["r2"], "control": []});
         let (me, helper, offer) = (r.clone(), dir.join("helper"), answer.clone());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let during = seen.clone();
+        // Checked after the report, which would retry a failed answer for ever.
         let exit = move || async move {
             // The cleanup is over; the helper starts its command only now.
             std::fs::write(&helper, "").unwrap();
-            assert!(me.unclean().is_none());
-            assert!(
-                me.handle(&offer).is_empty(),
-                "no new work before the check after the report"
-            );
+            let state = (me.unclean(), me.handle(&offer).len());
+            during.lock().unwrap().push(state);
             axum::http::StatusCode::NO_CONTENT
         };
         let app = axum::Router::new().route("/api/company/runner/runs/r1/exit", axum::routing::post(exit));
         tokio::spawn(async move { axum::serve(listener, app).await });
 
-        job::report(&r, "r1", &json!({}), &json!({"code": 0})).await;
+        let exit = json!({"code": 0});
+        tokio::time::timeout(Duration::from_secs(60), job::report(&r, "r1", &json!({}), &exit))
+            .await
+            .expect("the report ends");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [(None, 0)],
+            "clean, but no new work before the check after the report"
+        );
         assert_eq!(r.pending.load(Ordering::SeqCst), 0);
         for _ in 0..2 {
             let why = r.state()["blocked"].as_str().unwrap_or_default().to_owned();

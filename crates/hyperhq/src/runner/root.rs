@@ -369,8 +369,9 @@ impl Helper {
 
     /// Asks whether `id` may still start, until the server answers or `stop` is set: the answer
     /// that handed it out can be old, for example when the VM slept.
-    // shortcut: the VM can also sleep between this answer and the start; the next poll then stops
-    // the command.
+    // shortcut: the run can also end between this answer and the start (the VM may even sleep
+    // then), and new work may start beside the command; the next poll then stops it. To close
+    // this, the server must know of the start.
     async fn confirm(&self, id: &str, stop: &watch::Sender<Option<&'static str>>) {
         let mut stopped = stop.subscribe();
         let ask = async {
@@ -833,8 +834,11 @@ mod tests {
         use axum::{Json, Router, routing::post};
         let results = Arc::new(Mutex::new(Vec::new()));
         let (polls, got) = (Arc::new(Mutex::new((0, polls))), results.clone());
+        let listed = Arc::new(Mutex::new(Vec::new()));
+        let seen = listed.clone();
+        // Checked at the end: the helper would retry a failed answer for ever.
         let poll = move |Json(b): Json<Value>| async move {
-            assert_eq!(b["running"], "c1", "listed in every poll");
+            seen.lock().unwrap().push(b["running"].clone());
             let mut g = polls.lock().unwrap();
             let (code, answer) = g.1[g.0.min(g.1.len() - 1)].clone();
             g.0 += 1;
@@ -860,9 +864,15 @@ mod tests {
             },
             http: reqwest::Client::new(),
         };
-        helper
-            .handle(&job, &watch::Sender::new(None), &watch::Sender::new(false))
-            .await;
+        let (stop, stopping) = (watch::Sender::new(None), watch::Sender::new(false));
+        tokio::time::timeout(LONG, helper.handle(&job, &stop, &stopping))
+            .await
+            .expect("the helper ends");
+        let listed = listed.lock().unwrap();
+        assert!(
+            !listed.is_empty() && listed.iter().all(|id| id == "c1"),
+            "listed in every poll: {listed:?}"
+        );
         results.lock().unwrap().clone()
     }
 
