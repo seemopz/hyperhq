@@ -219,7 +219,15 @@ const NOT_POSTED: &str = "Could not post the comment. Try again later.";
 const SLOW: &str =
     "HyperHQ did not answer in time. The comment may still appear on the task; check there before you send it again.";
 /// Notification kinds that ask for a decision; a comment does not make it.
-const DECISIONS: &[&str] = &["approval", "plan", "mail", "delivery_review", "agent_change", "gate"];
+const DECISIONS: &[&str] = &[
+    "approval",
+    "sudo",
+    "plan",
+    "mail",
+    "delivery_review",
+    "agent_change",
+    "gate",
+];
 
 const NO_QUESTION: &str = "You have no open question here. Reply to a notification to comment on its task, \
                            or start a chat with an agent: /chat.";
@@ -711,6 +719,13 @@ struct Buttons {
 const BUTTONS: &[Buttons] = &[
     Buttons {
         kind: "approval",
+        route: "/approvals/{}/decide",
+        field: "allow",
+        labels: ("Allow", "Deny"),
+        done: ("Allowed.", "Denied."),
+    },
+    Buttons {
+        kind: "sudo",
         route: "/approvals/{}/decide",
         field: "allow",
         labels: ("Allow", "Deny"),
@@ -2312,6 +2327,7 @@ mod tests {
             link: None,
             ref_id: ref_id.map(str::to_owned),
         };
+        assert!(keyboard(&m("sudo", Some("a1"))).is_some() && keyboard(&m("sudo", None)).is_none());
         let k = keyboard(&m("plan", Some("p1"))).unwrap();
         assert_eq!(
             k["inline_keyboard"][0][0],

@@ -31,6 +31,8 @@ pub struct WorkerState {
     pub sched: Arc<Scheduler>,
     /// sha256 of the front's secret, learned from the front; identity headers need the secret.
     pub front_hash: std::sync::RwLock<Option<String>>,
+    /// How long a `request_sudo` call waits (tests shorten it).
+    pub sudo_wait: std::time::Duration,
 }
 
 impl WorkerState {
@@ -39,6 +41,7 @@ impl WorkerState {
             company: company.into(),
             sched,
             front_hash: std::sync::RwLock::new(None),
+            sudo_wait: super::sudo::WAIT,
         }
     }
 
@@ -273,6 +276,7 @@ pub fn mcp_router(state: Arc<WorkerState>) -> Router {
     Router::new()
         .route("/mcp/tools", get(super::mcp::list_tools))
         .route("/mcp/call", post(super::mcp::call_tool))
+        .route("/mcp/ack", post(super::mcp::confirm_result))
         .with_state(state)
 }
 
@@ -426,6 +430,8 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/runners/{name}/code", post(runner_code))
         .route("/runner/pair", post(runner_pair))
         .route("/runner/poll", post(runner_poll))
+        .route("/runner/root/poll", post(root_poll))
+        .route("/runner/root/commands/{id}/result", post(root_result))
         .route("/runner/jobs/{run}", post(runner_job))
         .route(
             "/runner/runs/{run}/events",
@@ -2436,7 +2442,7 @@ async fn dismiss_inbox(State(st): S, actor: Actor, Path(id): Path<String>) -> Ap
         see(&actor, &Object::Inbox { to: user.as_deref() })?;
         if matches!(
             kind.as_str(),
-            "question" | "approval" | "plan" | "delivery_review" | "agent_change"
+            "question" | "approval" | "sudo" | "plan" | "delivery_review" | "agent_change"
         ) {
             return Err(bad("answer or decide this one instead"));
         }
@@ -3877,6 +3883,27 @@ impl FromRequestParts<Arc<WorkerState>> for RunnerCaller {
     }
 }
 
+/// The root helper in a runner's VM, calling with its own token (`Runner ghq_rr_…`). The runner's
+/// token is not valid here: `admin` can read that one.
+pub struct RootCaller {
+    pub name: String,
+    token: String,
+}
+
+impl FromRequestParts<Arc<WorkerState>> for RootCaller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, st: &Arc<WorkerState>) -> Result<Self, Self::Rejection> {
+        let token = runner_credential(parts).ok_or(ApiError::Unauthorized)?;
+        let t = token.clone();
+        let name = db(st, move |c| Ok(runners::by_root_token(c, &t)?)).await?;
+        Ok(RootCaller {
+            name: name.ok_or(ApiError::Unauthorized)?,
+            token,
+        })
+    }
+}
+
 fn runner_json(r: &runners::Runner) -> serde_json::Value {
     let mut v = serde_json::to_value(r).unwrap_or_default();
     v["online"] = json!(r.online(now_ms()));
@@ -3918,7 +3945,7 @@ async fn create_runner(
             actor.who(),
             "runner.create",
             &name,
-            &json!({"labels": settings.labels, "max_runs": settings.max_runs}),
+            &json!({"labels": settings.labels, "max_runs": settings.max_runs, "sudo": settings.sudo}),
         )?;
         tx.commit()?;
         Ok((StatusCode::CREATED, Json(json!({"code": code}))))
@@ -3933,6 +3960,7 @@ struct RunnerPatch {
     labels: Option<Vec<String>>,
     max_runs: Option<u32>,
     paused: Option<bool>,
+    sudo: Option<bool>,
 }
 
 async fn patch_runner(
@@ -3949,6 +3977,7 @@ async fn patch_runner(
             labels: p.labels.unwrap_or(old.labels),
             max_runs: p.max_runs.unwrap_or(old.max_runs),
             paused: p.paused.unwrap_or(old.paused),
+            sudo: p.sudo.unwrap_or(old.sudo),
         };
         runners::validate(&name, &s).map_err(|e| bad(format!("{e:#}")))?;
         runners::set(&tx, &name, &s)?;
@@ -3957,7 +3986,7 @@ async fn patch_runner(
             actor.who(),
             "runner.set",
             &name,
-            &json!({"labels": s.labels, "max_runs": s.max_runs, "paused": s.paused}),
+            &json!({"labels": s.labels, "max_runs": s.max_runs, "paused": s.paused, "sudo": s.sudo}),
         )?;
         tx.commit()?;
         Ok(StatusCode::NO_CONTENT)
@@ -3990,9 +4019,11 @@ async fn delete_runner(State(st): S, actor: Actor, Path(name): Path<String>) -> 
         }
         audit::record(&tx, actor.who(), "runner.delete", &name, &json!({}))?;
         tx.commit()?;
-        Ok(StatusCode::NO_CONTENT)
+        Ok(())
     })
-    .await
+    .await?;
+    st.sched.poke();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -4000,7 +4031,8 @@ struct PairBody {
     password: String,
 }
 
-/// The Mac client trades the pairing code (as the credential) and the VM's password for the token.
+/// The Mac client trades the pairing code (as the credential) and the VM's password for the
+/// runner's token and its root helper's.
 async fn runner_pair(State(st): S, parts: Parts, Json(b): Json<PairBody>) -> ApiResult<Json<serde_json::Value>> {
     let code = runner_credential(&parts).ok_or(ApiError::Unauthorized)?;
     if b.password.is_empty() {
@@ -4012,16 +4044,20 @@ async fn runner_pair(State(st): S, parts: Parts, Json(b): Json<PairBody>) -> Api
         .cloned()
         .ok_or_else(|| bad("runners need the secrets vault"))?;
     let slug = st.company.clone();
-    db(&st, move |c| {
+    let out = db(&st, move |c| {
         let tx = c.transaction()?;
-        let Some((name, token)) = runners::pair(&tx, &vault, &code, &b.password, &slug, now_ms())? else {
+        let Some(p) = runners::pair(&tx, &vault, &code, &b.password, &slug, now_ms())? else {
             return Err(ApiError::Unauthorized);
         };
-        audit::record(&tx, audit::Who::SYSTEM, "runner.pair", &name, &json!({}))?;
+        audit::record(&tx, audit::Who::SYSTEM, "runner.pair", &p.name, &json!({}))?;
         tx.commit()?;
-        Ok(Json(json!({"name": name, "token": token})))
+        Ok(Json(
+            json!({"name": p.name, "token": p.token, "root_token": p.root_token}),
+        ))
     })
-    .await
+    .await;
+    st.sched.poke();
+    out
 }
 
 /// The longest a poll waits for work; the runner's heartbeat is at least this frequent.
@@ -4058,6 +4094,69 @@ async fn runner_poll(
         .take(&runner.name, std::time::Duration::from_millis(wait))
         .await;
     Ok(Json(json!({"jobs": jobs, "control": control})))
+}
+
+#[derive(Deserialize)]
+struct RootPoll {
+    running: Option<String>,
+    #[serde(default)]
+    wait_ms: u64,
+}
+
+/// The root helper's heartbeat. It answers with a command to run, or with `cancel` for the one
+/// that runs, waiting up to `wait_ms` (≤ 30 s) for either.
+async fn root_poll(State(st): S, root: RootCaller, Json(b): Json<RootPoll>) -> ApiResult<Json<serde_json::Value>> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(b.wait_ms.min(POLL_WAIT_MAX_MS));
+    let (name, running) = (root.name.clone(), b.running.clone());
+    // Only at the start: what another poll takes while this one waits is not lost.
+    let lost = db(&st, move |c| {
+        runners::record_root_poll(c, &name, now_ms())?;
+        Ok(super::sudo::lose(c, &name, running.as_deref())?)
+    })
+    .await?;
+    if lost {
+        st.sched.sudo_wake.notify_waiters();
+    }
+    loop {
+        let woken = st.sched.sudo_wake.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        let (name, token, running) = (root.name.clone(), root.token.clone(), b.running.clone());
+        let board = st.sched.runners.clone();
+        let (command, cancel) = db(&st, move |c| {
+            // The runner may have been paired again or removed while this waited.
+            if runners::by_root_token(c, &token)?.as_deref() != Some(name.as_str()) {
+                return Err(ApiError::Unauthorized);
+            }
+            Ok(match &running {
+                Some(id) => (None, super::sudo::cancelled(c, &board, &name, id)?),
+                None => (super::sudo::take(c, &board, &name)?, false),
+            })
+        })
+        .await?;
+        let now = tokio::time::Instant::now();
+        if command.is_some() || cancel || now >= deadline {
+            return Ok(Json(json!({"command": command, "cancel": cancel})));
+        }
+        // A stop or a command that became ready does not wake this, so it looks again every second.
+        let next = deadline.min(now + std::time::Duration::from_secs(1));
+        let _ = tokio::time::timeout_at(next, woken).await;
+    }
+}
+
+/// The helper reports how a command ended.
+async fn root_result(
+    State(st): S,
+    root: RootCaller,
+    Path(id): Path<String>,
+    Json(b): Json<super::sudo::Report>,
+) -> ApiResult<StatusCode> {
+    let cmd = id.clone();
+    if !db(&st, move |c| Ok(super::sudo::finish(c, &root.name, &cmd, &b)?)).await? {
+        return Err(ApiError::NotFound(format!("command {id}")));
+    }
+    st.sched.sudo_wake.notify_waiters();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -4992,12 +5091,21 @@ async fn list_approvals(State(st): S, actor: Actor) -> ApiResult<Json<serde_json
     db(&st, move |c| {
         see(&actor, &Object::Company)?;
         let mut q = c.prepare(
-            "SELECT a.id, a.task_id, a.agent_id, g.name, a.tool_name, a.input, a.status, a.reason, a.created_ms
-             FROM approvals a JOIN agents g ON g.id=a.agent_id ORDER BY a.created_ms DESC LIMIT 200",
+            "SELECT a.id, a.task_id, a.agent_id, g.name, a.tool_name, a.input, a.status, a.reason, a.created_ms,
+                    s.runner, s.run_as, s.reason
+             FROM approvals a JOIN agents g ON g.id=a.agent_id LEFT JOIN sudo_commands s ON s.id=a.id ORDER BY a.created_ms DESC LIMIT 200",
         )?;
+        let decidable = may_decide_sudo(&actor);
         let mut rows: Vec<serde_json::Value> = q
             .query_map([], |r| {
+                // Only its record makes it a sudo request: an agent can give `approve` any tool name.
+                let sudo = match r.get::<_, Option<String>>(9)? {
+                    Some(runner) => json!({"runner": runner, "run_as": r.get::<_, String>(10)?,
+                                           "reason": r.get::<_, String>(11)?, "decidable": decidable}),
+                    None => serde_json::Value::Null,
+                };
                 Ok(json!({
+                    "sudo": sudo,
                     "id": r.get::<_, String>(0)?, "task_id": r.get::<_, String>(1)?, "agent_id": r.get::<_, String>(2)?,
                     "agent": r.get::<_, String>(3)?, "tool_name": r.get::<_, String>(4)?,
                     "input": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(5)?).unwrap_or_default(),
@@ -5018,14 +5126,21 @@ struct Decision {
     reason: Option<String>,
 }
 
-/// A person allows or denies an agent's request; the agent is woken to continue.
+/// Root in a runner's VM reaches every project's runs there: only an admin decides about it, and
+/// never a service key.
+fn may_decide_sudo(actor: &Actor) -> bool {
+    actor.kind == ActorKind::Human && actor.can(Permission::ManageCompany, None)
+}
+
+/// A person allows or denies an agent's request; the agent is woken to continue, unless its call
+/// is waiting for the decision.
 async fn decide_approval(
     State(st): S,
     actor: Actor,
     Path(id): Path<String>,
     Json(d): Json<Decision>,
 ) -> ApiResult<StatusCode> {
-    let (agent, task) = db(&st, move |c| {
+    let wake = db(&st, move |c| {
         let row: Option<(String, String, String)> = c
             .query_row(
                 "SELECT task_id, agent_id, status FROM approvals WHERE id=?1",
@@ -5038,17 +5153,22 @@ async fn decide_approval(
         check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
         // A personal agent's requests are its person's to decide.
         may_use_agent(c, &actor, &agent_id)?;
+        let tx = c.transaction()?;
+        let sudo = super::sudo::waiting(&tx, &id)?;
+        if sudo.is_some() && !may_decide_sudo(&actor) {
+            return Err(ApiError::Forbidden);
+        }
         if status != "pending" {
             return Err(bad("this request was already decided"));
         }
-        let tx = c.transaction()?;
         let verdict = if d.allow { "allowed" } else { "denied" };
         tx.execute(
             "UPDATE approvals SET status=?2, reason=?3, decided_by=?4, decided_ms=?5 WHERE id=?1",
             params![id, verdict, d.reason, actor.id, now_ms()],
         )?;
         let still_pending: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM approvals WHERE task_id=?1 AND status='pending')",
+            "SELECT EXISTS(SELECT 1 FROM approvals WHERE task_id=?1 AND status='pending'
+                           AND id NOT IN (SELECT id FROM sudo_commands))",
             [&task_id],
             |r| r.get(0),
         )?;
@@ -5058,6 +5178,12 @@ async fn decide_approval(
                 params![task_id, now_ms()],
             )?;
         }
+        if sudo.is_some() {
+            if !d.allow {
+                super::sudo::deny(&tx, &id)?;
+            }
+            super::sudo::settle_inbox(&tx, &task_id)?;
+        }
         audit::record(
             &tx,
             actor.who(),
@@ -5066,10 +5192,13 @@ async fn decide_approval(
             &json!({"allow": d.allow, "reason": d.reason}),
         )?;
         tx.commit()?;
-        Ok((agent_id, task_id))
+        Ok((sudo != Some(true)).then_some((agent_id, task_id)))
     })
     .await?;
-    st.sched.enqueue(&agent, &task, "approval").await?;
+    st.sched.sudo_wake.notify_waiters();
+    if let Some((agent, task)) = wake {
+        st.sched.enqueue(&agent, &task, "approval").await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -7166,6 +7295,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_admins_change_agents_may_sudo() {
+        let (app, st, _d) = app();
+        member(&app, "m", "member").await;
+        call(&app, "POST", "/runners", json!({"name": "mac", "max_runs": 3})).await;
+        let sudo = async || {
+            let (_, list) = call(&app, "GET", "/runners", json!(null)).await;
+            (list[0]["sudo"].clone(), list[0]["max_runs"].clone())
+        };
+        assert_eq!(
+            sudo().await,
+            (json!(false), json!(3)),
+            "off unless an admin turns it on"
+        );
+        let on = json!({"sudo": true});
+        let s = call_as(&app, Some(("m", false)), "PATCH", "/runners/mac", on.clone())
+            .await
+            .0;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert_eq!(sudo().await.0, false);
+        assert_eq!(call(&app, "PATCH", "/runners/mac", on).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(sudo().await, (json!(true), json!(3)));
+        // Another change leaves it as it is.
+        call(&app, "PATCH", "/runners/mac", json!({"paused": true})).await;
+        assert_eq!(sudo().await.0, true);
+        let detail: String = st
+            .sched
+            .db()
+            .call(|c| {
+                Ok(c.query_row(
+                    "SELECT detail FROM audit WHERE action='runner.set' ORDER BY rowid LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert!(detail.contains(r#""sudo":true"#), "{detail}");
+        call(&app, "PATCH", "/runners/mac", json!({"sudo": false})).await;
+        assert_eq!(sudo().await, (json!(false), json!(3)));
+        let (s, _) = call(&app, "POST", "/runners", json!({"name": "two", "sudo": true})).await;
+        assert_eq!(s, StatusCode::CREATED);
+        let (_, list) = call(&app, "GET", "/runners", json!(null)).await;
+        assert_eq!(list[1]["sudo"], true);
+    }
+
+    #[tokio::test]
     async fn runner_pairs_and_polls_with_its_token_only() {
         let (app, _st, _d) = app();
         let code = call(&app, "POST", "/runners", json!({"name": "mac"})).await.1["code"]
@@ -7226,8 +7401,50 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn the_root_token_opens_only_the_root_routes() {
+        let (app, st, _d) = app();
+        let (token, root) = paired_both(&app, "mac").await;
+        let poll = |token: &str, uri: &'static str| {
+            let (app, auth) = (app.clone(), format!("Runner {token}"));
+            async move { call_auth(&app, &auth, "POST", uri, json!({"running": null})).await }
+        };
+        let (s, b) = poll(&root, "/runner/root/poll").await;
+        assert_eq!((s, b), (StatusCode::OK, json!({"command": null, "cancel": false})));
+        let online: Option<i64> = st
+            .sched
+            .db()
+            .call(|c| Ok(c.query_row("SELECT root_last_poll_ms FROM runners", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert!(online.is_some());
+        assert_eq!(poll(&token, "/runner/root/poll").await.0, StatusCode::UNAUTHORIZED);
+        for uri in ["/runner/poll", "/runner/jobs/r1", "/runner/runs/r1/exit"] {
+            assert_eq!(poll(&root, uri).await.0, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        assert_eq!(
+            call_auth(&app, &format!("Runner {root}"), "GET", "/tasks", json!(null))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED,
+            "nobody on the people API"
+        );
+        assert_eq!(
+            call(&app, "POST", "/runner/root/poll", json!({})).await.0,
+            StatusCode::UNAUTHORIZED,
+            "a person is no helper"
+        );
+        let (_, list) = call(&app, "GET", "/runners", json!(null)).await;
+        assert!(!list.to_string().contains("ghq_rr_"), "{list}");
+    }
+
     /// A runner `name` that paired; returns its token.
     async fn paired(app: &Router, name: &str) -> String {
+        paired_both(app, name).await.0
+    }
+
+    /// Like `paired`, also with its helper's token.
+    async fn paired_both(app: &Router, name: &str) -> (String, String) {
         let code = call(app, "POST", "/runners", json!({"name": name})).await.1["code"]
             .as_str()
             .unwrap()
@@ -7240,7 +7457,8 @@ mod tests {
             json!({"password": "pw"}),
         )
         .await;
-        b["token"].as_str().unwrap().to_owned()
+        let s = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
+        (s("token"), s("root_token"))
     }
 
     async fn call_raw(app: &Router, auth: &str, uri: &str, body: &'static str) -> StatusCode {

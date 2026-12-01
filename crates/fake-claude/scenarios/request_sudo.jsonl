@@ -1,0 +1,3 @@
+{"emit":{"type":"system","subtype":"init","session_id":"fake-session","model":"fake"}}
+{"request_sudo":"results/sudo.txt"}
+{"emit":{"type":"result","subtype":"success","is_error":false,"result":"Done.","num_turns":1,"session_id":"fake-session"}}

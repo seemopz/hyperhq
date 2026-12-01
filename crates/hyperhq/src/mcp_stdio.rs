@@ -9,12 +9,16 @@ use std::time::Duration;
 use hyper::Method;
 use hyper::body::Bytes;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::uds::Client;
 
 /// MCP protocol versions this bridge speaks (tools only), newest first.
 const SUPPORTED: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// In a tool result's `_meta`: the id to confirm to the worker once the CLI has the result.
+pub const ACK: &str = "hyperhq/ack";
+const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Where tool calls go: the worker's MCP socket, or the front's `…/api/company/mcp` URL.
 pub enum Transport {
@@ -45,7 +49,7 @@ impl Transport {
         })
     }
 
-    /// `path` is `/tools` or `/call`.
+    /// `path` is `/tools`, `/call` or `/ack`.
     async fn request(&self, method: Method, path: &str, auth: &str, body: Bytes) -> anyhow::Result<Reply> {
         match self {
             Transport::Socket(c) => {
@@ -82,21 +86,57 @@ impl Reply {
 
 pub async fn run(transport: Transport, token_file: &Path) -> anyhow::Result<()> {
     let token = tokio::fs::read_to_string(token_file).await?.trim().to_owned();
-    let worker = transport;
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut out = tokio::io::stdout();
+    serve(
+        &transport,
+        &token,
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+    )
+    .await
+}
+
+/// Answers each message on `input` until it ends.
+async fn serve(
+    worker: &Transport,
+    token: &str,
+    input: impl AsyncBufRead + Unpin,
+    mut out: impl AsyncWrite + Unpin,
+) -> anyhow::Result<()> {
+    let mut lines = input.lines();
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
         }
-        let Some(reply) = handle(&worker, &token, &line).await else {
+        let Some(mut reply) = handle(worker, token, &line).await else {
             continue;
         };
+        let meta = reply
+            .get_mut("result")
+            .and_then(Value::as_object_mut)
+            .and_then(|r| r.remove("_meta"));
         out.write_all(reply.to_string().as_bytes()).await?;
         out.write_all(b"\n").await?;
         out.flush().await?;
+        if let Some(id) = meta.as_ref().and_then(|m| m[ACK].as_str()) {
+            confirm(worker, token, id).await;
+        }
     }
     Ok(())
+}
+
+/// Tells the worker that the CLI has the result `id`. If that fails, the worker keeps the result,
+/// and the same call returns it again.
+async fn confirm(worker: &Transport, token: &str, id: &str) {
+    let auth = format!("Run {token}");
+    for _ in 0..3 {
+        let body = Bytes::from(json!({ "id": id }).to_string());
+        let sent = worker.request(Method::POST, "/ack", &auth, body);
+        match tokio::time::timeout(ACK_TIMEOUT, sent).await {
+            Ok(Ok(r)) if r.status.is_success() || r.status.is_client_error() => return,
+            _ => tokio::time::sleep(Duration::from_millis(500)).await,
+        }
+    }
+    tracing::warn!("could not confirm a result; the same call returns it again");
 }
 
 fn error(id: Value, code: i64, message: &str) -> Value {
@@ -290,5 +330,62 @@ mod tests {
             .unwrap();
         assert_eq!(denied["error"]["code"], -32000);
         assert_eq!(handle(&w, "t0k", "garbage").await.unwrap()["error"]["code"], -32700);
+    }
+
+    /// A worker whose `request_sudo` result wants a confirmation. The first `fail` confirmations
+    /// get a 503. Returns the bodies of all of them.
+    async fn confirming(fail: usize) -> (Transport, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        let acks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let got = acks.clone();
+        let app = Router::new()
+            .route(
+                "/call",
+                post(|| async {
+                    Json(json!({"content": [{"type": "text", "text": "uid=0"}], "isError": false,
+                                "_meta": {"hyperhq/ack": "c1"}}))
+                }),
+            )
+            .route(
+                "/ack",
+                post(move |h: axum::http::HeaderMap, Json(b): Json<Value>| async move {
+                    assert_eq!(h["authorization"], "Run t0k");
+                    let mut got = got.lock().unwrap();
+                    got.push(b);
+                    if got.len() <= fail {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (Transport::url(&format!("http://{addr}")).unwrap(), acks)
+    }
+
+    const SUDO: &[u8] =
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"request_sudo\"}}\n";
+
+    #[tokio::test]
+    async fn a_result_is_confirmed_once_the_cli_has_it() {
+        for fail in [0, 1] {
+            let (worker, acks) = confirming(fail).await;
+            let mut out = Vec::new();
+            serve(&worker, "t0k", SUDO, &mut out).await.unwrap();
+            let reply: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(reply["result"]["content"][0]["text"], "uid=0");
+            assert_eq!(reply["result"]["_meta"], Value::Null, "only for the bridge: {reply}");
+            assert_eq!(*acks.lock().unwrap(), vec![json!({"id": "c1"}); fail + 1]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_result_the_cli_did_not_get_is_not_confirmed() {
+        let (worker, acks) = confirming(0).await;
+        let (gone, out) = tokio::io::duplex(64);
+        drop(gone);
+        assert!(serve(&worker, "t0k", SUDO, out).await.is_err());
+        assert!(acks.lock().unwrap().is_empty());
     }
 }

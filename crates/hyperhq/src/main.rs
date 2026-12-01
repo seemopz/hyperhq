@@ -43,6 +43,12 @@ enum Cmd {
         /// The launcher that started the runner: the runner stops when this is no longer its parent.
         #[arg(long)]
         launcher_pid: Option<i32>,
+        /// Run the root helper instead, which runs the commands people allow (as root, from launchd).
+        #[arg(long, conflicts_with_all = ["no_sandbox", "launcher_pid"])]
+        root: bool,
+        /// Tests only: the root helper runs commands as the current user; needs --home.
+        #[arg(long, requires_all = ["root", "home"])]
+        unprivileged: bool,
     },
     /// First-run wizard on a fresh host (as root): company, account, admin, agent token, first agent.
     Setup,
@@ -174,8 +180,18 @@ async fn main() -> anyhow::Result<()> {
         home,
         no_sandbox,
         launcher_pid,
+        root,
+        unprivileged,
     } = &cli.cmd
     {
+        if *root {
+            // As root, the home comes from the user database only.
+            anyhow::ensure!(
+                *unprivileged || home.is_none(),
+                "--root takes --home only with --unprivileged"
+            );
+            return hyperhq::runner::root::run(home.as_deref(), shutdown_signal()).await;
+        }
         let home = match home {
             Some(h) => h.clone(),
             None => std::env::var_os("HOME")
