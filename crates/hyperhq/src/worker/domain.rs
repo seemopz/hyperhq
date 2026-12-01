@@ -349,6 +349,7 @@ pub const SETTINGS: &[(&str, &str, &[&str])] = &[
     ("review_after_completion", "off", &["on", "off"]),
     ("plan_approval", "on", &["on", "off"]),
     ("review_gate", "none", &[]),
+    ("subtask_notices", "all", &["all", "lead"]),
     ("documents", "on", &["on", "off"]),
     ("board", "on", &["on", "off"]),
     ("agent_language", "en", &[]),

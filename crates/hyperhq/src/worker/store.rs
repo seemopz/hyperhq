@@ -901,7 +901,8 @@ pub fn upsert_question(
     super::notify::queue_ref(c, None, "question", Some(task_id), ref_id, text)
 }
 
-fn upsert_item(
+/// The shared inbox item alone, without a notification.
+pub(super) fn upsert_item(
     c: &Connection,
     kind: &str,
     task_id: Option<&str>,
@@ -966,17 +967,29 @@ fn notify_user_from(
     Ok(())
 }
 
+/// The person who created the task, if a person did.
+fn creator(c: &Connection, task_id: &str) -> anyhow::Result<Option<String>> {
+    Ok(c.query_row(
+        "SELECT created_by_id FROM tasks WHERE id=?1 AND created_by_kind='human'",
+        [task_id],
+        |r| r.get(0),
+    )
+    .optional()?
+    .flatten())
+}
+
+/// A manager's report once its sub-tasks are finished, for the person who created the parent task.
+/// The notification names the run, so each roll-up is sent, also within the hour.
+pub fn notify_roll_up(c: &Connection, task_id: &str, run_id: &str, message: &str) -> anyhow::Result<()> {
+    match creator(c, task_id)? {
+        Some(u) => notify_user_from(c, &u, "roll_up", Some(task_id), Some(run_id), Some(run_id), message),
+        None => Ok(()),
+    }
+}
+
 /// A `review` notice for the person who created the task; without one it is shared.
 pub fn notify_review(c: &Connection, task_id: &str, run_id: Option<&str>, message: &str) -> anyhow::Result<()> {
-    let creator: Option<String> = c
-        .query_row(
-            "SELECT created_by_id FROM tasks WHERE id=?1 AND created_by_kind='human'",
-            [task_id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
-    match creator {
+    match creator(c, task_id)? {
         Some(u) => notify_user_from(c, &u, "review", Some(task_id), run_id, None, message),
         None => upsert_inbox(c, "review", Some(task_id), run_id, message),
     }

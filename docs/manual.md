@@ -210,6 +210,8 @@ Who is notified about a shared item:
 - **Questions and agent changes**: all company admins and the person who created the task.
 - **Everything else** (failed runs, budget, sync conflicts): all company admins.
 
+If **Notices about sub-tasks** is set to the coordinating agent, two of them go there first; see [Notices about sub-tasks](#notices-about-sub-tasks).
+
 Who may decide a card does not depend on this: anyone with write right on the task, and admins always.
 
 ### Cards you decide
@@ -236,6 +238,7 @@ Notices show a kind, a message, a count if it happened several times, **Open tas
 | **task assigned** | Someone gave you a task. | Open it. |
 | **reminder** | A task of yours is due within a day, or due now. | Open it. |
 | **review** | A task waits for your review: the review gate asks for it, or the agent's run ended without setting a status. | Set it to `done`, or back to `open` with a comment. |
+| **roll up** | All sub-tasks of a task you created are finished, and its agent sums them up (only with [Notices about sub-tasks](#notices-about-sub-tasks) set to the coordinating agent). | Read it; the full report is in the task thread. |
 | **run failing** | An agent's run failed several times in a row. Retries continue. | Look at the run protocol. Fix the cause or stop the work. |
 | **run failed** | The runs failed as often as the agent's retry rule allows. The task is `blocked`. | Fix the cause, then set the task to `open` or comment to wake the agent. |
 | **auth failure** | A stored credential was refused: runs use the next one and try the refused one again every 30 minutes, and the notice names both. With none left, or when the CLI's own login expired, the task is `blocked`. | If it stays refused, an admin replaces the credential (see [Claude access](#claude-access)); a blocked task is then reopened. |
@@ -570,6 +573,14 @@ Agents with `role: manager` cannot create sub-tasks one by one. They propose all
 
 The same goes for every agent, manager or not, that hands a sub-task to **another department**: with this setting on, it must be a plan step, so a person sees it before another department's time is spent.
 
+### Notices about sub-tasks
+
+Setting **Notices about sub-tasks**. Default **to people**. A project can set its own (`all` is to people, `lead` is to the coordinating agent).
+
+With **to the coordinating agent**, the agent assigned to the parent task looks into a sub-task whose runs keep failing while retries go on, or whose run ended without setting a status. It is woken by a comment on the parent task, which costs extra runs. You are not sent these notices, but they stay in the inbox. When all sub-tasks are finished, the person who created the parent task gets one summary (**roll up**). If the agent sets no status, the summary comes with the **review** notice instead. Nobody gets one if an agent or a routine created the parent task.
+
+Still sent at once: questions, approvals, plans, mails, gate and sudo requests, agent changes, delivery reviews, reviews the review gate asks for, tasks and reminders for you, and anything that blocks a task (for example **run failed**). If no agent can look into it (none is assigned or it is paused, it also does the sub-task, or the parent task is finished, blocked or waiting for another task), people get the notice as usual.
+
 ### Permission approvals
 
 See the approval card in [Inbox](#cards-you-decide). They come from the agent's [rights](#rights-may_).
@@ -755,6 +766,7 @@ With LDAP, the directory decides membership in the company only when `[[ldap.gro
 | **Agents' tasks for people wait for the team lead's approval** | on | [Review before delivery](#review-before-delivery). |
 | **The agent that asked for a task checks it when a person finishes it** | off | [Review after completion](#review-after-completion). |
 | **Manager agents propose plans of sub-tasks for approval** | on | [Plan approval](#plan-approval). |
+| **Notices about sub-tasks** | to people | [Notices about sub-tasks](#notices-about-sub-tasks). |
 | **Documents** | on | Off hides **Docs** and refuses document work. |
 | **Board** | on | Off hides the **Board** link. |
 | **People may create personal agents from approved templates** | off | [Personal agents](#templates-and-personal-agents). |
