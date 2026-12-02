@@ -1542,7 +1542,7 @@ struct SearchQuery {
 async fn search(State(st): S, actor: Actor, Query(q): Query<SearchQuery>) -> ApiResult<Json<super::search::Hits>> {
     db(&st, move |c| {
         see(&actor, &Object::Company)?;
-        Ok(Json(super::search::query(c, &q.q, |o| visible(&actor, o))?))
+        Ok(Json(super::search::query(c, &q.q, None, |o| visible(&actor, o))?))
     })
     .await
 }

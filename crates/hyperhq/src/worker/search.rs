@@ -49,8 +49,8 @@ fn fts_query(q: &str) -> Option<String> {
 }
 
 /// The best hits for `q`, grouped by kind. `see` decides each hit before it counts, so what the
-/// caller may not see is never returned, nor counted.
-pub fn query(c: &Connection, q: &str, see: impl Fn(&Object) -> bool) -> anyhow::Result<Hits> {
+/// caller may not see is never returned, nor counted. Nothing hanging on the task `skip` is read.
+pub fn query(c: &Connection, q: &str, skip: Option<&str>, see: impl Fn(&Object) -> bool) -> anyhow::Result<Hits> {
     let mut hits = Hits::default();
     let Some(fts) = fts_query(q) else {
         return Ok(hits);
@@ -62,6 +62,7 @@ pub fn query(c: &Connection, q: &str, see: impl Fn(&Object) -> bool) -> anyhow::
          LEFT JOIN tasks t ON t.id = search.task_id
          LEFT JOIN documents d ON search.kind = 'document' AND d.id = search.id
          WHERE search MATCH ?1 AND search.kind = ?2 AND (t.id IS NOT NULL OR d.id IS NOT NULL)
+           AND (?6 IS NULL OR search.task_id IS NOT ?6)
          ORDER BY rank LIMIT ?5",
     )?;
     for (kind, out) in [
@@ -70,7 +71,7 @@ pub fn query(c: &Connection, q: &str, see: impl Fn(&Object) -> bool) -> anyhow::
         ("document", &mut hits.documents),
         ("result", &mut hits.results),
     ] {
-        let rows = st.query_map(params![fts, kind, MARK.0, MARK.1, SCAN], |r| {
+        let rows = st.query_map(params![fts, kind, MARK.0, MARK.1, SCAN, skip], |r| {
             Ok((
                 Hit {
                     id: r.get(0)?,
@@ -132,7 +133,7 @@ mod tests {
     }
 
     fn all(c: &Connection, q: &str) -> Hits {
-        query(c, q, |_| true).unwrap()
+        query(c, q, None, |_| true).unwrap()
     }
 
     fn db() -> Connection {
@@ -274,12 +275,42 @@ mod tests {
             Object::Task { project, .. } | Object::Document { project } => project != Some("p1"),
             _ => true,
         };
-        let h = query(&c, "budget", outside_p1).unwrap();
+        let h = query(&c, "budget", None, outside_p1).unwrap();
         assert_eq!(ids(&h.tasks), ["open"]);
         assert!(h.comments.is_empty() && h.documents.is_empty() && h.results.is_empty());
         // And what the reader may see, they get.
         assert_eq!(all(&c, "budget").tasks.len(), PER_KIND);
         assert_eq!(ids(&all(&c, "budget").results), ["budget.xlsx"]);
+    }
+
+    #[test]
+    fn a_skipped_task_takes_no_slot() {
+        let c = db();
+        task(&c, "own", None, "zebra own", "");
+        task(&c, "other", None, "another", "");
+        let comment = |id: &str, task: &str, body: &str| {
+            c.execute(
+                "INSERT INTO comments(id, task_id, author_kind, body, created_ms) VALUES(?1, ?2, 'human', ?3, 0)",
+                params![id, task, body],
+            )
+            .unwrap();
+        };
+        // More than SCAN, all ranked above the other task's: skipping must happen before the SQL limit.
+        for i in 0..SCAN {
+            comment(&format!("own{i}"), "own", "zebra zebra zebra");
+        }
+        comment("theirs", "other", "one zebra among a good many other words here");
+        c.execute(
+            "INSERT INTO documents(id, title, body, revision, created_ms, updated_ms) VALUES('d1', 'zebra doc', '', 1, 0, 0)",
+            [],
+        )
+        .unwrap();
+        index_results(&c, "own", &["zebra.md".into()]).unwrap();
+
+        let h = query(&c, "zebra", Some("own"), |_| true).unwrap();
+        assert_eq!(ids(&h.comments), ["theirs"]);
+        assert!(h.tasks.is_empty() && h.results.is_empty());
+        assert_eq!(ids(&h.documents), ["d1"], "documents have no task and stay");
     }
 
     #[test]
@@ -303,7 +334,7 @@ mod tests {
             "^x",
             "NEAR(a b)",
         ] {
-            query(&c, q, |_| true).unwrap_or_else(|e| panic!("{q:?}: {e}"));
+            query(&c, q, None, |_| true).unwrap_or_else(|e| panic!("{q:?}: {e}"));
         }
         assert_eq!(ids(&all(&c, "a-b").tasks), ["t1"]);
         assert_eq!(ids(&all(&c, "NOT").tasks), ["t1"]);
