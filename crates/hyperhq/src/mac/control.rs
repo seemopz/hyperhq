@@ -121,23 +121,31 @@ pub fn password(host: &Host) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Task folders with work that is only in the VM. A run may have planted hooks, filters or other
-/// commands in a repository's config, so git runs under a Seatbelt profile that lets it start
-/// nothing, write nothing and reach no network.
+/// Task and chat folders with work that is only in the VM: `results` reach HyperHQ, a repository is
+/// asked what is not pushed, and anything else is listed as it is. A run may have planted hooks,
+/// filters or other commands in a repository's config, so git runs under a Seatbelt profile that
+/// lets it start nothing, write nothing and reach no network.
 const UNSAVED: &str = r#"# hq:unsaved
 git=$(/bin/realpath "$(/usr/bin/xcode-select -p)/usr/bin/git")
 [ -x "$git" ] || exit 1
-for t in /Users/admin/hyperhq/tasks/*; do
-    [ -d "$t/repo/.git" ] && [ ! -L "$t/repo" ] || continue
+for t in /Users/admin/hyperhq/tasks/* /Users/admin/hyperhq/chats/*; do
+    [ -d "$t" ] && [ ! -L "$t" ] || continue
+    n=${t#/Users/admin/hyperhq/}
+    repo=
+    [ ! -d "$t/repo/.git" ] || [ -L "$t/repo" ] || repo=repo
+    loose=$(/usr/bin/find "$t" -mindepth 1 -maxdepth 1 ! -name results ! -name "$repo") || { echo "$n: cannot be read"; continue; }
+    [ -z "$loose" ] || echo "$n: files outside a repository"
+    [ -n "$repo" ] || continue
+    [ ! -e "$t/repo/.gitmodules" ] && [ ! -e "$t/repo/.git/modules" ] || echo "$n: has submodules, which are not checked"
     g() {
         /usr/bin/sandbox-exec -p "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal \"/dev/null\"))(deny process-exec)(allow process-exec (literal \"$git\"))" \
             "$git" -C "$t/repo" -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"
     }
-    changed=$(g status --porcelain --ignore-submodules=all) || { echo "${t##*/}: cannot be read"; continue; }
-    [ -z "$changed" ] || echo "${t##*/}: uncommitted changes"
-    unpushed=$(g log HEAD --branches --not --remotes --oneline -n 1) || { echo "${t##*/}: cannot be read"; continue; }
-    [ -z "$unpushed" ] || echo "${t##*/}: commits that are not pushed"
-    ! g rev-parse -q --verify refs/stash >/dev/null || echo "${t##*/}: stashed changes"
+    changed=$(g status --porcelain --ignore-submodules=all) || { echo "$n: cannot be read"; continue; }
+    [ -z "$changed" ] || echo "$n: uncommitted changes"
+    unpushed=$(g log HEAD --branches --not --remotes --oneline -n 1) || { echo "$n: cannot be read"; continue; }
+    [ -z "$unpushed" ] || echo "$n: commits that are not pushed"
+    ! g rev-parse -q --verify refs/stash >/dev/null || echo "$n: stashed changes"
 done
 runs=$(/bin/ls -A /Users/admin/hyperhq/runs 2>/dev/null)
 [ -z "$runs" ] || echo "a run is active"
@@ -156,7 +164,7 @@ fn confirm_loss(host: &Host) -> anyhow::Result<()> {
         return Ok(());
     }
     match unsaved(host) {
-        Ok(list) if list.is_empty() => println!("No unpushed work in the VM's task folders."),
+        Ok(list) if list.is_empty() => println!("Found no unpushed work in the VM's task and chat folders."),
         Ok(list) => {
             println!("This is only in the VM and will be lost:");
             for line in list {
@@ -216,9 +224,19 @@ pub async fn reset(host: &mut Host, image: Option<&str>) -> anyhow::Result<()> {
         }
         None => None,
     };
-    confirm_loss(host)?;
-    // Before anything is deleted: a wrong name, no network or a full disk must not cost the VM.
-    setup::pull_image(host, image.as_deref().unwrap_or(&host.config.image))?;
+    // The image first. A wrong name, no network or a full disk must not cost the VM, and the pull can
+    // take hours with the old runner still at work: what is listed must be what gets deleted.
+    let wanted = image.as_deref().unwrap_or(&host.config.image);
+    setup::pull_image(host, wanted)?;
+    if let Err(e) = confirm_loss(host) {
+        if wanted != host.config.image {
+            println!(
+                "The image {wanted} stays: `{} delete {wanted}` removes it.",
+                host.tart()
+            );
+        }
+        return Err(e);
+    }
     delete_vm(host)?;
     if let Some(image) = image {
         host.config.image = image;
@@ -247,6 +265,11 @@ pub fn remove(host: &Host, all: bool) -> anyhow::Result<()> {
     let _ = std::fs::remove_dir_all(&host.dir);
     println!("Removed the VM {}. Remove its runner in HyperHQ too.", host.vm);
     if !all {
+        // The client's state is gone, so a later `remove --all` does not know the image.
+        if !host.config.image.is_empty() {
+            let image = &host.config.image;
+            println!("The image {image} stays: `{} delete {image}` removes it.", host.tart());
+        }
         return Ok(());
     }
     // The image, Tart and Softnet are shared by every VM of this client.
@@ -266,9 +289,13 @@ pub fn remove(host: &Host, all: bool) -> anyhow::Result<()> {
         std::fs::remove_file(&tart)?;
         std::fs::remove_dir_all(apps.join("tart.app"))?;
     }
-    if host.config.softnet == Some(true) {
+    let softnet = format!("{}/softnet", render::SOFTNET_DIR);
+    // By the files too: an earlier plain `remove` took the config that says it was installed.
+    let installed = [render::SUDOERS, &softnet]
+        .iter()
+        .any(|file| host::succeeds("stat", &[file]));
+    if installed || host.config.softnet == Some(true) {
         println!("→ remove Softnet and its sudo rule (sudo asks for your password)");
-        let softnet = format!("{}/softnet", render::SOFTNET_DIR);
         host::show("sudo", &["/bin/rm", "-f", render::SUDOERS, &softnet])?;
     }
     println!("The short DHCP leases and other VMs in ~/.tart stay.");
@@ -288,7 +315,7 @@ mod tests {
         let setup = r#"set -e
 git=$(/usr/bin/xcode-select -p)/usr/bin/git
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
-for t in detached stash filter; do
+for t in detached stash filter modules; do
     r=$R/tasks/$t/repo
     "$git" init -q -b main "$r"
     cd "$r"
@@ -308,6 +335,9 @@ echo '* filter=x' > .git/info/attributes
 "$git" config filter.x.clean "touch $R/ran; cat"
 # Same size: git must run the filter to see whether the file changed.
 echo c > f
+touch $R/tasks/modules/repo/.gitmodules
+mkdir -p $R/tasks/loose $R/tasks/uploaded/results $R/chats/c1
+touch $R/tasks/loose/notes.txt $R/tasks/uploaded/results/r.txt $R/chats/c1/draft
 "#;
         let sh = |script: &str| {
             Command::new("/bin/sh")
@@ -326,6 +356,15 @@ echo c > f
         assert!(said.contains("detached: commits that are not pushed"), "{said}");
         assert!(said.contains("stash: stashed changes"), "{said}");
         assert!(said.contains("filter: "), "{said}");
+        for listed in [
+            "tasks/modules: has submodules",
+            "tasks/loose: files outside a repository",
+            "chats/c1: files outside a repository",
+        ] {
+            assert!(said.contains(listed), "no {listed}: {said}");
+        }
+        assert!(!said.contains("uploaded"), "{said}");
+        assert!(!said.contains("detached: files outside"), "{said}");
         assert!(said.ends_with("hq:listed\n"), "{said}");
         assert!(!root.join("ran").exists(), "the repository's filter ran");
     }

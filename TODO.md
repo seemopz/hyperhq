@@ -59,6 +59,7 @@
    - [x] S6 `hyperhq mac setup|open|start|stop|pause|status|password|reset|upgrade|remove`: built and tested against fake `tart`/`ssh`/`security`/`sudo` only, **not yet run on a real VM** (plan 6.8). The server unbinds a runner's tasks when a fresh VM pairs; the runner truncates its log
    - [ ] S6 on the VM (plan 6.8), including the root helper changes of #139, which never ran there
    - [ ] A runner whose token was revoked does not pair again through `hyperhq mac setup`; until then `reset`
+   - [ ] `mac`: pin the Xcode images by digest, and the CLI by a checksum that does not come from the registry
    - [ ] S7 runners page and docs, with the "agents may sudo" switch (the client has none)
    - [ ] Try the runner in a VM with SIP on (owner, 2026-12-02: not required for now)
    - [ ] Setup self-test: the runner takes a screenshot and reads its own window, then reports "ready"; also brings up the window-picker prompt during setup

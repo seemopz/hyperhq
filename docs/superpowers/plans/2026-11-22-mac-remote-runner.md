@@ -1011,7 +1011,8 @@ Softnet sudo rule: `<user> ALL=(root) NOPASSWD: /usr/local/libexec/hyperhq/softn
 **Files:** `mac/setup.rs`, new `tests/mac.rs`.
 `hyperhq mac setup --server <url> [--image xcode|base] [--cpu n] [--memory gb] [--allow-http]`.
 Steps, each with a probe and printed before it runs: check (arm64, macOS ≥ 26, free disk ≥ 20 GB, plus
-the image size if it is not cached) → Tart (own copy) → Softnet (asks; remembers a no) → DHCP lease →
+the image size if it is not cached) → Tart (own copy) → Softnet (asks until it gets y or n; remembers a no;
+installs only below folders that only root can change) → DHCP lease →
 `tart pull` → `tart clone` and `tart set --cpu --memory --disk-size 140 --display 1280x800
 --display-refit` (a VM that exists is kept and not resized) → LaunchAgent
 `dev.hyperhq.vm.<vm>` (`RunAtLoad`, no `KeepAlive`) → `tart ip <vm> --wait 120`.
@@ -1038,7 +1039,7 @@ it above 10 MB.
 
 ### Task 6.4: pairing, CLI, privacy (spec 8, 9)
 **Files:** `mac/pair.rs`, `mac/privacy.rs`; `worker/api.rs`, `worker/runners.rs`.
-Server: `POST runner/pair` takes `"fresh_vm": bool` (unbind this runner's tasks, one inbox item) and
+Server: `POST runner/pair` takes `"fresh_vm": bool` (unbind this runner's tasks, one inbox item per unfinished task) and
 answers also `cli_version`; new `POST runner/cli` → `{"version"}` (runner token, read only).
 Client: pairing code from stdin, `runner.toml` (`cleanup = true`), `token`, `root/{root.toml,token}`,
 enable LaunchAgent and root helper. CLI: `@anthropic-ai/claude-code-darwin-arm64` tarball from the npm
@@ -1061,13 +1062,16 @@ runner, root helper, current runs, SIP, free disk, last log lines), `password`.
 
 ### Task 6.6: reset, upgrade, remove
 **Files:** `mac/control.rs`.
-`reset`: list repositories with uncommitted or unpushed work (git with
+`reset`: pull the image (hours; the old runner keeps working) → list repositories with uncommitted or
+unpushed work, files outside a repository in task and chat folders, and repositories with submodules
+(not looked into) (git with
 `core.fsmonitor` and `core.hooksPath` off, under a Seatbelt profile without exec, writes or network;
-detached commits and stashes count) → type `yes` (a VM this client did not create: its name) → pull
-the image → delete the VM → setup again, pairing with
+detached commits and stashes count) → type `yes` (a VM this client did not create: its name) → delete
+the VM → setup again, pairing with
 `fresh_vm`. `upgrade [--image <tag>]`: new runner files only without an active run (services stopped and
 waited for); files, CLI, restart, privacy check; `--image` is a reset. `remove [--all]`: same question; VM, LaunchAgent, keychain item, client
-state; `--all` also the pulled image, Tart (only the client's own copy), Softnet and its sudo rule.
+state; `--all` also the pulled image, Tart (only the client's own copy), Softnet and its sudo rule (found by their files, so after a plain
+`remove` too; the image is then no longer known, and `remove` says how to delete it).
 - [ ] Tests: `reset_asks_before_deleting_unpushed_work` (no and end of input delete nothing),
   `reset_asks_when_the_vm_cannot_be_reached`, `remove_all_removes_everything_it_installed`.
 

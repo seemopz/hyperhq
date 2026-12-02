@@ -52,7 +52,8 @@ case "$remote" in
 esac
 "##;
 
-const OTHERS: [(&str, &str); 10] = [
+const OTHERS: [(&str, &str); 11] = [
+    ("stat", r#"[ -e "$s/softnet-files" ]"#),
     (
         "security",
         r#"case "$1" in
@@ -486,7 +487,19 @@ fn a_new_image_that_cannot_be_pulled_costs_no_vm() {
     mac.set("no-pull", "");
     mac.fails(&["upgrade", "--image", "ghcr.io/cirruslabs/no-such-image:1"], "yes\n");
     assert_eq!(mac.calls("tart pull ghcr.io/cirruslabs/no-such-image:1"), 1);
+    assert_eq!(mac.calls("# hq:unsaved"), 0);
     assert_eq!(mac.calls("tart delete"), 0);
+}
+
+/// A pull takes hours and the old runner keeps working: what it did meanwhile must be listed.
+#[test]
+fn unpushed_work_is_listed_only_once_the_image_is_there() {
+    let mac = Mac::new();
+    mac.set_up();
+    mac.fails(&["reset"], "no\n");
+    let log = mac.log();
+    let at = |what: &str| log.iter().position(|l| l.contains(what)).unwrap();
+    assert!(at("tart pull") < at("# hq:unsaved"), "{log:#?}");
 }
 
 #[test]
@@ -547,4 +560,44 @@ fn remove_all_removes_everything_it_installed() {
     ] {
         assert!(!mac.path(gone).exists(), "{gone} is still there");
     }
+}
+
+#[test]
+fn remove_all_finds_softnet_without_the_config() {
+    let mac = Mac::new();
+    mac.set_up();
+    let said = mac.ok(&["remove"], "yes\n");
+    assert!(said.contains("stays"), "{said}");
+    assert_eq!(mac.calls("sudo /bin/rm"), 0);
+    mac.set("softnet-files", "");
+    mac.ok(&["remove", "--all"], "");
+    assert_eq!(
+        mac.calls("sudo /bin/rm -f /etc/sudoers.d/hyperhq-softnet /usr/local/libexec/hyperhq/softnet"),
+        1
+    );
+}
+
+#[test]
+fn a_tart_app_of_someone_else_is_left_alone() {
+    let mac = Mac::new();
+    std::fs::remove_file(mac.path("home/.local/bin/tart")).unwrap();
+    let said = mac.fails(&mac.setup_args(), "n\n");
+    assert!(said.contains("not this client's"), "{said}");
+    assert_eq!(mac.calls("curl "), 0);
+    assert_eq!(mac.calls("tar "), 0);
+    assert!(mac.path("home/Applications/tart.app/Contents/MacOS/tart").exists());
+}
+
+#[test]
+fn only_a_clear_answer_about_softnet_is_recorded() {
+    let mac = Mac::new();
+    let config = mac.path("home/.config/hyperhq/mac/hyperhq/mac.toml");
+    for unclear in ["", "\n", "maybe\n"] {
+        let said = mac.fails(&mac.setup_args(), unclear);
+        assert!(said.contains("nothing is recorded"), "{unclear:?}: {said}");
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(!text.contains("softnet"), "{text}");
+    }
+    mac.ok(&mac.setup_args(), "maybe\nn\nPAIRINGCODE\n");
+    assert!(std::fs::read_to_string(&config).unwrap().contains("softnet = false"));
 }

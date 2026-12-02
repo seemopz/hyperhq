@@ -345,6 +345,15 @@ change does: stream it (`tar | ssh 'sudo tar -x'`); a `--dir` share breaks Xcode
   by root. No `npm` runs as root (Homebrew's files belong to `admin`).
 - The privacy step takes no test screenshot, and `setup` runs no self-test that reports "ready":
   neither can be done from outside the launcher yet.
+- `reset` pulls the image before it asks, so the list is what is there when the VM is deleted. A run
+  that starts while the question is open is not on it.
+- The list covers repositories in task folders and names other files in task and chat folders; it
+  does not look into submodules, and says so. Files git ignores are not listed.
+- A fresh VM files one inbox item per unfinished task that was bound to the runner.
+- Not changed after review: the Xcode images are pinned by tag, not digest (no digest was verified
+  against a downloaded image); the CLI's checksum comes from the same npm registry as the download
+  (it catches a broken download, not a registry that lies); `dscl` gets the new password as an
+  argument inside the VM, which happens while the VM has passwordless sudo and no runner yet.
 - `reset` cannot make the runner upload; it lists unpushed and uncommitted work, says when a run is
   active and that results which did not reach HyperHQ are lost, and deletes only after a typed `yes`
   (a VM this client did not create: the VM's name). Git looks at the repositories under a Seatbelt

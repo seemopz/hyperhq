@@ -1,6 +1,7 @@
 //! `hyperhq mac setup` (spec "Mac client", steps 1–9). Every step is named before it runs and
 //! skipped when it is done, so an interrupted setup is run again.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -38,20 +39,46 @@ fn install_tart(host: &Host) -> anyhow::Result<()> {
         render::TART_VERSION
     );
     let apps = host.home.join("Applications");
+    let app = apps.join("tart.app");
     let link = Path::new(&tart);
     if let Ok(meta) = link.symlink_metadata() {
         anyhow::ensure!(
             meta.is_symlink() && std::fs::read_link(link)?.starts_with(&apps),
             "{tart} is not this client's: move it away first"
         );
+    } else {
+        // `remove --all` deletes what is installed here, so it must not be somebody's already.
+        anyhow::ensure!(
+            app.symlink_metadata().is_err(),
+            "{} exists and {tart} does not point to it, so it is not this client's: move it away first",
+            app.display()
+        );
     }
     let bytes = download(render::TART_URL, render::TART_SHA256)?;
     std::fs::create_dir_all(&apps)?;
     std::fs::create_dir_all(link.parent().context("no folder for tart")?)?;
+    // The link first: an install that breaks off is then still recognised as this client's.
+    let _ = std::fs::remove_file(link);
+    std::os::unix::fs::symlink(app.join("Contents/MacOS/tart"), link)?;
     let apps_s = apps.display().to_string();
     host::output("tar", &["-xzf", "-", "-C", &apps_s, "tart.app"], &bytes)?;
-    let _ = std::fs::remove_file(link);
-    std::os::unix::fs::symlink(apps.join("tart.app/Contents/MacOS/tart"), link)?;
+    Ok(())
+}
+
+/// A sudo rule without a password is only as safe as every folder above its file: whoever can
+/// rename one of them chooses what runs as root.
+fn only_root_writes(dir: &Path) -> anyhow::Result<()> {
+    for d in dir.ancestors() {
+        let meta = d
+            .symlink_metadata()
+            .with_context(|| format!("looking at {}", d.display()))?;
+        anyhow::ensure!(
+            meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o022 == 0,
+            "{} is not a folder that only root can change, so Softnet is not installed: make it root's \
+             (and not writable by others), or run setup again and answer n",
+            d.display()
+        );
+    }
     Ok(())
 }
 
@@ -76,7 +103,16 @@ fn install_softnet(host: &mut Host) -> anyhow::Result<()> {
          Without it, the VM reaches everything this Mac reaches.",
         render::SUDOERS
     );
-    let yes = host::ask("Install Softnet? [y/N]")?.is_some_and(|a| a.eq_ignore_ascii_case("y") || a == "yes");
+    // Only a clear answer is recorded: a no stays for every later setup.
+    let yes = loop {
+        let answer = host::ask("Install Softnet? [y/n]")?
+            .context("no answer, so nothing is recorded: run setup again and answer y or n")?;
+        match answer.to_ascii_lowercase().as_str() {
+            "y" | "yes" => break true,
+            "n" | "no" => break false,
+            _ => println!("Answer y or n."),
+        }
+    };
     if yes {
         let user = nix::unistd::User::from_uid(nix::unistd::getuid())?
             .context("who am I?")?
@@ -98,6 +134,7 @@ fn install_softnet(host: &mut Host) -> anyhow::Result<()> {
                 render::SOFTNET_DIR,
             ],
         )?;
+        only_root_writes(Path::new(render::SOFTNET_DIR))?;
         // The checked bytes go straight into root's tar: no file of yours in between.
         host::output(
             "sudo",
@@ -452,4 +489,18 @@ pub async fn setup(host: &mut Host, args: &SetupArgs) -> anyhow::Result<()> {
     }
     println!("`hyperhq mac status` shows it, `hyperhq mac open` opens its screen.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::only_root_writes;
+    use std::path::Path;
+
+    #[test]
+    fn softnet_goes_only_below_folders_of_root() {
+        let mine = tempfile::tempdir().unwrap();
+        let said = only_root_writes(mine.path()).unwrap_err().to_string();
+        assert!(said.contains("only root can change"), "{said}");
+        only_root_writes(Path::new("/usr/bin")).unwrap();
+    }
 }
