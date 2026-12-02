@@ -854,12 +854,19 @@ which has to be done before the merge.
 - "Confirmed" means written to the CLI, not used by it. If the CLI ends before it uses the result,
   or cancels or drops the call but goes on, the same call is a new request. "Agents may sudo" then
   runs it without a person. What the CLI does on a cancel was not tested.
-- New work can start beside an approved command for a short time, until the helper's next poll
-  stops it (plus up to 10 s): when the run ends between the helper's last question and the start,
-  or when a job that was already fetched starts its CLI. With `max_runs` above 1, a run's second
-  look is also skipped while another run's cleanup is going on. Nothing runs twice or without a yes.
+- A job that was already fetched can start its CLI beside an approved command, until the helper's
+  next poll stops it (plus up to 10 s). It needs `max_runs` above 1, where runs and commands
+  overlap anyway, so it stays. Nothing runs twice or without a yes.
+- A person's no is bound to the exact command text: a changed command asks, and notifies, again.
 - If the agent makes the same call again in the 300 ms before its unanswered run is stopped, a yes
   in that time can still start the command in that run, which is then not started or stopped partway.
+
+**Closed after the slice (2026-12-02):**
+- A root poll carries the helper process (`helper`) and its number (`seq`); a late or superseded
+  one changes nothing. Kept in the worker's memory; a helper that sends neither counts as before.
+- A person's no answers the same call for a day, until a person comments on the task.
+- No new run goes to a runner whose helper still runs the command of a run that is over.
+- One cleanup at a time: a second look waits instead of being skipped.
 
 **Changed after the second review (2026-12-01, `44d9bb3..9a96821`, nothing critical or important):** a
 yes after a request was parked no longer makes its command ready for another call of the ending run.
@@ -905,7 +912,13 @@ A `hyperhq` subcommand that agents on a runner use to read, click and type throu
 Accessibility API (System Events fails in the sandbox). Write a short design first: commands,
 output and how to address elements. Test typing on the VM. Then update `MAC_NOTE`.
 
+**Done (2026-12-02):** `2026-12-02-mac-runner-ui-design.md`; results in
+`docs/spikes/mac-runner-vm.md`. Not covered: the apps inside the iOS Simulator (accepted by the owner).
+
 ## S6: Mac client (`feat/mac-client`) – outline
+
+From S5b: setup and `upgrade` install `hyperhq-ui` next to the runner (root-owned); without it
+`hyperhq ui` fails.
 
 From S5: setup installs `dev.hyperhq.root-helper.plist` in `/Library/LaunchDaemons` and
 `/usr/local/hyperhq/root/{root.toml,token}` (root-owned, folder `0700`, files `0600`, without

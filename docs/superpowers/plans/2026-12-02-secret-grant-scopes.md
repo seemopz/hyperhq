@@ -22,7 +22,7 @@ synced into `agent` grants on admin saves. The UI uses the existing `/grants` ro
 
 ## Task 1: backend (`crates/`, `docs/manual.md`, `docs/architecture.md`)
 
-- [ ] Migration `037_secret_grant_scopes.sql`: rebuild `grants` with the wider CHECK, delete project secret grants.
+- [ ] Migration `038_secret_grant_scopes.sql`: rebuild `grants` with the wider CHECK, delete project secret grants.
 - [ ] `grants.rs`: `add` validates scope per kind; `for_run` per the spec table; `sync_agent_list(c, agent_id, old, new)`.
 - [ ] Call the sync from `save_agent` and from the admin's proposal approval, not from templates or agent-applied changes.
 - [ ] `scheduler.rs`: deliver all granted secrets; one notice per run covering the three cases.

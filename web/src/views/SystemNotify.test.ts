@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { smtpBody } from "./SystemNotify";
+import { formKey, smtpBody } from "./SystemNotify";
+
+describe("transport form keys", () => {
+  it("never collide between sibling panes, also while nothing is set", () => {
+    expect(formKey("public_url")).not.toBe(formKey("smtp"));
+    expect(formKey("public_url", 5)).not.toBe(formKey("smtp", 5));
+  });
+});
 
 describe("smtp settings", () => {
   const f = { host: " smtp.example.org ", port: "2525", username: "hq", password: "", from: "HyperHQ <hq@example.org>" };

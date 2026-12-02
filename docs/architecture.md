@@ -62,6 +62,7 @@ admin subcommands, plus a React single-page app served by the front.
 | `hyperhq worker --company <slug>` | `hyperhq-worker@<slug>.service` | `hq-<slug>` | Owns one company database; company API; scheduler and run supervision; background loops | `src/worker/` |
 | `claude` CLI (one per task run or live chat) | the worker (`src/run/supervisor.rs:127`) | `hq-<slug>`, inside bubblewrap when `sandbox = "bwrap"` | The agent | `src/adapter/claude.rs` |
 | `hyperhq mcp-stdio` | the CLI, from the run's `mcp.json` | same as the CLI, inside the sandbox | Bridges MCP JSON-RPC on stdio to the worker's MCP socket; needs no config file (`src/main.rs:152`) | `src/mcp_stdio.rs` |
+| `hyperhq ui …` | an agent in a run on a macOS runner | same as the CLI, inside the sandbox | Reads, clicks and types in apps through the Accessibility API, with the launcher's grant; execs the Swift helper `hyperhq-ui` next to it, because `unsafe` is forbidden in Rust (design `docs/superpowers/specs/2026-12-02-mac-runner-ui-design.md`) | `mac/ui/` |
 | `hyperhq admin …` | an operator | `hyperhq` or root (see §9) | Users, the company, CLI versions, update/rollback, snapshots, skill import | `src/main.rs:43`, `src/ops.rs`, `src/cli.rs` |
 
 Logs go to stderr for every role (`src/main.rs:145`), because stdout is the JSON-RPC channel of
@@ -146,13 +147,14 @@ data_dir/                                  0751 hyperhq            ── front
         ├── run-secrets/<run-id>/          0700  private dir of a running run (removed at its end)
         │     token, mcp.json, prompt.md, settings.json, briefing.md,
         │     secrets/<NAME>, claude-config/, home/, skills/.claude/skills/<name>/
+        ├── attachments/<task-id>/         files people attached; originals, never mounted, never cleaned
         ├── tasks/<task-id>/               one folder per task (rw in the task's runs)
         │     results/                     deliverables, copied out before cleanup
         │     repo/                        the task's own git clone (repository projects)
         │     project -> <folder>          symlink (folder projects)
         │     .claude/                     masked by an empty read-only tmpfs in runs
         ├── repos/<project-id>.git         bare clone per repository project (read-only in runs)
-        ├── staging/<task-id>/             a task clone while the worker builds it (never mounted)
+        ├── staging/                       task clones and uploads while the worker builds them (never mounted)
         ├── projects/<project-id>/results/<task-id>/   results kept after cleanup ("_none" without project)
         ├── chats/<chat-id>/               working folder of a live chat
         ├── agents/<agent-id>/memory/      Claude Code auto-memory of one agent (rw in its runs)
@@ -230,7 +232,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `proposals` | 006 | Proposed AGENT.md changes waiting for a person. |
 | `secrets` | 007 | Encrypted secrets: name, nonce, ciphertext. |
 | `budgets` | 008 | Monthly token budgets per project, per department or for the company (agent budgets live in AGENT.md). |
-| `routines` | 009 | Cron/manual/webhook routines: task template, overlap policy, `webhook_hash`, `enabled`, next/last fire. |
+| `routines` | 009 | Cron/manual/webhook routines: task template, overlap policy, `webhook_hash`, `enabled`, next/last fire; `pass_body` (037). |
 | `chats`, `chat_messages` | 010 | Live chats with an agent and their transcript. |
 | `settings` | 013 | Company settings; a row with a `project_id` overrides for that project. |
 | `documents`, `document_revisions`, `document_comments`, `task_documents` | 014 | Wiki pages with full revisions, passage comments, task attachments. |
@@ -238,7 +240,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `template_sources`, `template_approvals` | 016 | Git sources of agent templates pinned to a commit; templates approved for personal agents. |
 | `notifications` | 017, 032 | Outbox of messages to people (written with the inbox item); `ref_id` names the item it is about (approval, plan, mail, gate request, harmless proposal or held task; for a question with options `<inbox id>:<updated_ms>`, which is that wording of it), so Telegram can offer buttons. |
 | `connectors` | 018 | Connector library (MCP servers) as JSON. |
-| `grants` | 018, 037 | Who gets what: `(scope, scope_id, kind, name)`. Kind `secret` with scope `company`/`department`/`agent`, kind `connector` with scope `department`/`project`. |
+| `grants` | 018, 038 | Who gets what: `(scope, scope_id, kind, name)`. Kind `secret` with scope `company`/`department`/`agent`, kind `connector` with scope `department`/`project`. |
 | `mails` | 019 | Agent mail drafts and their fate (`draft`/`sending`/`sent`/`discarded`). |
 | `gates`, `gate_requests` | 020 | External approval gates and requests sent to them. |
 | `nextcloud_config`, `deck_boards`, `deck_cards` | 021, 024 | Deck mirror configuration and card ↔ task mapping with fingerprints. |
@@ -329,6 +331,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/worker/documents.rs` | Documents with revisions (optimistic `base_revision`), passage comments, attachments, search. |
 | `src/worker/search.rs` | Company-wide full-text search: the user's words as a quoted prefix query, hits per kind with snippets, each hit filtered through `visible` before it counts; result names into the index. |
 | `src/worker/artifacts.rs` | Result files: list, open without following links (`O_NOFOLLOW` per component), content types. |
+| `src/worker/files.rs` | Files people attach to a task: names and limits, add (temp file, then rename), remove, copy into a run. Routes `/tasks/{id}/files`. |
 
 ### Other crates and tests
 
@@ -444,9 +447,12 @@ Example: `PATCH /api/company/tasks/<id>`.
     502.
 
 Routine webhooks (`POST /hooks/{routine}`, `src/front.rs:98`) skip the session: the front
-forwards only `x-hyperhq-token` to the worker's `/internal/routines/{id}/webhook`, which compares
+forwards only `x-hyperhq-token` and the body (up to 16 KB; a larger one is replaced by the header
+`x-hyperhq-body-too-large`) to the worker's `/internal/routines/{id}/webhook`, which compares
 its hash with `routines.webhook_hash`, requires `enabled = 1`, and refuses a second firing within
-60 s with 429 (`src/worker/api.rs`). Every other failure looks like 401 to the caller.
+60 s with 429 (`src/worker/api.rs`). With `routines.pass_body`, an oversized body is 413 and a
+non-UTF-8 one 400, both only after the token matched. Every other failure looks like 401 to the
+caller.
 
 ### 5.3 An agent's tool call (MCP)
 
@@ -508,7 +514,8 @@ recommended one, else it is the first. Otherwise only its text is asked.
   queued for the same agent and task; a queued run is upgraded to `review`/`approval`/`triage` when
   such a wake arrives, because those allow more.
 - `not_runnable` (`src/worker/scheduler.rs:1170`) is checked when the run starts: done/cancelled
-  tasks run only for `review`; a non-assignee runs only for mention/review/triage triggers; a blocked
+  tasks run only for `review` (done ones also for a person's `mention`, whose agent may then
+  `take_over`); a non-assignee runs only for mention/review/triage triggers; a blocked
   task runs only for `HUMAN_WAKES` (assignment, comment, mention, reopened, approval); open
   dependencies allow only comment/mention/triage. A skipped run is finished as `stopped` with the reason.
 - `requeue_trigger` (line 1194) keeps mention runs as `mention_retry`, reviews as `review` and triage as `triage`.
@@ -602,6 +609,9 @@ name); with the fallback key the subscription stays first.
    - Every git call goes through `workspace::git` (line 19): hooks off, fsmonitor off, `ext::`
      transport off, `gc.auto=0` (task clones borrow objects), no prompts, 10 min timeout; in a
      `*.git` directory it sets `GIT_DIR`/`GIT_COMMON_DIR` and removes a planted `commondir`.
+   - **Attached files** (`files::copy_into`, both local and runner runs): the task's files are
+     copied to `run-secrets/<run>/attachments/` and the prompt names them. The private folder is
+     already mounted and already travels in a runner's job, so neither sandbox nor runner differ.
 3. **Briefing** (`src/run/briefing.rs:51`): mission/goal chain ("why"), the task, the last 10
    comments (4 KiB each), capped at 32 KiB, plus a trigger note for reviews. It is piped to stdin,
    never put in the environment.
@@ -620,7 +630,8 @@ name); with the fallback key the subscription stays first.
    `agent_language`) + where results go + the git branch note. Passed with
    `--append-system-prompt-file`.
 6. **MCP config** `mcp.json` (`write_mcp_config`, line 367): the `hyperhq` server
-   (`<exe> mcp-stdio --socket <slug>.mcp.sock --token-file <private>/token`) plus the agent's
+   (`<exe> mcp-stdio --socket <slug>.mcp.sock --token-file <private>/token`; `alwaysLoad`,
+   so its tool descriptions are in context from the start) plus the agent's
    connectors that the run's department or the task's project was granted, and the project's
    connectors (personal agents get only their own; `connectors::for_run`), with `secret:NAME`
    and `Bearer secret:NAME` values resolved: a granted connector carries its secrets, they need no grant of their own.
@@ -646,7 +657,7 @@ name); with the fallback key the subscription stays first.
 | `repos/<project>.git` | read-only | Objects of the task clone (`project_ro_paths`) |
 | `tasks/<task>` | read-write | The task folder |
 | `agents/<agent>/memory` | read-write | The agent's memory |
-| `run-secrets/<run>` | read-write | Prompt, settings, token, secrets, CLI config/home |
+| `run-secrets/<run>` | read-write | Prompt, settings, token, secrets, copies of the task's attached files, CLI config/home |
 | project folder (folder projects) | read-write | `project_paths`, refused if inside or above `data_dir` |
 | `<slug>.mcp.sock` | bind | The only HyperHQ socket visible |
 | `.claude/` in the task folder and work dir | empty tmpfs, remounted read-only | No planted settings/hooks load |
@@ -762,7 +773,7 @@ refuses while stopping, for a paused agent or an exhausted agent/company budget,
 
 | Boundary | Enforced by |
 |---|---|
-| A | Session cookie (`HttpOnly`, `SameSite=Lax`, `Secure`), `csrf_ok`, login throttle, argon2 (`src/auth.rs`, `src/front.rs`). |
+| A | Session cookie (`HttpOnly`, `SameSite=Lax`, `Secure`), `csrf_ok` (writes are `application/json`, or `application/octet-stream` for `PUT` uploads; both need a CORS preflight cross-site, which is never granted; `Origin` must match `Host`), login throttle, argon2 (`src/auth.rs`, `src/front.rs`). |
 | B | Workers accept a person's identity only with the front's secret, whose sha256 they learn from `front.sock` (`WorkerState::is_front_secret`, `src/worker/api.rs:50`). Needed because agent processes share the worker's OS user. Service keys are checked against `service_keys` and limited to `KEY_ROUTES`. |
 | C | Run tokens valid only while the run is `running`; tools act as the agent and `may_write` (`src/worker/mcp.rs:195`) limits writes to the run's task, its sub-tasks and tasks the agent created; mentioned runs may only read and comment in that thread. Reads (`get_task`, `get_comments`, `read_knowledge`, `list_inbox`, `get_approval`) are not limited to the agent's own task: they go through `authz::visible` as the agent (§7.6), which is open in v1. |
 | D | bubblewrap plan (§6.4), `.claude/` masks, secrets only in the run's private dir, hardened git, `O_NOFOLLOW` for result files and memory files, symlink-safe cleanup. |
@@ -772,7 +783,7 @@ refuses while stopping, for a paused agent or an exhausted agent/company budget,
 
 | Can | Cannot |
 |---|---|
-| Its task folder, its clone, the project's bare repo (read), a folder project's folder | Other tasks' folders, `company.db`, `secret.key`, snapshots, other runs' private dirs |
+| Its task folder, its clone, the project's bare repo (read), a folder project's folder | Other tasks' folders, the originals of attached files, `company.db`, `secret.key`, snapshots, other runs' private dirs |
 | Its agent's memory dir | Other agents' memory |
 | Its run's private dir (token, its own secret files) | `<slug>.sock` (people API), `front.sock`, `instance.db`, `front.secret` |
 | `<slug>.mcp.sock` with its run token | Worker-only secrets (`MAIL_SMTP_URL`, `MAIL_FROM`, `NEXTCLOUD_MIRROR_PASSWORD`, Claude credentials by name, gate tokens) |
@@ -1031,7 +1042,8 @@ gate says `decidable_elsewhere`, people can decide from the inbox
 
 A routine has a task template, optional five-field cron (server local time, `croner`), an overlap
 policy (`skip`: comment on the open task instead; `queue`: the new task depends on the open one;
-`parallel`), `enabled`, and an optional webhook token (only its hash is stored). The tick fires due
+`parallel`), `enabled`, an optional webhook token (only its hash is stored) and `pass_body`, which
+puts a webhook's body into the task description (or the skip comment) as a fenced data section. The tick fires due
 routines once per slot (no catch-up after downtime). Firing creates the task, audits
 `routine.fire` and wakes the assignee unless the task waits for a dependency. A routine belongs to
 a department (`department_id`); its lead and the admins manage it, and its tasks land in that
@@ -1113,13 +1125,17 @@ never go through the runner, whose user and token runs may reach.
   decision wakes the agent, and the same call goes on with the request. A command starts only
   while its run is running and that run has called `request_sudo`.
 - **At most once**: handing a command out and marking it `running` is one statement. A command the
-  helper does not list in a poll is `done` with "may have run" and never goes out again. Right
+  helper does not list in a poll is `done` with "may have run" and never goes out again. Each
+  poll names the helper process and its number, so one that arrives late, or still waits after a
+  newer one, neither gives up nor takes a command. Right
   before it starts a command, the helper asks the server once more whether it still may.
 - **The result** counts as delivered only when `mcp-stdio` has written it to the CLI and confirmed
   it (`POST /mcp/ack`, with the id from the result's `_meta`). Until then (for a day) the same call
   returns the stored result and runs nothing, also with "agents may sudo". Two calls at once get the same one.
   If the CLI ends, or drops the call, after that but before it uses the result, the same call is a
   new request.
+- **A no** of a person answers the same call for a day, without a new request or notification,
+  until a person comments on the task. Another command text is a new request.
 - **The root helper** (`hyperhq runner --root`, a LaunchDaemon) has its own token (`ghq_rr_…`, from
   the pairing, valid only on `runner/root/*`) in the root-only folder `/usr/local/hyperhq/root`. It
   listens on nothing, takes only `https://` (unless `allow_http` is set, for tests) and never writes
@@ -1129,9 +1145,10 @@ never go through the runner, whose user and token runs may reach.
 - **Ending**: when the run is stopped or over, the runner is paired again or the helper stops, the
   command's group gets SIGTERM, and SIGKILL up to 10 s later. A process that left the group goes
   on. The cleanup after a run ends nothing and does not count as done while a command runs.
-  The runner looks again after the server has taken the exit report, before it starts new work. A
-  command that starts after that look, or a job already fetched, can still overlap with the other for
-  a short time.
+  The runner looks again after the server has taken the exit report, before it starts new work; a
+  second look waits for a cleanup that is going on. The server also gives the runner no new run
+  while the helper (polled in the last 60 s) still runs the command of a run that is over. A job
+  already fetched can still start its CLI beside the command for a short time.
 - **"Agents may sudo"** (`sudo` in `PATCH /runners/{name}`, off by default, admins only): a request
   is allowed without asking a person (audit entry `sudo.request` with `"auto": true`), and the runner
   takes one run at a time. If others still run there, a person is asked. It adds no sudoers rule.
@@ -1169,6 +1186,7 @@ The front joins a new worker group only on restart.
 | `company-add <slug>` | Insert into `companies`; refused when the instance already runs a company. | `hyperhq` |
 | `user-add <username> --email … --name … [--instance-admin]` | Password from stdin's first line (≥ 12 chars); prints the new id. | `hyperhq` |
 | `user-rename <old> <new>` | Change a username (directory accounts refused). | `hyperhq` |
+| `password-set <username>` | New local password from stdin's first line (≥ 12 chars); ends all sessions, removes the Telegram link, clears the login throttle (directory accounts refused). | `hyperhq` |
 | `member-add <company> <user-id> --name … --role member\|admin` | Upsert into the company's `members` (`src/setup.rs`); used by `hyperhq setup`, which runs it as `hq-<slug>` (that user cannot read `instance.db`, so the slug is passed). | `hq-<slug>` |
 | `secret-set <company> <name>` | Value from stdin's first line, encrypted with the company's `secret.key`. | `hq-<slug>` |
 | `credential-add <company> --kind subscription\|api_key` | Value from stdin's first line, appended to the company's Claude credentials (`credentials::add`); used by `hyperhq setup`. | `hq-<slug>` |

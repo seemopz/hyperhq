@@ -45,7 +45,8 @@ pub const COMPANY_MIGRATIONS: &[&str] = &[
     include_str!("migrations/company/034_run_runner.sql"),
     include_str!("migrations/company/035_runner_sudo.sql"),
     include_str!("migrations/company/036_question_choices.sql"),
-    include_str!("migrations/company/037_secret_grant_scopes.sql"),
+    include_str!("migrations/company/037_routine_pass_body.sql"),
+    include_str!("migrations/company/038_secret_grant_scopes.sql"),
 ];
 pub const INSTANCE_MIGRATIONS: &[&str] = &[
     include_str!("migrations/instance/001_init.sql"),
@@ -310,7 +311,7 @@ mod tests {
     fn widening_grant_scopes_drops_only_project_secret_grants() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("c.db");
-        let c = open(&p, &COMPANY_MIGRATIONS[..36]).unwrap();
+        let c = open(&p, &COMPANY_MIGRATIONS[..37]).unwrap();
         c.execute_batch(
             "INSERT INTO grants(scope, scope_id, kind, name) VALUES
              ('department', 'd', 'secret', 'A'), ('project', 'p', 'secret', 'B'), ('project', 'p', 'connector', 'gh');",

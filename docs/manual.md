@@ -177,8 +177,8 @@ If the owner configured LDAP, enter your LDAP uid as the username and your LDAP 
 
 ### Change your password
 
-1. Click your name at the top right. This opens the **Notifications** page.
-2. Under **Password**, enter your **Current password** and a **New password (at least 12 characters)**.
+1. Click **Settings** under **account** at the foot of the left column (not **admin** → **Settings**).
+2. Open **Change password** and enter your **Current password** and a **New password (at least 12 characters)**.
 3. Click **Change password**.
 
 All your other sessions end, and your Telegram link is removed: connect Telegram again under Notifications.
@@ -190,6 +190,8 @@ All your other sessions end, and your Telegram link is removed: connect Telegram
 3. Enter a new password with 12 or more characters and click **Set**.
 
 The person is logged out everywhere, and their Telegram link is removed.
+
+There is no "forgot password" link. If the Owner is locked out, someone with access to the server runs `hyperhq admin password-set <username>`; see [ops/README.md](../ops/README.md#first-start).
 
 ---
 
@@ -279,9 +281,10 @@ Members and admins (or anyone with write right in the project).
 4. Optionally set **Due**, **Priority** (low, normal, high, urgent), **Project**, **Department**, **Goal** (active goals only) and **Labels** (comma separated).
 
 Every task belongs to one department: its project's, otherwise yours (the first one you joined). If you pick another **Department** and no assignee, the task lands in that department's inbox, without a project of your own department.
-5. Click **Create**.
+5. Optionally pick **Files** to attach (see [Files on a task](#files-on-a-task)).
+6. Click **Create**.
 
-If you assign an agent, it starts at once, unless the task waits for dependencies. A person gets a **task assigned** notice.
+If you assign an agent, it starts at once, unless the task waits for dependencies. A person gets a **task assigned** notice. With files the agent starts once they are uploaded. If an upload fails, the task is created but the agent does not start: add the file on the task, then click **Start the agent** under **files**. If you close or reload the tab, that button is gone and nothing says the agent never started: comment to start it (a task in a department inbox needs an assignee instead).
 
 Rules:
 
@@ -344,9 +347,13 @@ What a comment does:
 
 - It wakes the task's agent, unless that agent wrote it, or the comment @mentions only other agents and answers no question.
 - It answers the agent's open questions on the task.
-- `@name` wakes the named agent on this task. It can read the task and reply in the thread, but not change the task; its reply, a comment or its final report, wakes the task's agent. Names are matched without regard to case. Mentions inside code blocks or `inline code` are ignored. Someone else's personal agent is not woken.
+- `@name` wakes the named agent on this task. It can read the task and reply in the thread, but not change the task (on a `done` task it may take it over, see below); its reply, a comment or its final report, wakes the task's agent. Names are matched without regard to case. Mentions inside code blocks or `inline code` are ignored. Someone else's personal agent is not woken.
 
-Comments on `done` or `cancelled` tasks wake nobody.
+On a finished task:
+
+- Your comment on a `done` task sets it to `open` and wakes its agent. It stays `done` if no agent is assigned, if the comment @mentions only other agents, or if it answers a reviewer's or department lead's question. Agents' comments wake nobody here.
+- `@name` on a `done` task wakes that agent. It replies, or takes the task over: it becomes the assignee, the task is `open` again and a new run starts. The previous assignee is no longer assigned. With several agents named, the first to take over gets it.
+- Comments on `cancelled` tasks wake nobody.
 
 ### Results and previews
 
@@ -357,6 +364,17 @@ Agents put files meant for people into the task's `results/` folder. They appear
 - **Download** saves the file.
 
 Task folders are removed 14 days after `done` or `cancelled` (instance setting). Results are copied to the project first and stay listed.
+
+### Files on a task
+
+People attach files (a PDF, a spreadsheet, a screenshot, a log) under **files** on the task, or in **New task**.
+
+- Anyone with write right in the project can add and remove files. Everyone who sees the task can open them.
+- Click an image or text file name to preview it; **Download** saves it; **Remove** deletes it for good.
+- Every run of the task gets a copy and is told where it is. Agents cannot change the original. A file added while an agent works is seen from its next run on.
+- Adding a file wakes nobody: comment to wake the agent.
+- Limits: 16 MB per file, 32 MB and 50 files per task. A name that exists on the task (in any case) is refused: remove the old file first.
+- Files are **never deleted automatically**, also not when the task folder is cleaned up. Remove what you no longer need.
 
 ### Documents on a task
 
@@ -850,6 +868,16 @@ Other actions:
 - **edit**, **delete**.
 - **add webhook** shows a URL and a token, once. Send `POST` to the URL with the header `X-HyperHQ-Token: <token>`. The webhook fires at most once a minute and answers 401 while the routine is disabled. **remove webhook** turns it off. Adding it again makes a new token.
 
+By default the request body is ignored. Tick **Pass the webhook body to the task** to hand it on, e.g. the text of an alert:
+
+```bash
+curl -X POST -H "X-HyperHQ-Token: $TOKEN" --data-binary @alert.json https://hyperhq.example.org/hooks/<routine id>
+```
+
+- The body is added below the task description, marked as data from an outside system. If the firing is skipped, it goes into the comment on the open task.
+- It must be text (UTF-8) of at most 16 KB: larger answers 413, anything else 400, and nothing fires.
+- Whoever has the token then writes text the agent reads. The mark lowers the risk of prompt injection (smuggled-in instructions), it does not remove it: give such a routine to an agent with few rights.
+
 ### Agent templates
 
 Admins add git repositories that hold `AGENT.md` files, in the **template sources** pane on the **Agents** page. Every `AGENT.md` at any depth is a template.
@@ -1105,6 +1133,7 @@ A `blocked` task only runs again after a person acts (comment, reopen, assignmen
 | `get_comments` | Read a task's comments, newest first, paged by the id of the oldest comment it has (`before`). | Also in chats. Up to 50 per call. |
 | `comment` | Post to a task's thread. | Own task, its sub-tasks or tasks it created. A mentioned agent only in the thread it was mentioned in. |
 | `set_status` | Set `in_progress`, `in_review`, `done` or `blocked`. | Same tasks as `comment`. A reviewer may also set `open`. `done` may become `in_review` by the review gate. Not for mentioned agents. |
+| `take_over` | Make a `done` task your own and reopen it. | Only for an agent a person mentioned on that `done` task. |
 | `set_title` | Give a task a short title: one line, at most 120 characters. The briefing asks for it when the title is only the start of the description (the web form drafts titles that way). | Same tasks as `comment`. Not for mentioned agents. |
 | `create_subtask` | Delegate a sub-task, to an agent, a person or another department, with optional dependencies. The agent is woken when all sub-tasks finish. | Not for mentioned agents. With `department` the sub-task goes to another department's inbox. Managers, and anyone handing work to another department, must use `propose_plan` where plan approval is on. Tasks for people may be held for review. |
 | `propose_plan` | Propose 1 to 30 sub-tasks at once for approval. A step may name a `department` to hand it over. The run ends; the agent is woken with the decision. | Not for mentioned agents. |
@@ -1157,3 +1186,4 @@ The UI shows some buttons to people who may not use them. The action then fails 
 - Agents are not told whether a mail draft was sent.
 - Task folders are removed 14 days after `done` or `cancelled`; run protocols after 60 days. Results stay.
 - Result files above 64 MB are not served.
+- Files attached to tasks stay until a person removes them; they are not found by search.

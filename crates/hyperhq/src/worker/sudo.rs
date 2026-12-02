@@ -62,8 +62,9 @@ pub fn check(command: &str, reason: &str) -> Result<&'static str, String> {
 }
 
 /// The request this call is about: the agent's open one for the same command on this task and
-/// runner (or its result nobody fetched yet), else a new one a person is asked about, or which
-/// is allowed at once with "agents may sudo" while this is the only run there.
+/// runner (or its result nobody fetched yet, or a person's no to it from the last day), else a
+/// new one a person is asked about, or which is allowed at once with "agents may sudo" while
+/// this is the only run there. A comment of a person on the task ends a no early.
 fn find_or_create(
     c: &mut Connection,
     board: &Board,
@@ -92,9 +93,13 @@ fn find_or_create(
     let found: Option<(String, String)> = tx
         .query_row(
             "SELECT s.id, s.state FROM sudo_commands s JOIN approvals a ON a.id=s.id
-             WHERE a.task_id=?1 AND a.agent_id=?2 AND s.runner=?3 AND s.command=?4 AND s.delivered_ms IS NULL
-             ORDER BY s.created_ms LIMIT 1",
-            params![caller.task_id, caller.agent_id, runner, command],
+             WHERE a.task_id=?1 AND a.agent_id=?2 AND s.runner=?3 AND s.command=?4 AND (
+               s.delivered_ms IS NULL
+               OR (a.status='denied' AND a.decided_by IS NOT NULL AND a.decided_ms>=?5
+                 AND NOT EXISTS(SELECT 1 FROM comments m WHERE m.task_id=a.task_id
+                                AND m.author_kind='human' AND m.created_ms>a.decided_ms)))
+             ORDER BY s.delivered_ms IS NOT NULL, s.created_ms LIMIT 1",
+            params![caller.task_id, caller.agent_id, runner, command, now - TTL_MS],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -341,7 +346,8 @@ pub fn confirm(c: &Connection, caller: &RunCaller, id: &str) -> anyhow::Result<(
 fn result(c: &Connection, caller: &RunCaller, id: &str) -> anyhow::Result<String> {
     let now = now_ms();
     Ok(c.query_row(
-        "SELECT s.run_id, s.exit_code, s.signal, s.note, s.output, s.finished_ms, a.status, a.reason, a.decided_by
+        "SELECT s.run_id, s.exit_code, s.signal, s.note, s.output, s.finished_ms, a.status, a.reason, a.decided_by,
+                s.delivered_ms IS NOT NULL
          FROM sudo_commands s JOIN approvals a ON a.id=s.id WHERE s.id=?1",
         [id],
         |r| {
@@ -349,9 +355,15 @@ fn result(c: &Connection, caller: &RunCaller, id: &str) -> anyhow::Result<String
             let (note, output): (Option<String>, Option<String>) = (r.get(3)?, r.get(4)?);
             if r.get::<_, String>(6)? == "denied" && r.get::<_, Option<String>>(8)?.is_some() {
                 let why: Option<String> = r.get(7)?;
-                return Ok(format!("A person denied this. {}", why.unwrap_or_default())
+                let mut no = format!("A person denied this. {}", why.unwrap_or_default())
                     .trim()
-                    .to_owned());
+                    .to_owned();
+                if r.get(9)? {
+                    no.push_str(
+                        "\nNobody was asked again: the no stands for a day, or until a person comments on the task.",
+                    );
+                }
+                return Ok(no);
             }
             let mut lines = Vec::new();
             if r.get::<_, String>(0)? != caller.run_id {
@@ -842,6 +854,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_denial_answers_the_same_command_without_asking_again() {
+        let fx = mac(LONG).await;
+        tokio::join!(ask(&fx, &fx.token, "id"), async {
+            let id = pending(&fx).await;
+            let no = json!({"allow": false, "reason": "use the local copy"});
+            assert_eq!(decide(&fx, &id, no).await, StatusCode::NO_CONTENT);
+        });
+        let told = "SELECT COUNT(*) FROM notifications WHERE kind='sudo'";
+        let before: i64 = one(&fx, told).await;
+        assert!(before > 0);
+        // An agent's comment changes nothing, and no helper is needed to say no.
+        sql(
+            &fx,
+            "INSERT INTO comments(id, task_id, author_kind, body, created_ms)
+               SELECT 'c1', task_id, 'agent', 'please', decided_ms+1 FROM approvals;
+             UPDATE runners SET root_last_poll_ms=0",
+        )
+        .await;
+        let again = ask(&fx, &fx.token, "id").await;
+        assert!(
+            text(&again).starts_with("A person denied this. use the local copy"),
+            "{again}"
+        );
+        assert!(text(&again).contains("Nobody was asked again"), "{again}");
+        assert_eq!(one::<i64>(&fx, "SELECT COUNT(*) FROM approvals").await, 1);
+        assert_eq!(one::<i64>(&fx, told).await, before);
+    }
+
+    #[tokio::test]
+    async fn a_denial_ends_after_a_day_or_with_a_comment_of_a_person() {
+        for change in [
+            "UPDATE approvals SET decided_ms=decided_ms-86400001",
+            "INSERT INTO comments(id, task_id, author_kind, body, created_ms)
+               SELECT 'c1', task_id, 'human', 'go on then', decided_ms+1 FROM approvals",
+        ] {
+            let fx = mac(LONG).await;
+            tokio::join!(ask(&fx, &fx.token, "id"), async {
+                let id = pending(&fx).await;
+                assert_eq!(decide(&fx, &id, json!({"allow": false})).await, StatusCode::NO_CONTENT);
+            });
+            sql(&fx, change).await;
+            tokio::join!(ask(&fx, &fx.token, "id"), async {
+                allow(&fx).await;
+                helper(&fx, "ok").await;
+            });
+            assert_eq!(one::<i64>(&fx, "SELECT COUNT(*) FROM approvals").await, 2, "{change}");
+        }
+    }
+
+    #[tokio::test]
     async fn one_yes_is_one_run_of_the_command() {
         let fx = mac(LONG).await;
         let (a, b, _) = tokio::join!(ask(&fx, &fx.token, "id"), ask(&fx, &fx.token, "id"), async {
@@ -1169,6 +1231,81 @@ mod tests {
         let (s, b) = root(fx, "mac", "poll", json!({"running": running, "wait_ms": wait_ms})).await;
         assert_eq!(s, StatusCode::OK, "{b}");
         b
+    }
+
+    /// A poll of helper process `helper`, its `seq`th one.
+    async fn poll_as(fx: &Fx, helper: &str, seq: u64, running: Option<&str>, wait_ms: u64) -> Value {
+        let body = json!({"running": running, "wait_ms": wait_ms, "helper": helper, "seq": seq});
+        let (s, b) = root(fx, "mac", "poll", body).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        b
+    }
+
+    async fn state(fx: &Fx) -> String {
+        one(fx, "SELECT state FROM sudo_commands").await
+    }
+
+    #[tokio::test]
+    async fn a_poll_that_arrives_late_changes_nothing() {
+        let fx = mac_root(SHORT).await;
+        assert_eq!(poll_as(&fx, "a", 5, None, 0).await["command"], Value::Null);
+        let id = ready(&fx).await;
+        assert_eq!(poll_as(&fx, "a", 4, None, 0).await["command"], Value::Null);
+        assert_eq!(state(&fx).await, "ready", "not taken by the old poll");
+        assert_eq!(poll_as(&fx, "a", 6, None, 0).await["command"]["id"], id.as_str());
+        assert_eq!(poll_as(&fx, "a", 5, None, 0).await["cancel"], false);
+        assert_eq!(state(&fx).await, "running", "not lost by the old poll");
+        // A restarted helper counts from the start; it does lose the command.
+        poll_as(&fx, "b", 1, None, 0).await;
+        assert_eq!(state(&fx).await, "done");
+        sql(&fx, "UPDATE sudo_commands SET state='running'").await;
+        // Nothing of the old process counts any more.
+        poll_as(&fx, "a", 99, None, 0).await;
+        assert_eq!(state(&fx).await, "running");
+    }
+
+    #[tokio::test]
+    async fn a_poll_that_still_waits_takes_nothing_once_a_newer_one_came() {
+        let fx = mac_root(SHORT).await;
+        let id = ready(&fx).await;
+        sql(&fx, "UPDATE sudo_commands SET state='asked'").await;
+        let (old, ()) = tokio::join!(poll_as(&fx, "a", 1, None, 3_000), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            poll_as(&fx, "a", 2, None, 0).await;
+            sql(&fx, "UPDATE sudo_commands SET state='ready'").await;
+        });
+        assert_eq!(old["command"], Value::Null);
+        assert_eq!(poll_as(&fx, "a", 3, None, 0).await["command"]["id"], id.as_str());
+    }
+
+    #[tokio::test]
+    async fn a_runner_takes_no_new_work_while_the_command_of_an_ended_run_still_runs() {
+        let fx = mac_root(SHORT).await;
+        let id = ready(&fx).await;
+        let version = crate::worker::runners::PROTOCOL;
+        let online = format!(
+            "UPDATE runners SET token_hash='t', last_poll_ms={}, state='{{\"home\":\"/Users/admin\",\"protocol\":{version}}}' WHERE name='mac'",
+            now_ms()
+        );
+        sql(&fx, &online).await;
+        assert_eq!(poll(&fx, None, 0).await["command"]["id"], id.as_str());
+        let usable = async || {
+            let db = fx.st.sched.db();
+            let r = db.call(|c| runners::get(c, "mac")).await.unwrap().unwrap();
+            runners::usable(&r, now_ms(), true, None)
+        };
+        assert_eq!(usable().await, Ok(()), "its run is still running");
+        sql(&fx, "UPDATE runs SET status='finished'").await;
+        let why = usable().await.unwrap_err();
+        assert!(why.contains("approved command"), "{why}");
+        // A helper that stopped polling must not hold the runner for good.
+        sql(&fx, "UPDATE runners SET root_last_poll_ms=0 WHERE name='mac'").await;
+        assert_eq!(usable().await, Ok(()));
+        poll(&fx, Some(&id), 0).await;
+        assert!(usable().await.is_err(), "the helper is back and still runs it");
+        let uri = format!("commands/{id}/result");
+        root(&fx, "mac", &uri, json!({"exit_code": 0})).await;
+        assert_eq!(usable().await, Ok(()));
     }
 
     /// Like `mac`, with a helper that can call, and runner `other` with its own.
