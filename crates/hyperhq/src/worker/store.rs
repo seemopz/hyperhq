@@ -873,6 +873,24 @@ pub fn upsert_inbox(
     upsert_inbox_ref(c, kind, task_id, run_id, None, message)
 }
 
+/// A shared item that belongs to no task: one open item per distinct message, however many tasks
+/// and chats run into it.
+pub fn upsert_notice(c: &Connection, kind: &str, run_id: &str, message: &str) -> anyhow::Result<()> {
+    let now = now_ms();
+    let updated = c.execute(
+        "UPDATE inbox SET count=count+1, run_id=?3, updated_ms=?4
+         WHERE kind=?1 AND message=?2 AND task_id IS NULL AND user_id IS NULL AND resolved_ms IS NULL",
+        params![kind, message, run_id, now],
+    )?;
+    if updated == 0 {
+        c.execute(
+            "INSERT INTO inbox(id,kind,run_id,message,created_ms,updated_ms) VALUES(?1,?2,?3,?4,?5,?5)",
+            params![new_id(), kind, run_id, message, now],
+        )?;
+    }
+    super::notify::queue(c, None, kind, None, message)
+}
+
 /// `upsert_inbox` for an item about one decidable thing (an approval, plan, mail, gate request,
 /// agent change or held task), whose notification names it so Telegram can offer buttons.
 pub fn upsert_inbox_ref(

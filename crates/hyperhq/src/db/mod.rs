@@ -46,6 +46,7 @@ pub const COMPANY_MIGRATIONS: &[&str] = &[
     include_str!("migrations/company/035_runner_sudo.sql"),
     include_str!("migrations/company/036_question_choices.sql"),
     include_str!("migrations/company/037_routine_pass_body.sql"),
+    include_str!("migrations/company/038_secret_grant_scopes.sql"),
 ];
 pub const INSTANCE_MIGRATIONS: &[&str] = &[
     include_str!("migrations/instance/001_init.sql"),
@@ -304,6 +305,30 @@ mod tests {
         assert_eq!(gone, 0);
         // The pin still points at a known version.
         assert!(c.execute("UPDATE companies SET cli_version='9.9.9'", []).is_err());
+    }
+
+    #[test]
+    fn widening_grant_scopes_drops_only_project_secret_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.db");
+        let c = open(&p, &COMPANY_MIGRATIONS[..37]).unwrap();
+        c.execute_batch(
+            "INSERT INTO grants(scope, scope_id, kind, name) VALUES
+             ('department', 'd', 'secret', 'A'), ('project', 'p', 'secret', 'B'), ('project', 'p', 'connector', 'gh');",
+        )
+        .unwrap();
+        drop(c);
+        let c = open(&p, COMPANY_MIGRATIONS).unwrap();
+        let left: String = c
+            .query_row(
+                "SELECT group_concat(scope || ':' || name, ',') FROM (SELECT * FROM grants ORDER BY name)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, "department:A,project:gh");
+        c.execute("INSERT INTO grants VALUES('company', 'company', 'secret', 'A')", [])
+            .unwrap();
     }
 
     #[test]

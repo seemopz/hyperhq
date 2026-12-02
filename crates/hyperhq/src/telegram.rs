@@ -919,7 +919,7 @@ pub(crate) async fn press(st: &FrontState, bot: &str, update: &serde_json::Value
                 ((if yes { b.done.0 } else { b.done.1 }).into(), true)
             }
         }
-        StatusCode::BAD_REQUEST => match error_of(&res) {
+        StatusCode::BAD_REQUEST | StatusCode::CONFLICT => match error_of(&res) {
             Some(e) if e.contains("already decided") => ("This was already decided.".into(), true),
             Some(e) => (format!("Not decided: {e}."), false),
             None => ("Could not decide. Try again later.".into(), false),
@@ -2441,6 +2441,13 @@ mod tests {
         assert_eq!(
             r,
             Some(("Not decided: this request is decided at the gate itself.".into(), false))
+        );
+        // So does a conflict (an outdated proposal): trying again later would never help.
+        *answer.lock().unwrap() = (409, json!({"error": "AGENT.md changed since this was proposed"}));
+        let r = press(&st, "123", &pressed(21, "y")).await;
+        assert_eq!(
+            r,
+            Some(("Not decided: AGENT.md changed since this was proposed.".into(), false))
         );
     }
 

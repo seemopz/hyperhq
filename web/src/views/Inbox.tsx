@@ -13,7 +13,7 @@ interface PlanStep { title: string; description: string; assignee_agent_id: stri
 interface Plan { id: string; task_id: string; task_title: string; agent: string; summary: string; steps: PlanStep[]; status: string; created_ms: number }
 interface GateRequest { id: string; gate: string; task_id: string; action: string; detail: string; state: string; decidable: boolean; created_ms: number }
 interface Mail { id: string; task_id: string; to: string[]; subject: string; body: string; status: string; error: string | null; created_ms: number }
-interface Proposal { id: string; from: string; target: string | null; new_agent?: string | null; agent_md: string; reason: string; status: string }
+interface Proposal { id: string; from: string; target: string | null; new_agent?: string | null; agent_md: string; reason: string; status: string; grants?: string[] }
 
 /// One thing waiting for a person, whatever its source: the list and the detail only know this shape.
 export interface Entry {
@@ -29,6 +29,8 @@ export interface Entry {
   code?: string;
   steps?: PlanStep[];
   error?: string | null;
+  /// What deciding yes does beyond what the entry says.
+  warn?: string;
   md?: string;
   /// An optional reason goes with the decision.
   reason?: boolean;
@@ -91,7 +93,9 @@ export function toEntries(s: Sources, call: Call): Entry[] {
       id: `proposal:${p.id}`, kind: "agent_change", label: p.new_agent ? "New agent" : "Agent change", from: p.from, ms: 0, task: null,
       title: p.new_agent ? `${p.from} proposes a new agent ${p.new_agent}` : `${p.from} proposes a change to ${p.target ?? "an agent"}`,
       body: p.reason, md: p.agent_md, yes: p.new_agent ? "Create" : "Apply", no: "Reject",
-      decide: (apply) => call("POST", `/proposals/${p.id}/decide`, { apply }),
+      ...(!!p.grants?.length && { warn: `${p.new_agent ? "Create" : "Apply"} also grants this agent the secrets: ${p.grants.join(", ")}` }),
+      // The server grants only what was shown here.
+      decide: (apply) => call("POST", `/proposals/${p.id}/decide`, { apply, grants: p.grants ?? [] }),
     })),
     ...s.items.map((i): Entry => {
       const base = {
@@ -395,6 +399,7 @@ function Detail(
           ))}
         </ol>
       )}
+      {e.warn && <p className="warn">{e.warn}</p>}
       {e.error && <p className="alert" role="alert">Last attempt failed: {e.error}</p>}
       {e.md && <details className="more"><summary>Show AGENT.md</summary><pre className="code">{e.md}</pre></details>}
       {e.choices && <Options choices={e.choices} pick={answer} />}
