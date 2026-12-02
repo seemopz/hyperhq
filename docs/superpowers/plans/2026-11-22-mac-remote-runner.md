@@ -906,7 +906,7 @@ Accessibility API (System Events fails in the sandbox). Write a short design fir
 output and how to address elements. Test typing on the VM. Then update `MAC_NOTE`.
 
 **Done (2026-12-02):** `2026-12-02-mac-runner-ui-design.md`; results in
-`docs/spikes/mac-runner-vm.md`. Open: the apps inside the iOS Simulator.
+`docs/spikes/mac-runner-vm.md`. Not covered: the apps inside the iOS Simulator (accepted by the owner).
 
 ## S6: Mac client (`feat/mac-client`) – outline
 

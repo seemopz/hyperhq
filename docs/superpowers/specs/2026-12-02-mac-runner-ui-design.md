@@ -10,7 +10,8 @@ fails inside the sandbox. The Accessibility API works there, with the launcher's
 (`docs/spikes/mac-runner-vm.md`).
 
 Limit found on the VM (2026-12-02): a run does not see the apps inside the iOS Simulator on its
-own (`docs/spikes/mac-runner-vm.md`).
+own (`docs/spikes/mac-runner-vm.md`). The owner accepted S5b without it: iOS apps are checked with
+`xcodebuild test` and screenshots.
 
 Non-goals: drag, scroll, right-click, mouse clicks at coordinates, waiting for elements, a scripting
 language, driving anything on the server or on the owner's Mac.
