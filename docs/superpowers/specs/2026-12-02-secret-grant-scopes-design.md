@@ -1,59 +1,51 @@
-# Grant secrets to everyone, a department or one agent
+# Grant secrets to everyone, a department or an agent
 
 Date: 2026-12-02
 
 ## Intent
 
-Handing out a secret should be one decision in one place: "everyone", "this department" or "this
-agent". Today grants exist only for departments and projects, are made on those pages, and several
-mistakes fail silently.
+An admin picks on the secret who gets it. That is the whole step. The agent's page shows every
+secret the agent can reach and under which condition.
 
 ## Approaches
 
-1. **Grant is permission, the agent's list is the request** (chosen). Keeps today's second gate.
-2. Every agent in the granted circle receives the secret without listing it. One step less, but
-   every new agent gets it and nothing guards it a second time.
+1. The agent must also list the secret (grant is only a permission). Rejected by the owner: two steps.
+2. **The grant delivers** (chosen). Picking a recipient is enough.
 
 ## Behaviour
 
-Two new grant scopes beside `department` and `project`:
-
-| Scope | Who may receive | Entry in the agent's list needed |
+| Recipient (`scope`, `scope_id`) | Who gets it | When |
 |---|---|---|
-| `company` ("everyone") | every company agent | yes |
-| `department` | runs in that department (unchanged) | yes |
-| `project` | runs of that project's tasks (unchanged) | yes |
-| `agent` | that one agent, in tasks and chats | **no**: the grant is enough |
+| everyone (`company`, `company`) | every company agent | tasks and chats |
+| department (`department`, id) | agents of that department | only tasks of that department, not chats |
+| agent (`agent`, agent id) | that agent | tasks and chats |
 
-Both kinds (`secret`, `connector`) get both scopes. The `may_merge` lock and the HyperHQ-only
-secrets rule apply as today. Only company admins grant.
+- Recipients combine. Project grants for **secrets** are removed; the migration deletes existing ones.
+- Personal agents get only `agent` grants.
+- An agent of another department working on a department's task does not get its secrets.
+- `may_merge` swap and HyperHQ-only secrets: unchanged.
+- **Connectors are unchanged**: department or project grant plus the agent's list.
 
-Calls made by the builder (veto on review):
+## AGENT.md `secrets:`
 
-- **Personal agents** do not receive `company` grants. A member who chats with their agent could
-  read the value out. They still get department and project grants as today, and `agent` grants.
-- `agent` grants are keyed by agent id, so renaming keeps them. Agents cannot be deleted.
-- Agents cannot create grants, so `propose_agent_change` is unaffected.
+The list no longer delivers anything by itself. When an admin saves an agent (editor, AGENT.md,
+restore, approving a proposal), names added to the list become `agent` grants and names removed
+from it lose theirs. Lists written by agents or templates grant nothing: they show as
+"listed, not granted" and raise the inbox notice. The migration creates no grants from lists.
+
+## Notices
+
+A run raises `secret_not_granted` when a listed secret is not granted, does not exist, or when
+`GITHUB_TOKEN` is granted but `GITHUB_TOKEN_NO_MERGE` is missing for an agent without `may_merge`.
+The message names the case.
 
 ## UI
 
-Secrets page: each secret shows `granted to: everyone | Ops | @atlas`, each entry removable, plus
-one "grant to…" select (everyone, departments, projects, agents). The grant panels on department
-and project pages stay. The connector page gets the same line.
-
-## Fixes shipped with it
-
-1. A listed secret that does not exist, or a `GITHUB_TOKEN` whose `GITHUB_TOKEN_NO_MERGE` is
-   missing, raises an inbox notice naming the missing secret.
-2. The connector JSON template and the name placeholder use `GITHUB_TOKEN`, not `github:token`.
-3. Secrets page, agent editor, guide and manual say that a grant is needed.
-4. Removing a connector and undoing it restores its grants.
+- Secrets page: per secret its recipients (removable) and a "give to…" select.
+- Agent editor (existing agent): access list with the condition per secret; add or remove direct ones.
+- Department page: secrets granted to the department. Project dialog: connectors only.
+- Connector template and name placeholder use `GITHUB_TOKEN`.
 
 ## Non-goals
 
-No change to how values are stored, no per-person secrets, no approval flow for grants.
-
-## Left to the builder
-
-Migration 037 rebuilds `grants` to widen the `scope` check. API shape follows
-`/grants/{scope}/{scope_id}/{kind}/{name}` with a fixed id for `company`.
+No change to value storage, no per-person secrets, no approval flow, no connector rework.
