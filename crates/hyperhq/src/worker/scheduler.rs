@@ -1363,6 +1363,14 @@ impl Scheduler {
                 task.id
             ));
         }
+        // The task's attached files, as copies in the private folder: mounted in a local run, packed
+        // into a runner's job like everything else there.
+        let (layout, tid, attached) = (self.layout(), task.id.clone(), private.join("attachments"));
+        let to = attached.clone();
+        let names = tokio::task::spawn_blocking(move || super::files::copy_into(&layout, &tid, &to)).await??;
+        if !names.is_empty() {
+            prompt.push_str(&super::files::prompt_note(&place.see(&attached), &names));
+        }
         let prompt_file = private.join("prompt.md");
         tokio::fs::write(&prompt_file, &prompt).await?;
 
@@ -4546,6 +4554,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_runner_job_carries_the_tasks_files() {
+        use base64ct::{Base64, Encoding};
+        let f = fixture(Limits::default());
+        runner(&f.s, "mac", &["xcode"], true).await;
+        let a = doc_agent(&f.s, "---\nname: ios\nmodel: fake:success\nrun_on: xcode\n---\np").await;
+        let t = task(&f.s, &a).await;
+        crate::worker::files::add(&f.s.layout(), &t, "Über sicht.txt", b"hello").unwrap();
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        let (run, job) = next_job(&f.s, "mac").await.expect("a job for the runner");
+        let file = |name: &str| {
+            Base64::decode_vec(
+                job["files"][name]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{name} in the job")),
+            )
+            .unwrap()
+        };
+        assert_eq!(file("attachments/Über sicht.txt"), b"hello");
+        let prompt = String::from_utf8(file("prompt.md")).unwrap();
+        assert!(
+            prompt.contains(&format!("/Users/admin/hyperhq/runs/{run}/attachments"))
+                && prompt.contains("- Über sicht.txt"),
+            "{prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_run_reads_the_tasks_files_from_its_private_folder() {
+        let f = fixture(Limits::default());
+        let a = doc_agent(&f.s, "---\nname: dev\nmodel: fake:silence\n---\np").await;
+        let t = task(&f.s, &a).await;
+        crate::worker::files::add(&f.s.layout(), &t, "a.txt", b"hello").unwrap();
+        let run = f.s.enqueue(&a, &t, "assignment").await.unwrap().expect("a run");
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        let started = f.s.cfg.tasks_dir.join(&t).join(".fake-claude");
+        for _ in 0..500 {
+            if started.is_dir() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let private = f.s.run_private_dir(&run);
+        let attached = private.join("attachments");
+        assert_eq!(std::fs::read(attached.join("a.txt")).unwrap(), b"hello");
+        let prompt = std::fs::read_to_string(private.join("prompt.md")).unwrap();
+        assert!(
+            prompt.contains(&attached.display().to_string()) && prompt.contains("- a.txt"),
+            "{prompt}"
+        );
+        f.s.stop_task_runs(&t, |_, _| false).await;
+    }
+
+    #[tokio::test]
     async fn a_run_on_task_run_goes_to_its_runner_and_succeeds() {
         let f = fixture(Limits::default());
         runner(&f.s, "mac", &["xcode"], true).await;
@@ -4591,6 +4653,7 @@ mod tests {
         );
         assert!(file("xcode.xcconfig").contains("ENABLE_USER_SCRIPT_SANDBOXING = NO"));
         let prompt = file("prompt.md");
+        assert!(!prompt.contains("attachments"), "no files, no note: {prompt}");
         assert!(
             prompt.contains("swift build --disable-sandbox"),
             "the Xcode note: {prompt}"

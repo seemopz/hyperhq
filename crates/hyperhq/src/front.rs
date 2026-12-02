@@ -180,16 +180,20 @@ pub(crate) enum Caller {
 
 const MUTATING: &[Method] = &[Method::POST, Method::PUT, Method::PATCH, Method::DELETE];
 
-/// Cookie-authenticated writes must be JSON and, when the browser says where they come from,
+/// Cookie-authenticated writes must be JSON (or an upload's raw bytes) and, when the browser says where they come from,
 /// come from this host. Together with `SameSite=Lax` this stops cross-site request forgery.
 pub(crate) fn csrf_ok(method: &Method, headers: &HeaderMap) -> bool {
     if !MUTATING.contains(method) {
         return true;
     }
-    let json = headers
+    // JSON, or the raw bytes of a file upload: neither crosses sites without a CORS preflight, which
+    // is never granted. Raw bytes only for `PUT`, which is preflighted whatever its type.
+    let typed = headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("application/json"));
+        .is_some_and(|v| {
+            v.starts_with("application/json") || (*method == Method::PUT && v == "application/octet-stream")
+        });
     let origin_ok = match (headers.get("origin"), headers.get("host")) {
         (None, _) => true,
         (Some(o), Some(h)) => {
@@ -198,7 +202,7 @@ pub(crate) fn csrf_ok(method: &Method, headers: &HeaderMap) -> bool {
         }
         (Some(_), None) => false,
     };
-    json && origin_ok
+    typed && origin_ok
 }
 
 async fn authenticate(
@@ -2258,6 +2262,23 @@ pub(crate) mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_ne!(v["user"], "forged");
         assert_eq!(v["admin"], "0");
+    }
+
+    /// File uploads: raw bytes pass for `PUT` only, which a browser preflights cross-site.
+    #[test]
+    fn raw_bytes_are_a_write_only_for_put_from_this_origin() {
+        let headers = |origin: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("content-type", HeaderValue::from_static("application/octet-stream"));
+            h.insert("host", HeaderValue::from_static("ghq.local"));
+            h.insert("origin", HeaderValue::from_str(origin).unwrap());
+            h
+        };
+        assert!(csrf_ok(&Method::PUT, &headers("https://ghq.local")));
+        assert!(!csrf_ok(&Method::PUT, &headers("https://evil.example")));
+        for m in [Method::POST, Method::PATCH, Method::DELETE] {
+            assert!(!csrf_ok(&m, &headers("https://ghq.local")), "{m}");
+        }
     }
 
     #[tokio::test]
