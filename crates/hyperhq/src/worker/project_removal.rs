@@ -274,7 +274,7 @@ mod tests {
              INSERT INTO project_rights VALUES('m','p','read');
              INSERT INTO settings(key,project_id,value) VALUES('documents','p','on');
              INSERT INTO budgets VALUES('project','p',100);
-             INSERT INTO grants VALUES('project','p','secret','K');
+             INSERT INTO grants VALUES('project','p','connector','K');
              INSERT INTO routines(id,name,task_title,project_id,enabled,created_ms,department_id) VALUES('r1','r','x','p',1,0,'general');
              INSERT INTO tasks(id,title,description,status,created_ms,updated_ms,department_id,project_id,routine_id) VALUES('t1','Zebra plan','','open',0,0,'general','p','r1');
              INSERT INTO tasks(id,title,description,status,created_ms,updated_ms,department_id,parent_task_id,routine_id) VALUES('o','other','','open',0,0,'general','t1','r1');

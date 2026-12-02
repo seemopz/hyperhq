@@ -12,7 +12,7 @@ export const CONNECTOR_TEMPLATE = `{
   "kind": "stdio",
   "command": "/usr/local/bin/github-mcp-server",
   "args": ["stdio", "--toolsets=default,actions", "--exclude-tools=delete_repository"],
-  "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "secret:github:token" }
+  "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "secret:GITHUB_TOKEN" }
 }`;
 
 /// The command or URL a connector starts.

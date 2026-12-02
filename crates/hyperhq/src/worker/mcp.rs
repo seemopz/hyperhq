@@ -1350,8 +1350,8 @@ async fn propose_agent_change(st: &WorkerState, caller: &RunCaller, args: Value)
         }
         let id = crate::db::new_id();
         tx.execute(
-            "INSERT INTO proposals(id, agent_id, target_agent_id, body, reason, task_id, status, created_ms)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7)",
+            "INSERT INTO proposals(id, agent_id, target_agent_id, body, reason, task_id, status, created_ms, base_rev)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8)",
             params![
                 id,
                 c2.agent_id,
@@ -1359,7 +1359,8 @@ async fn propose_agent_change(st: &WorkerState, caller: &RunCaller, args: Value)
                 body,
                 reason,
                 c2.task_id,
-                crate::db::now_ms()
+                crate::db::now_ms(),
+                agents::latest_rev(&tx, &target_id)?
             ],
         )?;
         store::upsert_inbox_ref(
@@ -2414,6 +2415,142 @@ pub(crate) mod tests {
             Some(&true),
             "a person applied it"
         );
+    }
+
+    /// `helper` as a person saved it, listing (and so granted) the new secret `S`.
+    async fn helper_with_secret(fx: &Fx) -> String {
+        let (s, b) = human(fx, "PUT", "/secrets/S", json!({"value": "v"})).await;
+        assert!(s.is_success(), "{b}");
+        let id = fx
+            .st
+            .sched
+            .db()
+            .call(|c| {
+                Ok(c.query_row("SELECT id FROM agents WHERE name='helper'", [], |r| {
+                    r.get::<_, String>(0)
+                })?)
+            })
+            .await
+            .unwrap();
+        let md = "---\nname: helper\nmodel: m\nsecrets: [S]\n---\nold";
+        let (s, b) = human(fx, "PUT", &format!("/agents/{id}/agent.md"), json!({"agent_md": md})).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        id
+    }
+
+    async fn propose_for_helper(fx: &Fx, md: &str) -> String {
+        let (_, v) = call(
+            fx,
+            &fx.token,
+            "propose_agent_change",
+            json!({"agent": "helper", "agent_md": md, "reason": "focus"}),
+        )
+        .await;
+        assert!(text(&v).contains("Proposed"), "{v}");
+        let (_, props) = human(fx, "GET", "/proposals", Value::Null).await;
+        let pending = props.as_array().unwrap().iter().find(|p| p["status"] == "pending");
+        pending.unwrap()["id"].as_str().unwrap().to_owned()
+    }
+
+    async fn granted(fx: &Fx) -> Vec<String> {
+        let (_, list) = human(fx, "GET", "/grants", Value::Null).await;
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_stale_proposal_cannot_restore_a_revoked_secret() {
+        let fx = fx().await;
+        add_admin(&fx).await;
+        let helper = helper_with_secret(&fx).await;
+        let id = propose_for_helper(&fx, "---\nname: helper\nmodel: m\nsecrets: [S]\n---\nNew job").await;
+        let (s, _) = human(&fx, "DELETE", &format!("/grants/agent/{helper}/secret/S"), Value::Null).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+
+        // Confirming S is not enough: the proposal itself is out of date.
+        let decide = |id: &str, body: Value| {
+            let (uri, fx) = (format!("/proposals/{id}/decide"), &fx);
+            async move { human(fx, "POST", &uri, body).await }
+        };
+        let confirmed = json!({"apply": true, "grants": ["S"]});
+        let (s, b) = decide(&id, confirmed.clone()).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{b}");
+        assert!(granted(&fx).await.is_empty(), "S stays revoked");
+        // It can still be cleared from the inbox.
+        let (s, b) = decide(&id, json!({"apply": false})).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+
+        // One filed before proposals recorded a revision does not apply either.
+        let old = propose_for_helper(&fx, "---\nname: helper\nmodel: m\n---\nOld job").await;
+        let row = old.clone();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| Ok(c.execute("UPDATE proposals SET base_rev=NULL WHERE id=?1", [row])?))
+            .await
+            .unwrap();
+        let (s, b) = decide(&old, confirmed).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    }
+
+    #[tokio::test]
+    async fn approving_a_proposal_grants_only_the_secrets_it_showed() {
+        let fx = fx().await;
+        add_admin(&fx).await;
+        helper_with_secret(&fx).await;
+        let id = propose_for_helper(&fx, "---\nname: helper\nmodel: m\nsecrets: [S, B]\n---\nNew job").await;
+        let shown = || async { human(&fx, "GET", "/proposals", Value::Null).await.1[0]["grants"].clone() };
+        let decide = |body: Value| {
+            let uri = format!("/proposals/{id}/decide");
+            let fx = &fx;
+            async move { human(fx, "POST", &uri, body).await }
+        };
+        assert_eq!(shown().await, json!([]), "there is no secret B yet");
+        // B appears after the approver looked: Apply must not grant it unseen.
+        let (s, b) = human(&fx, "PUT", "/secrets/B", json!({"value": "v"})).await;
+        assert!(s.is_success(), "{b}");
+        let (s, b) = decide(json!({"apply": true, "grants": []})).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{b}");
+        assert_eq!(granted(&fx).await, ["S"]);
+        assert_eq!(shown().await, json!(["B"]));
+        let (s, b) = decide(json!({"apply": true, "grants": ["B"]})).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+        assert_eq!(granted(&fx).await, ["B", "S"]);
+    }
+
+    /// With no agent yet, every listed secret that exists is a new grant.
+    #[tokio::test]
+    async fn a_proposed_new_agent_shows_the_secrets_it_would_get() {
+        let fx = fx().await;
+        add_admin(&fx).await;
+        let (s, b) = human(&fx, "PUT", "/secrets/S", json!({"value": "v"})).await;
+        assert!(s.is_success(), "{b}");
+        let lead: String = fx
+            .st
+            .sched
+            .db()
+            .call(|c| Ok(c.query_row("SELECT id FROM agents WHERE name='lead'", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        let md = "---\nname: lead\nmodel: m\nsecrets: [S]\n---\np";
+        let (s, b) = human(&fx, "PUT", &format!("/agents/{lead}/agent.md"), json!({"agent_md": md})).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "propose_agent_change",
+            json!({"agent": "scribe", "agent_md": "---\nname: scribe\nmodel: m\nsecrets: [S]\n---\nx", "reason": "r"}),
+        )
+        .await;
+        assert!(text(&v).contains("A person decides"), "{v}");
+        let (_, props) = human(&fx, "GET", "/proposals", Value::Null).await;
+        assert_eq!(props[0]["grants"], json!(["S"]), "{props}");
+        let id = props[0]["id"].as_str().unwrap();
+        let (s, b) = human(&fx, "POST", &format!("/proposals/{id}/decide"), json!({"apply": true})).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{b}");
     }
 
     #[tokio::test]

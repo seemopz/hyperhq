@@ -51,7 +51,7 @@ edit popup.
 ### Task 1: Archive and unarchive (backend)
 
 **Files:**
-- Create: `crates/hyperhq/src/db/migrations/company/038_project_archive.sql`
+- Create: `crates/hyperhq/src/db/migrations/company/039_project_archive.sql`
   (`ALTER TABLE projects ADD COLUMN archived_ms INTEGER;`). Planned as 037; `main` took that number
   first.
 - Modify: `db/mod.rs` (`COMPANY_MIGRATIONS`), `worker/domain.rs`, `worker/api.rs`, `worker/store.rs`,

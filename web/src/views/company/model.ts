@@ -1,4 +1,4 @@
-import type { Goal, Project } from "../../api";
+import type { Agent, Department, Goal, Project } from "../../api";
 
 // Shapes of the company API the views read, and the pure helpers behind them (tested in Company.test.ts).
 
@@ -26,7 +26,8 @@ export interface Host {
   public_key?: string | null;
 }
 export interface Connector { name: string; kind: string; command?: string | null; args?: string[]; env?: Record<string, string>; url?: string | null; headers?: Record<string, string> }
-/// A secret or connector (`kind`) a department or project (`scope`) may use.
+/// A secret or connector (`kind`) given to a `scope`: everyone ("company", secrets only), a department,
+/// a project (connectors only) or an agent (secrets only).
 export interface Grant { scope: string; scope_id: string; kind: string; name: string }
 export interface Routine {
   id: string;
@@ -111,7 +112,7 @@ export const connectorSecrets = (k: Connector) =>
 export const grantsOf = (grants: Grant[], scope: string, id: string, kind: string) =>
   grants.filter((g) => g.scope === scope && g.scope_id === id && g.kind === kind).map((g) => g.name);
 
-/// Who points to a secret by name: connectors (secret:NAME) and gates (token secret). Agents' AGENT.md lists are not in the API.
+/// Who points to a secret by name: connectors (secret:NAME) and gates (token secret). Agents get it by grants (`recipients`).
 export function secretUsers(name: string, connectors: Connector[], gates: Gate[]): string[] {
   if (name === "CLAUDE_CODE_OAUTH_TOKEN") return ["every run"];
   return [
@@ -125,6 +126,59 @@ export function missingSecrets(secrets: Secret[], connectors: Connector[], gates
   const set = new Set(secrets.map((s) => s.name));
   const refs = [...connectors.flatMap(connectorSecrets), ...gates.map((g) => g.token_secret)];
   return [...new Set(refs)].filter((n) => !set.has(n));
+}
+
+/// A secret's possible or actual receiver.
+export interface Recipient { scope: string; scope_id: string; label: string }
+
+/// Everyone a secret can be given to: everyone, each department, each agent.
+export const targets = (departments: Pick<Department, "id" | "name">[], agents: Pick<Agent, "id" | "name" | "owner_user_id">[]): Recipient[] => [
+  { scope: "company", scope_id: "company", label: "everyone" },
+  ...departments.map((d) => ({ scope: "department", scope_id: d.id, label: d.name })),
+  ...agents.map((a) => ({ scope: "agent", scope_id: a.id, label: `@${a.name}${a.owner_user_id ? " (personal)" : ""}` })),
+];
+
+/// Who the secret `name` is given to, in the order of `all` (`targets`); a receiver not in it keeps its id.
+export function recipients(grants: Grant[], name: string, all: Recipient[]): Recipient[] {
+  const same = (a: { scope: string; scope_id: string }, b: { scope: string; scope_id: string }) => a.scope === b.scope && a.scope_id === b.scope_id;
+  const given = grants.filter((g) => g.kind === "secret" && g.name === name && g.scope !== "project");
+  return [
+    ...all.filter((t) => given.some((g) => same(g, t))),
+    ...given.filter((g) => !all.some((t) => same(g, t))).map((g) => ({ scope: g.scope, scope_id: g.scope_id, label: `${g.scope} ${g.scope_id}` })),
+  ];
+}
+
+/// Who loses a secret that is deleted; `to` is null when the grants did not load.
+export function lossText(to: string[] | null, users: string[]): string {
+  const given = to === null ? "Who it is given to is unknown" : to.length ? `Given to ${to.join(", ")}` : "Given to nobody";
+  const used = users.length ? `used by ${users.join(", ")}` : "not used by a connector or gate";
+  const lose = to === null || to.length > 0 || users.length > 0;
+  return `${given}; ${used}.${lose ? " They lose it with their next run." : ""}`;
+}
+
+/// A secret an agent can reach, with every condition under which it does.
+export interface Access { name: string; direct: boolean; conditions: string[] }
+
+/// The secrets the grants hand to this agent. A personal agent gets only its direct ones.
+export function accessList(grants: Grant[], agent: Pick<Agent, "id" | "department_id" | "owner_user_id">, departments: Pick<Department, "id" | "name">[]): Access[] {
+  const shared = !agent.owner_user_id;
+  const dept = departments.find((d) => d.id === agent.department_id)?.name ?? agent.department_id;
+  const ways: [string, string, string, boolean][] = [
+    ["agent", agent.id, "direct · tasks and chats", true],
+    ["company", "company", "everyone · tasks and chats", shared],
+    ["department", agent.department_id, `department ${dept} · only tasks of ${dept}`, shared],
+  ];
+  const out = new Map<string, Access>();
+  for (const [scope, id, text, applies] of ways) {
+    if (!applies) continue;
+    for (const name of grantsOf(grants, scope, id, "secret")) {
+      const a = out.get(name) ?? { name, direct: false, conditions: [] };
+      a.direct ||= scope === "agent";
+      a.conditions.push(text);
+      out.set(name, a);
+    }
+  }
+  return [...out.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
 /// The audit kind of an action: "member.remove" → "member".
@@ -160,6 +214,13 @@ export interface Credentials {
 /// Claude credentials are the worker's to hand out (one per run), never granted.
 export const isCredential = (name: string) =>
   name.startsWith("claude:") || ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY_FALLBACK"].includes(name) || name.startsWith("ANTHROPIC_API_KEY:");
+
+/// Whether a secret may be granted at all. Mirrors the server's `worker_only`, so the UI does not offer
+/// what it would refuse.
+export const grantable = (name: string, gates: Gate[]) =>
+  !isCredential(name) && !/^(HOST_KEY_|RUNNER_PASSWORD_)/.test(name)
+  && !["MAIL_SMTP_URL", "MAIL_FROM", "NEXTCLOUD_MIRROR_PASSWORD"].includes(name)
+  && !gates.some((g) => g.token_secret === name);
 
 /// Why a credential is skipped, in words: "credit used up since 14:02".
 export function blockText(b: CredBlock | null, at: (ms: number) => string): string {

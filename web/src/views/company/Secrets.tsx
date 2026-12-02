@@ -1,10 +1,11 @@
 import { useState } from "react";
-import { co } from "../../api";
+import { co, type Agent, type Department } from "../../api";
 import { useHotkeys } from "../../hotkeys";
 import { usePoll } from "../../poll";
 import { Button, Empty, ErrorLine, Field, Modal, Pane, useAction, useToast, when } from "../common";
-import { missingSecrets, secretUsers, settle, type Connector, type Gate, type Key, type Secret } from "./model";
+import { grantable, lossText, missingSecrets, recipients, secretUsers, settle, targets, type Connector, type Gate, type Grant, type Key, type Recipient, type Secret } from "./model";
 import { Confirm, FormActions, NotAllowed } from "./parts";
+import "../Agents.css";
 
 const SCOPES: [string, string][] = [
   ["tasks:read", "read tasks and comments"],
@@ -19,13 +20,18 @@ export function SecretsView() {
   const call = co;
   const { data, reload } = usePoll(
     async () => {
-      const [secrets, keys, connectors, gates] = await Promise.all([
+      const [secrets, keys, connectors, gates, grants, departments, agents] = await Promise.all([
         settle(call("GET", "/secrets") as Promise<Secret[]>),
         settle(call("GET", "/service-keys") as Promise<Key[]>),
         settle(call("GET", "/connectors") as Promise<Connector[]>),
         settle(call("GET", "/gates") as Promise<Gate[]>),
+        settle(call("GET", "/grants") as Promise<Grant[]>),
+        settle(call("GET", "/departments") as Promise<Department[]>),
+        settle(call("GET", "/agents") as Promise<Agent[]>),
       ]);
-      return { secrets, keys, connectors: connectors.ok ?? [], gates: gates.ok ?? [] };
+      // Without all three nobody can say who has a secret: better unknown than "nobody".
+      const given = grants.ok && departments.ok && agents.ok ? { grants: grants.ok, all: targets(departments.ok, agents.ok) } : null;
+      return { secrets, keys, connectors: connectors.ok ?? [], gates: gates.ok ?? [], given, givenErr: grants.err ?? departments.err ?? agents.err };
     },
     0,
     [],
@@ -38,11 +44,15 @@ export function SecretsView() {
     ...(may(data?.keys) ? [{ key: "K", text: "new service key", status: true, run: () => setKeyForm(true) }] : []),
   ]);
   if (!data) return null;
+  const reach = (name: string) => [
+    ...(data.given ? recipients(data.given.grants, name, data.given.all).map((r) => r.label) : []),
+    ...secretUsers(name, data.connectors, data.gates),
+  ];
   return (
     <>
       <Pane name="secrets" h1 className="half co flush" title={<>secrets <span className="co-sub">· for agents</span></>}>
         {data.secrets.err === "not allowed" ? <div className="co-line"><NotAllowed what="Secrets" /></div> : (
-          <Secrets list={data.secrets.ok} error={data.secrets.err} connectors={data.connectors} gates={data.gates}
+          <Secrets list={data.secrets.ok} error={data.secrets.err ?? data.givenErr} connectors={data.connectors} gates={data.gates} given={data.given}
             open={(name, replace) => setSecretForm({ name, replace })} done={reload} />
         )}
       </Pane>
@@ -51,18 +61,21 @@ export function SecretsView() {
           <Keys list={data.keys.ok} error={data.keys.err} open={() => setKeyForm(true)} done={reload} />
         )}
       </Pane>
-      {secretForm && <SecretForm {...secretForm} users={secretUsers(secretForm.name, data.connectors, data.gates)} close={() => setSecretForm(null)} done={reload} />}
+      {secretForm && <SecretForm {...secretForm} users={reach(secretForm.name)} close={() => setSecretForm(null)} done={reload} />}
       {keyForm && <KeyForm close={() => setKeyForm(false)} done={reload} />}
     </>
   );
 }
 
 function Secrets(
-  { list, error, connectors, gates, open, done }:
-  { list: Secret[] | null; error: string | null; connectors: Connector[]; gates: Gate[]; open: (name: string, replace: boolean) => void; done: () => unknown },
+  { list, error, connectors, gates, given, open, done }:
+  { list: Secret[] | null; error: string | null; connectors: Connector[]; gates: Gate[]; given: { grants: Grant[]; all: Recipient[] } | null; open: (name: string, replace: boolean) => void; done: () => unknown },
 ) {
   const [deleting, setDeleting] = useState<Secret | null>(null);
   const toast = useToast();
+  const act = useAction();
+  const grant = (method: string, scope: string, id: string, name: string) =>
+    act.run(() => co(method, `/grants/${scope}/${encodeURIComponent(id)}/secret/${encodeURIComponent(name)}`), done);
   const used = (n: string) => {
     const u = secretUsers(n, connectors, gates);
     return u.length ? `used by ${u.join(", ")}` : "not used by a connector or gate";
@@ -73,8 +86,12 @@ function Secrets(
       <div className="tools">
         <Button variant="primary" onClick={() => open("", false)}>[n] New secret</Button>
       </div>
-      <p className="muted co-line">Values go in and never come out. Claude credentials are set under Claude access; other secrets only reach agents and connectors that list them. Which agents list a secret is not available yet.</p>
-      <ErrorLine error={error} />
+      <p className="muted co-line">
+        Values go in and never come out. Give a secret to everyone, a department or an agent; it arrives with the next run.
+        A department's secrets reach its agents only in its tasks, not in chats; personal agents get only what is given to them directly.
+        A connector brings the secrets it refers to. Claude credentials are set under Claude access.
+      </p>
+      <ErrorLine error={error ?? act.error} />
       {missing.map((n) => (
         <div key={`missing:${n}`} className="co-line row wrap">
           <span className="fill stack gap2">
@@ -85,24 +102,46 @@ function Secrets(
         </div>
       ))}
       {list?.length === 0 && missing.length === 0 && <Empty title="No secrets yet." hint="Press n to add one." />}
-      {list?.map((s) => (
-        <div key={s.name} className="co-line row wrap">
-          <span className="fill stack gap2">
-            <code className="vio break">{s.name}</code>
-            <span className="muted">updated {when(s.updated_ms)} · {s.name.startsWith("HOST_KEY_") ? "a remote host's key, made with the host under Remote hosts" : used(s.name)}</span>
-          </span>
-          {!s.name.startsWith("HOST_KEY_") && (
-            <span className="row co-acts">
-              <Button size="sm" onClick={() => open(s.name, true)} aria-label={`Replace ${s.name}`}>Replace</Button>
-              <Button variant="danger" size="sm" onClick={() => setDeleting(s)} aria-label={`Delete ${s.name}`}>Delete</Button>
+      {list?.map((s) => {
+        const to = given ? recipients(given.grants, s.name, given.all) : [];
+        const free = given && grantable(s.name, gates) ? given.all.filter((t) => !to.some((r) => r.scope === t.scope && r.scope_id === t.scope_id)) : [];
+        return (
+          <div key={s.name} className="co-line row wrap">
+            <span className="fill stack gap2">
+              <code className="vio break">{s.name}</code>
+              <span className="muted">updated {when(s.updated_ms)} · {s.name.startsWith("HOST_KEY_") ? "a remote host's key, made with the host under Remote hosts" : used(s.name)}</span>
+              {given && (to.length > 0 || free.length > 0) && (
+                <span className="row wrap" role="group" aria-label={`Who gets ${s.name}`}>
+                  <span className="muted">{to.length ? "given to" : "given to nobody"}</span>
+                  {to.map((r) => (
+                    <span key={`${r.scope}/${r.scope_id}`} className="chip vio">
+                      {r.label}
+                      <button type="button" className="ag-x" disabled={act.busy} aria-label={`Remove ${r.label} from ${s.name}`} onClick={() => grant("DELETE", r.scope, r.scope_id, s.name)}>×</button>
+                    </span>
+                  ))}
+                  {free.length > 0 && (
+                    <select aria-label={`Give ${s.name} to`} value="" disabled={act.busy}
+                      onChange={(e) => { const t = free[Number(e.target.value)]; grant("PUT", t.scope, t.scope_id, s.name); }}>
+                      <option value="">give to…</option>
+                      {free.map((t, i) => <option key={`${t.scope}/${t.scope_id}`} value={i}>{t.scope === "department" ? `department ${t.label}` : t.label}</option>)}
+                    </select>
+                  )}
+                </span>
+              )}
             </span>
-          )}
-        </div>
-      ))}
+            {!s.name.startsWith("HOST_KEY_") && (
+              <span className="row co-acts">
+                <Button size="sm" onClick={() => open(s.name, true)} aria-label={`Replace ${s.name}`}>Replace</Button>
+                <Button variant="danger" size="sm" onClick={() => setDeleting(s)} aria-label={`Delete ${s.name}`}>Delete</Button>
+              </span>
+            )}
+          </div>
+        );
+      })}
       {deleting && (
         <Confirm title={`delete ${deleting.name}`} yes={`Delete ${deleting.name}`} onClose={() => setDeleting(null)}
           onYes={async () => { await co("DELETE", `/secrets/${encodeURIComponent(deleting.name)}`); await done(); toast(`Secret ${deleting.name} deleted.`); }}>
-          <p><code className="vio">{deleting.name}</code> is {used(deleting.name)}. They lose it with their next run. The value cannot be brought back.</p>
+          <p><code className="vio">{deleting.name}</code>: {lossText(given && recipients(given.grants, deleting.name, given.all).map((r) => r.label), secretUsers(deleting.name, connectors, gates))} The value cannot be brought back.</p>
         </Confirm>
       )}
     </>
@@ -124,10 +163,10 @@ function SecretForm(
         act.run(() => co("PUT", `/secrets/${encodeURIComponent(name.trim())}`, { value }), async () => { await done(); toast(`Secret ${name.trim()} ${replace ? "replaced" : "set"}.`); close(); });
       }}>
         {replace
-          ? <p>Replace the value of <code className="vio">{initial}</code>. {users.length ? `Used by ${users.join(", ")}; they get` : "Agents get"} the new value with their next run.</p>
+          ? <p>Replace the value of <code className="vio">{initial}</code>. {users.length ? `It reaches ${users.join(", ")}; they get the new value with their next run.` : "Whoever is given it later gets the new value."}</p>
           : (
-            <Field label="Name" hint="Agents and connectors refer to it as secret:name.">
-              <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. github:token" required autoComplete="off" spellCheck={false} autoFocus={!initial} />
+            <Field label="Name" hint="Connectors refer to it as secret:name. A new secret reaches no agent until you give it to someone.">
+              <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. GITHUB_TOKEN" required autoComplete="off" spellCheck={false} autoFocus={!initial} />
             </Field>
           )}
         <Field label="Value" hint="Stored encrypted. It is never shown again, not even to admins.">

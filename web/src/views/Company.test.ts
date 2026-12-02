@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createElement } from "react";
 import { ShellContext } from "./common";
 import type { Goal, Project } from "../api";
-import { activeProjects, activeText, auditKind, isCredential, reorder, rowAt, type CredStatus, connectorSecrets, cronText, descendants, filterAudit, goalTree, grantsOf, missingSecrets, PRESETS, secretUsers, step, type AuditEntry } from "./company/model";
+import { accessList, grantable, lossText, recipients, targets, activeProjects, activeText, auditKind, isCredential, reorder, rowAt, type CredStatus, connectorSecrets, cronText, descendants, filterAudit, goalTree, grantsOf, missingSecrets, PRESETS, secretUsers, step, type AuditEntry } from "./company/model";
 import { Goals, Projects } from "./company/Basics";
 import { NewLogin, Rename, Members } from "./company/Members";
 import { connectorTarget } from "./company/Connectors";
@@ -84,6 +84,39 @@ suite("connectors and secrets", () => {
     expect(grantsOf(all, "department", "ops", "connector")).toEqual(["gh"]);
     expect(grantsOf(all, "project", "ops", "secret")).toEqual(["c"]);
     expect(grantsOf(all, "project", "dev", "secret")).toEqual([]);
+  });
+
+  const given = (scope: string, scope_id: string, name: string) => ({ scope, scope_id, kind: "secret", name });
+  const departments = [{ id: "ops", name: "Ops" }, { id: "dev", name: "Dev" }];
+  const all = targets(departments, [{ id: "a1", name: "scout", owner_user_id: null }, { id: "a2", name: "mine", owner_user_id: "u" }]);
+
+  it("labels who a secret is given to", () => {
+    const grants = [given("agent", "a2", "T"), given("agent", "a1", "T"), given("company", "company", "T"), given("department", "ops", "T"),
+      given("agent", "gone", "T"), given("project", "p", "T"), given("agent", "a1", "OTHER"), { scope: "department", scope_id: "dev", kind: "connector", name: "T" }];
+    expect(recipients(grants, "T", all).map((r) => r.label)).toEqual(["everyone", "Ops", "@scout", "@mine (personal)", "agent gone"]);
+  });
+
+  it("lists what reaches an agent, with every condition", () => {
+    const grants = [given("agent", "a1", "BOTH"), given("company", "company", "BOTH"), given("department", "ops", "DEPT"),
+      given("department", "dev", "FOREIGN"), given("agent", "a2", "THEIRS"), given("project", "ops", "PROJECT"), { scope: "department", scope_id: "ops", kind: "connector", name: "gh" }];
+    const scout = { id: "a1", department_id: "ops", owner_user_id: null };
+    expect(accessList(grants, scout, departments)).toEqual([
+      { name: "BOTH", direct: true, conditions: ["direct · tasks and chats", "everyone · tasks and chats"] },
+      { name: "DEPT", direct: false, conditions: ["department Ops · only tasks of Ops"] },
+    ]);
+    // A personal agent gets neither the company's nor its department's secrets.
+    expect(accessList(grants, { ...scout, owner_user_id: "u" }, departments)).toEqual([{ name: "BOTH", direct: true, conditions: ["direct · tasks and chats"] }]);
+  });
+
+  it("says who loses a deleted secret", () => {
+    expect(lossText(["everyone", "@scout"], ["connector gh"])).toBe("Given to everyone, @scout; used by connector gh. They lose it with their next run.");
+    expect(lossText([], [])).toBe("Given to nobody; not used by a connector or gate.");
+    expect(lossText(null, [])).toBe("Who it is given to is unknown; not used by a connector or gate. They lose it with their next run.");
+  });
+
+  it("offers no grant of what HyperHQ keeps to itself", () => {
+    const names = ["GITHUB_TOKEN", "HOST_KEY_MAC", "RUNNER_PASSWORD_MAC", "MAIL_FROM", "ANTHROPIC_API_KEY", "gate:deploy"];
+    expect(names.filter((n) => grantable(n, gates))).toEqual(["GITHUB_TOKEN"]);
   });
 
   it("lists referenced secrets that nobody has set", () => {
