@@ -140,7 +140,7 @@ pub fn tools() -> Vec<Value> {
                        "consequence": {"type": "string", "maxLength": MAX_CONSEQUENCE, "description": "What picking it leads to, in one sentence"}},
                        "required": ["label"]}},
                    "recommended": {"type": "integer", "minimum": 0, "description": "Required with options: the index (from 0) of the one you recommend"}}), &["question"])}),
-        json!({"name": "propose_agent_change", "description": "Propose a new AGENT.md for an agent (yourself or one reporting to you). Applied directly only if you may edit agents and it does not widen your own permissions; otherwise a person decides. A name no agent has yet proposes a new agent: a person always decides, it starts in your department, and it gets no permission, secret or connector you lack.",
+        json!({"name": "propose_agent_change", "description": "Propose a new AGENT.md for an agent (yourself or one reporting to you). Applied directly only if you may edit agents and it does not widen your own permissions; otherwise a person decides. A name no agent has yet proposes a new agent: a person always decides, it starts in your department, and it gets no permission, secret or connector you lack. Its `permission_mode` (manual < auto < bypass, auto when left out) may not be looser than yours: if you are `manual`, write `permission_mode: manual`.",
                "inputSchema": schema(json!({"agent": {"type": "string", "description": "Agent name (an existing one, or a new one for a new agent)"}, "agent_md": {"type": "string"}, "reason": {"type": "string"}}), &["agent", "agent_md", "reason"])}),
         json!({"name": "approve", "description": "Permission prompts of the claude CLI (internal; not for agents).",
                "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"}, "input": {"type": "object"}}, "additionalProperties": true}}),
@@ -1335,10 +1335,12 @@ async fn propose_agent_change(st: &WorkerState, caller: &RunCaller, args: Value)
         let current = agents::doc_of(c, &target_id)?;
         let widens = agents::grants_beyond(&me.front, current.as_ref().map(|d| &d.front), &doc.front);
         // Telegram shows only the reason, so its buttons may apply only a change that gives the
-        // agent nothing it lacks now (no new right, secret, host, connector, budget or limit).
-        let harmless = current
-            .as_ref()
-            .is_some_and(|d| !agents::grants_beyond(&d.front, Some(&d.front), &doc.front));
+        // agent nothing it lacks now (no new right, secret, host, connector, budget or limit). Nor
+        // may they rewrite an agent that runs in a looser mode than its proposer.
+        let harmless = current.as_ref().is_some_and(|d| {
+            d.front.permission_mode <= me.front.permission_mode
+                && !agents::grants_beyond(&d.front, Some(&d.front), &doc.front)
+        });
         let tx = c.transaction()?;
         if may_edit && (is_self || is_report) && !widens && !c2.mentioned {
             agents::save(&tx, Some(&target_id), &doc, c2.actor().who()).map_err(|e| match e {
@@ -1404,7 +1406,7 @@ fn propose_new_agent(
     }
     if agents::grants_beyond(me, None, &doc.front) {
         return Err(ApiError::BadRequest(
-            "the new agent would get a permission, secret, connector or limit you lack; leave it out, a person can add it later".into(),
+            "the new agent would get a permission, secret, connector or limit you lack; leave it out, a person can add it later. Its `permission_mode` (auto when left out) may not be looser than yours either: if you are `manual`, write `permission_mode: manual`".into(),
         ));
     }
     let tx = c.transaction()?;
@@ -2551,6 +2553,45 @@ pub(crate) mod tests {
         let id = props[0]["id"].as_str().unwrap();
         let (s, b) = human(&fx, "POST", &format!("/proposals/{id}/decide"), json!({"apply": true})).await;
         assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    }
+
+    #[tokio::test]
+    async fn no_one_tap_apply_for_an_agent_looser_than_its_proposer() {
+        let fx = fx().await;
+        add_admin(&fx).await;
+        let helper_id = fx
+            .st
+            .sched
+            .db()
+            .call(|c| {
+                Ok(c.query_row("SELECT id FROM agents WHERE name='helper'", [], |r| {
+                    r.get::<_, String>(0)
+                })?)
+            })
+            .await
+            .unwrap();
+        let md = |job: &str| format!("---\nname: helper\nmodel: m\npermission_mode: bypass\n---\n{job}");
+        let (s, _) = human(
+            &fx,
+            "PUT",
+            &format!("/agents/{helper_id}/agent.md"),
+            json!({"agent_md": md("old")}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "propose_agent_change",
+            json!({"agent": "helper", "agent_md": md("new"), "reason": "focus"}),
+        )
+        .await;
+        assert!(text(&v).contains("Proposed"), "{v}");
+        assert_eq!(
+            notified_refs(&fx, "agent_change").await,
+            [None],
+            "an auto agent's new job for a bypass agent is read before it is applied"
+        );
     }
 
     #[tokio::test]
