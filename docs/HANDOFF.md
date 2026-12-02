@@ -20,7 +20,8 @@ State on 2026-12-02.
 ## Remote hosts on the test VM (checked 2026-12-02, `e2a60e1`)
 
 - Run as `hq-home` in a transient unit with the worker unit's hardening: the probe's `ssh -F` read its config, matched the pinned host key and offered its key. So did `ssh -F` inside bubblewrap, and `git` through `GIT_SSH_COMMAND` reached the same point.
-- The target was the VM's own sshd and the key was authorized nowhere, so each ended in `Permission denied (publickey)`. A successful login, and a probe or run started by HyperHQ itself, are still untested.
+- The target was the VM's own sshd and the key was authorized nowhere, so each ended in `Permission denied (publickey)`. Still untested: HyperHQ's own probe (needs only a test host), a successful login and a run with a host.
+- The check went over loopback. The VM's firewall has no per-user outgoing rules (2026-12-02), so nothing there limits where `hq-home` may connect.
 - The check used a hand-built `ssh` config and `bwrap` call modelled on `hosts::write_ssh_dir` and `sandbox::bwrap_args`, not HyperHQ's code.
 - `rsync` is not installed on the VM, so agents cannot use it there (now listed in `ops/README.md`).
 

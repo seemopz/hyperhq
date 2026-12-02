@@ -27,7 +27,7 @@
 4. [x] **Remote hosts** (replaces "remote worker, variant A", decided 2026-11-19): agents tied to SSH hosts by label (first a Mac with Xcode), probed every 30 s, runs wait for a usable host and pause when it goes away, Mac set up with `ops/mac-host-setup.sh` (design `docs/superpowers/specs/2026-11-19-remote-hosts-design.md`). Tailscale SSH was ruled out: it forwards Unix sockets only under the login user's home, `/tmp` or `/run/user/<uid>`. Still open:
    - Try it on a real Mac: the setup script, whether the Simulator boots over SSH for a user without a graphical session, and watching the agent live (Screen Sharing into its own session through an SSH tunnel).
    - [x] `ssh -F …` inside bubblewrap on Debian, and the probe's command under the worker unit's hardening (2026-12-02, test VM, up to `Permission denied` with an unauthorized key; see `docs/HANDOFF.md`).
-   - Still never run on the server: a successful login, and a probe and a run started by HyperHQ with a host (needs a key in an `authorized_keys` on the test VM, or a real host).
+   - Still never run on the server: HyperHQ's own probe (needs only a test host), and a successful login and a run with a host (need a key in an `authorized_keys` on the test VM, or a real host).
    - [x] Done 2026-11-20: "waiting for host" as the dashboard's queue reason; a task bound to the host its first run got per label (`task_hosts`); the 2026-11-19 review minors.
    - A bound task waits for its host however long it is gone; the only way out is deleting the host or removing the label from it. Consider a "move to another host" action if that hurts.
    - [x] A data dir with a `'` in its path broke `GIT_SSH_COMMAND`/`RSYNC_RSH`: the `'` is now written as `'"'"'`, which `sh` and rsync both read (2026-12-02).
