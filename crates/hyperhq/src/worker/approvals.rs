@@ -265,7 +265,7 @@ pub async fn approve(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiRe
                 )?;
             }
             // New, or hit again while waiting (e.g. after a wake): the task waits for a person.
-            Filed::Pending(_) => store::set_task_status(c, c2.actor().who(), &c2.task_id, "blocked")?,
+            Filed::Pending(_) => block(c, &c2)?,
             _ => {}
         }
         Ok((filed, manual))
@@ -379,12 +379,20 @@ fn park(c: &Connection, caller: &RunCaller) -> anyhow::Result<()> {
     if decided {
         store::enqueue_run(c, &caller.agent_id, &caller.task_id, "approval", 1, now_ms())?;
     }
+    if pending {
+        block(c, caller)?;
+    }
+    Ok(())
+}
+
+/// Blocks the task until a person decides. A closed task stays closed.
+fn block(c: &Connection, caller: &RunCaller) -> anyhow::Result<()> {
     let closed: bool = c.query_row(
         "SELECT status IN ('done', 'cancelled') FROM tasks WHERE id=?1",
         [&caller.task_id],
         |r| r.get(0),
     )?;
-    if pending && !closed {
+    if !closed {
         store::set_task_status(c, caller.actor().who(), &caller.task_id, "blocked")?;
     }
     Ok(())
@@ -520,7 +528,7 @@ pub async fn permission_denied(st: &WorkerState, caller: &RunCaller, args: Value
         if let (false, Filed::Pending(id)) = (readable, file(c, &c2, &tool, &input, Some(&reason))?) {
             free_key(c, &id)?;
         }
-        store::set_task_status(c, c2.actor().who(), &c2.task_id, "blocked")?;
+        block(c, &c2)?;
         Ok(true)
     })
     .await?;
@@ -818,6 +826,26 @@ mod tests {
         assert_eq!(list[0]["input"]["command"], "./deploy.sh");
         let end = tokio::time::timeout(Duration::from_secs(5), stopped.wait_for(Option::is_some)).await;
         assert_eq!(*end.unwrap().unwrap(), Some(StopReason::WaitingHuman));
+    }
+
+    /// A block or a prompt after the agent closed its task files the card but does not reopen it.
+    #[tokio::test]
+    async fn a_card_does_not_reopen_a_closed_task() {
+        let fx = fx().await;
+        for status in ["done", "cancelled"] {
+            let (task, s) = (fx.task.clone(), status.to_owned());
+            fx.st
+                .sched
+                .db()
+                .call(move |c| Ok(c.execute("UPDATE tasks SET status=?2 WHERE id=?1", params![task, s])?))
+                .await
+                .unwrap();
+            blocked(&fx, &fx.token, &format!("./{status}.sh"), "[Production Deploy]").await;
+            assert_eq!(task_status(&fx).await, status, "after a block");
+            ask(&fx, &fx.token, "Bash", json!({"command": format!("rm -r {status}")})).await;
+            assert_eq!(task_status(&fx).await, status, "after a prompt");
+        }
+        assert_eq!(approvals(&fx).await.len(), 4);
     }
 
     #[tokio::test]
