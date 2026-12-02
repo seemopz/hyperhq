@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { co, type Agent, type Department, type Goal, type Member, type Project, type Task } from "../api";
 import { href } from "../router";
+import { attachAndStart, filesProblem } from "../files";
 import { usePoll } from "../poll";
 import { splitLabels } from "./Board";
 import { Button, ErrorLine, Key, Modal, useAction, useDraft, useToast } from "./common";
@@ -46,16 +47,23 @@ export function NewTask({ project: initial, close }: { project?: string; close: 
   const [labels, setLabels] = useState("");
   const [priority, setPriority] = useState("normal");
   const [due, setDue] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
+  const problem = filesProblem(files);
   const act = useAction();
   const toast = useToast();
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
+    // Ctrl+Enter submits past the disabled button.
+    if (problem) return;
     let created: Task | null = null;
+    let started = true;
+    // The agent would start before the files are there, so the server starts it after the upload.
+    const later = files.length > 0;
     act.run(
       async () => {
         // "a:<id>" is an agent, "u:<id>" a person.
         const [kind, id] = assignee ? [assignee.slice(0, 1), assignee.slice(2)] : ["", ""];
-        created = await call("POST", "/tasks", {
+        created = await call("POST", later ? "/tasks?start=later" : "/tasks", {
           title: draftTitle(description),
           description,
           assignee_agent_id: kind === "a" ? id : undefined,
@@ -67,11 +75,13 @@ export function NewTask({ project: initial, close }: { project?: string; close: 
           goal_id: goal || undefined,
           labels: splitLabels(labels),
         });
+        // The task exists now: a failure here must not offer to create it again.
+        if (later && created) started = await attachAndStart(created.id, files);
       },
       () => {
         setDescription("");
         close();
-        toast("Task created");
+        toast(started ? "Task created" : "Task created, but not started");
         if (created) location.hash = href({ view: "task", id: created.id });
       },
     );
@@ -113,6 +123,9 @@ export function NewTask({ project: initial, close }: { project?: string; close: 
           )}
           {landsName && <span className="row hint">lands in {landsName}</span>}
         </div>
+        <label className="mini">Files
+          <input type="file" multiple onChange={(e) => setFiles([...(e.target.files ?? [])])} />
+        </label>
         <details className="more">
           <summary>More details</summary>
           <div className="grid3">
@@ -142,9 +155,9 @@ export function NewTask({ project: initial, close }: { project?: string; close: 
             <label>Labels<input value={labels} onChange={(e) => setLabels(e.target.value)} placeholder="comma separated" /></label>
           </div>
         </details>
-        <ErrorLine error={act.error} />
+        <ErrorLine error={problem ?? act.error} />
         <div className="row wrap">
-          <Button variant="primary" type="submit" disabled={act.busy || !description.trim()}>Create</Button>
+          <Button variant="primary" type="submit" disabled={act.busy || !description.trim() || !!problem}>Create</Button>
           <Button onClick={close}>Cancel</Button>
           <span className="hint push"><Key k="ctrl+enter" /> creates</span>
         </div>

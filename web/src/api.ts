@@ -1,5 +1,5 @@
-// The JSON API of the front. The session cookie authenticates; mutating calls are JSON so the
-// front's CSRF rule accepts them.
+// The JSON API of the front. The session cookie authenticates; mutating calls are JSON, or a
+// file's raw bytes on PUT, so the front's CSRF rule accepts them.
 
 export class ApiError extends Error {
   constructor(
@@ -12,10 +12,12 @@ export class ApiError extends Error {
 
 /// `keepalive`: the request outlives the page (a small body sent on pagehide).
 export async function api<T>(method: string, path: string, body?: unknown, keepalive = false): Promise<T> {
+  // A file goes as it is.
+  const raw = body instanceof Blob;
   const res = await fetch(path, {
     method,
-    headers: { "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: { "content-type": raw ? "application/octet-stream" : "application/json" },
+    body: body === undefined ? undefined : raw ? body : JSON.stringify(body),
     credentials: "same-origin",
     keepalive,
   });
