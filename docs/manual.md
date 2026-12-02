@@ -282,7 +282,7 @@ Every task belongs to one department: its project's, otherwise yours (the first 
 5. Optionally pick **Files** to attach (see [Files on a task](#files-on-a-task)).
 6. Click **Create**.
 
-If you assign an agent, it starts at once, unless the task waits for dependencies. A person gets a **task assigned** notice. With files the agent starts once they are uploaded. If an upload fails, the task is created but the agent does not start: add the file on the task, then comment. The same happens, without a notice, if you close the tab during the upload.
+If you assign an agent, it starts at once, unless the task waits for dependencies. A person gets a **task assigned** notice. With files the agent starts once they are uploaded. If an upload fails, the task is created but the agent does not start: add the file on the task, then click **Start the agent** under **files**. If you close or reload the tab, that button is gone and nothing says the agent never started: comment to start it (a task in a department inbox needs an assignee instead).
 
 Rules:
 

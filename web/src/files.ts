@@ -36,19 +36,25 @@ export async function uploadFiles(taskId: string, files: File[]): Promise<void> 
 /// What went wrong while the New task form attached files: the task's page says so.
 export const uploadFailure = new Map<string, string>();
 
+/// Queues the run a task created with `?start=later` still waits for (nothing if it ran already).
+export async function startTask(taskId: string): Promise<void> {
+  await co("POST", `/tasks/${encodeURIComponent(taskId)}/start`);
+  uploadFailure.delete(taskId);
+}
+
 /// For a task created with `?start=later`: upload, then start. False when it was not started.
 export async function attachAndStart(taskId: string, files: File[]): Promise<boolean> {
   let attached = false;
   try {
     await uploadFiles(taskId, files);
     attached = true;
-    await co("POST", `/tasks/${encodeURIComponent(taskId)}/start`);
+    await startTask(taskId);
     return true;
   } catch (e) {
     const why = e instanceof Error ? e.message : String(e);
     uploadFailure.set(taskId, attached
-      ? `The files are attached, but the agent was not started (${why}). Comment to start it.`
-      : `Not all files were attached (${why}). The agent was not started: add what is missing here, then comment.`);
+      ? `The files are attached, but the agent was not started (${why}). Start it below.`
+      : `Not all files were attached (${why}). The agent was not started: add what is missing here, then start it.`);
     return false;
   }
 }

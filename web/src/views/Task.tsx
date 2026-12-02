@@ -6,7 +6,7 @@ import { useHotkeys } from "../hotkeys";
 import { href, useRoute } from "../router";
 import { usePoll } from "../poll";
 import { Markdown } from "../markdown";
-import { filePath, filesProblem, uploadFailure, uploadFiles } from "../files";
+import { filePath, filesProblem, startTask, uploadFailure, uploadFiles } from "../files";
 import { splitLabels, STATUSES } from "./Board";
 import { Avatar, Button, Empty, ErrorLine, Key, Leader, Modal, Pane, Spinner, useAction, useDraft, usePhone, when } from "./common";
 import { answerWith, Options, Release } from "./Inbox";
@@ -600,7 +600,6 @@ function TaskFiles({ id, mayWrite }: { id: string; mayWrite: boolean }) {
       if (problem) throw new Error(problem);
       // Files before a failed one are there already: the list shows them either way.
       await uploadFiles(id, picked).finally(reload);
-      uploadFailure.delete(id);
     });
   return (
     <Pane name="files" title={data.length ? `files ${data.length}` : "files"}>
@@ -611,6 +610,9 @@ function TaskFiles({ id, mayWrite }: { id: string; mayWrite: boolean }) {
       )}
       {mayWrite && data.length === 0 && <p className="hint">Every run of the task gets a copy of the files here.</p>}
       <ErrorLine error={act.error ?? uploadFailure.get(id) ?? null} />
+      {mayWrite && uploadFailure.has(id) && (
+        <div><Button size="sm" disabled={act.busy} onClick={() => act.run(() => startTask(id), reload)}>Start the agent</Button></div>
+      )}
       {removing && (
         <Modal title="remove file" onClose={() => setRemoving(null)} narrow>
           <p>Remove {removing}? It cannot be brought back.</p>

@@ -80,10 +80,11 @@ A task with an agent assignee starts at once, so the files must be there first:
    the department inbox). It does nothing if the task already has a run or waits for dependencies.
 
 Without files the form behaves as today. If an upload fails, the task is not started: the page
-opens it and says which file is missing; add it there, then comment to start the agent.
+opens it and says which file is missing; add it there, then click **Start the agent** (it calls step
+3; a comment would not wake the lead of a department inbox).
 
 **Known limit:** if the tab closes between steps 1 and 3, the task stays assigned with no run and
-no notice. A comment starts the agent.
+no notice. A comment starts an assignee; a task in a department inbox needs an assignee.
 
 ### Web
 

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { attachAndStart, filesProblem, uploadFailure } from "./files";
+import { attachAndStart, filesProblem, startTask, uploadFailure } from "./files";
 
 const MB = 1 << 20;
 const f = (name: string, size = 1) => ({ name, size });
@@ -61,6 +61,20 @@ describe("attachAndStart", () => {
     expect(calls.map((c) => c.method)).toEqual(["PUT", "PUT"]);
     expect(uploadFailure.get("t1")).toContain("b.txt: the task has a file of that name");
     expect(uploadFailure.get("t1")).toContain("not started");
+    // A comment wakes nobody on a task waiting in a department inbox: the page offers the start.
+    expect(uploadFailure.get("t1")).toContain("then start it");
+    expect(uploadFailure.get("t1")).not.toContain("omment");
+  });
+
+  it("keeps the reason until a start went through", async () => {
+    uploadFailure.set("t1", "x");
+    server("/start");
+    await expect(startTask("t1")).rejects.toThrow();
+    expect(uploadFailure.has("t1")).toBe(true);
+    const calls = server();
+    await startTask("t1");
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(["POST /api/company/tasks/t1/start"]);
+    expect(uploadFailure.has("t1")).toBe(false);
   });
 
   it("keeps the reason when only the start failed", async () => {
