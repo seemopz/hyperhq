@@ -387,7 +387,9 @@ opened. A folder swapped after that has no effect. A command starts only while i
 still running and has called `request_sudo`, and the server hands it out at most once. Right before
 the start, the helper asks the server once more, because its answer can be old (the VM slept). If the
 helper restarts or an answer is lost, the command is not run again, and the agent is told that it
-may have run.
+may have run. A poll that arrives late, or still waits after a newer one of the helper, counts for
+nothing. A person's no answers the same call for a day, without asking again, until a person
+comments on the task.
 
 Exception: Homebrew refuses `brew install` as root. If the first word is `brew`, the whole line
 runs as `admin` (with the group `admin`), outside the run's sandbox. A run can kill such a command
@@ -397,7 +399,9 @@ runs as `admin` (with the group `admin`), outside the run's sandbox. A run can k
 itself, only after the exit report): SIGTERM to its group, SIGKILL after 10 s.
 The cleanup after a run never ends a command that still runs below the helper. It fails instead, so
 the runner takes no new work until the helper has stopped the command. It looks again after the
-server has taken the exit report, because a command can be handed out until then. After that, what `brew` left
+server has taken the exit report, because a command can be handed out until then. A second look
+waits for a cleanup that is going on, and the server gives the runner no new run while its helper
+still runs the command of a run that is over. After that, what `brew` left
 running as `admin` is ended like everything else the run left. Processes of root that left the
 command's group stay, and so do all changed files. A command that runs as root can also set the
 owner's marker, change the runner or read its token: that is part of saying yes to it.

@@ -53,10 +53,7 @@
    - [x] S4b-1 fixes from the spike (profile, fixed tool paths, PATH and caches of runs, one runner, leftover CLIs, agent note)
    - [x] S4b-2 launcher app, clean runner stop, cleanup after a run (`hyperhq-procs`, off unless `runner.toml` turns it on), a limit on repeated host-loss requeues, results over 2 MB, macOS release asset; tested on hq-ios with the real runner (a script stood in for the `claude` CLI)
    - [x] S5 sudo approvals: `request_sudo` on runners (an admin allows one run of one command, the call waits 4 minutes, a later yes wakes the agent), root helper `hyperhq runner --root` with its own token (`ghq_rr_`), a command goes out at most once and stops with its run, the cleanup waits for it, "agents may sudo" (one run at a time, no sudoers rule). Tested on the VM, with one run of the real `claude` CLI (plan 5.8)
-   - [ ] S5 open points
-     - A poll that arrives late can make the server give up a newer command, which is then stopped partway (nothing runs twice).
-     - After a denial an agent can ask again at once, and the admins are notified each time.
-     - New work can overlap with an approved command for a short time (limits in the plan, Task 5.7). With `max_runs` above 1, a cleanup lock of its own would keep the second look from being skipped.
+   - [x] S5 open points: late root polls count for nothing, a person's no answers the same command for a day, no new run while an ended run's command is stopped (what is left: plan, Task 5.7 "Known limits")
    - [x] S5b `hyperhq ui`: agents on a runner read, click and type through the Accessibility API (Swift helper `mac/ui`); tested on the VM with a stand-in for the CLI
    - [x] Decided (2026-12-02): S5b ships without clicks in the iOS Simulator; `xcodebuild test` and screenshots stay the way for iOS. `hyperhq ui` does not reach into it on its own: the elements appear only after an unsandboxed client has read Device Hub once (cause not found, `docs/spikes/mac-runner-vm.md`)
    - [ ] S6 `hyperhq mac` · S7 runners page and docs

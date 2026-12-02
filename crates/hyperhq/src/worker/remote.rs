@@ -1,7 +1,7 @@
 //! The server's side of remote runs (mac remote runner design 2026-11-20): which run went to which
 //! runner, what each runner still has to fetch, and the pipes of every live remote run.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,6 +46,10 @@ struct Inner {
     picks: HashMap<String, String>,
     outbox: HashMap<String, Outbox>,
     live: HashMap<String, Live>,
+    /// runner → its root helper process and the newest poll seen from it.
+    root_polls: HashMap<String, (String, u64)>,
+    /// Root helper processes another one replaced.
+    root_old: HashSet<String>,
 }
 
 impl Inner {
@@ -84,6 +88,26 @@ impl Board {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         // shortcut: one lock for all runners; split per runner if many runners poll at once.
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Records poll `seq` of root helper process `helper`. False: the poll is older than one
+    /// seen before and counts for nothing.
+    // shortcut: kept in memory, and a process unseen so far counts as the newest: a poll delayed
+    // across a restart of the helper and sent by it before its first one would pass. One id stays
+    // per replaced process until the worker restarts.
+    pub fn root_poll(&self, runner: &str, helper: &str, seq: u64) -> bool {
+        let mut g = self.lock();
+        let g = &mut *g;
+        match g.root_polls.get(runner) {
+            _ if g.root_old.contains(helper) => return false,
+            Some((last, n)) if last == helper && seq < *n => return false,
+            Some((last, _)) if last != helper => {
+                g.root_old.insert(last.clone());
+            }
+            _ => {}
+        }
+        g.root_polls.insert(runner.to_owned(), (helper.to_owned(), seq));
+        true
     }
 
     /// Picks a usable runner with room for `run_id` and records it. A task bound to a runner
