@@ -36,6 +36,19 @@ use crate::worker::runners::PROTOCOL;
 const STOP_GRACE: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The launcher's and the runner's output (`mac/launcher`); during an outage it grows by about a
+/// line per second.
+const LOG_MAX: u64 = 10 << 20;
+
+/// Empties `runner.log` once it is too big. launchd keeps it open, so rotating it by renaming
+/// (`newsyslog`) would not help.
+fn trim_log(data: &Path) {
+    let log = data.join("runner.log");
+    if std::fs::symlink_metadata(&log).is_ok_and(|m| m.is_file() && m.len() > LOG_MAX) {
+        let _ = std::fs::OpenOptions::new().write(true).truncate(true).open(&log);
+    }
+}
+
 fn default_lost_after() -> u64 {
     120
 }
@@ -480,6 +493,7 @@ impl Runner {
         let mut last_ok = Instant::now();
         let mut stopped = false;
         loop {
+            trim_log(&self.data);
             if self.unclean().is_some() {
                 self.clean_up().await;
             }
@@ -727,6 +741,17 @@ fi
         let procs = dir.join("hyperhq-procs");
         std::fs::write(&procs, script).unwrap();
         std::fs::set_permissions(&procs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn only_a_too_big_log_is_emptied() {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("runner.log");
+        for (size, left) in [(100, 100), (LOG_MAX + 1, 0)] {
+            std::fs::File::create(&log).unwrap().set_len(size).unwrap();
+            trim_log(d.path());
+            assert_eq!(log.metadata().unwrap().len(), left);
+        }
     }
 
     #[tokio::test]
