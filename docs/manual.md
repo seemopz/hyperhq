@@ -834,6 +834,16 @@ Other actions:
 - **edit**, **delete**.
 - **add webhook** shows a URL and a token, once. Send `POST` to the URL with the header `X-HyperHQ-Token: <token>`. The webhook fires at most once a minute and answers 401 while the routine is disabled. **remove webhook** turns it off. Adding it again makes a new token.
 
+By default the request body is ignored. Tick **Pass the webhook body to the task** to hand it on, e.g. the text of an alert:
+
+```bash
+curl -X POST -H "X-HyperHQ-Token: $TOKEN" --data-binary @alert.json https://hyperhq.example.org/hooks/<routine id>
+```
+
+- The body is added below the task description, marked as data from an outside system. If the firing is skipped, it goes into the comment on the open task.
+- It must be text (UTF-8) of at most 16 KB: larger answers 413, anything else 400, and nothing fires.
+- Whoever has the token then writes text the agent reads. The mark lowers the risk of prompt injection (smuggled-in instructions), it does not remove it: give such a routine to an agent with few rights.
+
 ### Agent templates
 
 Admins add git repositories that hold `AGENT.md` files, in the **template sources** pane on the **Agents** page. Every `AGENT.md` at any depth is a template.

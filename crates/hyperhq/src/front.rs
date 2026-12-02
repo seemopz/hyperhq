@@ -102,7 +102,7 @@ pub fn public_router(st: Arc<FrontState>) -> Router {
 
 /// A routine's webhook (spec §6.6, off unless enabled). No session: the routine's token, checked by
 /// the worker, is the credential.
-async fn routine_hook(State(st): S, Path(routine): Path<String>, headers: HeaderMap) -> Response {
+async fn routine_hook(State(st): S, Path(routine): Path<String>, headers: HeaderMap, body: Body) -> Response {
     let token = headers
         .get("x-hyperhq-token")
         .and_then(|v| v.to_str().ok())
@@ -114,13 +114,21 @@ async fn routine_hook(State(st): S, Path(routine): Path<String>, headers: Header
     let Ok(Some(slug)) = the_company(&st.db).await else {
         return error(StatusCode::UNAUTHORIZED, "token required");
     };
-    let hdrs = [("x-hyperhq-token", token.as_str())];
+    // The worker decides whether an oversized body matters: only a routine that takes it refuses.
+    let mut hdrs = vec![("x-hyperhq-token", token.as_str())];
+    let body = match axum::body::to_bytes(body, crate::worker::routines::WEBHOOK_BODY_MAX).await {
+        Ok(b) => b,
+        Err(_) => {
+            hdrs.push(("x-hyperhq-body-too-large", "1"));
+            Bytes::new()
+        }
+    };
     match worker(&st, &slug)
         .request(
             Method::POST,
             &format!("/internal/routines/{routine}/webhook"),
             &hdrs,
-            Bytes::new(),
+            body,
         )
         .await
     {
@@ -1278,11 +1286,23 @@ pub(crate) mod tests {
         let listener = uds::bind_exclusive(&sock).unwrap();
         let app = Router::new().route(
             "/internal/routines/{id}/webhook",
-            post(|Path(id): Path<String>| async move { Json(json!({"fired": id})) }),
+            post(|Path(id): Path<String>, headers: HeaderMap, body: String| async move {
+                let too_large = headers.contains_key("x-hyperhq-body-too-large");
+                Json(json!({"fired": id, "len": body.len(), "too_large": too_large}))
+            }),
         );
         tokio::spawn(async move { axum::serve(listener, app).await });
-        let ((s, v), _) = send_with(public_router(st), "POST", "/hooks/r1", "", &h).await;
-        assert_eq!((s, v), (StatusCode::OK, json!({"fired": "r1"})));
+        for (sent, len, too_large) in [(0, 0, false), (16 * 1024, 16 * 1024, false), (16 * 1024 + 1, 0, true)] {
+            let ((s, v), _) = send_with(public_router(st.clone()), "POST", "/hooks/r1", &"a".repeat(sent), &h).await;
+            assert_eq!(
+                (s, v),
+                (
+                    StatusCode::OK,
+                    json!({"fired": "r1", "len": len, "too_large": too_large})
+                ),
+                "{sent} bytes"
+            );
+        }
     }
 
     #[tokio::test]

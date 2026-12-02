@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
@@ -70,6 +71,8 @@ pub enum ApiError {
     Conflict(String),
     /// Asked again too soon (429), with the seconds until it is accepted (`Retry-After`).
     TooManyRequests(String, u64),
+    /// The request body is over the limit (413).
+    TooLarge(String),
     Internal(anyhow::Error),
 }
 
@@ -93,6 +96,7 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(m) => (StatusCode::NOT_FOUND, m),
             ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
             ApiError::Conflict(m) => (StatusCode::CONFLICT, m),
+            ApiError::TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, m),
             ApiError::TooManyRequests(m, secs) => {
                 let retry = [(axum::http::header::RETRY_AFTER, secs.to_string())];
                 return (StatusCode::TOO_MANY_REQUESTS, retry, Json(json!({ "error": m }))).into_response();
@@ -4844,7 +4848,7 @@ async fn update_routine(
             actor.who(),
             "routine.update",
             &id,
-            &json!({"cron": f.cron, "enabled": f.enabled, "overlap": f.overlap}),
+            &json!({"cron": f.cron, "enabled": f.enabled, "overlap": f.overlap, "pass_body": f.pass_body}),
         )?;
         tx.commit()?;
         Ok(Json(r))
@@ -4895,6 +4899,7 @@ async fn fire_and_wake(
     id: String,
     how: &'static str,
     actor: Option<Actor>,
+    data: Option<String>,
 ) -> ApiResult<serde_json::Value> {
     let fired = db(st, move |c| {
         let r = routines::get(c, &id)?.ok_or_else(|| ApiError::NotFound(format!("routine {id}")))?;
@@ -4913,7 +4918,7 @@ async fn fire_and_wake(
             return Err(ApiError::TooManyRequests("fired less than a minute ago".into(), secs));
         }
         let tx = c.transaction()?;
-        let f = routines::fire(&tx, &r, how)?;
+        let f = routines::fire(&tx, &r, how, data.as_deref())?;
         tx.commit()?;
         Ok(f)
     })
@@ -4930,7 +4935,7 @@ async fn fire_and_wake(
 }
 
 async fn fire_routine(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
-    fire_and_wake(&st, id, "manual", Some(actor)).await.map(Json)
+    fire_and_wake(&st, id, "manual", Some(actor), None).await.map(Json)
 }
 
 /// Turns the webhook on and returns its token once; calling again replaces the token.
@@ -4971,6 +4976,7 @@ async fn webhook_fire(
     State(st): S,
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
+    body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
     let token = headers
         .get("x-hyperhq-token")
@@ -4978,21 +4984,31 @@ async fn webhook_fire(
         .unwrap_or("")
         .to_owned();
     let (rid, hash) = (id.clone(), crate::auth::sha256_hex(&token));
-    let ok = db(&st, move |c| {
-        let stored: Option<Option<String>> = c
+    let pass_body = db(&st, move |c| {
+        let stored: Option<(Option<String>, bool)> = c
             .query_row(
-                "SELECT webhook_hash FROM routines WHERE id=?1 AND enabled=1",
+                "SELECT webhook_hash, pass_body FROM routines WHERE id=?1 AND enabled=1",
                 [&rid],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        Ok(matches!(stored, Some(Some(h)) if !token.is_empty() && h == hash))
+        Ok(match stored {
+            Some((Some(h), pass)) if !token.is_empty() && h == hash => Some(pass),
+            _ => None,
+        })
     })
-    .await?;
-    if !ok {
-        return Err(ApiError::Unauthorized);
-    }
-    fire_and_wake(&st, id, "webhook", None).await.map(Json)
+    .await?
+    .ok_or(ApiError::Unauthorized)?;
+    // Checked before firing, so a refused body does not use up the minute's slot.
+    let data = if pass_body {
+        if headers.contains_key("x-hyperhq-body-too-large") || body.len() > routines::WEBHOOK_BODY_MAX {
+            return Err(ApiError::TooLarge("the body is over 16 KB".into()));
+        }
+        Some(String::from_utf8(body.to_vec()).map_err(|_| bad("the body is not UTF-8 text"))?)
+    } else {
+        None
+    };
+    fire_and_wake(&st, id, "webhook", None, data).await.map(Json)
 }
 
 // ---- usage and budgets (spec §13) ----------------------------------------------------------------
@@ -9671,6 +9687,79 @@ mod tests {
         assert_eq!(
             call(&app, "DELETE", "/budgets/company/company", json!(null)).await.0,
             StatusCode::NO_CONTENT
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_body_is_passed_only_when_asked() {
+        let (app, st, _d) = app();
+        let (_, r) = call(
+            &app,
+            "POST",
+            "/routines",
+            json!({"name": "alarm", "task_title": "Look", "overlap": "parallel"}),
+        )
+        .await;
+        let id = r["id"].as_str().unwrap().to_owned();
+        assert_eq!(r["pass_body"], false, "off by default");
+        call(&app, "PATCH", &format!("/routines/{id}"), json!({"enabled": true})).await;
+        let (_, w) = call(&app, "POST", &format!("/routines/{id}/webhook"), json!(null)).await;
+        let token = w["token"].as_str().unwrap().to_owned();
+        let hook = async |token: &str, body: Vec<u8>, too_large: bool| {
+            st.sched
+                .db()
+                .call(|c| Ok(c.execute("UPDATE routines SET last_fired_ms=NULL", [])?))
+                .await
+                .unwrap();
+            let mut req = Request::builder()
+                .method("POST")
+                .uri(format!("/internal/routines/{id}/webhook"))
+                .header("x-hyperhq-token", token);
+            if too_large {
+                req = req.header("x-hyperhq-body-too-large", "1");
+            }
+            let resp = app.clone().oneshot(req.body(Body::from(body)).unwrap()).await.unwrap();
+            let status = resp.status();
+            let v: serde_json::Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            (status, v)
+        };
+        let description = async |v: &serde_json::Value| {
+            let task = v["task_id"].as_str().unwrap().to_owned();
+            call(&app, "GET", &format!("/tasks/{task}"), json!(null))
+                .await
+                .1
+                .to_string()
+        };
+
+        let (s, v) = hook(&token, b"disk full".to_vec(), true).await;
+        assert_eq!(s, StatusCode::OK, "off: size and content do not matter");
+        assert!(!description(&v).await.contains("disk full"));
+
+        call(&app, "PATCH", &format!("/routines/{id}"), json!({"pass_body": true})).await;
+        let (s, v) = hook(&token, b"disk full".to_vec(), false).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(description(&v).await.contains("disk full"));
+
+        let long = vec![b'a'; routines::WEBHOOK_BODY_MAX + 1];
+        for (body, too_large, want) in [
+            (vec![], true, StatusCode::PAYLOAD_TOO_LARGE),
+            (long, false, StatusCode::PAYLOAD_TOO_LARGE),
+            (vec![0xff, 0xfe], false, StatusCode::BAD_REQUEST),
+        ] {
+            assert_eq!(hook(&token, body, too_large).await.0, want);
+            let fired: Option<i64> = st
+                .sched
+                .db()
+                .call(|c| Ok(c.query_row("SELECT last_fired_ms FROM routines", [], |r| r.get(0))?))
+                .await
+                .unwrap();
+            assert_eq!(fired, None, "a rejected call does not use the slot");
+        }
+        assert_eq!(
+            hook("wrong", vec![], true).await.0,
+            StatusCode::UNAUTHORIZED,
+            "token first"
         );
     }
 

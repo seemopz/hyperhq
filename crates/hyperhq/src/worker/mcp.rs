@@ -215,6 +215,7 @@ pub async fn call_tool(State(st): State<Arc<WorkerState>>, caller: RunCaller, Js
         Err(ApiError::BadRequest(m))
         | Err(ApiError::NotFound(m))
         | Err(ApiError::Conflict(m))
+        | Err(ApiError::TooLarge(m))
         | Err(ApiError::TooManyRequests(m, _)) => (m, true),
         Err(ApiError::Forbidden) => ("Not allowed for this agent.".to_owned(), true),
         Err(ApiError::Unauthorized) => ("This run is not active any more.".to_owned(), true),
