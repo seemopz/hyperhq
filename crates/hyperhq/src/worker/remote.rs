@@ -93,7 +93,8 @@ impl Board {
     /// Records poll `seq` of root helper process `helper`. False: the poll is older than one
     /// seen before and counts for nothing.
     // shortcut: kept in memory, and a process unseen so far counts as the newest: a poll delayed
-    // across a restart of the helper and sent by it before its first one would pass.
+    // across a restart of the helper and sent by it before its first one would pass. One id stays
+    // per replaced process until the worker restarts.
     pub fn root_poll(&self, runner: &str, helper: &str, seq: u64) -> bool {
         let mut g = self.lock();
         let g = &mut *g;
