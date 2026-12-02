@@ -3,6 +3,7 @@
 //! `# hq:apply <step>`, which the tests' fake `ssh` answers to.
 
 use anyhow::Context;
+use sha2::{Digest, Sha256};
 
 use super::host::Vm;
 use super::render::quote;
@@ -74,8 +75,8 @@ pub fn password(password: &str) -> Step {
 /usr/bin/dscl . -passwd /Users/admin "$p"
 /usr/sbin/sysadminctl -autologin set -userName admin -password "$p"
 k=/Users/admin/Library/Keychains/login.keychain-db
-/usr/bin/sudo -u admin /usr/bin/security set-keychain-password -o admin -p "$p" "$k" ||
-    /usr/bin/sudo -u admin /usr/bin/security unlock-keychain -p "$p" "$k"
+/usr/bin/sudo -H -u admin /usr/bin/security set-keychain-password -o admin -p "$p" "$k" ||
+    /usr/bin/sudo -H -u admin /usr/bin/security unlock-keychain -p "$p" "$k"
 /bin/rm /etc/sudoers.d/admin-nopasswd"#,
     )
     .with_stdin(format!("{password}\n").into_bytes())
@@ -83,25 +84,22 @@ k=/Users/admin/Library/Keychains/login.keychain-db
 
 /// Key logins only, with a key file only root writes. The client sends `admin`'s password through
 /// SSH, so what runs before its command must not be `admin`'s to change either: no `~/.ssh/rc`,
-/// and a `~/.zshenv` (which zsh reads for every command) that only root can touch.
+/// and zsh (which reads startup files for every command) is pointed away from the home folder.
 pub fn sshd(public_key: &str) -> Step {
     let key = quote(public_key);
+    let config = "/etc/ssh/sshd_config.d/000-hyperhq.conf";
     Step::new(
         "sshd",
         "allow SSH with the client's key only",
         format!(
             r#"/usr/bin/grep -qxF {key} /etc/ssh/hyperhq_authorized_keys &&
-test -f /etc/ssh/sshd_config.d/000-hyperhq.conf &&
-/usr/bin/stat -f %Sf /Users/admin/.zshenv | /usr/bin/grep -q schg"#
+/usr/bin/grep -qxF 'SetEnv ZDOTDIR=/var/empty' {config}"#
         ),
         format!(
             r#"umask 022
 printf '%s\n' {key} > /etc/ssh/hyperhq_authorized_keys
 printf '%s\n' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' 'PermitUserRC no' \
-    'AuthorizedKeysFile /etc/ssh/hyperhq_authorized_keys' > /etc/ssh/sshd_config.d/000-hyperhq.conf
-f=/Users/admin/.zshenv
-if [ -L "$f" ] || [ ! -f "$f" ]; then /bin/rm -f "$f"; : > "$f"; fi
-/usr/bin/chflags schg "$f""#
+    'AuthorizedKeysFile /etc/ssh/hyperhq_authorized_keys' 'SetEnv ZDOTDIR=/var/empty' > {config}"#
         ),
     )
 }
@@ -163,37 +161,52 @@ for p in /Library/LaunchDaemons/*.plist; do
     done
 done"#;
 
-/// Any outer Seatbelt makes Xcode's own `sandbox-exec` calls fail.
+/// Apart from [`xcode_sandboxes`]: whatever `admin` changes must not make root run Xcode again.
 pub fn xcode() -> Step {
-    let keys = "IDEPackageSupportDisableManifestSandbox IDEPackageSupportDisablePluginExecutionSandbox";
     Step::new(
         "xcode",
-        "finish Xcode's first launch and turn its own sandboxes off for admin",
+        "finish Xcode's first launch",
+        "/usr/bin/xcodebuild -checkFirstLaunchStatus",
+        "/usr/bin/xcodebuild -license accept\n/usr/bin/xcodebuild -runFirstLaunch",
+    )
+}
+
+/// Any outer Seatbelt makes Xcode's own `sandbox-exec` calls fail.
+pub fn xcode_sandboxes() -> Step {
+    let keys = "IDEPackageSupportDisableManifestSandbox IDEPackageSupportDisablePluginExecutionSandbox";
+    Step::new(
+        "xcode-sandboxes",
+        "turn Xcode's own sandboxes off for admin",
         format!(
-            r#"/usr/bin/xcodebuild -checkFirstLaunchStatus || exit 1
-for k in {keys}; do [ "$(/usr/bin/defaults read com.apple.dt.Xcode $k 2>/dev/null)" = 1 ] || exit 1; done"#
+            r#"for k in {keys}; do [ "$(/usr/bin/defaults read com.apple.dt.Xcode $k 2>/dev/null)" = 1 ] || exit 1; done"#
         ),
         format!(
-            r#"/usr/bin/xcodebuild -license accept
-/usr/bin/xcodebuild -runFirstLaunch
-for k in {keys}; do /usr/bin/sudo -u admin -H /usr/bin/defaults write com.apple.dt.Xcode $k -bool YES; done"#
+            r#"for k in {keys}; do /usr/bin/sudo -H -u admin /usr/bin/defaults write com.apple.dt.Xcode $k -bool YES; done"#
         ),
     )
 }
 
 /// The Mac's time zone and keyboard layouts (`input` is `defaults export com.apple.HIToolbox`).
+/// The marker holds what was applied: the layouts cannot be compared with the export.
 pub fn locale(zone: &str, input: Vec<u8>) -> anyhow::Result<Step> {
     anyhow::ensure!(
         !zone.is_empty() && zone.chars().all(|c| c.is_ascii_alphanumeric() || "/_+-".contains(c)),
         "not a time zone: {zone:?}"
     );
+    let applied: String = Sha256::digest([zone.as_bytes(), b"\n", &input].concat())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let marker = format!("{HQ}/locale");
     Ok(Step::new(
         "locale",
         "take the Mac's time zone and keyboard layouts",
-        format!("/usr/bin/readlink /etc/localtime | /usr/bin/grep -q '/zoneinfo/{zone}$'"),
+        format!(r#"[ "$(/bin/cat {marker} 2>/dev/null)" = {applied} ]"#),
         format!(
             r#"/usr/sbin/systemsetup -settimezone {zone} </dev/null >/dev/null
-/usr/bin/sudo -u admin -H /usr/bin/defaults import com.apple.HIToolbox -"#
+/usr/bin/sudo -H -u admin /usr/bin/defaults import com.apple.HIToolbox -
+/bin/mkdir -p {HQ}
+printf %s {applied} > {marker}"#
         ),
     )
     .with_stdin(input))
@@ -284,15 +297,25 @@ pub fn services() -> Step {
     )
 }
 
-/// For an upgrade: both read the program they run only when they start.
-pub fn stop_services() -> String {
+/// `bootout` returns before the job is gone: wait, or the next `services` step sees the old one.
+fn stop_lines() -> String {
     format!(
-        r#"# hq:apply stop-services
-u=$(/usr/bin/id -u admin)
-/bin/launchctl bootout gui/$u/{AGENT} 2>/dev/null
-/bin/launchctl bootout system/{HELPER} 2>/dev/null
-true"#
+        r#"u=$(/usr/bin/id -u admin)
+for s in gui/$u/{AGENT} system/{HELPER}; do
+    /bin/launchctl bootout $s 2>/dev/null || true
+    n=0
+    while /bin/launchctl print $s >/dev/null 2>&1; do
+        n=$((n + 1))
+        [ $n -lt 60 ] || {{ echo "$s does not stop" >&2; exit 1; }}
+        /bin/sleep 1
+    done
+done"#
     )
+}
+
+/// Before the runner's files change: both read the program they run only when they start.
+pub fn stop_services() -> String {
+    format!("# hq:apply stop-services\n{}", stop_lines())
 }
 
 /// The pinned CLI as `<version>/bin/claude`, from the npm package's tarball. No `npm` runs as root.
@@ -320,6 +343,7 @@ pub fn cli(version: &str, tarball: Vec<u8>) -> Step {
 pub fn pairing(runner_toml: &str, root_toml: &str, tokens: Vec<u8>) -> Step {
     let server_line = quote(runner_toml.lines().next().unwrap_or_default());
     let (runner_toml, root_toml) = (quote(runner_toml), quote(root_toml));
+    let stop = stop_lines();
     Step::new(
         "pairing",
         "hand the VM its tokens",
@@ -339,8 +363,7 @@ printf %s {root_toml} > {HQ}/root/root.toml
 printf %s "$root" > {HQ}/root/token
 printf %s "$runner" | as_admin token
 printf %s {runner_toml} | as_admin runner.toml
-/bin/launchctl bootout gui/$(/usr/bin/id -u admin)/{AGENT} 2>/dev/null || true
-/bin/launchctl bootout system/{HELPER} 2>/dev/null || true"#
+{stop}"#
         ),
     )
     .with_stdin(tokens)
@@ -359,6 +382,7 @@ mod tests {
             reboot(),
             guest_agent(),
             xcode(),
+            xcode_sandboxes(),
             locale("Europe/Vienna", Vec::new()).unwrap(),
             updates(),
             files(&[("/usr/local/hyperhq/bin/hyperhq", "ab".into())], "1", Vec::new()).unwrap(),

@@ -93,7 +93,7 @@ runs=$(/bin/ls -A /Users/admin/hyperhq/runs 2>/dev/null | /usr/bin/tr '\n' ' ');
 /usr/bin/csrutil status
 /bin/df -h /System/Volumes/Data | /usr/bin/awk 'NR==2 {print "disk: " $4 " free of " $2}'
 echo "last lines of runner.log:"
-/usr/bin/tail -n 5 /Users/admin/hyperhq/runner.log 2>/dev/null"#;
+/usr/bin/tail -n 5 /Users/admin/hyperhq/runner.log 2>/dev/null || true"#;
 
 pub fn status(host: &Host) -> anyhow::Result<()> {
     let state = state(host)?;
@@ -108,7 +108,7 @@ pub fn status(host: &Host) -> anyhow::Result<()> {
     if state == "running" {
         let vm = connect(host)?;
         println!("IP: {}", vm.ip);
-        print!("{}", vm.sh(STATUS).context("asking the VM")?);
+        print!("{}", host::printable(&vm.sh(STATUS).context("asking the VM")?));
     }
     Ok(())
 }
@@ -121,18 +121,23 @@ pub fn password(host: &Host) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Task folders with work that is only in the VM. Git runs there without the repository's hooks
-/// and file system monitor: a run may have planted them.
+/// Task folders with work that is only in the VM. A run may have planted hooks, filters or other
+/// commands in a repository's config, so git runs under a Seatbelt profile that lets it start
+/// nothing, write nothing and reach no network.
 const UNSAVED: &str = r#"# hq:unsaved
 git=$(/usr/bin/xcode-select -p)/usr/bin/git
 [ -x "$git" ] || exit 1
 for t in /Users/admin/hyperhq/tasks/*; do
     [ -d "$t/repo/.git" ] && [ ! -L "$t/repo" ] || continue
-    g() { "$git" -C "$t/repo" -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"; }
+    g() {
+        /usr/bin/sandbox-exec -p "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal \"/dev/null\"))(deny process-exec)(allow process-exec (literal \"$git\"))" \
+            "$git" -C "$t/repo" -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"
+    }
     changed=$(g status --porcelain --ignore-submodules=all) || { echo "${t##*/}: cannot be read"; continue; }
     [ -z "$changed" ] || echo "${t##*/}: uncommitted changes"
-    unpushed=$(g log --branches --not --remotes --oneline -n 1) || { echo "${t##*/}: cannot be read"; continue; }
+    unpushed=$(g log HEAD --branches --not --remotes --oneline -n 1) || { echo "${t##*/}: cannot be read"; continue; }
     [ -z "$unpushed" ] || echo "${t##*/}: commits that are not pushed"
+    ! g rev-parse -q --verify refs/stash >/dev/null || echo "${t##*/}: stashed changes"
 done
 runs=$(/bin/ls -A /Users/admin/hyperhq/runs 2>/dev/null)
 [ -z "$runs" ] || echo "a run is active"
@@ -155,7 +160,7 @@ fn confirm_loss(host: &Host) -> anyhow::Result<()> {
         Ok(list) => {
             println!("This is only in the VM and will be lost:");
             for line in list {
-                println!("  {line}");
+                println!("  {}", host::printable(&line));
             }
         }
         Err(e) => println!("! The VM cannot be asked what is not pushed ({e:#}). Start it first to see."),
@@ -164,7 +169,13 @@ fn confirm_loss(host: &Host) -> anyhow::Result<()> {
         "Deleting the VM {} also loses its caches, and results that did not reach HyperHQ yet.",
         host.vm
     );
-    anyhow::ensure!(host::confirm("Delete it?")?, "nothing was deleted");
+    let yes = if host.config.ours {
+        host::confirm("Delete it?")?
+    } else {
+        println!("! This client did not create the VM {} and has not set it up.", host.vm);
+        host::ask("Type the VM's name to delete it:")?.as_deref() == Some(host.vm.as_str())
+    };
+    anyhow::ensure!(yes, "nothing was deleted");
     Ok(())
 }
 
@@ -206,6 +217,8 @@ pub async fn reset(host: &mut Host, image: Option<&str>) -> anyhow::Result<()> {
         None => None,
     };
     confirm_loss(host)?;
+    // Before anything is deleted: a wrong name, no network or a full disk must not cost the VM.
+    setup::pull_image(host, image.as_deref().unwrap_or(&host.config.image))?;
     delete_vm(host)?;
     if let Some(image) = image {
         host.config.image = image;
@@ -218,17 +231,7 @@ pub async fn reset(host: &mut Host, image: Option<&str>) -> anyhow::Result<()> {
 pub async fn upgrade(host: &Host) -> anyhow::Result<()> {
     host::require_files(&host.files, &guest::PAYLOAD)?;
     let vm = connect(host)?;
-    let runs = vm.sh("# hq:runs\n/bin/ls -A /Users/admin/hyperhq/runs 2>/dev/null || true")?;
-    anyhow::ensure!(
-        runs.trim().is_empty(),
-        "a run is active: pause the runner and try again"
-    );
-    let files = setup::files_step(host)?;
-    if !files.done(&vm) {
-        println!("→ stop the runner and its root helper");
-        vm.root(&guest::stop_services(), b"")?;
-    }
-    files.run(&vm)?;
+    setup::install_files(host, &vm)?;
     pair::install_cli(host, &vm).await?;
     guest::services().run(&vm)?;
     if !pair::privacy(host, &vm)? {
@@ -270,4 +273,59 @@ pub fn remove(host: &Host, all: bool) -> anyhow::Result<()> {
     }
     println!("The short DHCP leases and other VMs in ~/.tart stay.");
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use std::process::Command;
+
+    /// The real script against real repositories: it must see detached commits and stashes, and
+    /// run nothing a repository's config names.
+    #[test]
+    fn unsaved_work_is_found_without_running_the_repositorys_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let setup = r#"set -e
+git=$(/usr/bin/xcode-select -p)/usr/bin/git
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+for t in detached stash filter; do
+    r=$R/tasks/$t/repo
+    "$git" init -q -b main "$r"
+    cd "$r"
+    echo a > f
+    "$git" add f
+    "$git" commit -qm a
+    "$git" update-ref refs/remotes/origin/main HEAD
+done
+cd $R/tasks/detached/repo
+"$git" checkout -q --detach
+"$git" commit -qm b --allow-empty
+cd $R/tasks/stash/repo
+echo b > f
+"$git" stash -q
+cd $R/tasks/filter/repo
+echo '* filter=x' > .git/info/attributes
+"$git" config filter.x.clean "touch $R/ran; cat"
+echo changed > f
+"#;
+        let sh = |script: &str| {
+            Command::new("/bin/sh")
+                .args(["-c", script])
+                .env_clear()
+                .env("HOME", &root)
+                .env("R", &root)
+                .output()
+                .unwrap()
+        };
+        let made = sh(setup);
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let script = super::UNSAVED.replace("/Users/admin/hyperhq", root.to_str().unwrap());
+        let out = sh(&script);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("detached: commits that are not pushed"), "{said}");
+        assert!(said.contains("stash: stashed changes"), "{said}");
+        assert!(said.contains("filter: "), "{said}");
+        assert!(said.ends_with("hq:listed\n"), "{said}");
+        assert!(!root.join("ran").exists(), "the repository's filter ran");
+    }
 }

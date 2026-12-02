@@ -442,7 +442,7 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         )
         .route("/runners/{name}/code", post(runner_code))
         .route("/runner/pair", post(runner_pair))
-        .route("/runner/cli", get(runner_cli))
+        .route("/runner/cli", post(runner_cli))
         .route("/runner/poll", post(runner_poll))
         .route("/runner/root/poll", post(root_poll))
         .route("/runner/root/commands/{id}/result", post(root_result))
@@ -7858,10 +7858,10 @@ mod tests {
         assert_eq!(count("SELECT COUNT(*) FROM task_runners").await, 0);
         assert_eq!(count("SELECT COUNT(*) FROM inbox WHERE kind='runner_reset'").await, 1);
 
-        let (s, b) = call_auth(&app, &format!("Runner {token}"), "GET", "/runner/cli", json!(null)).await;
+        let (s, b) = call_auth(&app, &format!("Runner {token}"), "POST", "/runner/cli", json!(null)).await;
         assert_eq!(s, StatusCode::OK, "{b}");
         assert!(b.get("version").is_some(), "{b}");
-        let (s, _) = call_auth(&app, "Runner nope", "GET", "/runner/cli", json!(null)).await;
+        let (s, _) = call_auth(&app, "Runner nope", "POST", "/runner/cli", json!(null)).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
     }
 

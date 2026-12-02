@@ -78,12 +78,10 @@ pub fn agent_label(vm: &str) -> String {
 /// The owner's LaunchAgent that runs the VM. `softnet_allow`: with the filter, what the VM may
 /// reach besides the internet. No `KeepAlive`: a VM that was shut down or suspended stays so.
 pub fn launch_agent(vm: &str, tart: &str, log: &str, softnet_allow: Option<&[String]>, window: bool) -> String {
-    let mut args = vec![
-        tart.to_owned(),
-        "run".to_owned(),
-        vm.to_owned(),
-        "--suspendable".to_owned(),
-    ];
+    // No shared clipboard: a run could read what the owner copies on the Mac.
+    let mut args: Vec<String> = [tart, "run", vm, "--suspendable", "--no-clipboard"]
+        .map(str::to_owned)
+        .into();
     if !window {
         args.push("--no-graphics".to_owned());
     }
@@ -213,7 +211,9 @@ mod tests {
         let allow = ["100.1.2.3/32".to_owned(), "100.100.100.100/32".to_owned()];
         let p = launch_agent("hq", "/Users/a/.local/bin/tart", "/tmp/a&b.log", Some(&allow), false);
         assert!(
-            p.contains("<string>--no-graphics</string>") && p.contains("<string>--suspendable</string>"),
+            p.contains("<string>--no-graphics</string>")
+                && p.contains("<string>--suspendable</string>")
+                && p.contains("<string>--no-clipboard</string>"),
             "{p}"
         );
         assert!(

@@ -35,6 +35,19 @@ pub struct Host {
     pub config: Config,
 }
 
+/// Text from the VM before it reaches the owner's terminal: no escape sequences.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// What a program printed; its error output is part of the failure.
 fn finish(program: &str, out: Output) -> anyhow::Result<Vec<u8>> {
     if !out.status.success() {
@@ -44,7 +57,7 @@ fn finish(program: &str, out: Output) -> anyhow::Result<Vec<u8>> {
         } else {
             said
         };
-        bail!("{program} failed ({}): {}", out.status, said.trim());
+        bail!("{program} failed ({}): {}", out.status, printable(said.trim()));
     }
     Ok(out.stdout)
 }

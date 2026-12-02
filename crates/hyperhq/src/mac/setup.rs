@@ -157,24 +157,54 @@ fn sysctl(name: &str) -> anyhow::Result<u64> {
         .with_context(|| format!("sysctl {name}"))
 }
 
+fn enough_disk(host: &Host, need: u64) -> anyhow::Result<()> {
+    let free = free_gb(&host.home)?;
+    anyhow::ensure!(free >= need, "not enough disk space: {free} GB free, {need} GB needed");
+    Ok(())
+}
+
+fn cached(host: &Host, image: &str) -> anyhow::Result<bool> {
+    let list = host.tart_list()?;
+    Ok(list.iter().any(|v| v["Source"] == "OCI" && v["Name"] == image))
+}
+
+/// Downloads the image unless it is there, after checking that it fits.
+pub fn pull_image(host: &Host, image: &str) -> anyhow::Result<()> {
+    if cached(host, image)? {
+        return Ok(());
+    }
+    enough_disk(host, render::SPARE_GB + render::image_gb(image))?;
+    println!(
+        "→ download {image} (about {} GB; run setup again if it breaks off)",
+        render::image_gb(image)
+    );
+    host::show(&host.tart(), &["pull", image, "--concurrency", "4"])
+}
+
+/// Installs the runner files. The services are stopped for it, and only without an active run.
+pub fn install_files(host: &Host, vm: &Vm) -> anyhow::Result<()> {
+    let files = files_step(host)?;
+    if !files.done(vm) {
+        let runs = vm.sh("# hq:runs\n/bin/ls -A /Users/admin/hyperhq/runs 2>/dev/null || true")?;
+        anyhow::ensure!(
+            runs.trim().is_empty(),
+            "a run is active: pause the runner and try again"
+        );
+        vm.root(&guest::stop_services(), b"")
+            .context("stopping the runner and its root helper")?;
+    }
+    files.run(vm)
+}
+
 /// Image, pull, clone and size. A VM that exists is kept as it is.
 fn create_vm(host: &mut Host, args: &SetupArgs) -> anyhow::Result<()> {
     let tart = host.tart();
     let image = host.config.image.clone();
     if host.state()?.is_none() {
-        let cached = host
-            .tart_list()?
-            .iter()
-            .any(|v| v["Source"] == "OCI" && v["Name"] == image.as_str());
-        let need = render::SPARE_GB + if cached { 0 } else { render::image_gb(&image) };
-        let free = free_gb(&host.home)?;
-        anyhow::ensure!(free >= need, "not enough disk space: {free} GB free, {need} GB needed");
-        if !cached {
-            println!(
-                "→ download {image} (about {} GB; run setup again if it breaks off)",
-                render::image_gb(&image)
-            );
-            host::show(&tart, &["pull", &image, "--concurrency", "4"])?;
+        if cached(host, &image)? {
+            enough_disk(host, render::SPARE_GB)?;
+        } else {
+            pull_image(host, &image)?;
         }
         println!("→ create the VM {}", host.vm);
         host.config.unsized_vm = true;
@@ -271,7 +301,7 @@ fn set_password(host: &Host, vm: &Vm) -> anyhow::Result<()> {
 }
 
 /// The runner files of this program's folder, as the step that installs them.
-pub fn files_step(host: &Host) -> anyhow::Result<guest::Step> {
+fn files_step(host: &Host) -> anyhow::Result<guest::Step> {
     let mut hashes = Vec::new();
     for (name, to) in [
         ("hyperhq", "/usr/local/hyperhq/bin"),
@@ -395,15 +425,16 @@ pub async fn setup(host: &mut Host, args: &SetupArgs) -> anyhow::Result<()> {
 
     guest::guest_agent().run(&vm)?;
     for line in vm.sh(guest::ROOT_RUNS_CHANGEABLE)?.lines() {
-        println!("! warning: {line}");
+        println!("! warning: {}", host::printable(line));
     }
     if render::is_xcode(&host.config.image) {
         guest::xcode().run(&vm)?;
+        guest::xcode_sandboxes().run(&vm)?;
     }
     locale_step()?.run(&vm)?;
     guest::updates().run(&vm)?;
     let sip = vm.sh("# hq:sip\n/usr/bin/csrutil status")?;
-    files_step(host)?.run(&vm)?;
+    install_files(host, &vm)?;
     pair::pair(host, &vm).await?;
     pair::install_cli(host, &vm).await?;
     guest::services().run(&vm)?;

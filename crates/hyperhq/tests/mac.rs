@@ -19,6 +19,7 @@ list)
     [ -e "$s/vm" ] && printf '{"Source":"local","Name":"hyperhq","State":"%s"}' "$(cat "$s/vm")"
     printf ']\n' ;;
 clone) echo stopped > "$s/vm" ;;
+pull) [ ! -e "$s/no-pull" ] || exit 1 ;;
 ip) echo 192.168.64.9 ;;
 exec) touch "$s/key" ;;
 stop) echo stopped > "$s/vm" ;;
@@ -257,14 +258,16 @@ impl Mac {
     }
 }
 
-const STEPS: [&str; 10] = [
+const STEPS: [&str; 12] = [
     "password",
     "sshd",
     "reboot",
     "guest-agent",
     "xcode",
+    "xcode-sandboxes",
     "locale",
     "updates",
+    "stop-services",
     "files",
     "pairing",
     "services",
@@ -347,7 +350,7 @@ fn a_second_setup_skips_what_is_done() {
             .lock()
             .unwrap()
             .iter()
-            .filter(|r| r.starts_with("POST"))
+            .filter(|r| r.starts_with("POST /api/company/runner/pair "))
             .count(),
         1
     );
@@ -477,16 +480,40 @@ fn reset_asks_when_the_vm_cannot_be_reached() {
 }
 
 #[test]
+fn a_new_image_that_cannot_be_pulled_costs_no_vm() {
+    let mac = Mac::new();
+    mac.set_up();
+    mac.set("no-pull", "");
+    mac.fails(&["upgrade", "--image", "ghcr.io/cirruslabs/no-such-image:1"], "yes\n");
+    assert_eq!(mac.calls("tart pull ghcr.io/cirruslabs/no-such-image:1"), 1);
+    assert_eq!(mac.calls("tart delete"), 0);
+}
+
+#[test]
+fn a_vm_of_someone_else_is_deleted_only_by_its_name() {
+    let mac = Mac::new();
+    mac.set("vm", "stopped");
+    let said = mac.fails(&["remove"], "yes\n");
+    assert!(
+        said.contains("did not create") && said.contains("nothing was deleted"),
+        "{said}"
+    );
+    assert_eq!(mac.calls("tart delete"), 0);
+    mac.ok(&["remove"], "hyperhq\n");
+    assert_eq!(mac.calls("tart delete hyperhq"), 1);
+}
+
+#[test]
 fn upgrade_waits_for_runs_to_end() {
     let mac = Mac::new();
     mac.set_up();
     mac.set("runs", "r1\n");
+    std::fs::remove_file(mac.path("state/step-files")).unwrap();
     let said = mac.fails(&["upgrade"], "");
     assert!(said.contains("a run is active"), "{said}");
     assert_eq!(mac.applied(), Vec::<String>::new());
 
     mac.set("runs", "");
-    std::fs::remove_file(mac.path("state/step-files")).unwrap();
     mac.ok(&["upgrade"], "");
     assert_eq!(mac.applied(), ["stop-services", "files", "services"]);
 }

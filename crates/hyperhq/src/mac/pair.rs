@@ -68,10 +68,11 @@ pub async fn pair(host: &Host, vm: &Vm<'_>) -> anyhow::Result<()> {
 
 /// The CLI version the server pins, as the runner asks for it (with the token from the VM).
 async fn pinned_cli(host: &Host, vm: &Vm<'_>) -> anyhow::Result<Option<String>> {
-    let token = vm.sh("# hq:token\n/bin/cat /Users/admin/hyperhq/token")?;
+    let token = vm.sh("# hq:token\n/usr/bin/head -c 4096 /Users/admin/hyperhq/token")?;
     let request = http()?
-        .get(format!("{}/api/company/runner/cli", host.config.server))
-        .bearer_auth(token.trim());
+        .post(format!("{}/api/company/runner/cli", host.config.server))
+        .bearer_auth(token.trim())
+        .json(&json!({}));
     let version = answer(request.send().await?).await?["version"]
         .as_str()
         .map(str::to_owned);
