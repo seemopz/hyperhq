@@ -20,6 +20,11 @@ export function smtpBody(f: SmtpForm): Record<string, unknown> {
   return body;
 }
 
+/// Sibling panes need distinct keys: with equal ones React leaves a stale copy behind.
+export function formKey(part: "public_url" | "smtp", updatedMs?: number): string {
+  return `${part}:${updatedMs ?? 0}`;
+}
+
 /// The instance's notification transports (Owner only): what people's Telegram and e-mail channels send with.
 export function NotifyTransports() {
   const { data, error, reload } = usePoll(() => api<Transports>("GET", "/api/system/notify"), 60_000, []);
@@ -27,9 +32,9 @@ export function NotifyTransports() {
   return (
     <>
       {/* Keyed by the last change, so a form starts over from what is stored after Save or Remove. */}
-      <PublicUrl key={data.public_url.updated_ms ?? 0} t={data.public_url} done={reload} />
+      <PublicUrl key={formKey("public_url", data.public_url.updated_ms)} t={data.public_url} done={reload} />
       <Telegram t={data.telegram} done={reload} />
-      <Email key={data.smtp.updated_ms ?? 0} t={data.smtp} done={reload} />
+      <Email key={formKey("smtp", data.smtp.updated_ms)} t={data.smtp} done={reload} />
     </>
   );
 }
