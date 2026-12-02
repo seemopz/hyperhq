@@ -1,6 +1,6 @@
 # Agent permission mode
 
-Status: draft, not approved. 2026-12-02. Core mechanisms checked against the real CLI (see "Spike results").
+Status: approved by the owner, 2026-12-02. Core mechanisms checked against the real CLI (see "Spike results").
 
 ## Intent
 

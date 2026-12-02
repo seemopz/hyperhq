@@ -25,8 +25,6 @@ State on 2026-12-02.
 
 **Left from the review of that change**: should a CLI ever send a hook-allowed `ask`-rule call to the classifier instead of the prompt tool, `PermissionDenied` would file another card although the person said yes. On 2.1.312 it goes to the prompt tool (`permission_hooks`).
 
-**Open for the owner**: the design spec is still marked "draft, not approved".
-
 **Follow-ups** (not yet in `TODO.md`)
 
 - `src/worker/sudo.rs` still has the "yes while the run is stopping" window that was fixed for approvals: it does not read the scheduler's stopping mark.
