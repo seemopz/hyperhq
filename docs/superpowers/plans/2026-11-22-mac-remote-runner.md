@@ -982,8 +982,8 @@ From the spike:
    (keychain first, then the VM).
 2. `reset`/`remove` with unpushed work, or with a VM that cannot be asked: nothing is deleted without
    a typed `yes`; end of input counts as no.
-3. A VM file a run could have planted (repository hooks, `fsmonitor`, links) is not executed or
-   followed by something that runs as root.
+3. A VM file a run could have planted (repository hooks, filters, `fsmonitor`, shell startup files,
+   links) is not executed by `reset` or by something that runs as root.
 4. A download that is not the pinned bytes is refused and nothing is installed.
 5. `open` without the marker does not open the screen.
 
@@ -1025,7 +1025,7 @@ the image size if it is not cached) → Tart (own copy) → Softnet (asks; remem
 password on stdin (`sudo -n` while the image's rule is still there).
 Order: `key` (through `tart exec`, so the image's default password is never used) → `password`
 (keychain first, then account, auto-login, login keychain, then remove
-`/etc/sudoers.d/admin-nopasswd`) → `sshd` (no password logins) → `guest-agent` (root-owned copy in
+`/etc/sudoers.d/admin-nopasswd`) → `sshd` (no password logins, `ZDOTDIR=/var/empty`) → `guest-agent` (root-owned copy in
 `/usr/local/hyperhq/guest/`, daemon points at it; report other files root runs that `admin` can
 change) → `xcode` (xcode image: licence, first launch, SwiftPM sandbox defaults) → `locale` (time zone,
 keyboard layout of the Mac) → `updates` (off) → SIP (reported only) → `files` (binary, `hyperhq-procs`,
@@ -1038,7 +1038,7 @@ it above 10 MB.
 ### Task 6.4: pairing, CLI, privacy (spec 8, 9)
 **Files:** `mac/pair.rs`, `mac/privacy.rs`; `worker/api.rs`, `worker/runners.rs`.
 Server: `POST runner/pair` takes `"fresh_vm": bool` (unbind this runner's tasks, one inbox item) and
-answers also `cli_version`; new `GET runner/cli` → `{"version"}` (runner token, read only).
+answers also `cli_version`; new `POST runner/cli` → `{"version"}` (runner token, read only).
 Client: pairing code from stdin, `runner.toml` (`cleanup = true`), `token`, `root/{root.toml,token}`,
 enable LaunchAgent and root helper. CLI: `@anthropic-ai/claude-code-darwin-arm64` tarball from the npm
 registry, checked against the registry's `dist.integrity`, unpacked by root to
@@ -1060,10 +1060,12 @@ runner, root helper, current runs, SIP, free disk, last log lines), `password`.
 
 ### Task 6.6: reset, upgrade, remove
 **Files:** `mac/control.rs`.
-`reset`: list `pending-upload` folders and repositories with uncommitted or unpushed work (git with
-`core.fsmonitor` and `core.hooksPath` off) → type `yes` → delete the VM → setup again, pairing with
-`fresh_vm`. `upgrade [--image <tag>]`: refused while a run is active; files, CLI, restart, privacy
-check; `--image` is a reset. `remove [--all]`: same question; VM, LaunchAgent, keychain item, client
+`reset`: list repositories with uncommitted or unpushed work (git with
+`core.fsmonitor` and `core.hooksPath` off, under a Seatbelt profile without exec, writes or network;
+detached commits and stashes count) → type `yes` (a VM this client did not create: its name) → pull
+the image → delete the VM → setup again, pairing with
+`fresh_vm`. `upgrade [--image <tag>]`: new runner files only without an active run (services stopped and
+waited for); files, CLI, restart, privacy check; `--image` is a reset. `remove [--all]`: same question; VM, LaunchAgent, keychain item, client
 state; `--all` also the pulled image, Tart (only the client's own copy), Softnet and its sudo rule.
 - [ ] Tests: `reset_asks_before_deleting_unpushed_work` (no and end of input delete nothing),
   `reset_asks_when_the_vm_cannot_be_reached`, `remove_all_removes_everything_it_installed`.
@@ -1079,9 +1081,15 @@ for `--status` and the privacy flow; the pane URLs; Softnet with the sudo rule a
 Tailscale (spike 8); `tart ip` with Softnet; suspend and sleep with a run going (spike 4); Screen
 Sharing into the headless VM (spike 10); two VMs (spike 7); disk growth of `base` (spike 6,
 optional); shutdown from inside and the marker; log truncation under launchd; whether "External Agent
-Access" can be set without the dialog; the updates and SIP settings; the CLI from the npm package under
+Access" can be set without the dialog; `dscl` password change and the SecureToken; who owns
+Xcode.app (root must not run what `admin` can change); `SetEnv ZDOTDIR` under the image's sshd; the
+sandboxed git of `reset` on real task folders; the layout of the Tart and Softnet downloads (never
+downloaded here); the updates and SIP settings; the CLI from the npm package under
 Seatbelt; **the root helper of PR #139** (`helper` and `seq` in its poll, a stop while blocked, never
 run on the VM); then end to end with a real `run_on` agent.
+
+**Known limits:** a runner whose token was revoked does not pair again through `setup` (it sees a
+token and this server): `reset`, or delete `~admin/hyperhq/token` in the VM first.
 
 ## S7: Runners page and docs (`feat/runners-page`) – outline
 

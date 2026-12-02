@@ -331,8 +331,12 @@ change does: stream it (`tar | ssh 'sudo tar -x'`); a `--dir` share breaks Xcode
   pinned copy.
 - The client's key goes into the VM through `tart exec` (guest agent), so the image's default
   password is not used. After that, SSH reads keys from a root-owned file, runs no `~/.ssh/rc`, and
-  `admin`'s `~/.zshenv` is locked with `chflags schg`: both run before the client's commands, which
-  carry `admin`'s password.
+  sets `ZDOTDIR=/var/empty`, so zsh reads no startup file of `admin`: both would run before the
+  client's commands, which carry `admin`'s password. (A locked `~/.zshenv` is not enough: zsh
+  prefers a compiled `.zshenv.zwc` beside it.)
+- The VM runs with `--no-clipboard`: a run could read what the owner copies on the Mac. The owner
+  cannot paste into the VM's screen.
+- Text from the VM loses its control characters before it reaches the owner's terminal.
 - `runner.log` is truncated by the runner above 10 MB. `newsyslog` renames the file, which launchd
   keeps writing to.
 - The CLI is the npm package's native binary, checked against the registry's checksum and unpacked
@@ -340,7 +344,10 @@ change does: stream it (`tar | ssh 'sudo tar -x'`); a `--dir` share breaks Xcode
 - The privacy step takes no test screenshot, and `setup` runs no self-test that reports "ready":
   neither can be done from outside the launcher yet.
 - `reset` cannot make the runner upload; it lists unpushed and uncommitted work, says when a run is
-  active and that results which did not reach HyperHQ are lost, and deletes only after a typed `yes`.
+  active and that results which did not reach HyperHQ are lost, and deletes only after a typed `yes`
+  (a VM this client did not create: the VM's name). Git looks at the repositories under a Seatbelt
+  profile that lets it start nothing, write nothing and reach no network. The image is downloaded
+  before the VM is deleted.
 - `open` prints how to get the password instead of handing it to Screen Sharing.
 
 ### Inside the VM
