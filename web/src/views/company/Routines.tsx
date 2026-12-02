@@ -120,6 +120,7 @@ function RoutineForm(
     assignee_agent_id: routine?.assignee_agent_id ?? "",
     project_id: routine?.project_id ?? "",
     overlap: routine?.overlap ?? "skip",
+    pass_body: routine?.pass_body ?? false,
   });
   const act = useAction();
   const call = co;
@@ -159,6 +160,12 @@ function RoutineForm(
             <option value="parallel">start another</option>
           </select>
         </Field>
+        <div className="full">
+          <label className="inline">
+            <input type="checkbox" checked={f.pass_body} onChange={(e) => setF({ ...f, pass_body: e.target.checked })} /> Pass the webhook body to the task
+          </label>
+          <span className="hint co-block">Whoever has the webhook token then writes text the agent reads.</span>
+        </div>
         <div className="full"><ErrorLine error={act.error ?? outer ?? null} /></div>
         <FormActions busy={act.busy} save={routine ? "Save" : "Create (disabled until you enable it)"} close={close}>
           {webhook && <Button variant={routine?.webhook ? "danger" : "secondary"} disabled={act.busy} onClick={webhook}>{routine?.webhook ? "Remove webhook" : "Add webhook"}</Button>}

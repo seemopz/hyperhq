@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
@@ -71,6 +72,8 @@ pub enum ApiError {
     Conflict(String),
     /// Asked again too soon (429), with the seconds until it is accepted (`Retry-After`).
     TooManyRequests(String, u64),
+    /// The request body is over the limit (413).
+    TooLarge(String),
     Internal(anyhow::Error),
 }
 
@@ -94,6 +97,7 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(m) => (StatusCode::NOT_FOUND, m),
             ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
             ApiError::Conflict(m) => (StatusCode::CONFLICT, m),
+            ApiError::TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, m),
             ApiError::TooManyRequests(m, secs) => {
                 let retry = [(axum::http::header::RETRY_AFTER, secs.to_string())];
                 return (StatusCode::TOO_MANY_REQUESTS, retry, Json(json!({ "error": m }))).into_response();
@@ -2119,6 +2123,9 @@ pub(crate) struct TaskUpdate {
     /// Set by `handover_as` only: the department whose inbox the task moves to.
     #[serde(skip)]
     pub handover: Option<String>,
+    /// Set by the `take_over` tool only: fails unless the task is still `done`, so one agent wins.
+    #[serde(skip)]
+    pub take_over: bool,
 }
 
 pub(crate) const STATUSES: &[&str] = &["open", "in_progress", "in_review", "done", "blocked", "cancelled"];
@@ -2211,6 +2218,9 @@ pub(crate) async fn update_task_as(
     let (before, after, wakes, waiting) = db(st, move |c| {
         let before = task_or_404(c, &id)?;
         check(c, &actor, Permission::WriteTasks, before.project_id.as_deref())?;
+        if u.take_over && before.status != "done" {
+            return Err(ApiError::Conflict("Someone else already reopened this task.".into()));
+        }
         if let Some(p) = u.project_id.as_deref().filter(|p| !p.is_empty()) {
             // Moving a task into a project needs write access there too.
             check(c, &actor, Permission::WriteTasks, Some(p))?;
@@ -2471,8 +2481,8 @@ async fn comment_via(
         return Err(bad("body is required"));
     }
     let mentioner = actor.clone();
-    let (task, comment, asker, answered) = db(st, move |c| {
-        let task = task_or_404(c, &id)?;
+    let (task, comment, asker, answered, mentioned) = db(st, move |c| {
+        let mut task = task_or_404(c, &id)?;
         check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
         // The author is whoever is calling; clients cannot claim to be someone else.
         let (kind, author) = match actor.kind {
@@ -2510,39 +2520,42 @@ async fn comment_via(
                 super::notify::reset_repeats(&tx, "question", &id)?;
             }
         }
+        // @mentions name the agents on this task that the comment is meant for.
+        let mut mentioned = Vec::new();
+        for n in domain::mentions(&body) {
+            // Someone else's personal agent cannot be pulled in by naming it.
+            if let Some(agent) = tx
+                .query_row("SELECT id FROM agents WHERE name=?1", [&n], |r| r.get::<_, String>(0))
+                .optional()?
+                && may_use_agent(&tx, &mentioner, &agent).is_ok()
+            {
+                mentioned.push(agent);
+            }
+        }
+        // A person's follow-up reopens finished work, if its agent is who they are talking to.
+        if actor.kind == ActorKind::Human
+            && task.status == "done"
+            && asker.is_none()
+            && let Some(a) = task.assignee_agent_id.as_deref()
+            && (answered || mentioned.is_empty() || mentioned.iter().any(|m| m == a))
+        {
+            store::set_task_status(&tx, actor.who(), &id, "open")?;
+            task.status = "open".into();
+        }
         tx.commit()?;
-        Ok((task, comment, asker, answered))
+        Ok((task, comment, asker, answered, mentioned))
     })
     .await?;
-    if matches!(task.status.as_str(), "done" | "cancelled") {
+    // A finished task stays finished for everyone but a person naming an agent (`done` only).
+    let finished = matches!(task.status.as_str(), "done" | "cancelled");
+    if task.status == "cancelled" || (finished && comment.author_kind != "human") {
         return Ok((comment, answered));
     }
     let asker = asker.filter(|(a, _)| task.assignee_agent_id.as_deref() != Some(a.as_str()));
-    if let Some((a, trigger)) = &asker {
+    if let Some((a, trigger)) = asker.as_ref().filter(|_| !finished) {
         st.sched.enqueue(a, &task.id, trigger).await?;
     }
     let wrote = |agent: &str| comment.author_kind == "agent" && comment.author_id.as_deref() == Some(agent);
-    // @mentions name the agents on this task that the comment is meant for.
-    let names = domain::mentions(&comment.body);
-    let mentioned = if names.is_empty() {
-        Vec::new()
-    } else {
-        db(st, move |c| {
-            let mut ids = Vec::new();
-            for n in names {
-                // Someone else's personal agent cannot be pulled in by naming it.
-                if let Some(id) = c
-                    .query_row("SELECT id FROM agents WHERE name=?1", [&n], |r| r.get::<_, String>(0))
-                    .optional()?
-                    && may_use_agent(c, &mentioner, &id).is_ok()
-                {
-                    ids.push(id);
-                }
-            }
-            Ok(ids)
-        })
-        .await?
-    };
     // A person who answered no question and named only other agents is not talking to the
     // assignee; the mentioned agent's reply wakes it instead. Nor is one answering the reviewer,
     // which sends the task back with `open` if it needs more work.
@@ -2556,7 +2569,7 @@ async fn comment_via(
     if let Some(a) = task
         .assignee_agent_id
         .as_deref()
-        .filter(|a| !wrote(a) && !addressed_others(a))
+        .filter(|a| !finished && !wrote(a) && !addressed_others(a))
     {
         // An agent's comment is not a person's answer: it must not wake a task waiting for one.
         let trigger = if comment.author_kind == "human" {
@@ -5115,7 +5128,7 @@ async fn update_routine(
             actor.who(),
             "routine.update",
             &id,
-            &json!({"cron": f.cron, "enabled": f.enabled, "overlap": f.overlap}),
+            &json!({"cron": f.cron, "enabled": f.enabled, "overlap": f.overlap, "pass_body": f.pass_body}),
         )?;
         tx.commit()?;
         Ok(Json(r))
@@ -5166,6 +5179,7 @@ async fn fire_and_wake(
     id: String,
     how: &'static str,
     actor: Option<Actor>,
+    data: Option<String>,
 ) -> ApiResult<serde_json::Value> {
     let fired = db(st, move |c| {
         let r = routines::get(c, &id)?.ok_or_else(|| ApiError::NotFound(format!("routine {id}")))?;
@@ -5189,7 +5203,7 @@ async fn fire_and_wake(
             return Err(bad(ARCHIVED));
         }
         let tx = c.transaction()?;
-        let f = routines::fire(&tx, &r, how)?;
+        let f = routines::fire(&tx, &r, how, data.as_deref())?;
         tx.commit()?;
         Ok(f)
     })
@@ -5206,7 +5220,7 @@ async fn fire_and_wake(
 }
 
 async fn fire_routine(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
-    fire_and_wake(&st, id, "manual", Some(actor)).await.map(Json)
+    fire_and_wake(&st, id, "manual", Some(actor), None).await.map(Json)
 }
 
 /// Turns the webhook on and returns its token once; calling again replaces the token.
@@ -5247,6 +5261,7 @@ async fn webhook_fire(
     State(st): S,
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
+    body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
     let token = headers
         .get("x-hyperhq-token")
@@ -5254,21 +5269,31 @@ async fn webhook_fire(
         .unwrap_or("")
         .to_owned();
     let (rid, hash) = (id.clone(), crate::auth::sha256_hex(&token));
-    let ok = db(&st, move |c| {
-        let stored: Option<Option<String>> = c
+    let pass_body = db(&st, move |c| {
+        let stored: Option<(Option<String>, bool)> = c
             .query_row(
-                "SELECT webhook_hash FROM routines WHERE id=?1 AND enabled=1",
+                "SELECT webhook_hash, pass_body FROM routines WHERE id=?1 AND enabled=1",
                 [&rid],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        Ok(matches!(stored, Some(Some(h)) if !token.is_empty() && h == hash))
+        Ok(match stored {
+            Some((Some(h), pass)) if !token.is_empty() && h == hash => Some(pass),
+            _ => None,
+        })
     })
-    .await?;
-    if !ok {
-        return Err(ApiError::Unauthorized);
-    }
-    fire_and_wake(&st, id, "webhook", None).await.map(Json)
+    .await?
+    .ok_or(ApiError::Unauthorized)?;
+    // Checked before firing, so a refused body does not use up the minute's slot.
+    let data = if pass_body {
+        if headers.contains_key("x-hyperhq-body-too-large") || body.len() > routines::WEBHOOK_BODY_MAX {
+            return Err(ApiError::TooLarge("the body is over 16 KB".into()));
+        }
+        Some(String::from_utf8(body.to_vec()).map_err(|_| bad("the body is not UTF-8 text"))?)
+    } else {
+        None
+    };
+    fire_and_wake(&st, id, "webhook", None, data).await.map(Json)
 }
 
 // ---- usage and budgets (spec §13) ----------------------------------------------------------------
@@ -8993,6 +9018,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_persons_comment_reopens_a_done_task() {
+        let (app, st, _d) = app();
+        let a = agent_id(&app, "a").await;
+        agent_id(&app, "b").await;
+        for (assignee, end, body, status, runs) in [
+            (Some(&a), "done", "one more thing", "open", vec!["comment"]),
+            (Some(&a), "done", "@a one more thing", "open", vec!["comment"]),
+            (Some(&a), "done", "@b what was this?", "done", vec!["mention"]),
+            (None, "done", "thanks", "done", vec![]),
+            (Some(&a), "cancelled", "@b hello", "cancelled", vec![]),
+        ] {
+            let (_, t) = call(
+                &app,
+                "POST",
+                "/tasks",
+                json!({"title":"t","assignee_agent_id": assignee}),
+            )
+            .await;
+            let id = t["id"].as_str().unwrap().to_owned();
+            call(&app, "PATCH", &format!("/tasks/{id}"), json!({"status": end})).await;
+            st.sched
+                .db()
+                .call(|c| Ok(c.execute("UPDATE runs SET status='finished'", [])?))
+                .await
+                .unwrap();
+            let (s, _) = call(&app, "POST", &format!("/tasks/{id}/comments"), json!({"body": body})).await;
+            assert_eq!(s, StatusCode::CREATED);
+            let i = id.clone();
+            let now = st
+                .sched
+                .db()
+                .call(move |c| Ok(store::get_task(c, &i)?.unwrap().status))
+                .await
+                .unwrap();
+            assert_eq!(
+                (now.as_str(), queued_for(&st, &id).await),
+                (status, runs.iter().map(|r| r.to_string()).collect()),
+                "{body}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn assignment_waits_for_dependencies() {
         let (app, st, _d) = app();
         let a = agent_id(&app, "a").await;
@@ -10108,6 +10176,79 @@ mod tests {
         assert_eq!(
             call(&app, "DELETE", "/budgets/company/company", json!(null)).await.0,
             StatusCode::NO_CONTENT
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_body_is_passed_only_when_asked() {
+        let (app, st, _d) = app();
+        let (_, r) = call(
+            &app,
+            "POST",
+            "/routines",
+            json!({"name": "alarm", "task_title": "Look", "overlap": "parallel"}),
+        )
+        .await;
+        let id = r["id"].as_str().unwrap().to_owned();
+        assert_eq!(r["pass_body"], false, "off by default");
+        call(&app, "PATCH", &format!("/routines/{id}"), json!({"enabled": true})).await;
+        let (_, w) = call(&app, "POST", &format!("/routines/{id}/webhook"), json!(null)).await;
+        let token = w["token"].as_str().unwrap().to_owned();
+        let hook = async |token: &str, body: Vec<u8>, too_large: bool| {
+            st.sched
+                .db()
+                .call(|c| Ok(c.execute("UPDATE routines SET last_fired_ms=NULL", [])?))
+                .await
+                .unwrap();
+            let mut req = Request::builder()
+                .method("POST")
+                .uri(format!("/internal/routines/{id}/webhook"))
+                .header("x-hyperhq-token", token);
+            if too_large {
+                req = req.header("x-hyperhq-body-too-large", "1");
+            }
+            let resp = app.clone().oneshot(req.body(Body::from(body)).unwrap()).await.unwrap();
+            let status = resp.status();
+            let v: serde_json::Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            (status, v)
+        };
+        let description = async |v: &serde_json::Value| {
+            let task = v["task_id"].as_str().unwrap().to_owned();
+            call(&app, "GET", &format!("/tasks/{task}"), json!(null))
+                .await
+                .1
+                .to_string()
+        };
+
+        let (s, v) = hook(&token, b"disk full".to_vec(), true).await;
+        assert_eq!(s, StatusCode::OK, "off: size and content do not matter");
+        assert!(!description(&v).await.contains("disk full"));
+
+        call(&app, "PATCH", &format!("/routines/{id}"), json!({"pass_body": true})).await;
+        let (s, v) = hook(&token, b"disk full".to_vec(), false).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(description(&v).await.contains("disk full"));
+
+        let long = vec![b'a'; routines::WEBHOOK_BODY_MAX + 1];
+        for (body, too_large, want) in [
+            (vec![], true, StatusCode::PAYLOAD_TOO_LARGE),
+            (long, false, StatusCode::PAYLOAD_TOO_LARGE),
+            (vec![0xff, 0xfe], false, StatusCode::BAD_REQUEST),
+        ] {
+            assert_eq!(hook(&token, body, too_large).await.0, want);
+            let fired: Option<i64> = st
+                .sched
+                .db()
+                .call(|c| Ok(c.query_row("SELECT last_fired_ms FROM routines", [], |r| r.get(0))?))
+                .await
+                .unwrap();
+            assert_eq!(fired, None, "a rejected call does not use the slot");
+        }
+        assert_eq!(
+            hook("wrong", vec![], true).await.0,
+            StatusCode::UNAUTHORIZED,
+            "token first"
         );
     }
 

@@ -51,9 +51,9 @@ edit popup.
 ### Task 1: Archive and unarchive (backend)
 
 **Files:**
-- Create: `crates/hyperhq/src/db/migrations/company/037_project_archive.sql`
-  (`ALTER TABLE projects ADD COLUMN archived_ms INTEGER;`). Two unmerged branches also use 037:
-  take the next free number at merge time.
+- Create: `crates/hyperhq/src/db/migrations/company/038_project_archive.sql`
+  (`ALTER TABLE projects ADD COLUMN archived_ms INTEGER;`). Planned as 037; `main` took that number
+  first.
 - Modify: `db/mod.rs` (`COMPANY_MIGRATIONS`), `worker/domain.rs`, `worker/api.rs`, `worker/store.rs`,
   `worker/routines.rs`, `worker/mcp.rs` (project name lookup near line 662), `worker/nextcloud.rs`
   (`boards`, `folders`)

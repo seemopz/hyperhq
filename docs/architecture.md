@@ -232,7 +232,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `proposals` | 006 | Proposed AGENT.md changes waiting for a person. |
 | `secrets` | 007 | Encrypted secrets: name, nonce, ciphertext. |
 | `budgets` | 008 | Monthly token budgets per project, per department or for the company (agent budgets live in AGENT.md). |
-| `routines` | 009 | Cron/manual/webhook routines: task template, overlap policy, `webhook_hash`, `enabled`, next/last fire. |
+| `routines` | 009 | Cron/manual/webhook routines: task template, overlap policy, `webhook_hash`, `enabled`, next/last fire; `pass_body` (037). |
 | `chats`, `chat_messages` | 010 | Live chats with an agent and their transcript. |
 | `settings` | 013 | Company settings; a row with a `project_id` overrides for that project. |
 | `documents`, `document_revisions`, `document_comments`, `task_documents` | 014 | Wiki pages with full revisions, passage comments, task attachments. |
@@ -447,9 +447,12 @@ Example: `PATCH /api/company/tasks/<id>`.
     502.
 
 Routine webhooks (`POST /hooks/{routine}`, `src/front.rs:98`) skip the session: the front
-forwards only `x-hyperhq-token` to the worker's `/internal/routines/{id}/webhook`, which compares
+forwards only `x-hyperhq-token` and the body (up to 16 KB; a larger one is replaced by the header
+`x-hyperhq-body-too-large`) to the worker's `/internal/routines/{id}/webhook`, which compares
 its hash with `routines.webhook_hash`, requires `enabled = 1`, and refuses a second firing within
-60 s with 429 (`src/worker/api.rs`). Every other failure looks like 401 to the caller.
+60 s with 429 (`src/worker/api.rs`). With `routines.pass_body`, an oversized body is 413 and a
+non-UTF-8 one 400, both only after the token matched. Every other failure looks like 401 to the
+caller.
 
 ### 5.3 An agent's tool call (MCP)
 
@@ -511,7 +514,8 @@ recommended one, else it is the first. Otherwise only its text is asked.
   queued for the same agent and task; a queued run is upgraded to `review`/`approval`/`triage` when
   such a wake arrives, because those allow more.
 - `not_runnable` (`src/worker/scheduler.rs:1170`) is checked when the run starts: done/cancelled
-  tasks run only for `review`; a non-assignee runs only for mention/review/triage triggers; a blocked
+  tasks run only for `review` (done ones also for a person's `mention`, whose agent may then
+  `take_over`); a non-assignee runs only for mention/review/triage triggers; a blocked
   task runs only for `HUMAN_WAKES` (assignment, comment, mention, reopened, approval); open
   dependencies allow only comment/mention/triage. A skipped run is finished as `stopped` with the reason.
 - `requeue_trigger` (line 1194) keeps mention runs as `mention_retry`, reviews as `review` and triage as `triage`.
@@ -1027,7 +1031,8 @@ gate says `decidable_elsewhere`, people can decide from the inbox
 
 A routine has a task template, optional five-field cron (server local time, `croner`), an overlap
 policy (`skip`: comment on the open task instead; `queue`: the new task depends on the open one;
-`parallel`), `enabled`, and an optional webhook token (only its hash is stored). The tick fires due
+`parallel`), `enabled`, an optional webhook token (only its hash is stored) and `pass_body`, which
+puts a webhook's body into the task description (or the skip comment) as a fenced data section. The tick fires due
 routines once per slot (no catch-up after downtime). Firing creates the task, audits
 `routine.fire` and wakes the assignee unless the task waits for a dependency. A routine belongs to
 a department (`department_id`); its lead and the admins manage it, and its tasks land in that

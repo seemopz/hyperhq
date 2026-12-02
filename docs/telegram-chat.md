@@ -239,8 +239,8 @@ which one is meant.
   (read as the person, after the directory re-check) whose question went to this chat: a
   `telegram_sent` row of this bot, chat and person for the task, sent after the question was first
   asked. The inbox alone would not do, since every member sees the questions asked of others.
-  Questions on done or cancelled tasks don't count (finishing a task leaves its question open, but
-  an answer wakes nobody).
+  Questions on done or cancelled tasks don't count (finishing a task leaves its question open, and
+  unaddressed text must not reopen finished work; an explicit reply does reopen a done task).
 - **One:** the text is posted as a reply would post it. The bot also names the question and its
   task, since the person did not pick it.
 - **Several**, or one whose latest wording never reached the chat (a repeat within the hour is not

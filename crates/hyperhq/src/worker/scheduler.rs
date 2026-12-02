@@ -2074,8 +2074,11 @@ fn not_runnable(
     waiting_on_deps: bool,
     answered: bool,
 ) -> Option<&'static str> {
-    // A review of finished work runs on a done task; nothing else does.
-    if matches!(task.status.as_str(), "done" | "cancelled") && trigger != "review" {
+    // A review of finished work runs on a done task, and so does an agent a person mentions on it.
+    // shortcut: a `mention_retry` that started from an agent's mention passes too; record who
+    // mentioned on the run if agents ever take tasks over unasked.
+    let on_done = task.status == "done" && matches!(trigger, "mention" | "mention_retry");
+    if matches!(task.status.as_str(), "done" | "cancelled") && trigger != "review" && !on_done {
         return Some("task is done or cancelled");
     }
     if trigger == "triage" && !task.triage {
@@ -2202,6 +2205,18 @@ mod tests {
             not_runnable(&t, "lead", "triage", true, false).is_some(),
             "not in the inbox"
         );
+        let done = store::Task {
+            status: "done".into(),
+            ..t.clone()
+        };
+        assert_eq!(not_runnable(&done, "helper", "mention", false, false), None);
+        assert_eq!(not_runnable(&done, "helper", "mention_retry", false, false), None);
+        assert!(not_runnable(&done, "helper", "agent_mention", false, false).is_some());
+        let cancelled = store::Task {
+            status: "cancelled".into(),
+            ..t.clone()
+        };
+        assert!(not_runnable(&cancelled, "helper", "mention", false, false).is_some());
         let t = store::Task { triage: true, ..t };
         assert_eq!(not_runnable(&t, "lead", "triage", true, false), None);
         assert!(not_runnable(&t, "lead", "assignment", false, false).is_some());
