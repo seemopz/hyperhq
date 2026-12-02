@@ -6,6 +6,7 @@ pub mod db;
 pub mod directory;
 pub mod front;
 pub mod ldap;
+pub mod mac;
 pub mod mcp_stdio;
 pub mod notify;
 pub mod notify_settings;

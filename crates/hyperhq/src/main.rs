@@ -58,6 +58,13 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
+    /// The macOS VM agents run in, from the owner's Mac.
+    Mac {
+        #[command(flatten)]
+        opts: hyperhq::mac::Opts,
+        #[command(subcommand)]
+        cmd: hyperhq::mac::Cmd,
+    },
     /// First-run wizard on a fresh host (as root): company, account, admin, agent token, first agent.
     Setup,
     /// Administrative commands (accounts, companies, users, CLI versions, updates, snapshots).
@@ -192,6 +199,10 @@ async fn main() -> anyhow::Result<()> {
         };
         return hyperhq::mcp_stdio::run(transport, token_file).await;
     }
+    // The client on the owner's Mac has its own state: no server config.
+    if let Cmd::Mac { opts, cmd } = &cli.cmd {
+        return hyperhq::mac::run(cmd.clone(), opts.clone()).await;
+    }
     // The runner lives on another machine: it has no server config either.
     if let Cmd::Runner {
         home,
@@ -225,7 +236,7 @@ async fn main() -> anyhow::Result<()> {
             hyperhq::front::serve(Arc::new(hyperhq::front::FrontState::new(cfg, db)?), shutdown_signal()).await
         }
         Cmd::Worker { company } => hyperhq::worker::run(cfg, company, shutdown_signal()).await,
-        Cmd::McpStdio { .. } | Cmd::Runner { .. } | Cmd::Ui { .. } => unreachable!("handled above"),
+        Cmd::McpStdio { .. } | Cmd::Runner { .. } | Cmd::Ui { .. } | Cmd::Mac { .. } => unreachable!("handled above"),
         Cmd::Setup => hyperhq::setup::run(&cfg, &cli.config).await,
         Cmd::Admin {
             cmd: AdminCmd::CliInstall { version },
