@@ -252,6 +252,11 @@ impl Scheduler {
         self.cfg.sandbox.is_some()
     }
 
+    /// The pinned claude CLI version, which remote runners must have.
+    pub fn cli_version(&self) -> Option<String> {
+        self.adapter.version()
+    }
+
     pub fn vault(&self) -> Option<&Arc<super::secrets::Vault>> {
         self.cfg.secrets.as_ref().map(|s| &s.vault)
     }

@@ -450,6 +450,7 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         )
         .route("/runners/{name}/code", post(runner_code))
         .route("/runner/pair", post(runner_pair))
+        .route("/runner/cli", post(runner_cli))
         .route("/runner/poll", post(runner_poll))
         .route("/runner/root/poll", post(root_poll))
         .route("/runner/root/commands/{id}/result", post(root_result))
@@ -4219,6 +4220,9 @@ async fn delete_runner(State(st): S, actor: Actor, Path(name): Path<String>) -> 
 #[derive(Deserialize)]
 struct PairBody {
     password: String,
+    /// The VM was set up anew: what tasks had in the old one is gone.
+    #[serde(default)]
+    fresh_vm: bool,
 }
 
 /// The Mac client trades the pairing code (as the credential) and the VM's password for the
@@ -4239,6 +4243,9 @@ async fn runner_pair(State(st): S, parts: Parts, Json(b): Json<PairBody>) -> Api
         let Some(p) = runners::pair(&tx, &vault, &code, &b.password, &slug, now_ms())? else {
             return Err(ApiError::Unauthorized);
         };
+        if b.fresh_vm {
+            runners::unbind_tasks(&tx, &p.name)?;
+        }
         audit::record(&tx, audit::Who::SYSTEM, "runner.pair", &p.name, &json!({}))?;
         tx.commit()?;
         Ok(Json(
@@ -4248,6 +4255,11 @@ async fn runner_pair(State(st): S, parts: Parts, Json(b): Json<PairBody>) -> Api
     .await;
     st.sched.poke();
     out
+}
+
+/// The CLI version `hyperhq mac upgrade` has to install (`null`: the server pins none).
+async fn runner_cli(State(st): S, _runner: RunnerCaller) -> Json<serde_json::Value> {
+    Json(json!({"version": st.sched.cli_version()}))
 }
 
 /// The longest a poll waits for work; the runner's heartbeat is at least this frequent.
@@ -8093,6 +8105,63 @@ mod tests {
     }
 
     /// A runner `name` that paired; returns its token.
+    #[tokio::test]
+    async fn a_pairing_for_a_fresh_vm_unbinds_its_tasks() {
+        let (app, st, _d) = app();
+        paired(&app, "mac").await;
+        let task = call(&app, "POST", "/tasks", json!({"title": "t"})).await.1["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let t = task.clone();
+        st.sched
+            .db()
+            .call(move |c| Ok(c.execute("INSERT INTO task_runners(task_id, runner) VALUES(?1, 'mac')", [t])?))
+            .await
+            .unwrap();
+        let count = async |sql: &'static str| -> i64 {
+            st.sched
+                .db()
+                .call(move |c| Ok(c.query_row(sql, [], |r| r.get(0))?))
+                .await
+                .unwrap()
+        };
+        let pair = async |fresh: bool| {
+            let code = call(&app, "POST", "/runners/mac/code", json!(null)).await.1["code"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let body = json!({"password": "pw", "fresh_vm": fresh});
+            let (s, b) = call_auth(&app, &format!("Runner {code}"), "POST", "/runner/pair", body).await;
+            assert_eq!(s, StatusCode::OK, "{b}");
+            b["token"].as_str().unwrap().to_owned()
+        };
+        // A task that was bound once and is finished has nothing to lose.
+        let done = call(&app, "POST", "/tasks", json!({"title": "old"})).await.1["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        st.sched
+            .db()
+            .call(move |c| {
+                c.execute("UPDATE tasks SET status='done' WHERE id=?1", [&done])?;
+                Ok(c.execute("INSERT INTO task_runners(task_id, runner) VALUES(?1, 'mac')", [&done])?)
+            })
+            .await
+            .unwrap();
+        pair(false).await;
+        assert_eq!(count("SELECT COUNT(*) FROM task_runners").await, 2);
+        let token = pair(true).await;
+        assert_eq!(count("SELECT COUNT(*) FROM task_runners").await, 0);
+        assert_eq!(count("SELECT COUNT(*) FROM inbox WHERE kind='runner_reset'").await, 1);
+
+        let (s, b) = call_auth(&app, &format!("Runner {token}"), "POST", "/runner/cli", json!(null)).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert!(b.get("version").is_some(), "{b}");
+        let (s, _) = call_auth(&app, "Runner nope", "POST", "/runner/cli", json!(null)).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+
     async fn paired(app: &Router, name: &str) -> String {
         paired_both(app, name).await.0
     }

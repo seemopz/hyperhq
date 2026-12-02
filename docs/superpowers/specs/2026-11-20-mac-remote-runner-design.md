@@ -323,6 +323,44 @@ Xcode on the host is not copied into the VM in this change (the default image ha
 change does: stream it (`tar | ssh 'sudo tar -x'`); a `--dir` share breaks Xcode's symlinks
 (tested).
 
+**As built (S6, 2026-12-02)** – where it differs from the list above:
+
+- Owner's decisions: SIP is not required, `setup` says when it is off; macOS' automatic updates in
+  the VM are switched off (a new macOS comes with `upgrade --image`); there is no `mac sudo` (the
+  client has no admin credential; the switch comes with the runners page); Tart is the client's own
+  pinned copy.
+- The client's key goes into the VM through `tart exec` (guest agent), so the image's default
+  password is not used. After that, SSH reads keys from a root-owned file, runs no `~/.ssh/rc`, and
+  sets `ZDOTDIR=/var/empty`, so zsh reads no startup file of `admin`: both would run before the
+  client's commands, which carry `admin`'s password. (A locked `~/.zshenv` is not enough: zsh
+  prefers a compiled `.zshenv.zwc` beside it.)
+- The VM runs with `--no-clipboard`: a run could read what the owner copies on the Mac. This closes
+  Tart's clipboard channel (the guest agent's) and overrides the reason "Vanilla has no shared
+  clipboard" below: the owner cannot paste through it. Whether Screen Sharing shares a clipboard of
+  its own while `open` is in use is not verified.
+- Text from the VM loses its control characters before it reaches the owner's terminal.
+- `runner.log` is truncated by the runner above 10 MB. `newsyslog` renames the file, which launchd
+  keeps writing to.
+- The CLI is the npm package's native binary, checked against the registry's checksum and unpacked
+  by root. No `npm` runs as root (Homebrew's files belong to `admin`).
+- The privacy step takes no test screenshot, and `setup` runs no self-test that reports "ready":
+  neither can be done from outside the launcher yet.
+- `reset` pulls the image before it asks, so the list is what is there when the VM is deleted. A run
+  that starts while the question is open is not on it.
+- The list covers repositories in task folders and names other files in task and chat folders; it
+  does not look into submodules, and says so. Files git ignores are not listed.
+- A fresh VM files one inbox item per unfinished task that was bound to the runner.
+- Not changed after review: the Xcode images are pinned by tag, not digest (no digest was verified
+  against a downloaded image); the CLI's checksum comes from the same npm registry as the download
+  (it catches a broken download, not a registry that lies); `dscl` gets the new password as an
+  argument inside the VM, which happens while the VM has passwordless sudo and no runner yet.
+- `reset` cannot make the runner upload; it lists unpushed and uncommitted work, says when a run is
+  active and that results which did not reach HyperHQ are lost, and deletes only after a typed `yes`
+  (a VM this client did not create: the VM's name). Git looks at the repositories under a Seatbelt
+  profile that lets it start nothing, write nothing and reach no network. The image is downloaded
+  before the VM is deleted.
+- `open` prints how to get the password instead of handing it to Screen Sharing.
+
 ### Inside the VM
 
 ```

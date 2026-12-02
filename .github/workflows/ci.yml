@@ -37,9 +37,9 @@ jobs:
           # macOS job tests those paths against the real sandbox.
           if echo "$files" | grep -qE \
             -e '^crates/hyperhq/src/run/sandbox\.rs$' \
-            -e '^crates/hyperhq/src/runner/' \
+            -e '^crates/hyperhq/src/(runner|mac)/' \
             -e '^crates/hyperhq/src/worker/(runners|place|scheduler)\.rs$' \
-            -e '^crates/hyperhq/tests/(runner|launcher|ui)\.rs$' \
+            -e '^crates/hyperhq/tests/(runner|launcher|ui|mac)\.rs$' \
             -e '^mac/' \
             -e '^(crates/[^/]+/)?Cargo\.toml$' \
             -e '^(Cargo\.lock|rust-toolchain\.toml|\.github/workflows/ci\.yml)$'
@@ -79,8 +79,9 @@ jobs:
       - run: cargo clippy -p hyperhq --all-targets -- -D warnings
       # The runner tests start fake-claude and the real front and worker.
       - run: cargo build -p fake-claude -p hyperhq
-      - run: "cargo test -p hyperhq --lib -- sandbox:: runner::"
-      - run: cargo test -p hyperhq --test runner --test launcher --test ui
+      - run: "cargo test -p hyperhq --lib -- sandbox:: runner:: mac::"
+      # tests/mac.rs runs `hyperhq mac` against fake tart, ssh, security and sudo.
+      - run: cargo test -p hyperhq --test runner --test launcher --test ui --test mac
 
   audit:
     # Known advisories in Rust dependencies; accepted ones are listed in .cargo/audit.toml.

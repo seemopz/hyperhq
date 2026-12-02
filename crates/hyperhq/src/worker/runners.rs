@@ -237,6 +237,26 @@ pub fn pair(
     }))
 }
 
+/// The runner's VM is new: its tasks start again from origin, wherever they run next.
+pub fn unbind_tasks(c: &Connection, name: &str) -> anyhow::Result<()> {
+    // Only unfinished tasks are told: a binding outlives its task.
+    let tasks: Vec<String> = c
+        .prepare(
+            "SELECT r.task_id FROM task_runners r JOIN tasks t ON t.id=r.task_id
+             WHERE r.runner=?1 AND t.status NOT IN ('done', 'cancelled')",
+        )?
+        .query_map([name], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for task in &tasks {
+        let message = format!(
+            "Runner {name} was set up anew. What this task had only in the old VM is gone; its next run starts from origin."
+        );
+        super::store::upsert_inbox(c, "runner_reset", Some(task), None, &message)?;
+    }
+    c.execute("DELETE FROM task_runners WHERE runner=?1", [name])?;
+    Ok(())
+}
+
 /// The runner a token belongs to.
 pub fn by_token(c: &Connection, token: &str) -> anyhow::Result<Option<String>> {
     Ok(c.query_row(
