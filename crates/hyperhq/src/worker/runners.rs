@@ -56,6 +56,8 @@ pub struct Runner {
     pub root_last_poll_ms: Option<i64>,
     /// Whether a pairing went through (it has a token).
     pub paired: bool,
+    /// Its root helper still runs the command of a run that is over, until its next poll.
+    pub stopping_command: bool,
 }
 
 impl Runner {
@@ -156,11 +158,14 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Runner> {
         paired: r.get(6)?,
         root_last_poll_ms: r.get(7)?,
         sudo: r.get(8)?,
+        stopping_command: r.get(9)?,
     })
 }
 
 const COLUMNS: &str =
-    "name, labels, max_runs, paused, state, last_poll_ms, token_hash IS NOT NULL, root_last_poll_ms, sudo";
+    "name, labels, max_runs, paused, state, last_poll_ms, token_hash IS NOT NULL, root_last_poll_ms, sudo,
+     EXISTS(SELECT 1 FROM sudo_commands s JOIN runs r ON r.id=s.run_id
+            WHERE s.runner=runners.name AND s.state='running' AND r.status<>'running')";
 
 pub fn get(c: &Connection, name: &str) -> anyhow::Result<Option<Runner>> {
     Ok(
@@ -301,6 +306,10 @@ pub fn usable(r: &Runner, now: i64, allow_unsandboxed: bool, pinned: Option<&str
     }
     if !r.online(now) {
         return Err(format!("runner {} is offline", r.name));
+    }
+    // Only while the helper polls: one that is gone must not hold the runner for good.
+    if r.stopping_command && r.root_last_poll_ms.is_some_and(|t| now - t <= ONLINE_MS) {
+        return Err(format!("runner {} is still stopping an approved command", r.name));
     }
     let state = r.state.clone().unwrap_or_default();
     if state["home"].as_str().is_none_or(str::is_empty) {
@@ -545,6 +554,7 @@ pub(crate) mod tests {
 
     pub(crate) fn ready(name: &str, labels: &[&str], now: i64) -> Runner {
         Runner {
+            stopping_command: false,
             name: name.into(),
             labels: labels.iter().map(|s| s.to_string()).collect(),
             max_runs: 1,

@@ -1102,13 +1102,17 @@ never go through the runner, whose user and token runs may reach.
   decision wakes the agent, and the same call goes on with the request. A command starts only
   while its run is running and that run has called `request_sudo`.
 - **At most once**: handing a command out and marking it `running` is one statement. A command the
-  helper does not list in a poll is `done` with "may have run" and never goes out again. Right
+  helper does not list in a poll is `done` with "may have run" and never goes out again. Each
+  poll names the helper process and its number, so one that arrives late, or still waits after a
+  newer one, neither gives up nor takes a command. Right
   before it starts a command, the helper asks the server once more whether it still may.
 - **The result** counts as delivered only when `mcp-stdio` has written it to the CLI and confirmed
   it (`POST /mcp/ack`, with the id from the result's `_meta`). Until then (for a day) the same call
   returns the stored result and runs nothing, also with "agents may sudo". Two calls at once get the same one.
   If the CLI ends, or drops the call, after that but before it uses the result, the same call is a
   new request.
+- **A no** of a person answers the same call for a day, without a new request or notification,
+  until a person comments on the task. Another command text is a new request.
 - **The root helper** (`hyperhq runner --root`, a LaunchDaemon) has its own token (`ghq_rr_…`, from
   the pairing, valid only on `runner/root/*`) in the root-only folder `/usr/local/hyperhq/root`. It
   listens on nothing, takes only `https://` (unless `allow_http` is set, for tests) and never writes
@@ -1118,9 +1122,10 @@ never go through the runner, whose user and token runs may reach.
 - **Ending**: when the run is stopped or over, the runner is paired again or the helper stops, the
   command's group gets SIGTERM, and SIGKILL up to 10 s later. A process that left the group goes
   on. The cleanup after a run ends nothing and does not count as done while a command runs.
-  The runner looks again after the server has taken the exit report, before it starts new work. A
-  command that starts after that look, or a job already fetched, can still overlap with the other for
-  a short time.
+  The runner looks again after the server has taken the exit report, before it starts new work; a
+  second look waits for a cleanup that is going on. The server also gives the runner no new run
+  while the helper (polled in the last 60 s) still runs the command of a run that is over. A job
+  already fetched can still start its CLI beside the command for a short time.
 - **"Agents may sudo"** (`sudo` in `PATCH /runners/{name}`, off by default, admins only): a request
   is allowed without asking a person (audit entry `sudo.request` with `"auto": true`), and the runner
   takes one run at a time. If others still run there, a person is asked. It adds no sudoers rule.

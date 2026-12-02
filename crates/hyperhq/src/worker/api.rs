@@ -4101,6 +4101,10 @@ struct RootPoll {
     running: Option<String>,
     #[serde(default)]
     wait_ms: u64,
+    /// The helper process and its count of polls; an older helper sends neither.
+    helper: Option<String>,
+    #[serde(default)]
+    seq: u64,
 }
 
 /// The root helper's heartbeat. It answers with a command to run, or with `cancel` for the one
@@ -4108,6 +4112,14 @@ struct RootPoll {
 async fn root_poll(State(st): S, root: RootCaller, Json(b): Json<RootPoll>) -> ApiResult<Json<serde_json::Value>> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(b.wait_ms.min(POLL_WAIT_MAX_MS));
     let (name, running) = (root.name.clone(), b.running.clone());
+    // Whether no newer poll of the helper has arrived: one that is late or still waits must
+    // neither give up nor take a command.
+    let (board, of, helper, seq) = (st.sched.runners.clone(), root.name.clone(), b.helper.clone(), b.seq);
+    let newest = move || helper.as_ref().is_none_or(|h| board.root_poll(&of, h, seq));
+    let nothing = || Ok(Json(json!({"command": null, "cancel": false})));
+    if !newest() {
+        return nothing();
+    }
     // Only at the start: what another poll takes while this one waits is not lost.
     let lost = db(&st, move |c| {
         runners::record_root_poll(c, &name, now_ms())?;
@@ -4122,11 +4134,15 @@ async fn root_poll(State(st): S, root: RootCaller, Json(b): Json<RootPoll>) -> A
         tokio::pin!(woken);
         woken.as_mut().enable();
         let (name, token, running) = (root.name.clone(), root.token.clone(), b.running.clone());
-        let board = st.sched.runners.clone();
+        let (board, still) = (st.sched.runners.clone(), newest.clone());
         let (command, cancel) = db(&st, move |c| {
             // The runner may have been paired again or removed while this waited.
             if runners::by_root_token(c, &token)?.as_deref() != Some(name.as_str()) {
                 return Err(ApiError::Unauthorized);
+            }
+            // Asked here, where no other poll can take or give up in between.
+            if !still() {
+                return Ok((None, false));
             }
             Ok(match &running {
                 Some(id) => (None, super::sudo::cancelled(c, &board, &name, id)?),
