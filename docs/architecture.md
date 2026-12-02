@@ -1116,6 +1116,8 @@ script ran again.
 An agent on a remote runner (a macOS VM) calls `request_sudo(command, reason)`. Root's commands
 never go through the runner, whose user and token runs may reach.
 
+- **Who may ask**: only a run working on a task for its assignee. Mention, review and triage runs
+  do not get the tool, also with "agents may sudo": a later decision could not wake them.
 - **What a yes covers**: one run of one command text, for this agent, task and runner, within 24
   hours. It does not cover the files the command uses: a run can change a script in its folder
   after the yes, and the inbox says so. Only a person with `ManageCompany` can decide. The command

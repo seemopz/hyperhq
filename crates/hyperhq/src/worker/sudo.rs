@@ -780,6 +780,30 @@ mod tests {
         }
     }
 
+    /// A reviewer or a triaging lead is not the assignee: the wake of a decision would be dropped
+    /// and the task stay blocked, so they cannot ask for root and are told to comment instead.
+    #[tokio::test]
+    async fn no_request_in_review_and_triage_runs() {
+        for trigger in ["review", "triage"] {
+            let fx = mac(SHORT).await;
+            sql(
+                &fx,
+                &format!(
+                    "UPDATE runs SET trigger='{trigger}';
+                     UPDATE tasks SET assignee_agent_id=(SELECT id FROM agents WHERE name='helper');"
+                ),
+            )
+            .await;
+            let v = ask(&fx, &fx.token, "id").await;
+            assert_ne!(task_status(&fx).await, "blocked", "{trigger}");
+            let n: i64 = one(&fx, "SELECT COUNT(*) FROM approvals").await;
+            assert_eq!(n, 0, "{trigger}");
+            assert_eq!(v["isError"], true, "{trigger}: {v}");
+            assert!(text(&v).contains("comment"), "{trigger}: {v}");
+            assert!(!offered(&fx, &fx.token).await, "{trigger}");
+        }
+    }
+
     #[tokio::test]
     async fn request_sudo_is_offered_only_on_a_runner() {
         let fx = fx_with(SHORT).await;

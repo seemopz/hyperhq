@@ -54,7 +54,9 @@ const CHAT_TOOLS: &[&str] = &["get_task", "get_comments", "read_knowledge", "app
 impl RunCaller {
     /// The runner whose root helper this run may ask for a command.
     fn sudo_runner(&self) -> Option<&str> {
-        self.runner.as_deref().filter(|_| !self.chat && !self.mentioned)
+        // Not review or triage: the wake of a later decision is dropped for a non-assignee.
+        let own_task = !self.chat && !self.mentioned && !self.reviewing && !self.triaging;
+        self.runner.as_deref().filter(|_| own_task)
     }
 
     pub(super) fn actor(&self) -> Actor {
@@ -325,6 +327,13 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
     let task_id = arg_str(&args, "task_id").unwrap_or_else(|| caller.task_id.clone());
     match name {
         "request_sudo" => {
+            if caller.reviewing || caller.triaging {
+                return Err(ApiError::BadRequest(
+                    "This task is not yours to work on, so you cannot run root commands here; ask its assignee or a \
+                     person in a comment instead."
+                        .into(),
+                ));
+            }
             let runner = caller
                 .sudo_runner()
                 .ok_or_else(|| ApiError::BadRequest("Only runs on a Mac that work on a task can use this.".into()))?;
