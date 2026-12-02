@@ -1,17 +1,12 @@
 /* Dashboard: five tiles, then lists (needs attention, running now) beside narrow panes (budgets, recent).
    Phones: tiles two per row, list rows wrap their action under the text, 44 px touch targets. */
 .d-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
-.d-tile { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--raised); color: var(--fg); text-decoration: none; }
-.d-tile:hover { border-color: var(--line2); }
-.d-tile.t-warn { border-color: var(--warn-bg); }
-.d-tile.t-danger { border-color: var(--danger-bg); }
-.d-tile.t-warn:hover { border-color: var(--warn); }
-.d-tile.t-danger:hover { border-color: var(--danger); }
-.d-lab { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 12px; color: var(--fg2); }
-.d-lab.warn { color: var(--warn); } .d-lab.danger { color: var(--danger); }
-.d-kv { font-size: 26px; font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.d-tile { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--st) 32%, var(--panel)); border-left: 3px solid var(--st); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--st) 9%, var(--panel)); color: var(--fg); text-decoration: none; }
+.d-tile:hover { border-color: var(--st); }
+.d-lab { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 12px; color: var(--st); }
+.d-kv { font-size: 26px; font-weight: 600; line-height: 1.2; color: var(--st); font-variant-numeric: tabular-nums; }
 .d-meta { font-family: var(--mono); font-size: 12px; color: var(--fg3); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.d-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--sky); }
+.d-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--st); }
 
 .d-list { list-style: none; margin: 0; padding: 0; }
 .d-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 11px 16px; border-bottom: 1px solid var(--line-soft); }

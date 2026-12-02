@@ -170,10 +170,10 @@ export function Dashboard() {
   const oldest = Math.min(...o.waiting.map((e) => e.ms).filter(Boolean));
   const taskTitle = (id: string | null) => (id ? inbox.tasks.get(id)?.title ?? "a task" : null);
 
-  const tile = (url: string, label: React.ReactNode, value: React.ReactNode, meta: string, tone = "") => (
-    <a className={`d-tile${tone ? ` t-${tone}` : ""}`} href={url}>
-      <span className={`d-lab ${tone}`}>{label}</span>
-      <span className={`d-kv ${tone}`}>{value}</span>
+  const tile = (status: string, url: string, label: React.ReactNode, value: React.ReactNode, meta: string) => (
+    <a className="d-tile" data-status={status} href={url}>
+      <span className="d-lab">{label}</span>
+      <span className="d-kv">{value}</span>
       <span className="d-meta">{meta}</span>
     </a>
   );
@@ -217,15 +217,14 @@ export function Dashboard() {
       <Pane name="tiles" title="dashboard" h1 className="full" aside={`today · ${head}`}>
         <ErrorLine error={error} />
         <div className="d-tiles">
-          {tile(href({ view: "agents" }), <><span className="d-dot" aria-hidden="true" />running</>, live.length,
-            `+${queue.length} queued${live.length ? ` · ${[...busy].map(agentName).join(", ")} busy` : ""}`, live.length ? "sky" : "")}
-          {tile(href({ view: "inbox" }), "◷ waiting for people", o.waiting.length, o.waiting.length && oldest < Infinity ? `oldest ${ago(oldest, now)}` : "nothing waits", o.waiting.length ? "warn" : "")}
-          {tile(href({ view: "board" }), "✕ failed or stuck", o.failing.length + o.stuck.length,
+          {tile("in_progress", href({ view: "agents" }), <><span className="d-dot" aria-hidden="true" />running</>, live.length,
+            `+${queue.length} queued${live.length ? ` · ${[...busy].map(agentName).join(", ")} busy` : ""}`)}
+          {tile("blocked", href({ view: "inbox" }), "◷ waiting for people", o.waiting.length, o.waiting.length && oldest < Infinity ? `oldest ${ago(oldest, now)}` : "nothing waits")}
+          {tile("failed", href({ view: "board" }), "✕ failed or stuck", o.failing.length + o.stuck.length,
             // What they hold up first: the tile cuts the line short.
-            [blocksText(o.blocked.size), `${o.failing.length} failed run${o.failing.length === 1 ? "" : "s"}`, `${o.stuck.length} blocked`].filter(Boolean).join(" · "),
-            o.failing.length + o.stuck.length ? "danger" : "")}
-          {tile(href({ view: "board" }), <span className="ok">✓ done today</span>, o.done.length, o.done.map((t) => t.title).join(" · ") || "nothing yet")}
-          {tile(href({ view: "costs" }), "tokens this month",
+            [blocksText(o.blocked.size), `${o.failing.length} failed run${o.failing.length === 1 ? "" : "s"}`, `${o.stuck.length} blocked`].filter(Boolean).join(" · "))}
+          {tile("done", href({ view: "board" }), "✓ done today", o.done.length, o.done.map((t) => t.title).join(" · ") || "nothing yet")}
+          {tile("in_review", href({ view: "costs" }), "tokens this month",
             company && company.monthly_tokens > 0 ? `${percent(company.used, company.monthly_tokens)} %` : tok(total.tokens),
             `${company && company.monthly_tokens > 0 ? `${tok(company.used)} of ${tok(company.monthly_tokens)}` : "no company budget"} · ~${usd(total.cost_usd)}`)}
         </div>

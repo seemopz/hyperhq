@@ -1,16 +1,16 @@
 /* TTY look, reworked: a slim shell bar on top, a quiet nav column, cards as panes with one header style, the status line at the bottom.
    Text reads in Inter; mono is the accent (pane headers, keys, meta, status line, code). Dark only.
-   Violet is the accent, sky blue means live and nothing else; the focused pane gets a violet edge and marker. */
+   Violet is the accent, sky blue means live; the board and the dashboard tiles add one colour per status (--st-*). The focused pane gets a violet edge. */
 @font-face { font-family: "JetBrains Mono"; src: url("/fonts/jetbrains-mono-latin.woff2") format("woff2"); font-weight: 100 800; font-display: swap; }
 @font-face { font-family: Inter; src: url("/fonts/inter-latin.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
 :root {
-  --bg: #0f0f14; --panel: #16161d; --raised: #1e1e27; --sunk: #0b0b0f;
-  --line: #2a2a36; --line-soft: #20202a; --line2: #4a4a5c;
-  --fg: #ececf3; --fg2: #b0b0c0; --fg3: #8e8ea3;
-  --vio: #a274ff; --vio-bg: #221a3d; --vio-line: #5b45a3; --on-vio: #121218;
+  --bg: #0d0d12; --panel: #191922; --raised: #22222e; --sunk: #0f0f15;
+  --line: #383848; --line-soft: #2a2a38; --line2: #5a5a72;
+  --fg: #eeeef5; --fg2: #bbbbca; --fg3: #9696ac;
+  --vio: #a274ff; --vio-bg: #2a1f4b; --vio-line: #5b45a3; --on-vio: #121218;
   --sky: #5cc8ff; --sky-bg: #0f2a3b;
   --warn: #ffb454; --warn-bg: #3a2a10; --danger: #ff7d7d; --danger-bg: #3d1717; --ok: #7ee0a8;
-  --glow-a: rgba(162, 116, 255, 0.08); --glow-b: rgba(92, 200, 255, 0.06);
+  --st-open: #dc9cc4; --st-prog: #70bbe0; --st-rev: #a690e4; --st-block: #dfaa68; --st-done: #7fcca0;
   --backdrop: rgba(6, 6, 10, 0.6);
   /* Pixel avatars (web/src/bot.ts): eight ramps of main, light, dark, darkest; grey for paused agents. */
   --bot-0: #a274ff #c9adff #6b4bb0 #3d2a6b; --bot-1: #5cc8ff #a8e3ff #3a86ad #1e4a63;
@@ -31,7 +31,6 @@
 html, body { height: 100%; }
 html { scroll-padding-bottom: var(--status-h, 32px); }
 body { margin: 0; background: var(--bg); color: var(--fg); font-family: var(--sans); font-size: 14px; line-height: 1.5; }
-body::before { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none; background: radial-gradient(900px 560px at 0% 0%, var(--glow-a), transparent 70%), radial-gradient(820px 520px at 100% 100%, var(--glow-b), transparent 70%); }
 #root { min-height: 100%; display: flex; flex-direction: column; }
 a { color: inherit; }
 button, input, textarea, select { font: inherit; color: inherit; }
@@ -76,15 +75,13 @@ label > input, label > select, label > textarea { color: var(--fg); }
 /* Panes: a native fieldset whose legend is lifted out of the border (float) into a header row, the same on every pane.
    Header: a marker square, the title in mono. The page's main pane (h1) reads larger. Only the innermost focused pane lights up. */
 .pane { margin: 0; min-width: 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); padding: 0 16px 16px; display: flex; flex-direction: column; gap: 12px; }
-.pane > legend { float: left; display: flex; align-items: center; gap: 8px; width: calc(100% + 32px); margin: 0 -16px; padding: 10px 16px; border-bottom: 1px solid var(--line-soft); font-family: var(--mono); font-size: 12px; line-height: 1.4; color: var(--fg2); }
-.pane > legend::before { content: ""; flex: none; width: 6px; height: 6px; background: var(--line2); }
+.pane > legend { float: left; display: flex; align-items: center; gap: 8px; width: calc(100% + 32px); margin: 0 -16px; padding: 10px 16px; border-bottom: 1px solid var(--line-soft); border-radius: var(--radius) var(--radius) 0 0; background: var(--raised); font-family: var(--mono); font-size: 13px; line-height: 1.4; color: var(--fg); }
+.pane > legend::before { content: ""; flex: none; width: 10px; height: 10px; background: var(--vio); }
 .pane > legend > h1, .pane > legend > h2 { display: inline; font: inherit; min-width: 0; }
 .pane > legend > h1 { font-size: 14px; font-weight: 600; color: var(--fg); }
-.pane > legend > .legend-r { margin-left: auto; color: var(--fg3); }
+.pane > legend > .legend-r { margin-left: auto; color: var(--fg3); font-size: 12px; }
 .pane > legend > .legend-r a { color: var(--vio); text-decoration: none; }
 .pane:focus-within:not(:has(.pane:focus-within)) { border-color: var(--vio-line); }
-.pane:focus-within:not(:has(.pane:focus-within)) > legend::before { background: var(--vio); }
-.pane:focus-within:not(:has(.pane:focus-within)) > legend { color: var(--fg); }
 .pane:focus { outline: none; }
 /* A pane inside a pane is a quiet box: no fill, a soft frame. */
 .pane .pane { background: none; border-color: var(--line-soft); }
@@ -130,7 +127,7 @@ form.pane-form { display: contents; }
 .navgroups { display: flex; flex-direction: column; gap: 18px; min-height: 100%; font-family: var(--mono); font-size: 13px; }
 .navgrp { display: flex; flex-direction: column; gap: 2px; }
 .navgrp.navfoot { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line-soft); }
-.navh { display: flex; align-items: center; gap: 8px; padding: 0 10px 4px; font-size: 11px; font-weight: 500; letter-spacing: .08em; text-transform: uppercase; color: var(--fg3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.navh { display: flex; align-items: center; gap: 8px; padding: 0 10px 4px; font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--vio); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fold > summary.navh { cursor: pointer; list-style: none; }
 .fold > summary.navh::-webkit-details-marker { display: none; }
 .fold > summary.navh::after { content: "▸"; order: -1; }
@@ -156,8 +153,8 @@ form.pane-form { display: contents; }
 .navgrp .k { flex: none; min-width: 18px; padding: 0 4px; text-align: center; border: 1px solid var(--line); border-radius: var(--radius-xs); color: var(--fg3); font-size: 11px; line-height: 16px; }
 .navgrp .n, .navh .n { flex: none; padding: 0 6px; border-radius: var(--radius-pill); background: var(--vio-bg); color: var(--vio); font-size: 12px; }
 .navgrp a:hover:not([aria-current="page"]), .navgrp .navbtn:hover { background: var(--raised); color: var(--fg); }
-.navgrp a[aria-current="page"] { background: var(--vio-bg); color: var(--fg); box-shadow: inset 2px 0 var(--vio); }
-.navgrp a[aria-current="page"] .k { border-color: var(--vio-line); color: var(--vio); }
+.navgrp a[aria-current="page"] { background: var(--vio); color: var(--on-vio); font-weight: 700; }
+.navgrp a[aria-current="page"] .k { border-color: var(--on-vio); color: var(--on-vio); }
 @media (pointer: coarse) { .navgrp .k { display: none; } }
 
 /* Status line: always at the bottom edge, keys of this page, live info on the right. */
@@ -181,6 +178,7 @@ dialog.modal > .pane > legend { width: calc(100% + 40px); margin-inline: -20px; 
 /* The menu drawer: full height at the left edge, the nav groups inside. */
 dialog.modal.drawer { margin: 0; width: min(288px, 86vw); height: 100dvh; max-height: none; }
 dialog.modal.drawer > .pane { min-height: 100%; border-radius: 0; border-width: 0 1px 0 0; padding-bottom: 12px; }
+dialog.modal.drawer > .pane > legend { border-radius: 0; }
 dialog.modal.drawer .navgroups { min-height: 0; flex: 1; }
 .help table td:first-child { width: 14ch; color: var(--vio); font-family: var(--mono); }
 .toast { position: fixed; right: var(--gutter-r); bottom: calc(var(--status-h, 32px) + 12px); display: flex; gap: 12px; align-items: center; max-width: calc(100vw - 32px); background: var(--raised); border: 1px solid var(--line2); border-radius: var(--radius); padding: 8px 14px; z-index: 20; }
@@ -277,14 +275,22 @@ td { padding: 9px 10px; border-bottom: 1px solid var(--line-soft); vertical-alig
 .pane.flush > .tools { padding: 10px 16px; }
 .kfilter { flex: 0 1 260px; min-width: 0; }
 .kscroll { position: relative; overflow-x: auto; }
+/* Status colour of a board column or dashboard tile. */
+[data-status="open"] { --st: var(--st-open); }
+[data-status="in_progress"] { --st: var(--st-prog); }
+[data-status="in_review"] { --st: var(--st-rev); }
+[data-status="blocked"] { --st: var(--st-block); }
+[data-status="done"] { --st: var(--st-done); }
+[data-status="cancelled"] { --st: var(--fg3); }
+[data-status="failed"] { --st: var(--danger); }
 /* Columns are lanes on the sunk ground, cards are raised tiles in them. */
 .kanban { display: grid; gap: 10px; padding: 12px; min-width: 900px; grid-template-columns: repeat(var(--cols, 5), minmax(170px, 1fr)); }
-.kcol { display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 8rem; padding: 0 0 8px; border-radius: var(--radius); background: var(--sunk); }
+.kcol { display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 8rem; padding: 0 0 8px; border-top: 3px solid var(--st); border-radius: var(--radius); background: color-mix(in srgb, var(--st) 6%, var(--sunk)); }
 .kcol.over { background: var(--vio-bg); outline: 1px dashed var(--vio); outline-offset: -1px; }
-.kcol h2 { padding: 10px 12px 2px; font-family: var(--mono); font-size: 11px; font-weight: 500; letter-spacing: .08em; text-transform: uppercase; color: var(--fg3); }
-.kcard { display: flex; flex-direction: column; gap: 4px; margin-inline: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--raised); text-decoration: none; }
+.kcol h2 { padding: 10px 12px 2px; font-family: var(--mono); font-size: 13px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--st); }
+.kcard { display: flex; flex-direction: column; gap: 4px; margin-inline: 8px; padding: 10px 12px; border: 1px solid var(--line); border-left: 3px solid var(--st); border-radius: var(--radius-sm); background: var(--raised); text-decoration: none; }
 .kcard[draggable="true"] { cursor: grab; }
-.kcard:hover:not([aria-current="true"]) { border-color: var(--line2); }
+.kcard:hover:not([aria-current="true"]) { border-color: var(--line2); border-left-color: var(--st); }
 .kcard[aria-current="true"] { border-color: var(--vio); box-shadow: inset 2px 0 var(--vio); }
 .kcard .row { gap: 8px; align-items: baseline; }
 .kcard .avatar { align-self: center; }
