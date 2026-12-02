@@ -1,6 +1,8 @@
 //! The run's briefing: what the agent needs to start, capped in size. More is fetched on demand
 //! through HyperHQ's MCP tools (spec §6.2).
 
+use std::borrow::Cow;
+
 pub const BRIEFING_CAP: usize = 32 * 1024;
 pub const COMMENT_CAP: usize = 4 * 1024;
 pub const LAST_COMMENTS: usize = 10;
@@ -29,6 +31,46 @@ fn cut(s: &str, max: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+/// The backtick fence `text` leaves open: where it starts and how long it is.
+// shortcut: backtick fences only (what a webhook's data section uses), add ~~~ if data ever gets one.
+fn open_fence(text: &str) -> Option<(usize, usize)> {
+    let mut open = None;
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let rest = line[indent..].trim_end();
+        let tail = rest.trim_start_matches('`');
+        let ticks = rest.len() - tail.len();
+        if indent <= 3 && ticks >= 3 {
+            match open {
+                None if !tail.contains('`') => open = Some((at, ticks)),
+                Some((_, n)) if tail.is_empty() && ticks >= n => open = None,
+                _ => {}
+            }
+        }
+        at += line.len();
+    }
+    open
+}
+
+/// `cut` for Markdown: a cut never leaves a fence open, so what follows is not read as fenced data.
+fn cut_markdown(s: &str, max: usize) -> Cow<'_, str> {
+    let short = cut(s, max);
+    if short.len() == s.len() {
+        return short.into();
+    }
+    let Some((start, ticks)) = open_fence(short) else {
+        return short.into();
+    };
+    let close = format!("\n{}", "`".repeat(ticks));
+    let body = cut(short, max.saturating_sub(close.len()));
+    // No room to close it: leave the whole fence out.
+    if body.len() < start + ticks {
+        return s[..start].into();
+    }
+    format!("{body}{close}").into()
 }
 
 /// Why this run was woken, where the task text alone does not say it.
@@ -170,9 +212,8 @@ pub fn build(task: &TaskView, comments: &[CommentView], cap: usize) -> String {
     out.push_str(&format!("# Task\n\nTask id: {}\n\n## {}\n\n", task.id, task.title));
     let reserve = TRUNCATED.len() + 2;
     let desc_room = cap.saturating_sub(out.len() + reserve) / 2;
-    let desc = cut(&task.description, desc_room);
-    out.push_str(desc);
-    let mut truncated = desc.len() < task.description.len() || comments.len() > LAST_COMMENTS;
+    out.push_str(&cut_markdown(&task.description, desc_room));
+    let mut truncated = task.description.len() > desc_room || comments.len() > LAST_COMMENTS;
     out.push_str("\n\n");
 
     if !comments.is_empty() {
@@ -182,14 +223,14 @@ pub fn build(task: &TaskView, comments: &[CommentView], cap: usize) -> String {
         let mut room = cap.saturating_sub(out.len() + reserve);
         let mut kept = Vec::new();
         for c in recent.iter().rev() {
-            let body = cut(&c.body, COMMENT_CAP);
+            let body = cut_markdown(&c.body, COMMENT_CAP);
             let when = crate::worker::usage::utc_minute(c.created_ms);
             let block = format!("### {} ({when})\n\n{}\n\n", c.author, body);
             if block.len() > room {
                 truncated = true;
                 break;
             }
-            truncated |= body.len() < c.body.len();
+            truncated |= c.body.len() > COMMENT_CAP;
             room -= block.len();
             kept.push(block);
         }
@@ -312,6 +353,56 @@ mod tests {
         assert!(b.contains(TRUNCATED));
         assert!(b.contains("# Task") && b.contains("## Title"));
         assert!(b.contains("### a499"), "newest comment kept");
+    }
+
+    /// A fenced section of outside data, as a routine writes it.
+    fn fenced(data: &str, fence: &str) -> String {
+        format!("## Data from the webhook\n\n{fence}\n{data}\n{fence}")
+    }
+
+    /// Whether the line `needle` stands inside a backtick fence.
+    fn in_fence(text: &str, needle: &str) -> bool {
+        let mut open = 0;
+        for line in text.lines() {
+            if line.starts_with(needle) {
+                return open > 0;
+            }
+            let ticks = line.len() - line.trim_start_matches('`').len();
+            if open == 0 && ticks >= 3 {
+                open = ticks;
+            } else if open > 0 && ticks >= open && ticks == line.len() {
+                open = 0;
+            }
+        }
+        panic!("{needle} is missing in {text}");
+    }
+
+    #[test]
+    fn cut_comment_keeps_its_fence_closed() {
+        let data = fenced(&"x\n".repeat(COMMENT_CAP), "````");
+        let b = build(&t("T", "D"), &[c(&data, 1), c("from a person", 2)], BRIEFING_CAP);
+        assert!(b.contains(TRUNCATED));
+        assert!(!in_fence(&b, "### a2"), "{b}");
+        assert!(b.contains("x\n"), "the data is still shown");
+    }
+
+    #[test]
+    fn cut_description_keeps_its_fence_closed() {
+        let data = fenced(&"x\n".repeat(BRIEFING_CAP), "```");
+        let b = build(&t("T", &data), &[c("from a person", 1)], BRIEFING_CAP);
+        assert!(b.len() <= BRIEFING_CAP, "{}", b.len());
+        assert!(!in_fence(&b, "## Recent comments"), "{b}");
+    }
+
+    #[test]
+    fn a_fence_too_long_to_close_is_left_out() {
+        for n in [3_000, 20_000] {
+            let ticks = "`".repeat(n);
+            let data = fenced(&ticks, &format!("{ticks}`"));
+            let b = build(&t("T", "D"), &[c(&data, 1), c("from a person", 2)], BRIEFING_CAP);
+            assert!(!in_fence(&b, "### a2"), "{n}");
+            assert!(!b.contains("````"), "{n}");
+        }
     }
 
     #[test]
