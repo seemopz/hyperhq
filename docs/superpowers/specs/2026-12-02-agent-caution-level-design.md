@@ -89,13 +89,18 @@ Remote runner jobs build their arguments from the same adapter, so they follow.
   **stored** input as `updatedInput`; for a denied call it answers `deny` with the person's reason;
   otherwise it answers nothing. The `allow` overrides both the classifier and manual mode, so only
   what the person saw runs.
-- Match: Bash on `command`, `run_in_background`, `timeout` (`description` ignored), valid 24 h. Edit,
-  Write, NotebookEdit on the file path, used once. Others on the whole input, 24 h.
+- Match: Bash on `command`, `run_in_background`, `timeout` (`description` ignored). Edit, Write,
+  NotebookEdit on the file path. Others on the whole input.
+- A decision, yes or no, holds 24 h. A Bash yes and a file tool's decision are used once; a Bash no
+  and the decisions of other tools may be used again. A file yes the woken run did not use ends with
+  that run (kept if it fails and is retried).
+- A hook HyperHQ cannot answer denies the call: the CLI would run it otherwise.
 - The wake note lists the decided, unused calls: tool plus command or file path. If the stored input
   replaces a different one, the agent is not told by the CLI, so the note says to re-read the file.
 - The hook must not answer in chats and mention runs.
 - `ask` rules win over the hook: such a call still reaches `approve`, with the hook's stored input.
-  So `approve` uses the same matching function as the hook (replacing today's exact-input hash).
+  So `approve` uses the same matching function as the hook (replacing today's exact-input hash), and
+  a yes the hook spent stays available to the prompt of the same call (`tool_use_id`).
   `deny` rules also win and stay final.
 - No `allow` rules are written for approvals.
 
@@ -111,9 +116,11 @@ Remote runner jobs build their arguments from the same adapter, so they follow.
   unasked. Plan approval, mail drafts, gates and `request_sudo` still apply.
 - The mask over `.claude/` is what keeps a repository's hooks out; a test must pin it.
 - Bypass needs a sandboxed run (bubblewrap, or the Mac runner's Seatbelt profile). With
-  `sandbox = "off"` the agent runs as `auto` and a notice says so.
+  `sandbox = "off"`, or on a runner that reports no sandbox, the agent runs as `auto` and a notice
+  says so.
 - Templates for personal agents may not carry `bypass`.
-- Chats and mention runs of a `bypass` agent run in `auto`: nothing there may run unasked.
+- Chats, mention, review and triage runs of a `bypass` agent run in `auto`: nothing there may run
+  unasked, and a reviewer would otherwise run another agent's code unchecked.
 
 ### 6. Docs and tests
 
@@ -139,6 +146,8 @@ Confirmed (each case ran once):
   block matters.
 - `updatedInput` is executed: from the permission tool (Bash, Write, Edit) and from an `mcp_tool`
   `PreToolUse` hook (Bash, Write). `${tool_input}` arrives as a JSON string.
+- For a call an `ask` rule prompts for, the `PreToolUse` hook (`${tool_use_id}`) and the permission
+  tool receive the same `tool_use_id`.
 - `manual`: Write, Edit, non-read-only Bash, WebFetch and connector tools reach the permission tool;
   `ls`, `cat` and file reads do not. The stream reports the mode as `default`.
 - The repository's `permissions.allow` was ignored because the folder was untrusted (the spike used

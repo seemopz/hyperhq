@@ -245,7 +245,7 @@ Notices show a kind, a message, a count if it happened several times, **Open tas
 | **run failed** | The runs failed as often as the agent's retry rule allows. The task is `blocked`. | Fix the cause, then set the task to `open` or comment to wake the agent. |
 | **auth failure** | A stored credential was refused: runs use the next one and try the refused one again every 30 minutes, and the notice names both. With none left, or when the CLI's own login expired, the task is `blocked`. | If it stays refused, an admin replaces the credential (see [Claude access](#claude-access)); a blocked task is then reopened. |
 | **credential exhausted** | A run found the credit of an API key used up. The notice says which credential runs use now, or that none is left and runs wait. | Add credit and click **Use again** under [Claude access](#claude-access) (or on the department's page), or add another credential. |
-| **bypass refused** | An agent with `permission_mode: bypass` ran on a server without the sandbox, so the run was in `auto`. | Turn the sandbox on, or change the agent's mode. |
+| **bypass refused** | An agent with `permission_mode: bypass` ran on a server or runner without a sandbox, so the run was in `auto`. | Turn the sandbox on, or change the agent's mode. |
 | **connector missing** | A connector an agent should get is not available. | An admin fixes the connector or the agent. |
 | **secret not granted** | A run started without a secret: the agent lists one that is not granted to it or does not exist, or it should get `GITHUB_TOKEN` and the merge-less twin is missing. The notice says which. | An admin sets or grants the secret (see [Secrets](#secrets)), or removes it from the agent. |
 | **dependency cancelled** | A task this one waits for was cancelled. This task is `blocked`. | Remove the dependency or cancel this task. |
@@ -620,13 +620,13 @@ Each agent has a `permission_mode`. Its [rights](#rights-may_) apply on top. An 
 
 **What a yes covers.** One agent on one task:
 
-- A command: the same command with the same `run_in_background` and `timeout`, for 24 hours. Its description may differ.
-- A file edit (`Edit`, `Write`, `NotebookEdit`): the same file, once, within 24 hours. A newer request for the same file replaces an undecided card.
+- A command: the same command with the same `run_in_background` and `timeout`, once, within 24 hours. Its description may differ. Running it again asks again.
+- A file edit (`Edit`, `Write`, `NotebookEdit`): the same file, once, within 24 hours. A newer request for the same file replaces an undecided card. If the woken run ends without using the yes, it is gone (a run that failed and is retried keeps it).
 - Any other tool: exactly the same input, for 24 hours.
 
-What runs is the input shown on the card, even if the agent wrote something else the second time. A **Deny** of a command or another tool stays for that agent and task; a denied file edit is refused once.
+What runs is the input shown on the card, even if the agent wrote something else the second time. A **Deny** of a command or another tool holds for 24 hours for that agent and task; a denied file edit is refused once. If HyperHQ cannot check a call against your decisions, the call is refused.
 
-**`bypass` needs a sandbox** (bubblewrap on the server, or the runner's own). On a server without it the run is in `auto`, with a **bypass refused** notice. Remote hosts reached over SSH are never sandboxed. Chats, and runs where the agent was only @mentioned, are in `auto`.
+**`bypass` needs a sandbox** (bubblewrap on the server, or the runner's own). On a server or runner without it the run is in `auto`, with a **bypass refused** notice. Remote hosts reached over SSH are never sandboxed. Chats, runs where the agent was only @mentioned, review runs and a lead's triage runs are in `auto`.
 
 **Chats, mention runs, review runs and a lead's triage runs** file no approval cards, in any mode: what would need a yes is refused, and the agent is told to ask in a comment. These agents are not the task's assignee, so a decision could not wake them.
 
@@ -1213,7 +1213,7 @@ The UI shows some buttons to people who may not use them. The action then fails 
 
 ### Other limits
 
-- An allowance in an approval card holds for 24 hours (for a file edit: once). After that the same action asks again.
+- A yes on an approval card holds for 24 hours, for a command or a file edit only once. After that the same action asks again.
 - `rm` of a critical path (such as `/` or the home folder) is a check of the CLI that no hook can approve: its card is information only, and Allow does not make it run. This comes from the CLI's documentation and is untested.
 - Agents are not told whether a mail draft was sent.
 - Task folders are removed 14 days after `done` or `cancelled`; run protocols after 60 days. Results stay.
