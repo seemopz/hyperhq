@@ -9,6 +9,9 @@ Agents on a Mac runner can start apps and take screenshots, but cannot operate t
 fails inside the sandbox. The Accessibility API works there, with the launcher's grant
 (`docs/spikes/mac-runner-vm.md`).
 
+Limit found on the VM (2026-12-02): a run does not see the apps inside the iOS Simulator on its
+own (`docs/spikes/mac-runner-vm.md`).
+
 Non-goals: drag, scroll, right-click, mouse clicks at coordinates, waiting for elements, a scripting
 language, driving anything on the server or on the owner's Mac.
 
@@ -95,7 +98,4 @@ so it is no way to enter secrets.
   on a made-up tree. The real binary is only called for usage errors and for an app that does not
   exist, so no test touches the developer's apps.
 - On `hq-ios`, with the owner's OK: inside a real sandboxed run under the launcher (a script stands
-  in for the CLI). Reading, `click` and `set` on a small test app and on an app in the iOS Simulator.
-- **Open until that test:** whether key events (`type`, `key`) arrive from inside the sandbox. This
-  was never tried. If they do not, S5b ships without those two commands, and `MAC_NOTE` says to use
-  `ui set`.
+  in for the CLI), done 2026-12-02. Key events arrive; results in `docs/spikes/mac-runner-vm.md`.

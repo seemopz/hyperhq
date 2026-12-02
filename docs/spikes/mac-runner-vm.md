@@ -179,7 +179,50 @@ Not tested: a stop during a real `brew` download or install, a process's groups 
 itself as the link, a lost answer on the VM, "agents may sudo", HTTPS, and with the real CLI
 anything but that one run (a request nobody answers, a denial, a stop).
 
+## `hyperhq ui` on the VM (S5b, 2026-12-02)
+
+`hyperhq-ui` from `feat/runner-ui`, called by path from a folder in `~admin` (not installed into
+`/usr/local`; that `hyperhq ui` finds it next to the binary is tested in CI). The S5 runner and
+launcher, a test server on the Mac that listened only on the VM network (plain HTTP), and a script
+standing in for the `claude` CLI that ran commands inside one sandboxed run. A small SwiftUI app
+wrote what it received to a file. macOS 27.2, SIP off.
+
+| Question | Result |
+|---|---|
+| Key events from inside the sandbox | **arrive** (`ui type`, `ui key`), also with another app in front. Menu shortcut `cmd+k` and `cmd+a`, `tab`, `return`, `delete` work |
+| Text | `Grüße €😀 日本 "q"` arrived exactly; a newline submits a field |
+| `ui tree` | 0.05 s `apps`, 0.4 s the test app, 1.7 s System Settings (180 lines), 2.2 s Finder (139 lines), 7 s Device Hub. No app was reported as not answering |
+| `ui click` | buttons and menu items press. A text field has no press action: **changed** so that it gets the keyboard focus |
+| `ui set` | showed the new value, but **a SwiftUI app did not take it over** unless the field had the focus: `set` now focuses first |
+| Two fields without a title | looked the same: **changed**, the placeholder is shown and part of the ref |
+| Stale ref, not pressable element | refused with a message |
+| iOS Simulator (Xcode 27.2 calls the app "Device Hub") | **not from a run alone:** `ui tree` shows Device Hub's own controls, not the iOS app on the screen (6 tries over 30 s on a freshly booted simulator) |
+
+**The iOS elements and the sandbox.** After one query by an unsandboxed process with the grant (the
+guest agent), the same run listed them (e.g. `Button id="com.apple.settings.general"`). Pressing
+them was not tried. From a fresh state, such a process under `(allow default)` got them on its third
+query (about 8 s); with the run's own profile it did not in five, nor in sandboxes that only denied
+signals (four) or writes (four). Those two were not followed by a control, so which rule matters is
+**not known**. No denial for the client showed in the sandbox log. `MAC_NOTE` says that clicking and
+typing do not work inside the Simulator.
+
+**Load.** After three boots of the iOS simulator in this session the VM's load average was above
+500 (about 125 runnable simulator processes), and one `tree` call did not return. `simctl shutdown
+all` brought the load down. The cause was not examined. The Mac's free space fell from 50 to 19 GB
+while the VM ran.
+
+Not tested: a run with the real `claude` CLI calling `hyperhq ui`, the installed layout in
+`/usr/local/hyperhq/bin`, pressing anything inside the Simulator, an XCUITest, apps other than the
+test app (the others were only read), and two apps with the same name.
+
 ## Left in the VM
+
+After S5b: `~admin/hyperhq-install/s5b` has `hyperhq-ui`, the test app, the stand-in, a probe
+program and the scripts that were run (`q/`). `~admin/hyperhq/runner.toml` and `token` are the S5
+ones again (copies as `*.before-s5b`). The S5b task, memory and results folders are still there,
+and `/tmp/s5b-app.log` unless macOS removed it. Booted simulators were shut down. The launcher was
+opened by hand and quit; the LaunchAgent and the root helper stayed disabled. Nothing was installed
+as root, and the VM was shut down from inside.
 
 After S5: the new runner in `/usr/local/hyperhq/bin/hyperhq` (the one before is
 `/usr/local/hyperhq-vmtest/backup-s5/hyperhq`) and the stand-in in `/usr/local/hyperhq-vmtest/s5`.

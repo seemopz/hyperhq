@@ -4603,6 +4603,7 @@ mod tests {
         for said in [
             "/usr/local/hyperhq/bin/hyperhq ui",
             "ui tree <app>",
+            "cannot click or type inside the iOS Simulator",
             "brew install",
             "npm install -g --prefix",
         ] {

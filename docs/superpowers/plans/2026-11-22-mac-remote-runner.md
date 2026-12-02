@@ -905,6 +905,9 @@ A `hyperhq` subcommand that agents on a runner use to read, click and type throu
 Accessibility API (System Events fails in the sandbox). Write a short design first: commands,
 output and how to address elements. Test typing on the VM. Then update `MAC_NOTE`.
 
+**Done (2026-12-02):** `2026-12-02-mac-runner-ui-design.md`; results in
+`docs/spikes/mac-runner-vm.md`. Open: the apps inside the iOS Simulator.
+
 ## S6: Mac client (`feat/mac-client`) – outline
 
 From S5b: setup and `upgrade` install `hyperhq-ui` next to the runner (root-owned); without it

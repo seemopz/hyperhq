@@ -57,7 +57,9 @@
      - A poll that arrives late can make the server give up a newer command, which is then stopped partway (nothing runs twice).
      - After a denial an agent can ask again at once, and the admins are notified each time.
      - New work can overlap with an approved command for a short time (limits in the plan, Task 5.7). With `max_runs` above 1, a cleanup lock of its own would keep the second look from being skipped.
-   - [ ] S5b click command for agents · S6 `hyperhq mac` · S7 runners page and docs
+   - [x] S5b `hyperhq ui`: agents on a runner read, click and type through the Accessibility API (Swift helper `mac/ui`); tested on the VM with a stand-in for the CLI
+   - [ ] `hyperhq ui` does not reach into the iOS Simulator on its own: the elements appear only after an unsandboxed client has read Device Hub once (cause not found, `docs/spikes/mac-runner-vm.md`). Options: the runner does that first read, or UI tests stay the way for iOS
+   - [ ] S6 `hyperhq mac` · S7 runners page and docs
 
 ## From the Paperclip comparison (2026-11-17)
 

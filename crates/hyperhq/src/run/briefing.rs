@@ -104,13 +104,14 @@ Your run is sandboxed, so tools that sandbox themselves cannot nest: use `swift 
 and `swift test --disable-sandbox`; Xcode's own package and script sandboxes are already off. \
 To test apps, start them with `open`, take screenshots with `screencapture` and read them. \
 They run outside your sandbox, where only `kill -9` reaches them (a plain `kill` is refused). \
-To click and type in them (also in the Simulator), use `/usr/local/hyperhq/bin/hyperhq ui`, not \
+To click and type in them, use `/usr/local/hyperhq/bin/hyperhq ui`, not \
 `osascript` with System Events, which fails in the sandbox. `ui apps` lists the apps; \
 `ui tree <app> [--find TEXT]` lists their elements, each with a ref; `ui click <app> <ref>` presses \
 one, or puts the cursor into a text field; `ui set <app> <ref> <text>` replaces a field's value; \
 `ui type <app> <text>` types where the cursor is and `ui key <app> <combo>` sends one key (e.g. \
 return, tab, cmd+a). A ref goes stale when the interface \
 changes: run `tree` again, and check there or with a screenshot that a step did what you meant. \
+You cannot click or type inside the iOS Simulator: check an iOS app with `xcodebuild test` and screenshots. \
 Homebrew is read-only, so `brew install` and a plain `npm install -g` fail: use `npx` or \
 `npm install -g --prefix \"$HOME/.npm-global\"` (then call the tool by its path in `$HOME/.npm-global/bin`, \
 which is not on your PATH), and say in your report if you need a tool that is missing.";
