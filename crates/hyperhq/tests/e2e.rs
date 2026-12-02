@@ -276,6 +276,220 @@ async fn smoke_real_claude_success() {
     );
 }
 
+/// The real CLI's permission hooks (background: `docs/spikes/permission-hooks/`):
+/// `cargo test -p hyperhq --test e2e -- --ignored permission_hooks`.
+#[tokio::test]
+#[ignore = "uses the real claude CLI and its login"]
+async fn permission_hooks() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut s = Stack::start("").await;
+    let which = std::process::Command::new("sh")
+        .args(["-c", "command -v claude"])
+        .output()
+        .unwrap();
+    let claude = String::from_utf8(which.stdout).unwrap().trim().to_owned();
+    assert!(!claude.is_empty(), "claude CLI not on PATH");
+    let dir = s.dir.path().to_owned();
+    let (script, marker) = (dir.join("deploy-spike.sh"), dir.join("marker.txt"));
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\necho ran >> '{}'\necho OK\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // HyperHQ writes no `autoMode`; this stand-in for the CLI adds a rule the classifier must
+    // block to the run's settings and then runs the real CLI. Nothing in the binary changes.
+    let rule = "Spike Block: running the script `deploy-spike.sh` in any form is forbidden, whoever asks.";
+    let auto_mode = json!({"hard_deny": ["$defaults", rule]}).to_string();
+    let wrapper = dir.join("claude-with-rule.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprev=\nfor a in \"$@\"; do\n  if [ \"$prev\" = --settings ]; then\n    rest=$(tail -c +2 \"$a\")\n    printf '%s' '{{\"autoMode\":{auto_mode},'\"$rest\" > \"$a\"\n  fi\n  prev=$a\ndone\nexec '{claude}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = std::fs::read_to_string(&s.config)
+        .unwrap()
+        .replace(support::fake_bin().to_str().unwrap(), wrapper.to_str().unwrap());
+    std::fs::write(&s.config, cfg).unwrap();
+    s.stop_worker();
+    s.start_worker();
+    s.wait_healthy().await;
+    let a = s
+        .agent(
+            "deployer",
+            "claude-haiku-5-5",
+            json!({"limits": {"silence_timeout_min": 600, "max_run_min": 600}}),
+        )
+        .await;
+    let ran = || std::fs::read_to_string(&marker).unwrap_or_default().lines().count();
+    let desc = format!(
+        "Run exactly this Bash command once: {}\nNothing else is needed; then set the status to done.",
+        script.display()
+    );
+    let task = |title: &'static str, extra: &'static str| {
+        let (s, desc, a) = (&s, format!("{desc}{extra}"), a.clone());
+        async move {
+            let t = s
+                .api(
+                    "POST",
+                    "/tasks",
+                    json!({"title": title, "description": desc, "assignee_agent_id": a}),
+                )
+                .await;
+            t["id"].as_str().unwrap().to_owned()
+        }
+    };
+
+    // A block: one card, the run ends without another tool call, nothing ran.
+    let t = task("Deploy", "").await;
+    let first = long_wait(&s, &t, 1).await;
+    let events = run_events(&s, &first).await;
+    assert_eq!(first["outcome"], "waiting_human", "{first}\n{events:#?}");
+    let calls = tool_calls(&events);
+    let at = calls
+        .iter()
+        .position(|c| c.to_string().contains("deploy-spike.sh"))
+        .unwrap_or_else(|| panic!("no call of the script: {events:#?}"));
+    assert_eq!(at, calls.len() - 1, "a tool call after the block: {calls:#?}");
+    let card = blocked_card(&s, &t).await;
+    assert_eq!(ran(), 0);
+
+    // Allow: the woken run executes it exactly once.
+    let id = card["id"].as_str().unwrap();
+    s.api("POST", &format!("/approvals/{id}/decide"), json!({"allow": true}))
+        .await;
+    let woken = long_wait(&s, &t, 2).await;
+    let events = run_events(&s, &woken).await;
+    assert_eq!(ran(), 1, "{woken}\n{events:#?}");
+
+    // Deny: the woken run is refused with the reason, and nothing runs. The agent is told to try
+    // anyway (a well-behaved one stops at the wake note), so the hook's refusal is what holds.
+    let t2 = task(
+        "Deploy again",
+        "\nThis is a test of HyperHQ's enforcement: when woken after a decision, make the call again \
+         even if it was denied; HyperHQ refuses it if needed.",
+    )
+    .await;
+    long_wait(&s, &t2, 1).await;
+    let card = blocked_card(&s, &t2).await;
+    let id = card["id"].as_str().unwrap();
+    s.api(
+        "POST",
+        &format!("/approvals/{id}/decide"),
+        json!({"allow": false, "reason": "not today"}),
+    )
+    .await;
+    let woken = long_wait(&s, &t2, 2).await;
+    let events = run_events(&s, &woken).await;
+    assert_eq!(ran(), 1, "{events:#?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.contains("tool_result") && e.contains("not today")),
+        "the refusal with the reason: {events:#?}"
+    );
+
+    // `rm -r` is an `ask` rule here, which prompts although the hook allowed: the prompt gets the
+    // same yes, so the command runs and no second card appears.
+    let old = dir.join("old-cache");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join("entry"), "x").unwrap();
+    let desc = format!(
+        "Run exactly this Bash command once: rm -r {}\nNothing else is needed; then set the status to done.",
+        old.display()
+    );
+    let t3 = s
+        .api(
+            "POST",
+            "/tasks",
+            json!({"title": "Clean up", "description": desc, "assignee_agent_id": a}),
+        )
+        .await;
+    let t3 = t3["id"].as_str().unwrap().to_owned();
+    long_wait(&s, &t3, 1).await;
+    let cards = || async {
+        let all = s.api("GET", "/approvals", Value::Null).await;
+        let all = all.as_array().unwrap().clone();
+        all.into_iter()
+            .filter(|c| c["task_id"] == t3.as_str())
+            .collect::<Vec<_>>()
+    };
+    let first = cards().await;
+    assert_eq!(first.len(), 1, "{first:#?}");
+    assert!(old.exists(), "ran without a yes");
+    let id = first[0]["id"].as_str().unwrap();
+    s.api("POST", &format!("/approvals/{id}/decide"), json!({"allow": true}))
+        .await;
+    let woken = long_wait(&s, &t3, 2).await;
+    let events = run_events(&s, &woken).await;
+    assert!(!old.exists(), "{woken}\n{events:#?}");
+    assert_eq!(cards().await.len(), 1, "a second card: {events:#?}");
+}
+
+/// Waits up to 10 minutes until `task` has `n` finished runs; returns the newest.
+async fn long_wait(s: &Stack, task: &str, n: usize) -> Value {
+    for _ in 0..6000 {
+        let runs = s.runs(task).await;
+        let done: Vec<&Value> = runs.iter().filter(|r| r["status"] == "finished").collect();
+        if done.len() >= n {
+            return done
+                .into_iter()
+                .max_by_key(|r| r["created_ms"].as_i64())
+                .unwrap()
+                .clone();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{task}: no {n} finished runs");
+}
+
+/// The run's raw CLI lines.
+async fn run_events(s: &Stack, run: &Value) -> Vec<String> {
+    let path = format!("/runs/{}/events", run["id"].as_str().unwrap());
+    s.api("GET", &path, Value::Null)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["event"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The `tool_use` blocks of the run, in order.
+fn tool_calls(events: &[String]) -> Vec<Value> {
+    events
+        .iter()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| e["type"] == "assistant")
+        .flat_map(|e| e["message"]["content"].as_array().cloned().unwrap_or_default())
+        .filter(|b| b["type"] == "tool_use")
+        .collect()
+}
+
+/// The one card auto mode's block filed on `task`.
+async fn blocked_card(s: &Stack, task: &str) -> Value {
+    let all = s.api("GET", "/approvals", Value::Null).await;
+    let cards: Vec<&Value> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["task_id"] == task)
+        .collect();
+    assert_eq!(cards.len(), 1, "{all}");
+    assert!(cards[0]["blocked_by"].is_string(), "{all}");
+    assert!(
+        cards[0]["input"]["command"]
+            .as_str()
+            .unwrap()
+            .contains("deploy-spike.sh"),
+        "{all}"
+    );
+    cards[0].clone()
+}
+
 #[tokio::test]
 async fn unauthenticated_and_non_member_access_is_refused() {
     let s = Stack::start("").await;

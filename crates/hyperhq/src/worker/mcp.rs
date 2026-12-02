@@ -59,6 +59,12 @@ impl RunCaller {
         self.runner.as_deref().filter(|_| own_task)
     }
 
+    /// A run on a task that is not its agent's (mention, review, triage): a person's decision
+    /// would wake a run `not_runnable` drops, so it gets no card and no pass and asks in a comment.
+    pub(super) fn not_assignee(&self) -> bool {
+        self.mentioned || self.reviewing || self.triaging
+    }
+
     pub(super) fn actor(&self) -> Actor {
         Actor {
             kind: ActorKind::Agent,
@@ -144,10 +150,14 @@ pub fn tools() -> Vec<Value> {
                        "consequence": {"type": "string", "maxLength": MAX_CONSEQUENCE, "description": "What picking it leads to, in one sentence"}},
                        "required": ["label"]}},
                    "recommended": {"type": "integer", "minimum": 0, "description": "Required with options: the index (from 0) of the one you recommend"}}), &["question"])}),
-        json!({"name": "propose_agent_change", "description": "Propose a new AGENT.md for an agent (yourself or one reporting to you). Applied directly only if you may edit agents and it does not widen your own permissions; otherwise a person decides. A name no agent has yet proposes a new agent: a person always decides, it starts in your department, and it gets no permission, secret or connector you lack.",
+        json!({"name": "propose_agent_change", "description": "Propose a new AGENT.md for an agent (yourself or one reporting to you). Applied directly only if you may edit agents and it does not widen your own permissions; otherwise a person decides. A name no agent has yet proposes a new agent: a person always decides, it starts in your department, and it gets no permission, secret or connector you lack. Its `permission_mode` (manual < auto < bypass, auto when left out) may not be looser than yours: if you are `manual`, write `permission_mode: manual`.",
                "inputSchema": schema(json!({"agent": {"type": "string", "description": "Agent name (an existing one, or a new one for a new agent)"}, "agent_md": {"type": "string"}, "reason": {"type": "string"}}), &["agent", "agent_md", "reason"])}),
         json!({"name": "approve", "description": "Permission prompts of the claude CLI (internal; not for agents).",
                "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"}, "input": {"type": "object"}}, "additionalProperties": true}}),
+        json!({"name": "pre_tool_use", "description": "Hands a person's decision back to the claude CLI (internal; not for agents).",
+               "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"}, "tool_input": {"type": "string"}}, "additionalProperties": true}}),
+        json!({"name": "permission_denied", "description": "Turns a block by auto mode into a card for a person (internal; not for agents).",
+               "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"}, "tool_input": {"type": "string"}, "reason": {"type": "string"}}, "additionalProperties": true}}),
         json!({"name": "report", "description": "Set the short report posted to the task thread when this run ends (instead of your last message).",
                "inputSchema": schema(json!({"text": {"type": "string"}}), &["text"])}),
         json!({"name": "propose_plan", "description": "Managers in projects with plan approval, and anyone handing work to another department: propose all sub-tasks of this task at once. A person approves or rejects the plan; this run ends and you are woken with the decision. On approval the sub-tasks are created and assigned.",
@@ -316,6 +326,10 @@ fn linked_tasks(c: &Connection, filter: &str, task: &str) -> anyhow::Result<Vec<
 }
 
 async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value) -> ApiResult<Value> {
+    // The hooks answer for the CLI, not the agent: in a chat they pass nothing and file nothing.
+    if caller.chat && matches!(name, "pre_tool_use" | "permission_denied") {
+        return Ok(json!({}));
+    }
     if caller.chat && !CHAT_TOOLS.contains(&name) {
         return Err(ApiError::BadRequest(
             "Not available in a chat. If this needs doing, suggest that the person turns the chat into a task.".into(),
@@ -759,7 +773,9 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             let choices = choices_arg(&args).map_err(ApiError::BadRequest)?;
             ask_human(st, caller, question, choices).await
         }
-        "approve" => approve(st, caller, args).await,
+        "approve" => super::approvals::approve(st, caller, args).await,
+        "pre_tool_use" => super::approvals::pre_tool_use(st, caller, args).await,
+        "permission_denied" => super::approvals::permission_denied(st, caller, args).await,
         "propose_plan" => propose_plan(st, caller, args).await,
         "request_approval" => request_approval(st, caller, args).await,
         "get_approval" => {
@@ -1148,7 +1164,7 @@ fn checked_choices(mut options: Vec<Choice>, recommended: usize) -> Result<Choic
 
 /// The options of the CLI's own question tool. None (the question is then asked without them) if
 /// there are several questions, one click can't answer it, or they don't fit `checked_choices`.
-fn cli_choices(questions: &[Value]) -> Option<Choices> {
+pub(super) fn cli_choices(questions: &[Value]) -> Option<Choices> {
     const MARK: &str = "(Recommended)";
     let [q] = questions else { return None };
     if q["multiSelect"] == true {
@@ -1188,7 +1204,7 @@ fn with_choices(question: &str, choices: Option<&Choices>) -> String {
 
 /// Spec §6.9: waiting for a person never holds a run slot. The question goes to the thread and the
 /// inbox, the task is blocked, and this run ends; the answer wakes a fresh run.
-async fn ask_human(
+pub(super) async fn ask_human(
     st: &WorkerState,
     caller: &RunCaller,
     question: String,
@@ -1245,110 +1261,6 @@ async fn ask_human(
     ))
 }
 
-const APPROVAL_TTL_MS: i64 = 24 * 3_600_000;
-
-/// The permission-prompt tool. Answers in the CLI's format: `{"behavior":"allow","updatedInput":…}`
-/// or `{"behavior":"deny","message":…}`.
-async fn approve(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult<Value> {
-    let tool = args.get("tool_name").and_then(Value::as_str).unwrap_or("").to_owned();
-    let input = args.get("input").cloned().unwrap_or(json!({}));
-    let deny = |m: &str| Ok(json!(json!({"behavior": "deny", "message": m}).to_string()));
-    if tool == "AskUserQuestion" {
-        // Questions a person must answer go the same way as `ask_human`.
-        let questions = input["questions"].as_array().map_or(&[][..], Vec::as_slice);
-        let text: Vec<&str> = questions.iter().filter_map(|q| q["question"].as_str()).collect();
-        let reply = ask_human(st, caller, text.join(" / "), cli_choices(questions)).await?;
-        return deny(reply.as_str().unwrap_or("Question recorded."));
-    }
-    if caller.mentioned {
-        return deny("You were only mentioned on this task; ask its assignee or a person in a comment instead.");
-    }
-    // serde_json maps keep keys sorted, so equal inputs give equal keys. The agent is part of the
-    // key: an approval given to one agent never lets another agent do the same thing.
-    let key = crate::auth::sha256_hex(&format!("{}\n{tool}\n{input}", caller.agent_id));
-    let (c2, k, t, i) = (caller.clone(), key.clone(), tool.clone(), input.clone());
-    let state: Option<(String, Option<String>)> = db(st, move |c| {
-        let row = c
-            .query_row(
-                "SELECT status, reason, COALESCE(decided_ms, 0) FROM approvals WHERE task_id=?1 AND key=?2",
-                params![c2.task_id, k],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        // An allowance holds for a day; after that the same action needs a fresh decision.
-        let row = match row {
-            Some((st, _, decided)) if st == "allowed" && crate::db::now_ms() - decided > APPROVAL_TTL_MS => {
-                c.execute(
-                    "DELETE FROM approvals WHERE task_id=?1 AND key=?2",
-                    params![c2.task_id, k],
-                )?;
-                None
-            }
-            Some((st, reason, _)) => Some((st, reason)),
-            None => None,
-        };
-        if let Some((st, _)) = &row
-            && st == "pending"
-        {
-            // Hit again while waiting (e.g. after a wake): the task is waiting for a person.
-            store::set_task_status(c, c2.actor().who(), &c2.task_id, "blocked")?;
-        }
-        if row.is_none() {
-            let tx = c.transaction()?;
-            let aid = crate::db::new_id();
-            tx.execute(
-                "INSERT INTO approvals(id, task_id, agent_id, run_id, key, tool_name, input, status, created_ms)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
-                params![
-                    aid,
-                    c2.task_id,
-                    c2.agent_id,
-                    c2.run_id,
-                    k,
-                    t,
-                    i.to_string(),
-                    crate::db::now_ms()
-                ],
-            )?;
-            let input = i.to_string();
-            let summary: String = input.chars().take(300).collect();
-            // Buttons only for a request the message shows in full: Allow must not cover an unseen tail.
-            let whole = summary.len() == input.len();
-            store::upsert_inbox_ref(
-                &tx,
-                "approval",
-                Some(&c2.task_id),
-                Some(&c2.run_id),
-                whole.then_some(aid.as_str()),
-                &format!("{} wants to use {t}: {summary}", c2.agent_name),
-            )?;
-            store::set_task_status(&tx, c2.actor().who(), &c2.task_id, "blocked")?;
-            tx.commit()?;
-        }
-        Ok(row)
-    })
-    .await?;
-    match state {
-        Some((s, _)) if s == "allowed" => Ok(json!(json!({"behavior": "allow", "updatedInput": input}).to_string())),
-        Some((s, reason)) if s == "denied" => {
-            deny(format!("A person denied this. {}", reason.unwrap_or_default()).trim())
-        }
-        // New or still pending: the run ends and a person decides.
-        _ => {
-            st.sched.stop_run_soon(caller.run_id.clone(), StopReason::WaitingHuman);
-            deny(
-                "This needs a person's approval. It is in their inbox; stop now, this run ends and you will be woken with the decision.",
-            )
-        }
-    }
-}
-
 /// Spec §5/§7: agents may edit agents only with `may_edit_agents`, only themselves or their direct
 /// reports, and never widen their own permissions; everything else becomes a proposal.
 async fn propose_agent_change(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult<Value> {
@@ -1381,10 +1293,12 @@ async fn propose_agent_change(st: &WorkerState, caller: &RunCaller, args: Value)
         let current = agents::doc_of(c, &target_id)?;
         let widens = agents::grants_beyond(&me.front, current.as_ref().map(|d| &d.front), &doc.front);
         // Telegram shows only the reason, so its buttons may apply only a change that gives the
-        // agent nothing it lacks now (no new right, secret, host, connector, budget or limit).
-        let harmless = current
-            .as_ref()
-            .is_some_and(|d| !agents::grants_beyond(&d.front, Some(&d.front), &doc.front));
+        // agent nothing it lacks now (no new right, secret, host, connector, budget or limit). Nor
+        // may they rewrite an agent that runs in a looser mode than its proposer.
+        let harmless = current.as_ref().is_some_and(|d| {
+            d.front.permission_mode <= me.front.permission_mode
+                && !agents::grants_beyond(&d.front, Some(&d.front), &doc.front)
+        });
         let tx = c.transaction()?;
         if may_edit && (is_self || is_report) && !widens && !c2.mentioned {
             agents::save(&tx, Some(&target_id), &doc, c2.actor().who()).map_err(|e| match e {
@@ -1450,7 +1364,7 @@ fn propose_new_agent(
     }
     if agents::grants_beyond(me, None, &doc.front) {
         return Err(ApiError::BadRequest(
-            "the new agent would get a permission, secret, connector or limit you lack; leave it out, a person can add it later".into(),
+            "the new agent would get a permission, secret, connector or limit you lack; leave it out, a person can add it later. Its `permission_mode` (auto when left out) may not be looser than yours either: if you are `manual`, write `permission_mode: manual`".into(),
         ));
     }
     let tx = c.transaction()?;
@@ -2600,6 +2514,45 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn no_one_tap_apply_for_an_agent_looser_than_its_proposer() {
+        let fx = fx().await;
+        add_admin(&fx).await;
+        let helper_id = fx
+            .st
+            .sched
+            .db()
+            .call(|c| {
+                Ok(c.query_row("SELECT id FROM agents WHERE name='helper'", [], |r| {
+                    r.get::<_, String>(0)
+                })?)
+            })
+            .await
+            .unwrap();
+        let md = |job: &str| format!("---\nname: helper\nmodel: m\npermission_mode: bypass\n---\n{job}");
+        let (s, _) = human(
+            &fx,
+            "PUT",
+            &format!("/agents/{helper_id}/agent.md"),
+            json!({"agent_md": md("old")}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "propose_agent_change",
+            json!({"agent": "helper", "agent_md": md("new"), "reason": "focus"}),
+        )
+        .await;
+        assert!(text(&v).contains("Proposed"), "{v}");
+        assert_eq!(
+            notified_refs(&fx, "agent_change").await,
+            [None],
+            "an auto agent's new job for a bypass agent is read before it is applied"
+        );
+    }
+
+    #[tokio::test]
     async fn a_new_agent_is_always_a_persons_decision() {
         let fx = fx().await;
         let db = fx.st.sched.db().clone();
@@ -2709,7 +2662,12 @@ pub(crate) mod tests {
     }
 
     /// A second run of `helper`, started by an @mention on the lead's task.
-    async fn mention_run(fx: &Fx) -> String {
+    pub(crate) async fn mention_run(fx: &Fx) -> String {
+        helper_run(fx, "mention").await
+    }
+
+    /// A running run of the agent `helper` (not the assignee) on the task; returns its token.
+    pub(crate) async fn helper_run(fx: &Fx, trigger: &'static str) -> String {
         let (token, hash) = crate::auth::new_token();
         let t = fx.task.clone();
         fx.st
@@ -2717,7 +2675,7 @@ pub(crate) mod tests {
             .db()
             .call(move |c| {
                 let helper: String = c.query_row("SELECT id FROM agents WHERE name='helper'", [], |r| r.get(0))?;
-                let run = store::enqueue_run(c, &helper, &t, "mention", 1, 0)?.unwrap();
+                let run = store::enqueue_run(c, &helper, &t, trigger, 1, 0)?.unwrap();
                 store::mark_running(c, &run)?;
                 c.execute("UPDATE runs SET token_hash=?2 WHERE id=?1", params![run, hash])?;
                 Ok(())
@@ -3463,6 +3421,12 @@ pub(crate) mod tests {
         )
         .await;
         assert!(text(&v).contains("deny"), "{v}");
+        // The hooks never answer in a chat: no card, no pass.
+        for hook in ["pre_tool_use", "permission_denied"] {
+            let args = json!({"tool_name": "Bash", "tool_input": "{\"command\":\"ls\"}", "reason": "[Block]"});
+            let (_, v) = call(&fx, &token, hook, args).await;
+            assert_eq!((text(&v).as_str(), &v["isError"]), ("{}", &json!(false)), "{hook}: {v}");
+        }
     }
 
     async fn agent_named(fx: &Fx, name: &str) -> String {

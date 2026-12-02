@@ -206,11 +206,12 @@ pub async fn supervise_with_input(
     on_event: impl FnMut(u64, &[u8], &StreamEvent) + Send,
 ) -> anyhow::Result<RunReport> {
     let p = spawn_local(adapter, spec)?;
-    supervise_process(p, spec.briefing.clone(), t, stop_rx, input, on_start, on_event).await
+    supervise_process(p, spec.briefing.clone(), t, stop_rx, input, on_start, on_event, |_| {}).await
 }
 
 /// Watches a started run to its end: feeds it the briefing (and chat input), reads its stream,
 /// enforces the timeouts and runs the stop sequence through `p.signal`.
+#[allow(clippy::too_many_arguments)] // one per hook into the run; a struct would only rename them
 pub async fn supervise_process(
     p: Process,
     briefing: Vec<u8>,
@@ -219,6 +220,7 @@ pub async fn supervise_process(
     input: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
     on_start: impl FnOnce(u32) + Send,
     mut on_event: impl FnMut(u64, &[u8], &StreamEvent) + Send,
+    on_stop: impl Fn(StopReason) + Send + Sync,
 ) -> anyhow::Result<RunReport> {
     let Process {
         pid,
@@ -305,6 +307,8 @@ pub async fn supervise_process(
                 return;
             }
             report.stop = Some(reason);
+            // Before the first signal, so the run counts as ending wherever that matters.
+            on_stop(reason);
             let (g1, g2, sig) = (t.sigint_grace, t.sigterm_grace, signal.clone());
             *escalation = Some(tokio::spawn(async move {
                 sig(Signal::SIGINT);
@@ -426,6 +430,7 @@ pub(crate) mod tests {
             skills_dir: None,
             chat: false,
             resume: None,
+            permission_mode: Default::default(),
         }
     }
 
@@ -683,6 +688,7 @@ pub(crate) mod tests {
             None,
             |_| {},
             move |_, _, _| *n.lock().unwrap() += 1,
+            |_| {},
         ));
         let mut brief = [0u8; 5];
         s.stdin.read_exact(&mut brief).await.unwrap();
@@ -719,6 +725,7 @@ pub(crate) mod tests {
             None,
             |_| {},
             |_, _, _| {},
+            |_| {},
         ));
         s.stdout.write_all(stream.as_bytes()).await.unwrap();
         drop(s.stdout);
@@ -764,7 +771,7 @@ pub(crate) mod tests {
                 })
                 .unwrap();
             drop(s.stdout);
-            let r = supervise_process(p, Vec::new(), fast(None, None), rx, None, |_| {}, |_, _, _| {}).await;
+            let r = supervise_process(p, Vec::new(), fast(None, None), rx, None, |_| {}, |_, _, _| {}, |_| {}).await;
             assert_eq!(r.unwrap().stop, Some(StopReason::User));
         }
     }
@@ -776,7 +783,16 @@ pub(crate) mod tests {
         let mut t = fast(None, None);
         t.sigint_grace = Duration::from_millis(50);
         t.sigterm_grace = Duration::from_millis(50);
-        let run = tokio::spawn(supervise_process(p, Vec::new(), t, rx, None, |_| {}, |_, _, _| {}));
+        let run = tokio::spawn(supervise_process(
+            p,
+            Vec::new(),
+            t,
+            rx,
+            None,
+            |_| {},
+            |_, _, _| {},
+            |_| {},
+        ));
         tx.send(Some(StopReason::User)).unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         s.exit

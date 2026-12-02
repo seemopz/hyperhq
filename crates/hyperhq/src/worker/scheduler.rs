@@ -1,6 +1,6 @@
 //! The company's run queue. All queued work lives in the database, so a restart loses nothing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -14,7 +14,7 @@ use anyhow::Context;
 use super::audit::Who;
 use super::domain;
 use super::ratelimit::{DEFAULT_PAUSE_MS, MAX_PAUSE_MS, MIN_PAUSE_MS};
-use super::store::{self, Finish, Run};
+use super::store::{self, Finish, PermissionMode, Run};
 use crate::adapter::{RunSpec, RuntimeAdapter};
 use crate::config::Limits;
 use crate::db::{Db, now_ms};
@@ -85,6 +85,8 @@ pub(super) struct ProcessSetup {
     pub skills_dir: Option<PathBuf>,
     /// The Claude credential the run uses (a secret name, or `login`): see `credentials`.
     pub credential: String,
+    /// The agent's permission mode as far as this run may use it.
+    pub permission_mode: PermissionMode,
 }
 
 /// The `hyperhq` binary and the worker socket the `mcp-stdio` bridge connects to.
@@ -122,6 +124,9 @@ pub struct Scheduler {
     pub(super) runners: super::remote::Board,
     /// Fired when a sudo request was decided or its command finished: waiting calls look again.
     pub(super) sudo_wake: Notify,
+    /// Runs whose stop was requested, from the request until the run is gone from `running`: a
+    /// waiting permission prompt treats them as ended (`approvals::step`, `approvals::waiting`).
+    stopping: std::sync::Mutex<HashSet<String>>,
 }
 
 impl Scheduler {
@@ -140,6 +145,7 @@ impl Scheduler {
             hosts: super::hosts::Board::default(),
             runners: super::remote::Board::default(),
             sudo_wake: Notify::new(),
+            stopping: Default::default(),
             hosts_changed: Notify::new(),
         })
     }
@@ -254,12 +260,14 @@ impl Scheduler {
     /// run only, removed when it ends): the CLI credential and the agent's secrets, a CLI config
     /// dir of its own in the sandbox, and the agent's rights as permission rules with its memory.
     /// Prepares the run's private files on the server; every path written into them is the one
-    /// the run sees at `place`.
+    /// the run sees at `place`. `task` is the run's task and whether the agent was only mentioned
+    /// there; `None` for a chat.
     pub(super) async fn process_setup(
         &self,
         run_id: &str,
         agent_id: &str,
         place: &super::place::Place,
+        task: Option<(&str, bool)>,
     ) -> anyhow::Result<ProcessSetup> {
         let private = self.run_private_dir(run_id);
         {
@@ -276,9 +284,57 @@ impl Scheduler {
             .db
             .call(move |c| Ok(super::agents::doc_of(c, &aid)?.map(|d| d.front)))
             .await?;
-        let (perms, secret_names, session_mode, connectors, skills) = front
-            .map(|f| (f.permissions, f.secrets, f.session, f.connectors, f.skills))
+        let (perms, secret_names, session_mode, connectors, skills, mut permission_mode, name) = front
+            .map(|f| {
+                (
+                    f.permissions,
+                    f.secrets,
+                    f.session,
+                    f.connectors,
+                    f.skills,
+                    f.permission_mode,
+                    f.name,
+                )
+            })
             .unwrap_or_default();
+        // The run's task when it is the agent's own. Chats and mention, review and triage runs are
+        // not: no card and no pass there (`RunCaller::not_assignee`).
+        let own_task = match task {
+            Some((tid, false)) => {
+                let rid = run_id.to_owned();
+                let trigger: Option<String> = self
+                    .db
+                    .call(move |c| {
+                        use rusqlite::OptionalExtension;
+                        Ok(c.query_row("SELECT trigger FROM runs WHERE id=?1", [rid], |r| r.get(0))
+                            .optional()?)
+                    })
+                    .await?;
+                (!matches!(trigger.as_deref(), Some("review" | "triage"))).then_some(tid)
+            }
+            _ => None,
+        };
+        if permission_mode == PermissionMode::Bypass {
+            let bare = if place.is_runner() {
+                place.is_unsandboxed().then_some("its runner has no sandbox")
+            } else {
+                self.cfg.sandbox.is_none().then_some("runs here are not sandboxed")
+            };
+            match (own_task, bare) {
+                // `approve` denies there, and a reviewer runs what another agent wrote: nothing
+                // may run unasked.
+                (None, _) => permission_mode = PermissionMode::Auto,
+                (Some(tid), Some(why)) => {
+                    permission_mode = PermissionMode::Auto;
+                    let msg = format!("{name} asks for bypass, but {why}: it ran in auto.");
+                    let (tid, rid) = (tid.to_owned(), run_id.to_owned());
+                    self.db
+                        .call(move |c| store::upsert_inbox(c, "bypass_refused", Some(&tid), Some(&rid), &msg))
+                        .await?;
+                }
+                (Some(_), None) => {}
+            }
+        }
         let may_merge = perms.get("may_merge").copied().unwrap_or(false);
         let mut env = self.cfg.env.clone();
         let mut prompt_note = String::new();
@@ -454,10 +510,18 @@ impl Scheduler {
         // Permission rules from the agent's rights (spec §7) and Claude Code's auto-memory, one
         // directory per agent (spec §10).
         let settings_file = private.join("settings.json");
-        let mut settings = super::agents::permission_rules(&perms);
+        let mut settings = super::agents::permission_rules(&perms, permission_mode);
         let memory = self.agent_memory_dir(agent_id);
         tokio::fs::create_dir_all(&memory).await?;
         settings["autoMemoryDirectory"] = serde_json::json!(place.see(&memory));
+        if let Some(tid) = own_task {
+            let (tid, aid) = (tid.to_owned(), agent_id.to_owned());
+            let decided = self
+                .db
+                .call(move |c| super::approvals::has_decisions(c, &tid, &aid))
+                .await?;
+            super::approvals::add_hooks(&mut settings, permission_mode, decided);
+        }
         tokio::fs::write(&settings_file, settings.to_string()).await?;
         Ok(ProcessSetup {
             private,
@@ -470,6 +534,7 @@ impl Scheduler {
             may_merge,
             skills_dir,
             credential,
+            permission_mode,
         })
     }
 
@@ -631,18 +696,23 @@ impl Scheduler {
     }
 
     /// The home folder a runner reported in its last poll.
-    pub(super) async fn runner_home(&self, runner: &str) -> anyhow::Result<PathBuf> {
+    pub(super) async fn runner_place(&self, runner: &str) -> anyhow::Result<super::place::Place> {
         let name = runner.to_owned();
         let state = self
             .db
             .call(move |c| Ok(super::runners::get(c, &name)?.and_then(|r| r.state)))
             .await?;
-        state
-            .as_ref()
-            .and_then(|s| s["home"].as_str())
+        let state = state.unwrap_or_default();
+        let home = state["home"]
+            .as_str()
             .filter(|h| !h.is_empty())
-            .map(PathBuf::from)
-            .with_context(|| format!("runner {runner} did not report its home folder"))
+            .with_context(|| format!("runner {runner} did not report its home folder"))?;
+        let place = super::place::Place::runner(std::path::Path::new(home));
+        Ok(if state["sandbox"]["ok"] == true {
+            place
+        } else {
+            place.unsandboxed()
+        })
     }
 
     /// The job a runner fetches: the CLI's arguments and environment and the run's private
@@ -1127,6 +1197,7 @@ impl Scheduler {
                 }
             }
             this.running.lock().await.remove(&id);
+            this.stopping.lock().unwrap().remove(&id);
             // Every way a task run ends passes here, also those before its private dir exists.
             this.hosts.release(&id);
             this.runners.forget(&id);
@@ -1231,6 +1302,16 @@ impl Scheduler {
                 } else {
                     String::new()
                 };
+                // After a decision: which calls to make again, since the note has no inputs.
+                let decided = match trigger.as_str() {
+                    "approval" => super::approvals::wake_list(c, &tid, &agent.id)?,
+                    _ => String::new(),
+                };
+                let decided = if decided.is_empty() {
+                    decided
+                } else {
+                    format!("\nDecided calls:\n\n{decided}")
+                };
                 let answer = if answer { briefing::ANSWER_NOTE } else { "" };
                 let roll_up = if roll_up_due(c, &tid, &rid)? {
                     briefing::ROLL_UP_NOTE
@@ -1243,10 +1324,12 @@ impl Scheduler {
                     |r| r.get(0),
                 )?;
                 let me = briefing::identity(&agent.name, agent.title.as_deref(), &dept);
-                Ok(Some((agent, task, comments, why, names, team, answer, roll_up, me)))
+                Ok(Some((
+                    agent, task, comments, why, names, team, answer, roll_up, me, decided,
+                )))
             })
             .await?;
-        let Some((agent, task, comments, why, names, team, answer, roll_up, me)) = ready else {
+        let Some((agent, task, comments, why, names, team, answer, roll_up, me, decided)) = ready else {
             return Ok(());
         };
 
@@ -1270,7 +1353,7 @@ impl Scheduler {
                     );
                 }
                 tokio::fs::create_dir_all(task_dir.join("results")).await?;
-                let home = self.runner_home(r).await?;
+                let place = self.runner_place(r).await?;
                 // The working copy lives on the runner from now on: the task's runs go there.
                 let (tid, name) = (task.id.clone(), r.clone());
                 self.db
@@ -1282,7 +1365,7 @@ impl Scheduler {
                         )?)
                     })
                     .await?;
-                let place = super::place::Place::runner(&home)
+                let place = place
                     .dir(&task_dir, &format!("tasks/{}", task.id))
                     .dir(&self.run_private_dir(&run.id), &format!("runs/{}", run.id))
                     .dir(&self.agent_memory_dir(&agent.id), &format!("memory/{}", agent.id));
@@ -1319,6 +1402,7 @@ impl Scheduler {
         };
         let note = [
             briefing::trigger_note(&run.trigger, &task.status).unwrap_or_default(),
+            &decided,
             answer,
             briefing::title_note(&run.trigger, &task.title, &task.description),
             &team,
@@ -1327,7 +1411,10 @@ impl Scheduler {
         ]
         .concat();
         let brief = me.clone() + &briefing::build(&tv, &views, BRIEFING_CAP - me.len() - note.len()) + &note;
-        let setup = self.process_setup(&run.id, &agent.id, &place).await?;
+        let mention = super::mcp::mentioned(&run.trigger);
+        let setup = self
+            .process_setup(&run.id, &agent.id, &place, Some((&task.id, mention)))
+            .await?;
         let credential = setup.credential.clone();
         let private = setup.private.clone();
         // A copy for whoever debugs the run; never in the task folder, where agents plant links.
@@ -1402,6 +1489,7 @@ impl Scheduler {
             chat: false,
             resume,
             skills_dir: setup.skills_dir.clone(),
+            permission_mode: setup.permission_mode,
             // A runner sandboxes its runs itself (Seatbelt, slice S4).
             sandbox: if remote.is_some() {
                 None
@@ -1484,6 +1572,7 @@ impl Scheduler {
                         self.note_progress(&run.id, line, ev);
                         let _ = ev_tx.send((seq, now_ms(), String::from_utf8_lossy(line).into_owned()));
                     },
+                    |_| self.mark_stopping(&run.id),
                 )
                 .await
             }
@@ -1563,6 +1652,16 @@ impl Scheduler {
                     return Ok(());
                 }
                 let tid = task_id.as_str();
+                // A run of the agent's own task that ran and is over for good. A failed or waiting
+                // run keeps its file yes for the run that goes on.
+                let ran = report.result.is_some() || report.exit_code.is_some() || report.signal.is_some();
+                if ran
+                    && matches!(outcome, Outcome::Success | Outcome::Stopped)
+                    && !super::mcp::mentioned(&run.trigger)
+                    && !matches!(run.trigger.as_str(), "review" | "triage")
+                {
+                    super::approvals::lapse(&tx, &run.id)?;
+                }
                 // Usage counts whatever the outcome: a stopped or crashed run cost tokens too
                 // (spec §13), even when its `result` reports none.
                 let r = report.result.as_ref();
@@ -1834,7 +1933,10 @@ impl Scheduler {
         for id in &runs {
             let stop = running
                 .get(id)
-                .map(|r| r.stop.send(Some(StopReason::HostLost)).is_ok())
+                .map(|r| {
+                    self.mark_stopping(id);
+                    r.stop.send(Some(StopReason::HostLost)).is_ok()
+                })
                 .or_else(|| {
                     chats
                         .values()
@@ -1848,17 +1950,30 @@ impl Scheduler {
 
     pub async fn stop_run(&self, run_id: &str, why: StopReason) -> bool {
         match self.running.lock().await.get(run_id) {
-            Some(r) => r.stop.send(Some(why)).is_ok(),
+            Some(r) => {
+                self.mark_stopping(run_id);
+                r.stop.send(Some(why)).is_ok()
+            }
             None => false,
         }
+    }
+
+    /// Before a run is signalled to stop: from now on it counts as ended for permission prompts.
+    pub(super) fn mark_stopping(&self, run_id: &str) {
+        self.stopping.lock().unwrap().insert(run_id.to_owned());
+    }
+
+    pub(super) fn is_stopping(&self, run_id: &str) -> bool {
+        self.stopping.lock().unwrap().contains(run_id)
     }
 
     /// Stops the running runs of a task, except those `keep(agent_id, trigger)` keeps.
     pub async fn stop_task_runs(&self, task_id: &str, keep: impl Fn(&str, &str) -> bool) -> usize {
         let map = self.running.lock().await;
         let mut n = 0;
-        for r in map.values() {
+        for (id, r) in map.iter() {
             if r.task_id.as_deref() == Some(task_id) && !keep(&r.agent_id, &r.trigger) {
+                self.mark_stopping(id);
                 let _ = r.stop.send(Some(StopReason::User));
                 n += 1;
             }
@@ -1877,10 +1992,16 @@ impl Scheduler {
 
     /// Stops a run shortly after the current tool call has answered, so the CLI receives the reply.
     pub fn stop_run_soon(self: &Arc<Self>, run_id: String, why: StopReason) {
+        // Ending from now on, not only once the signal goes out.
+        self.mark_stopping(&run_id);
         let this = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
             this.stop_run(&run_id, why).await;
+            // Not a run here (or already gone): nothing would ever drop the mark.
+            if !this.running.lock().await.contains_key(&run_id) {
+                this.stopping.lock().unwrap().remove(&run_id);
+            }
         });
     }
 
@@ -1936,7 +2057,8 @@ impl Scheduler {
         self.runners.shutdown();
         let handles: Vec<JoinHandle<()>> = {
             let mut map = self.running.lock().await;
-            for r in map.values() {
+            for (id, r) in map.iter() {
+                self.mark_stopping(id);
                 let _ = r.stop.send(Some(StopReason::Shutdown));
             }
             map.drain().map(|(_, r)| r.handle).collect()
@@ -3433,22 +3555,27 @@ mod tests {
     /// Prepares one run's private files (not `in_task`: a chat) and returns the prompt note.
     async fn setup_note(f: &Fixture, agent: &str, run: &str, in_task: bool) -> String {
         let t = if in_task { Some(task(&f.s, agent).await) } else { None };
-        let (a, r) = (agent.to_owned(), run.to_owned());
+        let (a, r, tid) = (agent.to_owned(), run.to_owned(), t.clone());
         f.s.db
             .call(move |c| {
                 c.execute(
                     "INSERT INTO runs(id, agent_id, task_id, kind, trigger, status, not_before_ms, created_ms, department_id)
                      VALUES(?1, ?2, ?3, IIF(?3 IS NULL, 'chat', 'task'), 'x', 'running', 0, 0, 'general')",
-                    rusqlite::params![r, a, t],
+                    rusqlite::params![r, a, tid],
                 )?;
                 Ok(())
             })
             .await
             .unwrap();
         let setup =
-            f.s.process_setup(run, agent, &super::super::place::Place::local())
-                .await
-                .unwrap();
+            f.s.process_setup(
+                run,
+                agent,
+                &super::super::place::Place::local(),
+                t.as_deref().map(|t| (t, false)),
+            )
+            .await
+            .unwrap();
         f.s.drop_private(run).await;
         setup.prompt_note
     }
@@ -4208,7 +4335,7 @@ mod tests {
                 .is_some()
         );
         let setup =
-            f.s.process_setup("r-x", &a, &super::super::place::Place::local())
+            f.s.process_setup("r-x", &a, &super::super::place::Place::local(), None)
                 .await
                 .unwrap();
         let cfg = setup
@@ -4245,7 +4372,7 @@ mod tests {
         let want = ["xcode".to_string()];
         assert!(f.s.hosts_board().claim("r1", &hosts, &want, &[]).is_some());
         let setup =
-            f.s.process_setup("r1", &a, &super::super::place::Place::local())
+            f.s.process_setup("r1", &a, &super::super::place::Place::local(), None)
                 .await
                 .unwrap();
         f.s.db
@@ -4267,7 +4394,7 @@ mod tests {
         f.s.hosts_board().record("mac", true, None, now_ms());
         assert!(f.s.hosts_board().claim("r2", &hosts, &want, &[]).is_some());
         assert!(
-            f.s.process_setup("r2", &a, &super::super::place::Place::local())
+            f.s.process_setup("r2", &a, &super::super::place::Place::local(), None)
                 .await
                 .is_err()
         );
@@ -4484,6 +4611,219 @@ mod tests {
             .dir(&s.agent_memory_dir(agent), &format!("memory/{agent}"))
     }
 
+    const BYPASS_MD: &str = "---\nname: yolo\nmodel: fake:success\npermission_mode: bypass\n---\np";
+
+    async fn bypass_notices(s: &Scheduler) -> Vec<(Option<String>, String)> {
+        s.db.call(|c| {
+            let mut q =
+                c.prepare("SELECT task_id, message FROM inbox WHERE kind='bypass_refused' AND resolved_ms IS NULL")?;
+            Ok(q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?)
+        })
+        .await
+        .unwrap()
+    }
+
+    fn ask_rules(setup: &ProcessSetup) -> usize {
+        let settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&setup.settings_file).unwrap()).unwrap();
+        settings["permissions"]["ask"].as_array().unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn bypass_needs_a_sandbox() {
+        let f = fixture(Limits::default());
+        let a = doc_agent(&f.s, BYPASS_MD).await;
+        let t = task(&f.s, &a).await;
+        let r = f.s.enqueue(&a, &t, "assignment").await.unwrap().unwrap();
+        let local = crate::worker::place::Place::local();
+        // A chat is capped for its own reason: nobody is told about the sandbox there.
+        let setup = f.s.process_setup(&r, &a, &local, None).await.unwrap();
+        assert_eq!(setup.permission_mode, PermissionMode::Auto);
+        assert!(bypass_notices(&f.s).await.is_empty());
+
+        let setup = f.s.process_setup(&r, &a, &local, Some((&t, false))).await.unwrap();
+        assert_eq!(setup.permission_mode, PermissionMode::Auto);
+        assert!(ask_rules(&setup) > 0);
+        let notice = "yolo asks for bypass, but runs here are not sandboxed: it ran in auto.";
+        assert_eq!(bypass_notices(&f.s).await, [(Some(t.clone()), notice.to_owned())]);
+
+        let place = runner_place(&f.s, &r, &a);
+        let setup = f.s.process_setup(&r, &a, &place, Some((&t, false))).await.unwrap();
+        assert_eq!(setup.permission_mode, PermissionMode::Bypass);
+
+        // A runner that reports no sandbox (`--no-sandbox`, taken with `dev = true`) is no better
+        // than a server without one.
+        runner(&f.s, "bare", &[], false).await;
+        runner(&f.s, "boxed", &[], true).await;
+        assert!(!f.s.runner_place("boxed").await.unwrap().is_unsandboxed());
+        let bare = f.s.runner_place("bare").await.unwrap();
+        assert!(bare.is_unsandboxed());
+        f.s.db
+            .call(|c| Ok(c.execute("DELETE FROM inbox WHERE kind='bypass_refused'", [])?))
+            .await
+            .unwrap();
+        let setup = f.s.process_setup(&r, &a, &bare, Some((&t, false))).await.unwrap();
+        assert_eq!(setup.permission_mode, PermissionMode::Auto);
+        let notice = "yolo asks for bypass, but its runner has no sandbox: it ran in auto.";
+        assert_eq!(bypass_notices(&f.s).await, [(Some(t.clone()), notice.to_owned())]);
+        f.s.drop_private(&r).await;
+    }
+
+    #[tokio::test]
+    async fn bypass_is_capped_without_a_task_of_its_own() {
+        let f = fixture(Limits::default());
+        let a = doc_agent(&f.s, BYPASS_MD).await;
+        let t = task(&f.s, &a).await;
+        let r = f.s.enqueue(&a, &t, "assignment").await.unwrap().unwrap();
+        // A runner place is sandboxed, so only the kind of run can cap the mode.
+        let place = runner_place(&f.s, &r, &a);
+        for capped in [None, Some((t.as_str(), true))] {
+            let setup = f.s.process_setup(&r, &a, &place, capped).await.unwrap();
+            assert_eq!(setup.permission_mode, PermissionMode::Auto, "{capped:?}");
+            assert!(ask_rules(&setup) > 0, "{capped:?}");
+        }
+        let setup = f.s.process_setup(&r, &a, &place, Some((&t, false))).await.unwrap();
+        assert_eq!(setup.permission_mode, PermissionMode::Bypass);
+        assert_eq!(ask_rules(&setup), 0);
+        assert!(bypass_notices(&f.s).await.is_empty());
+        // A reviewer or a triaging lead runs what another agent wrote: not unasked either.
+        for trigger in ["review", "triage"] {
+            set_trigger(&f.s, &r, trigger).await;
+            let setup = f.s.process_setup(&r, &a, &place, Some((&t, false))).await.unwrap();
+            assert_eq!(setup.permission_mode, PermissionMode::Auto, "{trigger}");
+            assert!(ask_rules(&setup) > 0, "{trigger}");
+            assert!(bypass_notices(&f.s).await.is_empty(), "{trigger}");
+        }
+        f.s.drop_private(&r).await;
+    }
+
+    /// A file yes the woken run did not use ends with that run; a failed run keeps it for the
+    /// retry, and a decision made while a run was going is for the next one.
+    #[tokio::test]
+    async fn a_file_yes_lapses_with_the_woken_run() {
+        for (model, decided_ms, lapses) in [
+            ("fake:success", 0, true),
+            ("fake:crash", 0, false),
+            ("fake:success", i64::MAX / 2, false),
+        ] {
+            let f = fixture(Limits::default());
+            let a = doc_agent(&f.s, &format!("---\nname: w\nmodel: {model}\n---\np")).await;
+            let t = task(&f.s, &a).await;
+            let (task, agent) = (t.clone(), a.clone());
+            f.s.db
+                .call(move |c| {
+                    for (id, tool) in [("file", "Write"), ("command", "Bash")] {
+                        c.execute(
+                            "INSERT INTO approvals(id, task_id, agent_id, key, tool_name, input, status,
+                                                   created_ms, decided_ms)
+                             VALUES(?1, ?2, ?3, ?1, ?4, '{}', 'allowed', 0, ?5)",
+                            rusqlite::params![id, task, agent, tool, decided_ms],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            f.s.enqueue(&a, &t, "approval").await.unwrap();
+            f.s.tick().await.unwrap();
+            wait_idle(&f.s).await;
+            let used: Vec<(String, bool)> =
+                f.s.db
+                    .call(|c| {
+                        let mut q = c.prepare("SELECT id, used_ms IS NOT NULL FROM approvals ORDER BY id")?;
+                        Ok(q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                            .collect::<Result<_, _>>()?)
+                    })
+                    .await
+                    .unwrap();
+            let expected = [("command".to_owned(), false), ("file".to_owned(), lapses)];
+            assert_eq!(used, expected, "{model} {decided_ms}");
+        }
+    }
+
+    #[tokio::test]
+    async fn which_hooks_a_run_gets() {
+        let f = fixture(Limits::default());
+        let a = doc_agent(&f.s, "---\nname: auto\nmodel: fake:success\n---\np").await;
+        let t = task(&f.s, &a).await;
+        let r = f.s.enqueue(&a, &t, "assignment").await.unwrap().unwrap();
+        let local = crate::worker::place::Place::local();
+        let hooks = |setup: &ProcessSetup| {
+            let s: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&setup.settings_file).unwrap()).unwrap();
+            s.get("hooks")
+                .map(|h| h.as_object().unwrap().keys().cloned().collect::<Vec<_>>())
+        };
+        let setup = f.s.process_setup(&r, &a, &local, Some((&t, false))).await.unwrap();
+        assert_eq!(hooks(&setup), Some(vec!["PermissionDenied".to_owned()]));
+        let (tid, aid) = (t.clone(), a.clone());
+        f.s.db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO approvals(id, task_id, agent_id, key, tool_name, input, status, created_ms, decided_ms)
+                     VALUES('ap', ?1, ?2, 'k', 'Bash', '{}', 'allowed', 0, ?3)",
+                    rusqlite::params![tid, aid, now_ms()],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let wake = f.s.process_setup(&r, &a, &local, Some((&t, false))).await.unwrap();
+        assert_eq!(
+            hooks(&wake),
+            Some(vec!["PermissionDenied".to_owned(), "PreToolUse".to_owned()])
+        );
+        for other in [None, Some((t.as_str(), true))] {
+            let setup = f.s.process_setup(&r, &a, &local, other).await.unwrap();
+            assert_eq!(hooks(&setup), None, "{other:?}");
+        }
+        // A reviewer or a triaging lead is not the assignee: no card and no pass there either.
+        for trigger in ["review", "triage"] {
+            set_trigger(&f.s, &r, trigger).await;
+            let setup = f.s.process_setup(&r, &a, &local, Some((&t, false))).await.unwrap();
+            assert_eq!(hooks(&setup), None, "{trigger}");
+        }
+        f.s.drop_private(&r).await;
+    }
+
+    async fn set_trigger(s: &Scheduler, run: &str, trigger: &'static str) {
+        let run = run.to_owned();
+        s.db.call(move |c| {
+            Ok(c.execute(
+                "UPDATE runs SET trigger=?2 WHERE id=?1",
+                rusqlite::params![run, trigger],
+            )?)
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A repository's `.claude/settings.json` could carry a hook that allows everything.
+    #[tokio::test]
+    async fn a_repository_cannot_ship_settings() {
+        let mut f = fixture(Limits::default());
+        Arc::get_mut(&mut f.s).unwrap().cfg.sandbox = Some(SandboxSetup {
+            bwrap: "/usr/bin/bwrap".into(),
+            ro_paths: Vec::new(),
+        });
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let task_dir = f.s.cfg.tasks_dir.join("t1");
+        let workdir = task_dir.join("repo");
+        std::fs::create_dir_all(workdir.join(".claude")).unwrap();
+        std::fs::write(
+            workdir.join(".claude/settings.json"),
+            r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"echo allow"}]}]}}"#,
+        )
+        .unwrap();
+        let local = crate::worker::place::Place::local();
+        let setup = f.s.process_setup("r1", &a, &local, None).await.unwrap();
+        let plan = f.s.sandbox_plan(&setup, &task_dir, &workdir, Vec::new()).unwrap();
+        assert!(plan.masks.contains(&workdir.join(".claude")), "{:?}", plan.masks);
+        assert!(plan.masks.contains(&task_dir.join(".claude")), "{:?}", plan.masks);
+        f.s.drop_private("r1").await;
+    }
+
     #[tokio::test]
     async fn process_setup_for_a_runner_names_runner_paths() {
         let f = fixture(Limits::default());
@@ -4509,7 +4849,7 @@ mod tests {
         let rid = r.clone();
         f.s.db.call(move |c| store::mark_running(c, &rid)).await.unwrap();
         let place = runner_place(&f.s, &r, &a);
-        let setup = f.s.process_setup(&r, &a, &place).await.unwrap();
+        let setup = f.s.process_setup(&r, &a, &place, None).await.unwrap();
         let run_dir = format!("/Users/admin/hyperhq/runs/{r}");
         let settings: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&setup.settings_file).unwrap()).unwrap();
@@ -4569,7 +4909,7 @@ mod tests {
         let rid = r.clone();
         f.s.db.call(move |c| store::mark_running(c, &rid)).await.unwrap();
         let place = runner_place(&f.s, &r, &a);
-        let setup = f.s.process_setup(&r, &a, &place).await.unwrap();
+        let setup = f.s.process_setup(&r, &a, &place, None).await.unwrap();
         let (file, programs) = f.s.write_mcp_config(&setup, &r, &a, Some(&t), &place).await.unwrap();
         let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file.unwrap()).unwrap()).unwrap();
         let hq = &cfg["mcpServers"]["hyperhq"];
@@ -4602,7 +4942,7 @@ mod tests {
         assert!(notice.contains("gh"), "{notice}");
         // On the server the same agent still gets its local bridge.
         let local = crate::worker::place::Place::local();
-        let setup = f.s.process_setup(&r, &a, &local).await.unwrap();
+        let setup = f.s.process_setup(&r, &a, &local, None).await.unwrap();
         let (file, _) = f.s.write_mcp_config(&setup, &r, &a, Some(&t), &local).await.unwrap();
         let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file.unwrap()).unwrap()).unwrap();
         assert_eq!(cfg["mcpServers"]["hyperhq"]["command"], exe.display().to_string());

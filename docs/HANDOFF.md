@@ -2,6 +2,36 @@
 
 State on 2026-12-02.
 
+## Agent permission mode (2026-12-02, branch `feat/agent-permission-mode`, not merged)
+
+`permission_mode: manual | auto | bypass` per agent. Usage: `docs/manual.md` → "Permission approvals"; design: `docs/superpowers/specs/2026-12-02-agent-caution-level-design.md`.
+
+**Upgrade notes**
+
+- Existing agents are `auto`. A block by auto mode now files a card, blocks the task and ends the run; before, the agent got the reason and went on.
+- Migration 039 (after main's 037 and 038). Approvals of Bash and file tools filed before the upgrade no longer match, so the same call raises one new card.
+
+**Live check on the Linux test VM** (2026-12-02, build `cf50f3b`, Claude Code 2.1.326; ask the owner before deploying again)
+
+1. `auto`: a blocked command raises a card; Allow runs it once, Deny never. Passed, with a temporary `autoMode.hard_deny` test rule (the stock classifier did not block the commands tried).
+2. `manual`: a yes within 4 minutes continues the same run. Passed (waited 119 s with a 1 minute silence timeout).
+3. `manual`: a late yes on an Edit applies the approved text. Passed; the woken run repeated an approved Write, which raised a second card.
+4. `bypass`: starts inside bubblewrap; `git push` without `may_push` is refused. Passed. A push from a script was not tried.
+5. A web tool allowed after a late yes runs. Passed.
+
+**Changed after that check** (not deployed): a Bash yes counts once, an unused file yes ends with the woken run, a no holds 24 h; review and triage runs and runners without a sandbox run `bypass` agents in `auto`; a failed `PreToolUse` hook denies the call. Checked with the unit tests and the real-CLI test `permission_hooks` on macOS (2.1.312), including an `ask` rule after the hook's yes. The VM check of these needs the owner's go (the hook's `${tool_use_id}` is verified on 2.1.312 only).
+
+**Not verified**: `bypassPermissions` end to end on macOS, a push from a script under `bypass`, runs on the Mac runner. A hook the CLI never reaches (server not connected, timeout) still lets a call run; `onFailure: "block"` needs a newer CLI per the docs (not checked).
+
+**Left from the review of that change**: should a CLI ever send a hook-allowed `ask`-rule call to the classifier instead of the prompt tool, `PermissionDenied` would file another card although the person said yes. On 2.1.312 it goes to the prompt tool (`permission_hooks`).
+
+**Follow-ups** (not yet in `TODO.md`)
+
+- `src/worker/sudo.rs` still has the "yes while the run is stopping" window that was fixed for approvals: it does not read the scheduler's stopping mark.
+- The `mcp-stdio` bridge forwards one call at a time, so a waiting prompt holds the run's other HyperHQ calls.
+- A resume fallback drops the mention trigger, so a non-assignee's mention with `session: resume` whose resume fails is never answered (older than this branch; found by reading, not reproduced).
+- An admin can still edit a personal agent to `bypass`, or apply a proposal that does; only creating one from a template is refused.
+
 ## Where things are
 
 - **Release**: 0.4.0 is out (2026-12-01, Linux and macOS assets). release-please has PR #128 (0.4.1) open.

@@ -107,7 +107,7 @@ uid, or `hq-<slug>` for company `<slug>` only.
 
 | Loop | Process | Interval | Code |
 |---|---|---|---|
-| Scheduler tick (reminders, routines, start runs) | worker | `tick_ms` (1000 ms) or a `poke()` | `src/worker/scheduler.rs:1128` |
+| Scheduler tick (reminders, routines, start runs) | worker | `tick_ms` (1000 ms) or a `poke()` | `src/worker/scheduler.rs:1143` |
 | CLI/front-key refresh | worker | 60 s (1 s while the front is down) | `src/worker/mod.rs:196` |
 | Notification outbox drain | worker | 5 s | `src/worker/notify.rs:97` |
 | Approval-gate polling + credential housekeeping | worker | 10 s | `src/worker/gates.rs:409` |
@@ -170,7 +170,7 @@ Ownership rules:
   `front.secret` (`ops/systemd/hyperhq-worker@.service`).
 - `run_dir` holds only sockets. Without the `secrets` setup (unit tests) runs use
   `<company>/run-private/` instead of `run-secrets/` (`src/worker/scheduler.rs:129`).
-- `run-secrets/` is wiped on worker start (`src/worker/scheduler.rs:519`), so secret files of runs
+- `run-secrets/` is wiped on worker start (`src/worker/scheduler.rs:529`), so secret files of runs
   that died with the worker never stay on disk.
 
 ---
@@ -227,7 +227,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `mission`, `goals` | 002 | The single mission row and the goal tree. |
 | `audit` | 002 | Append-only company audit log (triggers forbid UPDATE/DELETE). |
 | `service_keys` | 005 | Scoped API keys: name, scopes JSON, `sha256(token)`, last used, revoked. |
-| `approvals` | 006 | CLI permission prompts waiting for / decided by a person, keyed per task by `sha256(agent, tool, input)`. |
+| `approvals` | 006, 039 | CLI permission prompts and auto mode blocks waiting for / decided by a person, keyed per task by `sha256(agent, tool, target)` (§7.3). 039: `blocked_by` (the classifier's reason), `waiting_run` (the `manual` run whose call waits), `used_ms` (when the decision reached the agent). |
 | `sudo_commands` | 035 | Commands agents on a runner ask to run as root (§8.10): the runner, the run that asked last, the state (`asked`, `parked`, `ready`, `running`, `done`) and the result. Same id as its `approvals` row, which holds the yes or no. |
 | `proposals` | 006, 038 | Proposed AGENT.md changes waiting for a person; `base_rev` is the target's newest revision when filed. |
 | `secrets` | 007 | Encrypted secrets: name, nonce, ciphertext. |
@@ -282,7 +282,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/setup.rs` | `hyperhq setup`, the first-run wizard (root): asks everything, prepares and checks (OS user, sandbox, CLI probe), then writes through `admin …` children run as each file's owner (`runuser`); the company-side admin commands. |
 | `src/system.rs` | System inbox of the Owner (`/api/system*`): notices, daily CLI version check, one-click install job, rollback, probe token. Never installs on its own. |
 | `src/ops.rs` | `admin snapshot`, `admin update` (snapshot, swap, restart, health check, auto-rollback), `admin rollback [--restore]`, skill import. |
-| `src/mcp_stdio.rs` | The MCP stdio server inside runs; forwards `tools/list` and `tools/call` to the worker. |
+| `src/mcp_stdio.rs` | The MCP stdio server inside runs; forwards `tools/list` and `tools/call` to the worker; answers a failed `pre_tool_use` with `deny`. |
 
 ### Runs (shared by task runs and chats)
 
@@ -307,7 +307,8 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/worker/authz.rs` | `Role`, `ProjectRight`, `Permission`, `Actor::can` (rights); `Object`, `visible` (who sees what). |
 | `src/worker/scheduler.rs` | The run queue: tick, limits, start/execute/finish, process setup (secrets, settings, skills), MCP config, sandbox plan, recovery, shutdown/drain, cleanup. Every successful tick pings systemd's watchdog (`src/sdnotify.rs`; `WatchdogSec=60` in the worker unit). |
 | `src/worker/chat.rs` | Live chats: one CLI with open stdin per chat, chat pool, idle close, chat → task. |
-| `src/worker/mcp.rs` | HyperHQ's MCP tools for agents: `RunCaller` (run-token auth), tool schemas, dispatch, permission prompts (`approve`), questions, plans, proposals. |
+| `src/worker/mcp.rs` | HyperHQ's MCP tools for agents: `RunCaller` (run-token auth), tool schemas, dispatch, questions, plans, proposals. |
+| `src/worker/approvals.rs` | Permission prompts (`approve`, the `manual` wait), matching and handing out decisions, the `PreToolUse` and `PermissionDenied` hooks, the wake note's decided calls. |
 | `src/worker/workspace.rs` | Task folders, per-task git clone from a bare repo, project folder links, results copy and cleanup, the hardened `git()` helper. |
 | `src/worker/store.rs` | SQL for agents, tasks, comments, runs, inbox (plain functions on a connection). |
 | `src/worker/domain.rs` | Projects, mission, goals, settings, @mentions, reminders, dependencies and the wakes they cause. |
@@ -465,24 +466,27 @@ claude CLI ──stdin──▶ hyperhq mcp-stdio (src/mcp_stdio.rs:45)
                worker mcp_router → RunCaller extractor (src/worker/mcp.rs:54)
                  sha256(token) = runs.token_hash AND runs.status='running'
                  → run id, agent, task, mentioned?, reviewing?, chat?
-               call_tool → dispatch (src/worker/mcp.rs:226) → tool → reuse api::*_as helpers
+               call_tool → dispatch (src/worker/mcp.rs:328) → tool → reuse api::*_as helpers
                          ▼
    {"content":[{"type":"text","text":…}],"isError":false|true}  ──stdout──▶ CLI
 ```
 
 - `initialize` and `ping` are answered by the bridge itself; it supports MCP protocol versions
   `2025-11-25` back to `2024-11-05` (`src/mcp_stdio.rs:15`).
-- The token is created per run in `write_mcp_config` (`src/worker/scheduler.rs:367`); only its hash
+- The token is created per run in `write_mcp_config` (`src/worker/scheduler.rs:544`); only its hash
   is stored, and `finish` sets `token_hash = NULL`, so a token is valid only while its run runs.
 - Tool errors become `isError: true` text the agent can read; `approve` (the CLI's
   `--permission-prompt-tool mcp__hyperhq__approve`) always answers a decision JSON, even on
-  internal errors (`src/worker/mcp.rs:157`).
+  internal errors (`src/worker/mcp.rs:213`). `approve` itself is in `src/worker/approvals.rs`.
+- The bridge handles one message at a time, so a waiting call (`approve` of a `manual` agent,
+  `request_sudo`) holds the run's other HyperHQ calls.
 
-Tools (`src/worker/mcp.rs:96`): `get_task`, `get_comments`, `search`, `comment`, `set_status`, `set_title`,
-`create_subtask`, `ask_human`, `propose_agent_change`, `approve`, `report`, `propose_plan`,
-`send_mail`, `request_approval`, `get_approval`, `read_knowledge`, `write_knowledge`. A chat run
-gets only `get_task`, `get_comments`, `search`, `read_knowledge`, `approve` (`CHAT_TOOLS`, line 40), and
-`approve` in a chat always denies.
+Tools (`src/worker/mcp.rs:127`): `get_task`, `get_comments`, `search`, `comment`, `set_status`,
+`set_title`, `create_subtask`, `ask_human`, `propose_agent_change`, `approve`, `report`,
+`propose_plan`, `send_mail`, `request_approval`, `get_approval`, `read_knowledge`, `write_knowledge`.
+A chat run gets only `get_task`, `get_comments`, `search`, `read_knowledge`, `approve` (`CHAT_TOOLS`,
+line 52), and `approve` in a chat always denies. `pre_tool_use` and `permission_denied` are for CLI
+hooks only (every run's settings deny them to the model); in a chat they answer `{}`.
 
 `ask_human` takes 2–4 `options` (`label` of at most 40 characters without `@`, optional
 `consequence`) and then needs `recommended`, an index from 0. The thread comment lists them and
@@ -513,12 +517,12 @@ recommended one, else it is the first. Otherwise only its text is asked.
 - `store::enqueue_run` (`src/worker/store.rs:461`) inserts a `queued` run unless one is already
   queued for the same agent and task; a queued run is upgraded to `review`/`approval`/`triage` when
   such a wake arrives, because those allow more.
-- `not_runnable` (`src/worker/scheduler.rs:1170`) is checked when the run starts: done/cancelled
+- `not_runnable` (`src/worker/scheduler.rs:1185`) is checked when the run starts: done/cancelled
   tasks run only for `review` (done ones also for a person's `mention`, whose agent may then
   `take_over`); a non-assignee runs only for mention/review/triage triggers; a blocked
   task runs only for `HUMAN_WAKES` (assignment, comment, mention, reopened, approval); open
   dependencies allow only comment/mention/triage. A skipped run is finished as `stopped` with the reason.
-- `requeue_trigger` (line 1194) keeps mention runs as `mention_retry`, reviews as `review` and triage as `triage`.
+- `requeue_trigger` (line 2248) keeps mention runs as `mention_retry`, reviews as `review` and triage as `triage`.
 - **Handover and triage** (`handover_as`, `announce_triage` in `src/worker/api.rs`): `POST
   /tasks/{id}/handover` clears the assignee through `update_task_as` (which stops running runs),
   clears a project of another department, sets the target `department_id` and `triage = 1`. A task
@@ -530,10 +534,10 @@ recommended one, else it is the first. Otherwise only its text is asked.
 
 ### 6.2 The scheduler tick and its limits
 
-`run_loop` (`src/worker/scheduler.rs:1128`) does, every `tick_ms` or on `poke()`:
+`run_loop` (`src/worker/scheduler.rs:1143`) does, every `tick_ms` or on `poke()`:
 `domain::send_reminders` → `fire_routines` → `tick`. Errors are logged at most once a minute.
 
-`tick` (line 563), under `tick_lock`:
+`tick` (line 978), under `tick_lock`:
 
 1. Stops if shutting down.
 2. (No company-wide stop any more: whether a Claude credential is free is checked per run in
@@ -583,7 +587,7 @@ old fixed secrets (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AP
 `ANTHROPIC_API_KEY:<dept>`) into the lists, re-encrypted under `claude:<id>` (the vault binds the
 name); with the fallback key the subscription stays first.
 
-### 6.3 Preparing a task run (`execute`, `src/worker/scheduler.rs:691`)
+### 6.3 Preparing a task run (`execute`, `src/worker/scheduler.rs:701`)
 
 1. In one transaction: load agent and task, apply `not_runnable`, move an `open`/`blocked` task
    to `in_progress` (unless it waits for dependencies).
@@ -615,7 +619,7 @@ name); with the fallback key the subscription stays first.
 3. **Briefing** (`src/run/briefing.rs:51`): mission/goal chain ("why"), the task, the last 10
    comments (4 KiB each), capped at 32 KiB, plus a trigger note for reviews. It is piped to stdin,
    never put in the environment.
-4. **Process setup** (`process_setup`, line 233) in `run-secrets/<run>/` (0700):
+4. **Process setup** (`process_setup`, line 265) in `run-secrets/<run>/` (0700):
    - environment = the worker's allow-listed variables (`PASS_ENV`, `src/worker/mod.rs:38`) plus
      secrets: those granted to the run (`grants::for_run`, §7.4), materialised by
      `secrets::materialize`; the agent's `secrets:` list is only checked against them, and a
@@ -625,11 +629,14 @@ name); with the fallback key the subscription stays first.
    - in the sandbox a fresh `CLAUDE_CONFIG_DIR` and `HOME` inside the private dir;
    - the agent's `skills:` copied to `skills/.claude/skills/<name>/` (passed with `--add-dir`);
    - `settings.json`: permission rules from AGENT.md flags (`agents::permission_rules`,
-     `src/worker/agents.rs:392`) and `autoMemoryDirectory = agents/<id>/memory`.
+     `src/worker/agents.rs:541`) and `autoMemoryDirectory = agents/<id>/memory`. Task runs that are
+     not mention, review or triage runs also get hooks (`approvals::add_hooks`, `mcp_tool` on the `hyperhq` server):
+     `PermissionDenied` in `auto`, `PreToolUse` when the agent has a decision on the task that
+     still applies.
 5. **Prompt file** `prompt.md`: the agent prompt + secret-file note + language note (setting
    `agent_language`) + where results go + the git branch note. Passed with
    `--append-system-prompt-file`.
-6. **MCP config** `mcp.json` (`write_mcp_config`, line 367): the `hyperhq` server
+6. **MCP config** `mcp.json` (`write_mcp_config`, line 544): the `hyperhq` server
    (`<exe> mcp-stdio --socket <slug>.mcp.sock --token-file <private>/token`; `alwaysLoad`,
    so its tool descriptions are in context from the start) plus the agent's
    connectors that the run's department or the task's project was granted, and the project's
@@ -638,14 +645,18 @@ name); with the fallback key the subscription stays first.
    Missing and ungranted connectors file a `connector_missing` inbox item.
 7. **Resume**: with `session: resume` in AGENT.md, the last successful session of this agent on this
    task is passed as `--resume` (`src/run/resume.rs:16`).
-8. **Command** (`src/adapter/claude.rs:11`):
-   `claude -p --output-format stream-json --verbose --model M --effort E --permission-mode auto
+8. **Command** (`src/adapter/claude.rs:12`):
+   `claude -p --output-format stream-json --verbose --model M --effort E --permission-mode P
    --setting-sources project --strict-mcp-config --append-system-prompt-file P [--resume S]
    [--add-dir SKILLS] --settings S --mcp-config C --permission-prompt-tool mcp__hyperhq__approve`,
    run in the work directory (the clone or the task folder). The binary is the company's pinned CLI
    (`PinnedCli`).
+   `P` is the agent's `permission_mode` (`manual`, `auto`, `bypassPermissions`), capped by
+   `process_setup`: `bypass` runs as `auto` in chats, in mention, review and triage runs, and
+   without a sandbox, on the server or on a runner that reports none (`--no-sandbox`, dev only),
+   then with a `bypass_refused` inbox item.
 
-### 6.4 The sandbox plan (`sandbox_plan`, `src/worker/scheduler.rs:451`; `bwrap_args`, `src/run/sandbox.rs:59`)
+### 6.4 The sandbox plan (`sandbox_plan`, `src/worker/scheduler.rs:807`; `bwrap_args`, `src/run/sandbox.rs:59`)
 
 | Path | Mount | Why |
 |---|---|---|
@@ -684,13 +695,16 @@ only); a dev worker logs it and `/health` reports `"sandbox": "off"`. Feasibilit
 - **Stop escalation** (`begin_stop`, line 235): SIGINT to the group, SIGTERM after
   `sigint_grace` (20 s), SIGKILL after `sigterm_grace` (10 s). Triggers: watchdog, a stop request
   (`User`, `Shutdown`, `WaitingHuman`), or a rate-limit event in the stream.
+- From the moment a task run's stop is requested, the scheduler marks it as stopping
+  (`mark_stopping`, in memory): a decision is then not handed to its waiting call but wakes the
+  agent.
 - After the CLI exits, the whole group is SIGKILLed (backgrounded tools die), stdout is drained for
   up to 2 s, and the last 16 KiB of stderr kept.
-- **Drain on stop** (`Scheduler::shutdown`, `src/worker/scheduler.rs:1089`): no new runs or chats,
+- **Drain on stop** (`Scheduler::shutdown`, `src/worker/scheduler.rs:1104`): no new runs or chats,
   chats' stdin closes, running runs get `drain_secs` (120) to finish, then the rest get
   `StopReason::Shutdown` → outcome `interrupted` → requeued without counting as a failure. The unit
   has `KillMode=mixed`, `TimeoutStopSec=180`.
-- **Recovery on start** (`recover_on_start`, line 517): wipes `run-secrets/`, resets mails stuck in
+- **Recovery on start** (`recover_on_start`, line 932): wipes `run-secrets/`, resets mails stuck in
   `sending`, kills orphaned CLI process groups (`kill_orphan`), finishes `running` runs as
   `interrupted` and requeues them with the same attempt number.
 
@@ -704,7 +718,7 @@ and ignored.
 
 `outcome::decide` (`src/run/outcome.rs:47`):
 
-| Outcome | When | `finish` does (`src/worker/scheduler.rs:900`) |
+| Outcome | When | `finish` does (`src/worker/scheduler.rs:915`) |
 |---|---|---|
 | `success` | a successful `result` event | posts the agent's `report` (or the result text) as a comment |
 | `error` | an unsuccessful `result` | retry policy (or resume fallback) |
@@ -715,7 +729,7 @@ and ignored.
 | `credit_exhausted` | `billing_error` in the stream without success | marks the credential exhausted, one `credential_exhausted` inbox item, requeue now with the same attempt (`credential_switch`) |
 | `interrupted` | shutdown stop | requeue now (`resume_after_shutdown`) |
 | `stopped` | stop by a person / reassignment | nothing |
-| `waiting_human` | `ask_human`, `approve`, `request_approval`, `propose_plan` ended the run, or a failure after the run asked a person | nothing (the tool already blocked the task and filed the inbox item) |
+| `waiting_human` | `ask_human`, `approve`, the `permission_denied` hook, `request_approval`, `propose_plan` ended the run, or a failure after the run asked a person | nothing (the tool already blocked the task and filed the inbox item) |
 | `resume_failed` | a resumed run failed | fresh run queued (`resume_fallback`), not a failure |
 
 Usage (`tokens`, `cost_usd`, `model`, `session_id`) is recorded for every outcome; tokens are the
@@ -775,7 +789,7 @@ refuses while stopping, for a paused agent or an exhausted agent/company budget,
 |---|---|
 | A | Session cookie (`HttpOnly`, `SameSite=Lax`, `Secure`), `csrf_ok` (writes are `application/json`, or `application/octet-stream` for `PUT` uploads; both need a CORS preflight cross-site, which is never granted; `Origin` must match `Host`), login throttle, argon2 (`src/auth.rs`, `src/front.rs`). |
 | B | Workers accept a person's identity only with the front's secret, whose sha256 they learn from `front.sock` (`WorkerState::is_front_secret`, `src/worker/api.rs:50`). Needed because agent processes share the worker's OS user. Service keys are checked against `service_keys` and limited to `KEY_ROUTES`. |
-| C | Run tokens valid only while the run is `running`; tools act as the agent and `may_write` (`src/worker/mcp.rs:195`) limits writes to the run's task, its sub-tasks and tasks the agent created; mentioned runs may only read and comment in that thread. Reads (`get_task`, `get_comments`, `search`, `read_knowledge`, `list_inbox`, `get_approval`) are not limited to the agent's own task: they go through `authz::visible` as the agent (§7.6), which is open in v1. |
+| C | Run tokens valid only while the run is `running`; tools act as the agent and `may_write` (`src/worker/mcp.rs:283`) limits writes to the run's task, its sub-tasks and tasks the agent created; mentioned runs may only read and comment in that thread. Reads (`get_task`, `get_comments`, `search`, `read_knowledge`, `list_inbox`, `get_approval`) are not limited to the agent's own task: they go through `authz::visible` as the agent (§7.6), which is open in v1. |
 | D | bubblewrap plan (§6.4), `.claude/` masks, secrets only in the run's private dir, hardened git, `O_NOFOLLOW` for result files and memory files, symlink-safe cleanup. |
 | E | One OS user and one 0700 directory per company; the front cannot read company dirs (`InaccessiblePaths`); `speaks_for` on `front.sock`; notifications from a worker only reach that company's members (`src/notify.rs:559`). |
 
@@ -795,7 +809,9 @@ no admin rights, `authorized_keys` with `restrict`): the bubblewrap sandbox does
 
 Without the sandbox (`sandbox = "off"`, allowed only with `dev = true`) an agent runs as `hq-<slug>` with full access to that
 user's files and sockets; the front secret and service-key checks still keep it out of the people
-API, and `speaks_for`/the member filter keep it from other companies on `front.sock`.
+API, and `speaks_for`/the member filter keep it from other companies on `front.sock`. Nothing
+masks `.claude/` there either, so a hook in a repository's settings could allow what `manual` or
+`auto` would stop.
 
 ### 7.3 Hard locks
 
@@ -803,18 +819,21 @@ API, and `speaks_for`/the member filter keep it from other companies on `front.s
 |---|---|
 | **Merge** | For agents without `may_merge`, `secrets::locked_name` (`src/worker/secrets.rs:175`) hands out `GITHUB_TOKEN_NO_MERGE` under the name `GITHUB_TOKEN` (as a run secret file and as a connector `secret:` value); if the twin is missing they get nothing. Settings also deny `gh pr merge *` and `git merge *` (`agents::permission_rules`). |
 | **Mail** | Agents only call `send_mail`, which stores a draft, comments and files a `mail` inbox item. Sending is a person's `POST /mails/{id}/decide` (humans only, `src/worker/api.rs:2767`): claim `draft→sending`, send over `MAIL_SMTP_URL` (TLS required) from `MAIL_FROM`, then `sent` or back to `draft` with the error. Both secrets are worker-only. |
-| **Approvals** | Tool use that the CLI's permission rules mark `ask` goes to `mcp__hyperhq__approve` (`src/worker/mcp.rs:798`): a pending `approvals` row keyed per task by `sha256(agent, tool, input)`, an inbox item, the task blocked, the run ended. A decision wakes the agent (`approval`); an allowance holds 24 h. `AskUserQuestion` becomes `ask_human`. |
+| **Approvals** | What the CLI would prompt for (rules marked `ask`, and in `manual` its own prompts) goes to `mcp__hyperhq__approve` (`src/worker/approvals.rs:305`): a pending `approvals` row and an inbox item. For `auto` and `bypass` agents the task is blocked and the run ended; a decision wakes the agent (`approval`). For `manual` agents the call waits up to 240 s: decided in time it is answered and nothing is woken, else the task is blocked and the run ended. `AskUserQuestion` becomes `ask_human`. |
+| **Auto mode blocks** | The `PermissionDenied` hook files the same card with the classifier's reason, blocks the task (never a `done` or `cancelled` one, here and in `approve`) and stops the run. Denials without a verdict, chats, and mention, review and triage runs get no card (`RunCaller::not_assignee`; `approve` there tells the agent to ask in a comment). Any other block files a card, an unreadable call one that a yes runs nothing for. |
+| **Handing out a decision** | The target (`approvals::target_key`) is `command`, `run_in_background` and `timeout` for Bash, the path for `Edit`/`Write`/`NotebookEdit`, else the whole input. The `PreToolUse` hook and `approve` answer an allowance with the stored input, never the incoming one. A decision holds 24 h. A Bash yes and a file tool's decision, yes or no, are used once; an unused file yes ends with the woken run (`approvals::lapse`, on `success` or `stopped`). CLI `deny` rules win over the hook, `ask` rules still reach `approve`: a yes the hook spent is kept under `call:<run>:<tool_use_id>` for that call's prompt. A `pre_tool_use` call that fails would let the call run, so `mcp-stdio` answers it with `deny` (`mcp_stdio::hook_denial`); not covered are a hook the CLI never reaches (server not connected, timeout) and a failing `permission_denied`. |
 | **Commands as root** | Only on a remote runner, through `request_sudo` (§8.10). A company admin says yes to one run of one command. Only a `sudo_commands` row makes an approval a sudo request, never its tool name. |
 | **Approval gates** | `request_approval` submits to an external gate (§8.4); the gate's bearer token is worker-only (`secrets::worker_only` checks `gates.token_secret`); the credential is stored encrypted and readable only through `get_approval` by that agent on that task until it expires. |
-| **Agent self-edit** | `propose_agent_change` applies directly only with `may_edit_agents`, for itself or a direct report, and never when `agents::grants_beyond` finds rights, budget or limits beyond the editor's; otherwise a `proposals` row for a person. A new agent (a name no agent has) is always a `proposals` row with no `target_agent_id`, refused when it would get more than its proposer; applying it creates the agent in the proposer's department. A proposal applies only while its target's newest revision is still `base_rev` (else 409; it can still be rejected; none filed before 038 has one), and only if the decision's `grants` names every secret applying would grant (`grants` on `GET /proposals`). |
+| **Agent self-edit** | `propose_agent_change` applies directly only with `may_edit_agents`, for itself or a direct report, and never when `agents::grants_beyond` finds rights, budget or limits beyond the editor's, or a `permission_mode` (`manual` < `auto` < `bypass`) looser than the target's or the editor's; otherwise a `proposals` row for a person. A new agent (a name no agent has) is always a `proposals` row with no `target_agent_id`, refused when it would get more than its proposer; applying it creates the agent in the proposer's department. A proposal applies only while its target's newest revision is still `base_rev` (else 409; it can still be rejected; none filed before 038 has one), and only if the decision's `grants` names every secret applying would grant (`grants` on `GET /proposals`). |
 | **Delivery to people** | With `review_before_delivery` (default on), a task an agent creates for a person is `held` until the person leading the task's department (else an admin) releases it (`src/worker/api.rs:1183`). |
 | **Plans** | With `plan_approval` (default on), `create_subtask` refuses and managers must use `propose_plan`, decided by a person. The same holds for any agent whose sub-task names another `department`: handing work over needs a plan step. |
 | **Department inbox** | The MCP tools `list_inbox` and `triage` work only for the agent in `departments.lead_agent_id`, and `triage` only on tasks of that department with `triage = 1`, assigning to agents, members and projects of that department. |
 
-Soft rules (CLI permission rules from AGENT.md flags, `src/worker/agents.rs:392`): `may_push`,
+Soft rules (CLI permission rules from AGENT.md flags, `src/worker/agents.rs:541`): `may_push`,
 `may_push_protected`, `may_delete_data`, `may_restart_servers`, `may_send_mail` become
-`deny`/`ask` entries in the run's `settings.json`. They depend on the CLI honouring them. The same
-file allows `mcp__hyperhq__*`, so auto mode's classifier never decides on HyperHQ's own tools.
+`deny`/`ask` entries in the run's `settings.json`; `bypass` drops the `ask` entries and keeps
+`deny`. They depend on the CLI honouring them. The same file allows `mcp__hyperhq__*`, so auto
+mode's classifier never decides on HyperHQ's own tools, and denies the two hook tools.
 
 ### 7.4 Secrets vault (`src/worker/secrets.rs`)
 
@@ -1250,6 +1269,7 @@ not reachable through the proxy.
 | End-to-end | `crates/hyperhq/tests/e2e.rs` with `tests/support/mod.rs` | same |
 | Regression suite | `crates/hyperhq/tests/paperclip_regressions.rs` | same |
 | Real CLI smoke | `e2e.rs` `smoke_real_claude_success`, `#[ignore]` | `cargo test -p hyperhq --test e2e -- --ignored smoke` |
+| Real CLI permission hooks | `e2e.rs` `permission_hooks`, `#[ignore]`: a block files a card, Allow and Deny hold in the woken run | `cargo test -p hyperhq --test e2e -- --ignored permission_hooks` |
 | Web | `web/src/logic.test.ts` (Vitest) + `tsc` | `cd web && pnpm test && pnpm typecheck` |
 
 **fake-claude** (`crates/fake-claude/src/main.rs`) is invoked exactly like the real CLI.
@@ -1319,7 +1339,7 @@ built UI on `http://localhost:8470` (`dev@example.org` / `development password`,
 
 ### A new MCP tool
 
-1. Add its schema to `mcp::tools()` (`src/worker/mcp.rs:96`) — the description is what the agent
+1. Add its schema to `mcp::tools()` (`src/worker/mcp.rs:127`) — the description is what the agent
    reads.
 2. Add an arm in `dispatch` (line 226). For writes use `writable_task`/`may_write`; refuse
    `caller.mentioned` where a mentioned run must not act; reuse `api::create_task_as`,
