@@ -1088,7 +1088,9 @@ Sharing into the headless VM (spike 10); two VMs (spike 7); disk growth of `base
 optional); shutdown from inside and the marker; log truncation under launchd; whether "External Agent
 Access" can be set without the dialog; `dscl` password change and the SecureToken; who owns
 Xcode.app (root must not run what `admin` can change); `SetEnv ZDOTDIR` under the image's sshd; the
-sandboxed git of `reset` on real task folders; the layout of the Tart and Softnet downloads (never
+sandboxed git of `reset` on real task folders; what a real task or chat folder holds besides `repo`
+and `results` (`reset` lists all else); that the folders `sudo install -d` makes for Softnet pass the
+root-only check; the layout of the Tart and Softnet downloads (never
 downloaded here); whether `--no-clipboard` stops sharing with the guest agent, works with
 `--suspendable`, and what Screen Sharing's clipboard does; the updates and SIP settings; the CLI from the npm package under
 Seatbelt; **the root helper of PR #139** (`helper` and `seq` in its poll, a stop while blocked, never

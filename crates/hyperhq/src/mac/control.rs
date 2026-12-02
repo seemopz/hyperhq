@@ -367,5 +367,11 @@ touch $R/tasks/loose/notes.txt $R/tasks/uploaded/results/r.txt $R/chats/c1/draft
         assert!(!said.contains("detached: files outside"), "{said}");
         assert!(said.ends_with("hq:listed\n"), "{said}");
         assert!(!root.join("ran").exists(), "the repository's filter ran");
+
+        // A VM that never had a chat has no such folder.
+        std::fs::remove_dir_all(root.join("chats")).unwrap();
+        let said = String::from_utf8(sh(&script).stdout).unwrap();
+        assert!(said.contains("tasks/loose: files outside a repository"), "{said}");
+        assert!(said.ends_with("hq:listed\n"), "{said}");
     }
 }
