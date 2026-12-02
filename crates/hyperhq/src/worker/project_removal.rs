@@ -1,6 +1,9 @@
 //! Removing a project for good (archiving is `domain::set_archived`). Every table that refers to a
 //! project is listed here: rows without a foreign key would otherwise stay behind unnoticed.
 
+use std::io::ErrorKind;
+use std::path::Path;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::json;
@@ -194,23 +197,60 @@ pub async fn clean_files(layout: &Layout, id: &str, contents: Contents, left: &L
         }
         return;
     }
-    let mut gone = vec![
-        layout.company_dir.join("projects").join(id),
-        layout.company_dir.join("repos").join(format!("{id}.git")),
-    ];
+    // Only what the deleted tasks own: a task moved out of the project may have results here too.
     for t in &left.task_ids {
-        gone.push(layout.task_dir(t));
-        gone.push(files::dir(layout, t));
-        gone.push(layout.company_dir.join("staging").join(t));
-        gone.push(layout.project_results("_none").join(t));
+        for dir in [
+            layout.task_dir(t),
+            files::dir(layout, t),
+            layout.company_dir.join("staging").join(t),
+            layout.project_results(id).join(t),
+            layout.project_results("_none").join(t),
+        ] {
+            remove_tree(&dir).await;
+        }
     }
-    for dir in gone {
-        // Never follows links: the project folder a task links to stays as it is.
-        match tokio::fs::remove_dir_all(&dir).await {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                tracing::warn!("removing {}: {e}", dir.display())
-            }
-            _ => {}
+    // These two fail, and so stay, while something is still in them.
+    let _ = tokio::fs::remove_dir(layout.project_results(id)).await;
+    let _ = tokio::fs::remove_dir(layout.company_dir.join("projects").join(id)).await;
+    // After the deleted tasks' folders: their own clones must not count.
+    if !objects_borrowed(layout, id).await {
+        remove_tree(&layout.company_dir.join("repos").join(format!("{id}.git"))).await;
+    }
+}
+
+/// Never follows links: the project folder a task links to stays as it is.
+async fn remove_tree(dir: &Path) {
+    match tokio::fs::remove_dir_all(dir).await {
+        Err(e) if e.kind() != ErrorKind::NotFound => tracing::warn!("removing {}: {e}", dir.display()),
+        _ => {}
+    }
+}
+
+/// Whether a task's clone still borrows the objects of this project's bare clone (a task moved out
+/// of the project keeps its clone). In doubt: yes.
+// shortcut: looks into every task folder on each delete; record borrowers in the database if that
+// gets slow.
+async fn objects_borrowed(layout: &Layout, project: &str) -> bool {
+    let wanted = format!("/repos/{project}.git/objects");
+    let mut tasks = match tokio::fs::read_dir(layout.company_dir.join("tasks")).await {
+        Ok(tasks) => tasks,
+        Err(e) => return e.kind() != ErrorKind::NotFound,
+    };
+    loop {
+        let task = match tasks.next_entry().await {
+            Ok(Some(task)) => task,
+            Ok(None) => return false,
+            Err(_) => return true,
+        };
+        let file = task.path().join("repo/.git/objects/info/alternates");
+        // The agent owns this file: never open a link, a pipe or anything huge.
+        match tokio::fs::symlink_metadata(&file).await {
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Ok(m) if m.is_file() && m.len() < 4096 => match tokio::fs::read_to_string(&file).await {
+                Ok(text) if !text.contains(&wanted) => {}
+                _ => return true,
+            },
+            _ => return true,
         }
     }
 }

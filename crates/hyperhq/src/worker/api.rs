@@ -11490,7 +11490,7 @@ mod tests {
         let dirs = [
             layout.task_dir(&tid),
             layout.company_dir.join("staging").join(&tid),
-            layout.project_results(&pid),
+            layout.project_results(&pid).join(&tid),
             layout.company_dir.join("repos").join(format!("{pid}.git")),
             // Files people attached to the task.
             crate::worker::files::dir(&layout, &tid),
@@ -11501,6 +11501,8 @@ mod tests {
         }
         // The task folder links the project folder, as a run leaves it.
         std::os::unix::fs::symlink(outside.path(), dirs[0].join("project")).unwrap();
+        // Its own clone borrows the repository's objects; that must not keep the repository.
+        borrow_objects(&layout, &tid, &pid);
 
         let uri = format!("/projects/{pid}?contents=delete");
         assert_eq!(call(&app, "DELETE", &uri, json!(null)).await.0, StatusCode::NO_CONTENT);
@@ -11511,7 +11513,47 @@ mod tests {
         for d in &dirs {
             assert!(!d.exists(), "{}", d.display());
         }
+        assert!(!layout.company_dir.join("projects").join(&pid).exists());
         assert!(outside.path().join("keep.txt").is_file());
+    }
+
+    /// A task's clone as `Layout::prepare` leaves it: its objects come from the project's bare clone.
+    fn borrow_objects(layout: &crate::worker::workspace::Layout, task: &str, project: &str) {
+        let info = layout.task_dir(task).join("repo/.git/objects/info");
+        std::fs::create_dir_all(&info).unwrap();
+        let objects = layout.company_dir.join("repos").join(format!("{project}.git/objects"));
+        std::fs::write(info.join("alternates"), format!("{}\n", objects.display())).unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_everything_spares_what_a_task_moved_elsewhere_still_needs() {
+        let (app, st, _d) = app();
+        let (_, p) = call(&app, "POST", "/projects", json!({"name": "infra"})).await;
+        let pid = p["id"].as_str().unwrap().to_owned();
+        let (_, t) = call(&app, "POST", "/tasks", json!({"title": "stays", "project_id": pid})).await;
+        let stays = t["id"].as_str().unwrap().to_owned();
+        // Worked on in the project, then moved out: its results and its clone stayed behind.
+        let (_, t) = call(&app, "POST", "/tasks", json!({"title": "moved"})).await;
+        let moved = t["id"].as_str().unwrap().to_owned();
+        let layout = st.sched.layout();
+        for task in [&stays, &moved] {
+            let results = layout.project_results(&pid).join(task);
+            std::fs::create_dir_all(&results).unwrap();
+            std::fs::write(results.join("out.md"), "done").unwrap();
+        }
+        let bare = layout.company_dir.join("repos").join(format!("{pid}.git"));
+        std::fs::create_dir_all(bare.join("objects")).unwrap();
+        borrow_objects(&layout, &moved, &pid);
+
+        let uri = format!("/projects/{pid}?contents=delete");
+        assert_eq!(call(&app, "DELETE", &uri, json!(null)).await.0, StatusCode::NO_CONTENT);
+
+        assert!(
+            layout.project_results(&pid).join(&moved).join("out.md").is_file(),
+            "results"
+        );
+        assert!(!layout.project_results(&pid).join(&stays).exists());
+        assert!(bare.join("objects").is_dir(), "repository");
     }
 
     #[tokio::test]

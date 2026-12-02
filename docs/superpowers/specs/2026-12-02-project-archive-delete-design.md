@@ -29,7 +29,9 @@ All three need `ManageCompany` (a department lead is not enough) and write an au
 - **Everything:** also removes run transcripts and reports, inbox entries, plans, gates, mail drafts
   and the task files on the server. The `runs` rows stay as bare numbers (agent, department, model,
   tokens, cost, times), so monthly budgets and company totals do not change. Links from other
-  projects (sub-tasks, dependencies, attached documents) are cut; those tasks stay.
+  projects (sub-tasks, dependencies, attached documents) are cut; those tasks stay. Only what the
+  removed tasks own is deleted: a task moved out earlier keeps its results, and the bare
+  repository stays while a task's clone borrows its objects.
 - **Never touched:** the git repository, the server folder, anything already in Nextcloud, the audit
   log.
 
