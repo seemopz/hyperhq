@@ -456,7 +456,19 @@ fn hook_call(args: &Value) -> Option<(String, Value)> {
         Value::String(s) => serde_json::from_str(s).ok()?,
         v => v.clone(),
     };
-    Some((tool, input))
+    // Targets are read from an object; anything else would match calls by a missing field.
+    input.is_object().then_some((tool, input))
+}
+
+/// A blocked call that does not parse: its card shows the raw data under a tool name no call
+/// has, and its key is freed once filed, so a yes on it makes nothing runnable.
+fn unreadable(args: &Value) -> (String, Value) {
+    let tool = args.get("tool_name").and_then(Value::as_str).unwrap_or("unknown tool");
+    let raw = args.get("tool_input").cloned().unwrap_or(Value::Null);
+    (
+        format!("{tool} (unreadable; a yes runs nothing)"),
+        json!({"tool_input": raw}),
+    )
 }
 
 /// `PreToolUse`: {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":…}},
@@ -482,23 +494,32 @@ pub async fn pre_tool_use(st: &WorkerState, caller: &RunCaller, args: Value) -> 
 /// `PermissionDenied`: files a card, blocks the task, stops the run. Answers {}.
 pub async fn permission_denied(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult<Value> {
     let reason = args.get("reason").and_then(Value::as_str).unwrap_or("").to_owned();
-    let call = hook_call(&args).filter(|_| {
-        !caller.chat
-            && !caller.not_assignee()
-            && !reason.is_empty()
-            && !NO_VERDICT.iter().any(|p| reason.starts_with(p))
-    });
-    let Some((tool, input)) = call else {
+    if caller.chat || caller.not_assignee() || NO_VERDICT.iter().any(|p| reason.starts_with(p)) {
         return Ok(json!({}));
+    }
+    // Any other block ends the run with a card, even one the CLI sent incomplete.
+    let reason = if reason.trim().is_empty() {
+        "Auto mode gave no reason.".to_owned()
+    } else {
+        reason
+    };
+    let (tool, input, readable) = match hook_call(&args) {
+        Some((tool, input)) => (tool, input, true),
+        None => {
+            let (tool, input) = unreadable(&args);
+            (tool, input, false)
+        }
     };
     let c2 = caller.clone();
     let filed = db(st, move |c| {
         // A decided call is left alone: this hook hands nothing to the CLI, so delivering here
         // would use up a one-time allowance without running it.
-        if find(c, &c2, &tool, &input)?.is_some_and(|r| r.status != "pending") {
+        if readable && find(c, &c2, &tool, &input)?.is_some_and(|r| r.status != "pending") {
             return Ok(false);
         }
-        file(c, &c2, &tool, &input, Some(&reason))?;
+        if let (false, Filed::Pending(id)) = (readable, file(c, &c2, &tool, &input, Some(&reason))?) {
+            free_key(c, &id)?;
+        }
         store::set_task_status(c, c2.actor().who(), &c2.task_id, "blocked")?;
         Ok(true)
     })
@@ -810,6 +831,71 @@ mod tests {
         }
         assert!(approvals(&fx).await.is_empty());
         assert_ne!(task_status(&fx).await, "blocked");
+    }
+
+    /// A block is a block even when the CLI leaves out its reason.
+    #[tokio::test]
+    async fn a_block_without_a_reason_still_files_a_card() {
+        let fx = fx().await;
+        let mut stopped = fx.st.sched.watch_stop(&fx.run).await;
+        assert_eq!(blocked(&fx, &fx.token, "./deploy.sh", "").await, json!({}));
+        assert_eq!(task_status(&fx).await, "blocked");
+        let list = approvals(&fx).await;
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0]["blocked_by"], "Auto mode gave no reason.");
+        let end = tokio::time::timeout(Duration::from_secs(5), stopped.wait_for(Option::is_some)).await;
+        assert_eq!(*end.unwrap().unwrap(), Some(StopReason::WaitingHuman));
+    }
+
+    /// A call that does not parse still stops the run with a card that shows the raw data, and a
+    /// yes on that card lets no call run: the person never saw one.
+    #[tokio::test]
+    async fn an_unreadable_block_files_a_card_that_runs_nothing() {
+        let fx = fx().await;
+        let raw = r#"{"command": "./deploy.sh""#;
+        let unreadable = |args: Value| {
+            let fx = &fx;
+            async move {
+                let mut stopped = fx.st.sched.watch_stop(&fx.run).await;
+                assert_eq!(hook(fx, &fx.token, "permission_denied", args).await, json!({}));
+                let end = tokio::time::timeout(Duration::from_secs(5), stopped.wait_for(Option::is_some)).await;
+                assert_eq!(*end.unwrap().unwrap(), Some(StopReason::WaitingHuman));
+                assert_eq!(task_status(fx).await, "blocked");
+            }
+        };
+        unreadable(json!({"tool_name": "Bash", "tool_input": raw, "reason": "[Production Deploy]"})).await;
+        let list = approvals(&fx).await;
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert!(
+            list[0]["tool_name"].as_str().unwrap().starts_with("Bash (unreadable"),
+            "{list:?}"
+        );
+        assert_eq!(list[0]["input"]["tool_input"], raw);
+        let token = decide(&fx, &pending(&fx).await, true).await;
+        for input in [json!({"command": "./deploy.sh"}), json!({})] {
+            assert_eq!(before(&fx, &token, "Bash", input).await, json!({}));
+        }
+        // The same unreadable block again, and one without a tool name: new cards, the run stops.
+        working(&fx).await;
+        restart(&fx).await;
+        unreadable(json!({"tool_name": "Bash", "tool_input": raw, "reason": "[Production Deploy]"})).await;
+        working(&fx).await;
+        restart(&fx).await;
+        unreadable(json!({"tool_input": raw, "reason": "[Production Deploy]"})).await;
+        let list = approvals(&fx).await;
+        let open = list.iter().filter(|a| a["status"] == "pending").count();
+        assert_eq!(open, 2, "{list:?}");
+    }
+
+    /// The fixture's run (token `fx.token`) runs again.
+    async fn restart(fx: &Fx) {
+        let run = fx.run.clone();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| Ok(c.execute("UPDATE runs SET status='running' WHERE id=?1", [run])?))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
