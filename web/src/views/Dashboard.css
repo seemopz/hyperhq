@@ -1,7 +1,7 @@
 /* Dashboard: five tiles, then lists (needs attention, running now) beside narrow panes (budgets, recent).
    Phones: tiles two per row, list rows wrap their action under the text, 44 px touch targets. */
 .d-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
-.d-tile { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--st) 32%, var(--panel)); border-left: 3px solid var(--st); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--st) 9%, var(--panel)); color: var(--fg); text-decoration: none; }
+.d-tile { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--st) 55%, transparent); border-left: 3px solid var(--st); border-radius: var(--radius-md); background: color-mix(in srgb, var(--st) 15%, transparent); box-shadow: var(--card-shadow); color: var(--fg); text-decoration: none; }
 .d-tile:hover { border-color: var(--st); }
 .d-lab { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 12px; color: var(--st); }
 .d-kv { font-size: 26px; font-weight: 600; line-height: 1.2; color: var(--st); font-variant-numeric: tabular-nums; }

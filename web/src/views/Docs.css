@@ -5,9 +5,9 @@
 .doclist .docmeta { display: contents; }
 .doclist .docmeta > span { color: var(--fg3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: var(--mono); font-size: 12px; }
 /* Project filter: pressed button filled. */
-.docseg { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; font-family: var(--mono); font-size: 13px; }
+.docseg { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; font-family: var(--mono); font-size: 13px; }
 .docseg button { padding: 4px 12px; color: var(--fg2); }
-.docseg button[aria-pressed="true"] { background: var(--vio); color: var(--on-vio); }
+.docseg button[aria-pressed="true"] { background: var(--vio-fill); color: var(--on-fill); }
 .docseg button[aria-pressed="true"] .muted { color: inherit; }
 
 /* Doc page: the prose pane reads at 68ch; Markdown in Inter, code and headings in mono. */

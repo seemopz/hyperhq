@@ -23,3 +23,21 @@ background 1.06:1, border on background 1.35:1), and status is shown by a small 
 
 **Done:** `pnpm test`, `pnpm typecheck` and `cargo test --workspace` pass; checked by eye: board, dashboard, agents,
 costs, settings, a task and the new-task dialog at desktop width; board, dashboard and the menu drawer at phone width.
+
+## Follow-up: grey and white
+
+Chosen after live previews of several accents; layout, fonts and status colours stay. This replaces the violet accent
+and the raised pane header described above.
+
+- Neutral dark grey surfaces; white is the accent (the `--vio*` tokens keep their names).
+- Panes, board cards, dashboard tiles and text fields are translucent over a faint grey haze; popups, selects and
+  sticky bars stay solid.
+- Pills for buttons, nav entries and the board filter; a light line on pane tops; a soft white glow on the primary
+  button, the current nav entry and the selected card.
+- Chips that used the accent turn white with it, such as "in progress" and "in review" on the task page and the
+  "high" priority.
+
+**Done:** `pnpm test`, `pnpm typecheck` and `cargo test --workspace` pass; checked by eye: login, dashboard, board,
+a task, settings, the new-task dialog, the key help and a toast at desktop width; board, a task and the menu drawer at phone
+width. Not checked: guide bubble, text-selection popup, inbox answer buttons, timeline bars (no runs in the test
+data), the docs and company segmented controls.
