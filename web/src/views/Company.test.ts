@@ -2,9 +2,9 @@ import { describe as suite, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createElement } from "react";
 import { ShellContext } from "./common";
-import type { Goal } from "../api";
-import { activeText, auditKind, isCredential, reorder, rowAt, type CredStatus, connectorSecrets, cronText, descendants, filterAudit, goalTree, grantsOf, missingSecrets, PRESETS, secretUsers, step, type AuditEntry } from "./company/model";
-import { Goals } from "./company/Basics";
+import type { Goal, Project } from "../api";
+import { activeProjects, activeText, auditKind, isCredential, reorder, rowAt, type CredStatus, connectorSecrets, cronText, descendants, filterAudit, goalTree, grantsOf, missingSecrets, PRESETS, secretUsers, step, type AuditEntry } from "./company/model";
+import { Goals, Projects } from "./company/Basics";
 import { NewLogin, Rename, Members } from "./company/Members";
 import { connectorTarget } from "./company/Connectors";
 import { CredentialList } from "./company/Credentials";
@@ -32,6 +32,23 @@ suite("company goals", () => {
     expect(html).toContain('class="chip vio"');
     expect(html).not.toContain("<select");
     expect(html).toContain("you are member");
+  });
+});
+
+const project = (id: string, archived_ms: number | null = null): Project => ({ id, name: `proj-${id}`, description: "", repo_url: null, folder: null, connectors: [], department_id: "general", archived_ms });
+
+suite("archived projects", () => {
+  it("are offered in no picker, except where one is already set", () => {
+    const list = [project("a"), project("b", 1)];
+    expect(activeProjects(list).map((p) => p.id)).toEqual(["a"]);
+    expect(activeProjects(list, "b").map((p) => p.id)).toEqual(["a", "b"]);
+  });
+
+  it("stay out of the project list until asked for", () => {
+    const html = renderToStaticMarkup(createElement(Projects, { projects: [project("a"), project("b", 1)], members: [], settings: null, error: null, done: () => undefined }));
+    expect(html).toContain("proj-a");
+    expect(html).not.toContain("proj-b");
+    expect(html).toContain("Show archived (1)");
   });
 });
 

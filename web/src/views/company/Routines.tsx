@@ -3,7 +3,7 @@ import { co, type Project } from "../../api";
 import { useHotkeys } from "../../hotkeys";
 import { usePoll } from "../../poll";
 import { Button, Empty, ErrorLine, Field, Modal, Pane, useAction, useToast, when } from "../common";
-import { cronText, type Routine } from "./model";
+import { activeProjects, cronText, type Routine } from "./model";
 import { Confirm, FormActions, useCursor } from "./parts";
 
 type Hook = { name: string; url: string; token: string; header: string };
@@ -149,7 +149,7 @@ function RoutineForm(
         <Field label="Project">
           <select value={f.project_id} onChange={(e) => setF({ ...f, project_id: e.target.value })}>
             <option value="">none</option>
-            {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            {activeProjects(projects, routine?.project_id).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
         </Field>
         <Field label="While the last task is open">

@@ -133,6 +133,8 @@ export interface Project {
   folder: string | null;
   connectors: string[];
   department_id: string;
+  /// Set: hidden from lists and pickers; takes no new tasks or routines.
+  archived_ms: number | null;
 }
 
 export interface Goal {

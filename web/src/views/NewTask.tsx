@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { co, type Agent, type Department, type Goal, type Member, type Project, type Task } from "../api";
+import { activeProjects } from "./company/model";
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { splitLabels } from "./Board";
@@ -103,11 +104,11 @@ export function NewTask({ project: initial, close }: { project?: string; close: 
               </optgroup>
             </select>
           </label>
-          {projects.length > 0 && (
+          {activeProjects(projects).length > 0 && (
             <label className="mini">Project
               <select value={project} onChange={(e) => setProject(e.target.value)}>
                 <option value="">none</option>
-                {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                {activeProjects(projects).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
               </select>
             </label>
           )}

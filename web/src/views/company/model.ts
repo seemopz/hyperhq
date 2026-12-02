@@ -1,4 +1,4 @@
-import type { Goal } from "../../api";
+import type { Goal, Project } from "../../api";
 
 // Shapes of the company API the views read, and the pure helpers behind them (tested in Company.test.ts).
 
@@ -277,3 +277,6 @@ export const PRESETS: Preset[] = [
     },
   },
 ];
+
+/// What a picker offers: no archived projects, except the one already set there (`keep`).
+export const activeProjects = (list: Project[], keep?: string | null) => list.filter((p) => p.archived_ms == null || p.id === keep);

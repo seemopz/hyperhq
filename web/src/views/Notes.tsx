@@ -82,7 +82,7 @@ function NewNote({ close }: { close: () => void }) {
 }
 
 /// What a note can be shared with or turned into a task in.
-type Target = Share & { name: string };
+type Target = Share & { name: string; archived?: boolean };
 
 /// One note. Its author edits, shares, deletes and turns it into a task; a reader only reads.
 export function NoteView({ id }: { id: string }) {
@@ -100,7 +100,8 @@ export function NoteView({ id }: { id: string }) {
       ]);
       const targets: Target[] = [
         ...departments.map((d) => ({ kind: "department" as const, id: d.id, name: d.name })),
-        ...projects.map((p) => ({ kind: "project" as const, id: p.id, name: p.name })),
+        // Archived ones keep their name on existing shares, but are not offered.
+        ...projects.map((p) => ({ kind: "project" as const, id: p.id, name: p.name, archived: p.archived_ms != null })),
         ...members.map((m) => ({ kind: "user" as const, id: m.user_id, name: m.name })),
       ];
       return { note, targets };
@@ -198,9 +199,9 @@ function TargetSelect({ targets, label, first, value, disabled, pick }: { target
   return (
     <select aria-label={label} disabled={disabled} value={value ? targets.indexOf(value) : ""} onChange={(e) => pick(targets[Number(e.target.value || -1)] ?? null)}>
       <option value="">{first}</option>
-      {KINDS.map(([kind, text]) => targets.some((t) => t.kind === kind) && (
+      {KINDS.map(([kind, text]) => targets.some((t) => t.kind === kind && !t.archived) && (
         <optgroup key={kind} label={text}>
-          {targets.map((t, i) => t.kind === kind && <option key={t.id} value={i}>{t.name}</option>)}
+          {targets.map((t, i) => t.kind === kind && !t.archived && <option key={t.id} value={i}>{t.name}</option>)}
         </optgroup>
       ))}
     </select>

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { untriaged } from "../board";
 import { co, type Agent, type Department, type Member, type Project, type Task } from "../api";
+import { activeProjects } from "./company/model";
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { NewAgent, orgOrder } from "./Agents";
@@ -176,7 +177,7 @@ export function DepartmentView({ id }: { id: string }) {
             <select aria-label={`Project of ${t.title}`} value={t.project_id ?? ""} disabled={act.busy}
               onChange={(e) => call("PATCH", `/tasks/${t.id}`, { project_id: e.target.value })}>
               <option value="">no project</option>
-              {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+              {activeProjects(projects, t.project_id).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
             </select>
             <select aria-label={`Give ${t.title} to`} value="" disabled={act.busy}
               onChange={(e) => call("PATCH", `/tasks/${t.id}`, e.target.value.startsWith("a:") ? { assignee_agent_id: e.target.value.slice(2) } : { assignee_user_id: e.target.value.slice(2) })}>
