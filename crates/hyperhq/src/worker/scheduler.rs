@@ -2582,7 +2582,7 @@ mod tests {
         let found = |s: &Arc<Scheduler>, q: &'static str| {
             let s = s.clone();
             async move {
-                s.db.call(move |c| super::super::search::query(c, q, |_| true))
+                s.db.call(move |c| super::super::search::query(c, q, None, |_| true))
                     .await
                     .unwrap()
                     .results

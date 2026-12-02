@@ -478,10 +478,10 @@ claude CLI ──stdin──▶ hyperhq mcp-stdio (src/mcp_stdio.rs:45)
   `--permission-prompt-tool mcp__hyperhq__approve`) always answers a decision JSON, even on
   internal errors (`src/worker/mcp.rs:157`).
 
-Tools (`src/worker/mcp.rs:96`): `get_task`, `get_comments`, `comment`, `set_status`, `set_title`,
+Tools (`src/worker/mcp.rs:96`): `get_task`, `get_comments`, `search`, `comment`, `set_status`, `set_title`,
 `create_subtask`, `ask_human`, `propose_agent_change`, `approve`, `report`, `propose_plan`,
 `send_mail`, `request_approval`, `get_approval`, `read_knowledge`, `write_knowledge`. A chat run
-gets only `get_task`, `get_comments`, `read_knowledge`, `approve` (`CHAT_TOOLS`, line 40), and
+gets only `get_task`, `get_comments`, `search`, `read_knowledge`, `approve` (`CHAT_TOOLS`, line 40), and
 `approve` in a chat always denies.
 
 `ask_human` takes 2–4 `options` (`label` of at most 40 characters without `@`, optional
@@ -775,7 +775,7 @@ refuses while stopping, for a paused agent or an exhausted agent/company budget,
 |---|---|
 | A | Session cookie (`HttpOnly`, `SameSite=Lax`, `Secure`), `csrf_ok` (writes are `application/json`, or `application/octet-stream` for `PUT` uploads; both need a CORS preflight cross-site, which is never granted; `Origin` must match `Host`), login throttle, argon2 (`src/auth.rs`, `src/front.rs`). |
 | B | Workers accept a person's identity only with the front's secret, whose sha256 they learn from `front.sock` (`WorkerState::is_front_secret`, `src/worker/api.rs:50`). Needed because agent processes share the worker's OS user. Service keys are checked against `service_keys` and limited to `KEY_ROUTES`. |
-| C | Run tokens valid only while the run is `running`; tools act as the agent and `may_write` (`src/worker/mcp.rs:195`) limits writes to the run's task, its sub-tasks and tasks the agent created; mentioned runs may only read and comment in that thread. Reads (`get_task`, `get_comments`, `read_knowledge`, `list_inbox`, `get_approval`) are not limited to the agent's own task: they go through `authz::visible` as the agent (§7.6), which is open in v1. |
+| C | Run tokens valid only while the run is `running`; tools act as the agent and `may_write` (`src/worker/mcp.rs:195`) limits writes to the run's task, its sub-tasks and tasks the agent created; mentioned runs may only read and comment in that thread. Reads (`get_task`, `get_comments`, `search`, `read_knowledge`, `list_inbox`, `get_approval`) are not limited to the agent's own task: they go through `authz::visible` as the agent (§7.6), which is open in v1. |
 | D | bubblewrap plan (§6.4), `.claude/` masks, secrets only in the run's private dir, hardened git, `O_NOFOLLOW` for result files and memory files, symlink-safe cleanup. |
 | E | One OS user and one 0700 directory per company; the front cannot read company dirs (`InaccessiblePaths`); `speaks_for` on `front.sock`; notifications from a worker only reach that company's members (`src/notify.rs:559`). |
 
