@@ -220,7 +220,7 @@ Who may decide a card does not depend on this: anyone with write right on the ta
 
 | Card | What happened | What you do | Who may decide |
 |---|---|---|---|
-| **… wants to use …** (approval) | An agent wants to run something its rights do not allow without asking, e.g. `rm -rf` or `systemctl restart`. The task is `blocked`. | Optionally enter a **Reason (optional)**. Click **Allow** or **Deny**. The agent is woken either way. An allowance covers exactly that action, by that agent, on that task, for 24 hours. | Write right on the task's project. For a personal agent: its owner or an admin. |
+| **… wants to use …** (approval) | An agent wants to use a tool that needs a yes (see [Permission approvals](#permission-approvals)). The card shows the command, or the file and what would change; after a block by auto mode also **Blocked by auto mode: …**. The task is `blocked`, except while a `manual` run waits for the answer. | Optionally enter a **Reason (optional)**. Click **Allow** or **Deny**. The waiting run goes on, or the agent is woken. What a yes covers: [Permission approvals](#permission-approvals). | Write right on the task's project. For a personal agent: its owner or an admin. |
 | **… proposes a plan for …** | A manager agent proposes sub-tasks (see [Plan approval](#plan-approval)). The task is `blocked`. | Read the steps. Optionally enter a reason. Click **Approve** or **Reject**. On approval the sub-tasks are created and assigned. The agent is woken either way. | Write right on the task's project; owner or admin for a personal agent. |
 | **Mail to …** | An agent wrote an e-mail draft. Agents can never send mail themselves. | Click **Send** or **Discard**. A failed send stays a draft and shows **Last attempt failed: …**. | Write right on the task's project; owner or admin for a personal agent. |
 | **Gate …: …** | An agent asked an external approval gate for something risky (see [Approval gates](#approval-gates)). | Click **Approve** or **Deny** if the gate allows it here. Otherwise the card says **Decided at the gate itself.** | Company admins. |
@@ -245,6 +245,7 @@ Notices show a kind, a message, a count if it happened several times, **Open tas
 | **run failed** | The runs failed as often as the agent's retry rule allows. The task is `blocked`. | Fix the cause, then set the task to `open` or comment to wake the agent. |
 | **auth failure** | A stored credential was refused: runs use the next one and try the refused one again every 30 minutes, and the notice names both. With none left, or when the CLI's own login expired, the task is `blocked`. | If it stays refused, an admin replaces the credential (see [Claude access](#claude-access)); a blocked task is then reopened. |
 | **credential exhausted** | A run found the credit of an API key used up. The notice says which credential runs use now, or that none is left and runs wait. | Add credit and click **Use again** under [Claude access](#claude-access) (or on the department's page), or add another credential. |
+| **bypass refused** | An agent with `permission_mode: bypass` ran on a server or runner without a sandbox, so the run was in `auto`. | Turn the sandbox on, or change the agent's mode. |
 | **connector missing** | A connector an agent should get is not available. | An admin fixes the connector or the agent. |
 | **secret not granted** | A run started without a secret: the agent lists one that is not granted to it or does not exist, or it should get `GITHUB_TOKEN` and the merge-less twin is missing. The notice says which. | An admin sets or grants the secret (see [Secrets](#secrets)), or removes it from the agent. |
 | **dependency cancelled** | A task this one waits for was cancelled. This task is `blocked`. | Remove the dependency or cancel this task. |
@@ -392,7 +393,7 @@ People attach files (a PDF, a spreadsheet, a screenshot, a log) under **files** 
 | Outcome | Meaning | What happens next |
 |---|---|---|
 | `success` | The run finished. Its report goes into the thread. | Nothing, if the agent set a status. If the task is still `in_progress`, it goes to `in_review` with a **review** notice (see below). |
-| `waiting_human` | The agent asked a person. | It is woken by the answer. |
+| `waiting_human` | The agent asked a person, or needs a yes (also after a block by auto mode). | It is woken by the answer. |
 | `stopped` | Someone stopped it. | Nothing. |
 | `interrupted` | The worker restarted, or the remote host the run worked on stopped answering. | Queued again; does not count as a failure. A run waiting for a remote host shows "waiting for host …". |
 | `rate_limited` | The credential the run used hit its rate limit. | Queued again at once on the next free credential, else after the reset (see [Claude access](#claude-access)). |
@@ -471,6 +472,7 @@ Report what you changed and why.
 | `limits.chat_idle_min` | no | minutes, default `10` (`0` means 10) | A live chat closes after this much quiet. |
 | `retry` | no | `{ mode: backoff, notify_after: 3 }` (default) or `{ mode: fixed, attempts: N }` | What happens after a failed run, see below. |
 | `ask_human` | no | `block` (default) or `assume` | `block`: a question ends the run, blocks the task and waits for a person. `assume`: the question is recorded as an assumption and the agent goes on, with its recommended option if it gave options. |
+| `permission_mode` | no | `manual`, `auto` (default) or `bypass` | How much the agent does without a person, see [Permission approvals](#permission-approvals). On the agent's page: **Permission mode** under **allowed without asking**. |
 | `budget.monthly_tokens` | no | number, at least 1 | The agent's monthly token budget. To stop an agent, pause it instead. |
 | `session` | no | `fresh` (default) or `resume` | `resume` continues the agent's previous CLI session on this task, and falls back to a fresh run if that fails. |
 | `avatar` | no | 1 to 64 characters | Seed of the agent's pixel avatar; without it the name is the seed. **↻ reroll** on the agent's page sets a new one. |
@@ -484,7 +486,7 @@ Unknown fields are refused.
 
 ### Rights (`may_*`)
 
-Without a right, the action is either refused outright or needs a person's approval in the inbox.
+Without a right, the action is either refused outright or needs a person's approval in the inbox. Both only match how a command starts, so a script or another spelling gets around them (see [Known shortcuts](#known-shortcuts-in-the-code)). In `permission_mode: bypass` the refusals stay and the approvals are dropped: what "needs approval" below, and a force push with `may_push`, runs unasked. In `permission_mode: manual`, "Allowed" only means the right adds no rule: every command that is not read-only still needs a yes.
 
 | Right | Without it | With it |
 |---|---|---|
@@ -494,9 +496,9 @@ Without a right, the action is either refused outright or needs a person's appro
 | `may_delete_data` | `rm -r`, `rm -rf`, `rm -fr` need approval. | Allowed. |
 | `may_restart_servers` | `systemctl restart`, `systemctl stop`, `reboot`, `shutdown` need approval. | Allowed. |
 | `may_send_mail` | `sendmail`, `mail`, `mutt` need approval. | Allowed. The `send_mail` tool always makes a draft either way. |
-| `may_edit_agents` | Agent changes become proposals for a person. | The agent may change itself and its direct reports, as long as the change gives nothing it lacks itself. |
+| `may_edit_agents` | Agent changes become proposals for a person. | The agent may change itself and its direct reports, as long as the change gives nothing it lacks itself (a looser `permission_mode` counts). |
 
-Anything else the CLI would ask about also becomes an approval card.
+Anything else the CLI would ask about also becomes an approval card. How often it asks depends on the agent's [permission mode](#permission-approvals).
 
 ### Edit an agent (admins)
 
@@ -540,6 +542,7 @@ Personal agents have limits:
 - Each person may have **Personal agents per person** of them (default 2).
 - Their monthly budget is capped at **Monthly tokens per personal agent** (default 2,000,000).
 - They sit outside the org chart and cannot be the company's reviewer.
+- A template with `permission_mode: bypass` cannot create one.
 - Only their owner or an admin can assign them tasks, @mention them, chat with them, stop their runs, or decide their approvals, plans and mails.
 - Changing or pausing them needs an admin.
 - When their owner leaves the company, they are paused.
@@ -601,7 +604,33 @@ Still sent at once: questions, approvals, plans, mails, gate and sudo requests, 
 
 ### Permission approvals
 
-See the approval card in [Inbox](#cards-you-decide). They come from the agent's [rights](#rights-may_).
+Each agent has a `permission_mode`. Its [rights](#rights-may_) apply on top. An agent without the field is `auto`.
+
+**After the upgrade** every existing agent is `auto`. A block by auto mode now blocks the task and waits for your card; before, the agent got the reason and tried another way.
+
+| Mode | What runs without a person | When a card appears |
+|---|---|---|
+| `manual` | Reading files, read-only commands such as `ls` or `cat` (the CLI's own list), and HyperHQ's tools. | Everything else the CLI asks about: file edits, other commands, web fetches, connector tools. |
+| `auto` (default) | Whatever Claude's auto mode lets through. | An action the rights mark "needs approval", and a block by auto mode's classifier. |
+| `bypass` | Everything, without questions or classifier. A command that starts with `git push` (without `may_push`), `git merge` or `gh pr merge` (without `may_merge`) is still refused; a script or another spelling of it runs unasked. | Normally none. Plans, mail drafts, gate requests, `request_sudo` and agent questions work as before. |
+
+**A block ends the run (`auto`).** The first blocked action files a card, sets the task to `blocked` and stops the run, so the agent does not look for a way around it. After your decision the agent is woken. A task that is already `done` or `cancelled` stays so (also for a `manual` agent or a rule that needs approval): its card is for your information, and a decision wakes nobody. If the classifier gave no verdict (it was unavailable), there is no card. If HyperHQ cannot read the blocked call, the card shows the raw data and a yes on it lets nothing run.
+
+**`manual` waits.** The run waits 4 minutes for your decision. In time, the same run goes on. After that the task is `blocked`, the run ends and a later decision wakes the agent. While it waits, the run's other HyperHQ tool calls wait too.
+
+**What a yes covers.** One agent on one task:
+
+- A command: the same command with the same `run_in_background` and `timeout`, once, within 24 hours. Its description may differ. Running it again asks again.
+- A file edit (`Edit`, `Write`, `NotebookEdit`): the same file, once, within 24 hours. A newer request for the same file replaces an undecided card. If the woken run ends without using the yes, it is gone (a run that failed and is retried keeps it).
+- Any other tool: exactly the same input, for 24 hours.
+
+What runs is the input shown on the card, even if the agent wrote something else the second time. A **Deny** of a command or another tool holds for 24 hours for that agent and task; a denied file edit is refused once. If HyperHQ cannot check a call against your decisions, the call is refused.
+
+**`bypass` needs a sandbox** (bubblewrap on the server, or the runner's own). On a server or runner without it the run is in `auto`, with a **bypass refused** notice. Remote hosts reached over SSH are never sandboxed. Chats, runs where the agent was only @mentioned, review runs and a lead's triage runs are in `auto`.
+
+**Chats, mention runs, review runs and a lead's triage runs** file no approval cards, in any mode: what would need a yes is refused, and the agent is told to ask in a comment. These agents are not the task's assignee, so a decision could not wake them.
+
+**Who may loosen a mode** (`manual` < `auto` < `bypass`): admins. An agent cannot do it on its own: a looser mode in its `propose_agent_change` becomes a proposal that a person decides, and a new agent looser than its proposer is refused.
 
 ---
 
@@ -622,7 +651,7 @@ Members and admins.
 What to know:
 
 - A chat ends after the agent's `chat_idle_min` of quiet (default 10 minutes), or when you click **End chat**. Your next message starts a new process that gets the chat history.
-- In a chat the agent can only read: tasks, comments and documents. It cannot change anything or ask for approvals.
+- In a chat the agent can only read: tasks, comments and documents. It cannot change anything or ask for approvals. A `bypass` agent chats in `auto`.
 - Two chats run at a time per company by default. If all are busy, try again shortly.
 - A paused agent or a used-up budget refuses chats.
 - Only you and company admins see your chat.
@@ -1060,7 +1089,7 @@ Replying in Telegram:
 
 - Reply (Telegram's reply function) to a notification about a task. Your text becomes a comment on that task, written as you, with your rights. If the agent has an open question on the task, the comment answers it, and the bot says so.
 - You can also answer without replying, unless a chat with an agent is open (see below). If one question sent to this chat is open, your next message answers it, and the bot says which question it was. If several are open (or the question is newer than your message or was asked again in other words), the bot lists up to eight with a numbered button each: press the number your message answers. For an older question, reply to its notification. Nothing is posted before you press, or when no question is open. Commands such as `/help` are never posted; a path such as `/dev/sda1` is a normal answer.
-- Approvals, plans, mail drafts, gate requests, agent changes and delivery reviews come with two buttons (**Allow**/**Deny**, **Approve**/**Reject**, **Send**/**Discard**, **Approve**/**Deny**, **Apply**/**Reject**, **Let through**/**Reject**). A press decides as you, with your rights, exactly like the inbox; the bot answers and removes the buttons once it is decided. A reason cannot be given from Telegram. The buttons need a connected (not typed-in) chat. The message shows a plan's summary but not its steps, a mail's recipients and subject but not its text, a gate request's action but not its detail, and a delivery review's task title: open the link to read them first. A request too long for the message comes without buttons, and so do an agent change that gives the agent anything new (a right, secret, host, connector, skill, more budget or limits, another model, role or manager) and a proposed new agent: decide those in HyperHQ, where you see the AGENT.md. A gate that decides for itself answers a press with "decided at the gate itself".
+- Approvals, plans, mail drafts, gate requests, agent changes and delivery reviews come with two buttons (**Allow**/**Deny**, **Approve**/**Reject**, **Send**/**Discard**, **Approve**/**Deny**, **Apply**/**Reject**, **Let through**/**Reject**). A press decides as you, with your rights, exactly like the inbox; the bot answers and removes the buttons once it is decided. A reason cannot be given from Telegram. The buttons need a connected (not typed-in) chat. The message shows a plan's summary but not its steps, a mail's recipients and subject but not its text, a gate request's action but not its detail, and a delivery review's task title: open the link to read them first. A request too long for the message comes without buttons, and so do an agent change that gives the agent anything new (a right, secret, host, connector, skill, more budget or limits, another model, role or manager, a looser permission mode), or one that rewrites an agent running in a looser mode than its proposer, and a proposed new agent: decide those in HyperHQ, where you see the AGENT.md. A gate that decides for itself answers a press with "decided at the gate itself".
 - A question with options has one button per option; ★ marks the agent's recommendation. A press posts **Answer: …** as your comment, and the buttons go. If the question was answered or asked again in the meantime, nothing is posted. You can still answer in your own words. A question too long for the message comes without buttons.
 - A reply decides nothing: use the buttons, or decide in HyperHQ. The bot says so and links to it.
 - Changing your password removes the Telegram link, like your other sessions, and ends an open chat with an agent in Telegram. Connect again afterwards.
@@ -1127,7 +1156,7 @@ An agent runs when:
 - A task is assigned to it, and its dependencies are done.
 - A person comments on its task, or moves the task back to `open`.
 - Someone @mentions it on a task.
-- A person decides its approval, plan or gate request.
+- A person decides its approval, plan or gate request (no wake while a `manual` run still waits for it).
 - A dependency of its task is done, or all sub-tasks of its task are finished.
 - It is the reviewer of a task.
 - It leads a department and a task lands in that department's inbox. It then assigns the task instead of doing it.
@@ -1157,8 +1186,9 @@ A `blocked` task only runs again after a person acts (comment, reopen, assignmen
 | `get_approval` | Read the state of its gate request, and the credential once approved. The credential is written to a file only this run can read. | Own requests on its task only. |
 | `read_knowledge` | Read documents: one page by id or title, search, or list all. | Also in chats. Not when documents are off. |
 | `write_knowledge` | Create or update a document, found by title the same way `read_knowledge` finds it (the project's page, else the company's). New pages belong to the task's project and are attached to the task. Updates need `base_revision`. | Only pages of its task's project or company-wide pages. Not for mentioned agents. |
-| `propose_agent_change` | Propose a new `AGENT.md` for itself or a direct report, or a new agent under a name no agent has. | A change is applied directly only with `may_edit_agents`, for itself or a direct report, and when it gives nothing the agent lacks. Otherwise a person decides. A new agent is always a person's decision (inbox: **New agent**, **Create**); it starts in the proposer's department and may not get a permission, secret, connector or limit the proposer lacks. |
+| `propose_agent_change` | Propose a new `AGENT.md` for itself or a direct report, or a new agent under a name no agent has. | A change is applied directly only with `may_edit_agents`, for itself or a direct report, and when it gives nothing the agent lacks. Otherwise a person decides. A new agent is always a person's decision (inbox: **New agent**, **Create**); it starts in the proposer's department and may not get a permission, secret, connector or limit the proposer lacks, or a looser `permission_mode`. |
 | `approve` | Internal: the CLI's permission prompts. Creates approval cards. | Not for agents to call. In chats it always denies. |
+| `pre_tool_use`, `permission_denied` | Internal: CLI hooks that hand out a person's decision and turn an auto mode block into a card. | Hidden from agents. Do nothing in chats, mention, review and triage runs. |
 
 In a chat, only `get_task`, `get_comments` and `read_knowledge` work.
 
@@ -1185,7 +1215,7 @@ The UI shows some buttons to people who may not use them. The action then fails 
 
 | Where | Limit |
 |---|---|
-| Agent rights | The `may_*` rules match command prefixes. A script can get around them. The real locks for the top risks are in the credentials: no merge token without `may_merge`, no mail without a person. |
+| Agent rights | The `may_*` rules match command prefixes. A script can get around them. The real locks for the top risks are in the credentials: no merge token without `may_merge`, no mail without a person. Pushing has no lock of its own: `may_push` is only the command rule, so a script can push if a token or SSH key the run has allows it. |
 | Plan approval | Sub-tasks of an approved plan are created one by one. If one fails midway, the earlier ones stay, and a note goes into the thread. |
 | Result previews | Markdown previews have no tables, nested lists or images. |
 | Result listing | If an agent swaps a folder for a link while the list is built, the list may show names from elsewhere. File contents are never read through links. |
@@ -1193,7 +1223,8 @@ The UI shows some buttons to people who may not use them. The action then fails 
 
 ### Other limits
 
-- An allowance in an approval card holds for 24 hours. After that the same action asks again.
+- A yes on an approval card holds for 24 hours, for a command or a file edit only once. After that the same action asks again.
+- `rm` of a critical path (such as `/` or the home folder) is a check of the CLI that no hook can approve: its card is information only, and Allow does not make it run. This comes from the CLI's documentation and is untested.
 - Agents are not told whether a mail draft was sent.
 - Task folders are removed 14 days after `done` or `cancelled`; run protocols after 60 days. Results stay.
 - Result files above 64 MB are not served.

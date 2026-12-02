@@ -1628,7 +1628,7 @@ struct SearchQuery {
 async fn search(State(st): S, actor: Actor, Query(q): Query<SearchQuery>) -> ApiResult<Json<super::search::Hits>> {
     db(&st, move |c| {
         see(&actor, &Object::Company)?;
-        Ok(Json(super::search::query(c, &q.q, |o| visible(&actor, o))?))
+        Ok(Json(super::search::query(c, &q.q, None, |o| visible(&actor, o))?))
     })
     .await
 }
@@ -3441,6 +3441,9 @@ async fn agent_from_template(
         if f.personal {
             if actor.kind != ActorKind::Human {
                 return Err(ApiError::Forbidden);
+            }
+            if doc.front.permission_mode == store::PermissionMode::Bypass {
+                return Err(bad("a personal agent cannot run in bypass"));
             }
             if !domain::is_on(&tx, "personal_agents", None)? {
                 return Err(bad("personal agents are switched off in this company"));
@@ -5416,7 +5419,7 @@ async fn list_approvals(State(st): S, actor: Actor) -> ApiResult<Json<serde_json
         see(&actor, &Object::Company)?;
         let mut q = c.prepare(
             "SELECT a.id, a.task_id, a.agent_id, g.name, a.tool_name, a.input, a.status, a.reason, a.created_ms,
-                    s.runner, s.run_as, s.reason
+                    s.runner, s.run_as, s.reason, a.blocked_by
              FROM approvals a JOIN agents g ON g.id=a.agent_id LEFT JOIN sudo_commands s ON s.id=a.id ORDER BY a.created_ms DESC LIMIT 200",
         )?;
         let decidable = may_decide_sudo(&actor);
@@ -5434,6 +5437,7 @@ async fn list_approvals(State(st): S, actor: Actor) -> ApiResult<Json<serde_json
                     "agent": r.get::<_, String>(3)?, "tool_name": r.get::<_, String>(4)?,
                     "input": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(5)?).unwrap_or_default(),
                     "status": r.get::<_, String>(6)?, "reason": r.get::<_, Option<String>>(7)?, "created_ms": r.get::<_, i64>(8)?,
+                    "blocked_by": r.get::<_, Option<String>>(12)?,
                 }))
             })?
             .collect::<Result<_, _>>()?;
@@ -5464,6 +5468,7 @@ async fn decide_approval(
     Path(id): Path<String>,
     Json(d): Json<Decision>,
 ) -> ApiResult<StatusCode> {
+    let sched = st.sched.clone();
     let wake = db(&st, move |c| {
         let row: Option<(String, String, String)> = c
             .query_row(
@@ -5485,10 +5490,14 @@ async fn decide_approval(
         if status != "pending" {
             return Err(bad("this request was already decided"));
         }
+        // A waiting call answers with the decision; otherwise the wake below hands it over, and a
+        // call of an ended run must not see it any more.
+        let answered = super::approvals::waiting(&tx, &id, &sched)?;
         let verdict = if d.allow { "allowed" } else { "denied" };
         tx.execute(
-            "UPDATE approvals SET status=?2, reason=?3, decided_by=?4, decided_ms=?5 WHERE id=?1",
-            params![id, verdict, d.reason, actor.id, now_ms()],
+            "UPDATE approvals SET status=?2, reason=?3, decided_by=?4, decided_ms=?5,
+               waiting_run=CASE WHEN ?6 THEN waiting_run END WHERE id=?1",
+            params![id, verdict, d.reason, actor.id, now_ms(), answered],
         )?;
         let still_pending: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM approvals WHERE task_id=?1 AND status='pending'
@@ -5516,7 +5525,7 @@ async fn decide_approval(
             &json!({"allow": d.allow, "reason": d.reason}),
         )?;
         tx.commit()?;
-        Ok((sudo != Some(true)).then_some((agent_id, task_id)))
+        Ok((sudo != Some(true) && !answered).then_some((agent_id, task_id)))
     })
     .await?;
     st.sched.sudo_wake.notify_waiters();
@@ -7419,6 +7428,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn permission_mode_bypass_is_refused_for_personal_agents() {
+        let (app, _st, d) = app();
+        let body = "---\nname: reviewer\nmodel: m\npermission_mode: bypass\n---\nReview.";
+        let (src, commit) = crate::worker::templates::tests::sample_repo(d.path(), body);
+        let (s, source) = call(
+            &app,
+            "POST",
+            "/templates/sources",
+            json!({"name": "cat", "url": src.to_str().unwrap(), "commit": commit}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{source}");
+        let from =
+            |personal: bool| json!({"source_id": source["id"], "path": "reviewer/AGENT.md", "personal": personal});
+        let (s, e) = call(&app, "POST", "/agents/from-template", from(true)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+        assert!(e.to_string().contains("a personal agent cannot run in bypass"), "{e}");
+        // A company agent may: only agent managers create one.
+        let (s, a) = call(&app, "POST", "/agents/from-template", from(false)).await;
+        assert_eq!(s, StatusCode::CREATED, "{a}");
+        assert_eq!(a["config"]["permission_mode"], "bypass");
+    }
+
+    #[tokio::test]
     async fn templates_and_personal_agents() {
         let (app, st, d) = app();
         let body =
@@ -8119,6 +8152,7 @@ mod tests {
             None,
             |_| {},
             move |_, line, _| seen.lock().unwrap().push(String::from_utf8_lossy(line).into_owned()),
+            |_| {},
         ));
         let (s, b) = call_auth(&app, &mac, "POST", "/runner/poll", json!({"wait_ms": 2000})).await;
         assert_eq!(s, StatusCode::OK, "{b}");
@@ -9606,6 +9640,7 @@ mod tests {
             ("read_knowledge", json!({"id": id})),
             ("read_knowledge", json!({"query": "SECRET-IDEA"})),
             ("read_knowledge", json!({})),
+            ("search", json!({"query": "SECRET-IDEA"})),
             ("list_inbox", json!({})),
             ("get_approval", json!({"request_id": id})),
             ("get_note", json!({"id": id})),

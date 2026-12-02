@@ -142,13 +142,8 @@ pub fn escalate(c: &Connection, now: i64) -> anyhow::Result<usize> {
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     for (id, kind, task, message) in &due {
-        // The oldest open one, so the admins get buttons too.
+        // The oldest open one, so the admins get buttons too (for an approval: `shown_approval`).
         let open = match kind.as_str() {
-            // Never a sudo request: its buttons would allow a command this message does not show.
-            "approval" => Some(
-                "SELECT id FROM approvals WHERE task_id=?1 AND status='pending'
-                 AND id NOT IN (SELECT id FROM sudo_commands) ORDER BY created_ms",
-            ),
             "plan" => Some("SELECT id FROM plans WHERE task_id=?1 AND status='pending' ORDER BY created_ms"),
             "mail" => Some("SELECT id FROM mails WHERE task_id=?1 AND status='draft' ORDER BY created_ms"),
             "delivery_review" => Some("SELECT id FROM tasks WHERE id=?1 AND held=1"),
@@ -156,6 +151,7 @@ pub fn escalate(c: &Connection, now: i64) -> anyhow::Result<usize> {
         };
         let ref_id: Option<String> = match open {
             Some(q) => c.query_row(q, [task], |r| r.get(0)).optional()?,
+            None if kind == "approval" => shown_approval(c, task.as_deref(), message)?,
             None => None,
         };
         for admin in &admins {
@@ -171,6 +167,23 @@ pub fn escalate(c: &Connection, now: i64) -> anyhow::Result<usize> {
         c.execute("UPDATE inbox SET escalated=1 WHERE id=?1", [id])?;
     }
     Ok(due.len())
+}
+
+/// The task's one open request, if `message` (the newest card's text) shows it whole: Allow must
+/// never cover a request the message does not show. Never a sudo request (`sudo_commands`).
+fn shown_approval(c: &Connection, task: Option<&str>, message: &str) -> anyhow::Result<Option<String>> {
+    let open: Vec<(String, String, String)> = c
+        .prepare(
+            "SELECT id, tool_name, input FROM approvals WHERE task_id=?1 AND status='pending'
+             AND id NOT IN (SELECT id FROM sudo_commands)",
+        )?
+        .query_map([task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(match open.as_slice() {
+        // `approvals::file` writes "… {tool}: {input}", the input only when it is not cut.
+        [(id, tool, input)] if message.ends_with(&format!(" {tool}: {input}")) => Some(id.clone()),
+        _ => None,
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -464,14 +477,28 @@ mod tests {
             [],
         )
         .unwrap();
-        crate::worker::store::upsert_inbox(&c, "approval", Some("t1"), None, "wants rm").unwrap();
-        c.execute("DELETE FROM notifications", []).unwrap();
-        escalate(&c, now_ms() + 25 * REPEAT_WINDOW_MS).unwrap();
-        let sent = pending(&c, now_ms()).unwrap();
-        assert_eq!(
-            (sent[0].user_id.as_str(), sent[0].ref_id.as_deref()),
-            ("a1", Some("ap"))
-        );
+        let escalated = |message: &str| {
+            c.execute("DELETE FROM inbox", []).unwrap();
+            crate::worker::store::upsert_inbox(&c, "approval", Some("t1"), None, message).unwrap();
+            c.execute("DELETE FROM notifications", []).unwrap();
+            escalate(&c, now_ms() + 25 * REPEAT_WINDOW_MS).unwrap();
+            let sent = pending(&c, now_ms()).unwrap();
+            assert_eq!(sent[0].user_id, "a1");
+            sent[0].ref_id.clone()
+        };
+        // The message shows the one open request whole: the button may decide it.
+        assert_eq!(escalated("dev wants to use Bash: {}").as_deref(), Some("ap"));
+        // A message that does not show it (another card's, or cut off): no button.
+        assert_eq!(escalated("dev wants to use Bash: {\"command\":\"rm -rf /\"}"), None);
+        assert_eq!(escalated("wants rm"), None);
+        // Two open requests: whichever the button picked, the message shows only one.
+        c.execute(
+            "INSERT INTO approvals(id, task_id, agent_id, run_id, key, tool_name, input, status, created_ms)
+             VALUES('ap2', 't1', 'ag', 'r', 'k2', 'Bash', '{}', 'pending', 2)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(escalated("dev wants to use Bash: {}"), None);
 
         // A held task waiting a day for its review: the escalation names the task.
         let c = routed();

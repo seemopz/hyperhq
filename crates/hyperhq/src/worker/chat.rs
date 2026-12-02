@@ -429,14 +429,15 @@ impl Scheduler {
                     self.db()
                         .call(move |c| Ok(c.execute("UPDATE runs SET runner=?2 WHERE id=?1", params![rid, name])?))
                         .await?;
-                    super::place::Place::runner(&self.runner_home(r).await?)
+                    self.runner_place(r)
+                        .await?
                         .dir(&dir, &format!("chats/{}", chat.id))
                         .dir(&self.run_private_dir(&run_id), &format!("runs/{run_id}"))
                         .dir(&self.agent_memory_dir(&agent.id), &format!("memory/{}", agent.id))
                 }
                 None => super::place::Place::local(),
             };
-            let setup = self.process_setup(&run_id, &agent.id, &place).await?;
+            let setup = self.process_setup(&run_id, &agent.id, &place, None).await?;
             let prompt_file = setup.private.join("prompt.md");
             let mac = if remote.is_some() {
                 crate::run::briefing::MAC_NOTE
@@ -490,6 +491,7 @@ impl Scheduler {
                 self.sandbox_plan(&setup, &dir, &dir, Vec::new())
             },
             skills_dir: setup.skills_dir.clone(),
+            permission_mode: setup.permission_mode,
         };
         self.mount_programs(&mut spec, &programs);
         let max_run = (agent.config.limits.max_run_min > 0).then(|| self.cfg.minute * agent.config.limits.max_run_min);
@@ -552,6 +554,8 @@ impl Scheduler {
                                     .await;
                             });
                         },
+                        // A chat's permission prompts never wait (`approve`).
+                        |_| {},
                     )
                     .await
                 }

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use super::{RunSpec, RuntimeAdapter};
+use crate::worker::store::PermissionMode;
 
 /// Runs `claude -p` with stream-json output (flags verified in docs/spikes/claude-cli.md).
 pub struct ClaudeCli {
@@ -9,12 +10,17 @@ pub struct ClaudeCli {
 
 impl RuntimeAdapter for ClaudeCli {
     fn command(&self, spec: &RunSpec) -> tokio::process::Command {
+        let mode = match spec.permission_mode {
+            PermissionMode::Manual => "manual",
+            PermissionMode::Auto => "auto",
+            PermissionMode::Bypass => "bypassPermissions",
+        };
         let mut cmd = tokio::process::Command::new(&self.bin);
         cmd.arg("-p")
             .args(["--output-format", "stream-json", "--verbose"])
             .args(["--model", &spec.model])
             .args(["--effort", &spec.effort])
-            .args(["--permission-mode", "auto"])
+            .args(["--permission-mode", mode])
             .args(["--setting-sources", "project"])
             // Only MCP servers HyperHQ configures; never the OS user's own.
             .arg("--strict-mcp-config")
@@ -88,7 +94,7 @@ mod tests {
 
     #[test]
     fn prompt_goes_through_a_file_not_argv() {
-        let spec = RunSpec {
+        let mut spec = RunSpec {
             run_id: "r".into(),
             workdir: "/w".into(),
             briefing: vec![],
@@ -102,19 +108,33 @@ mod tests {
             skills_dir: Some("/p/skills".into()),
             chat: false,
             resume: None,
+            permission_mode: PermissionMode::Auto,
         };
-        let cmd = ClaudeCli { bin: "claude".into() }.command(&spec);
-        let args: Vec<_> = cmd
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
+        let args_of = |spec: &RunSpec| -> Vec<String> {
+            ClaudeCli { bin: "claude".into() }
+                .command(spec)
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        for (mode, flag) in [
+            (PermissionMode::Manual, "manual"),
+            (PermissionMode::Bypass, "bypassPermissions"),
+            (PermissionMode::Auto, "auto"),
+        ] {
+            spec.permission_mode = mode;
+            assert!(
+                args_of(&spec).windows(2).any(|w| w == ["--permission-mode", flag]),
+                "{flag}"
+            );
+        }
+        let args = args_of(&spec);
         assert!(
             args.windows(2)
                 .any(|w| w == ["--append-system-prompt-file", "/w/.hyperhq/prompt.md"])
         );
         assert!(!args.iter().any(|a| a == "--append-system-prompt"));
-        assert!(args.windows(2).any(|w| w == ["--permission-mode", "auto"]));
         assert!(args.windows(2).any(|w| w == ["--mcp-config", "/w/.hyperhq/mcp.json"]));
         assert!(
             args.windows(2).any(|w| w == ["--add-dir", "/p/skills"]),

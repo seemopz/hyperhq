@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::audit::{self, Who};
 use super::departments;
-use super::store::{self, Agent, AgentConfig, AgentLimits, AskHuman};
+use super::store::{self, Agent, AgentConfig, AgentLimits, AskHuman, PermissionMode};
 use crate::db::{new_id, now_ms};
 use crate::run::retry::RetryPolicy;
 
@@ -69,6 +69,8 @@ pub struct Front {
     pub retry: RetryPolicy,
     #[serde(default)]
     pub ask_human: AskHuman,
+    #[serde(default, skip_serializing_if = "is_default_mode")]
+    pub permission_mode: PermissionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<Budget>,
     /// `fresh` (default) or `resume` (spec §6.4).
@@ -77,6 +79,10 @@ pub struct Front {
     /// Seed of the generated pixel avatar; without one the name is the seed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
+}
+
+fn is_default_mode(mode: &PermissionMode) -> bool {
+    *mode == PermissionMode::default()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -118,6 +124,7 @@ pub fn front_from(name: &str, model: &str, effort: Option<&str>, config: &AgentC
         limits: config.limits.clone(),
         retry: config.retry,
         ask_human: config.ask_human.clone(),
+        permission_mode: config.permission_mode,
         budget: None,
         session: None,
         avatar: None,
@@ -335,6 +342,7 @@ pub fn save_in(
         limits: f.limits.clone(),
         retry: f.retry,
         ask_human: f.ask_human.clone(),
+        permission_mode: f.permission_mode,
     };
     let config_json = serde_json::to_string(&config).map_err(anyhow::Error::from)?;
     let front_json = serde_json::to_string(f).map_err(anyhow::Error::from)?;
@@ -510,7 +518,10 @@ pub fn grants_beyond(editor: &Front, current: Option<&Front>, new: &Front) -> bo
             // Where it runs moves its secrets and working copy: a runner and the server alike.
             || c.run_on != new.run_on
     });
+    let looser_mode = current.is_some_and(|c| new.permission_mode > c.permission_mode)
+        || new.permission_mode > editor.permission_mode;
     new_perm
+        || looser_mode
         || new_secret
         || new_host
         || new_runner
@@ -523,12 +534,14 @@ pub fn grants_beyond(editor: &Front, current: Option<&Front>, new: &Front) -> bo
 }
 
 /// Claude Code permission rules for a run (spec §7). Without the matching right, pushing and merging
-/// are denied outright; the dangerous actions ask a person (through the permission-prompt tool).
+/// are denied outright; the dangerous actions ask a person (through the permission-prompt tool),
+/// except in bypass mode, which asks nothing and keeps only the denials.
 /// shortcut: rules match command prefixes, so a script can get around them; the hard locks for the
 /// top risks live in credentials (M8), as the spec says.
-pub fn permission_rules(perms: &BTreeMap<String, bool>) -> serde_json::Value {
+pub fn permission_rules(perms: &BTreeMap<String, bool>, mode: PermissionMode) -> serde_json::Value {
     let may = |k: &str| perms.get(k).copied().unwrap_or(false);
-    let mut deny: Vec<&str> = vec![];
+    // Only hooks call these two: denied, the model cannot see them despite the `allow` below.
+    let mut deny: Vec<&str> = vec!["mcp__hyperhq__pre_tool_use", "mcp__hyperhq__permission_denied"];
     let mut ask: Vec<&str> = vec![];
     if !may("may_push") {
         deny.push("Bash(git push *)");
@@ -555,6 +568,9 @@ pub fn permission_rules(perms: &BTreeMap<String, bool>) -> serde_json::Value {
     }
     if !may("may_send_mail") {
         ask.extend(["Bash(sendmail *)", "Bash(mail *)", "Bash(mutt *)"]);
+    }
+    if mode == PermissionMode::Bypass {
+        ask.clear();
     }
     // HyperHQ's own tools are never left to auto mode's classifier, which once refused set_status.
     serde_json::json!({ "permissions": { "allow": ["mcp__hyperhq__*"], "deny": deny, "ask": ask } })
@@ -663,7 +679,7 @@ You are Heimdall, the server operator… (job description = prompt)
 
     #[test]
     fn permission_rules_follow_rights() {
-        let none = permission_rules(&BTreeMap::new());
+        let none = permission_rules(&BTreeMap::new(), PermissionMode::Auto);
         assert_eq!(none["permissions"]["allow"], serde_json::json!(["mcp__hyperhq__*"]));
         let deny = none["permissions"]["deny"].as_array().unwrap();
         assert!(deny.contains(&serde_json::json!("Bash(git push *)")));
@@ -674,10 +690,10 @@ You are Heimdall, the server operator… (job description = prompt)
                 .unwrap()
                 .contains(&serde_json::json!("Bash(rm -rf *)"))
         );
-        let pusher = permission_rules(&BTreeMap::from([
-            ("may_push".to_owned(), true),
-            ("may_delete_data".to_owned(), true),
-        ]));
+        let pusher = permission_rules(
+            &BTreeMap::from([("may_push".to_owned(), true), ("may_delete_data".to_owned(), true)]),
+            PermissionMode::Auto,
+        );
         assert!(
             !pusher["permissions"]["deny"]
                 .as_array()
@@ -690,6 +706,25 @@ You are Heimdall, the server operator… (job description = prompt)
             "force push still asks"
         );
         assert!(!ask.contains(&serde_json::json!("Bash(rm -rf *)")));
+    }
+
+    #[test]
+    fn rules_per_mode() {
+        let none = BTreeMap::new();
+        let bypass = permission_rules(&none, PermissionMode::Bypass);
+        assert_eq!(bypass["permissions"]["ask"], serde_json::json!([]));
+        let deny = bypass["permissions"]["deny"].as_array().unwrap();
+        for rule in [
+            "Bash(git push *)",
+            "Bash(git merge *)",
+            "mcp__hyperhq__pre_tool_use",
+            "mcp__hyperhq__permission_denied",
+        ] {
+            assert!(deny.iter().any(|d| d == rule), "{rule}");
+        }
+        let auto = permission_rules(&none, PermissionMode::Auto);
+        assert_eq!(auto, permission_rules(&none, PermissionMode::Manual));
+        assert!(!auto["permissions"]["ask"].as_array().unwrap().is_empty());
     }
 
     #[test]
@@ -818,6 +853,34 @@ You are Heimdall, the server operator… (job description = prompt)
         ] {
             assert!(grants_beyond(&lead, Some(&helper), &f(md)), "{md}");
         }
+    }
+
+    #[test]
+    fn permission_mode_defaults_to_auto_and_round_trips() {
+        let plain = parse("---\nname: a\nmodel: m\n---\n").unwrap();
+        assert_eq!(plain.front.permission_mode, PermissionMode::Auto);
+        assert!(!render(&plain).contains("permission_mode"));
+        let m = parse("---\nname: a\nmodel: m\npermission_mode: bypass\n---\n").unwrap();
+        assert_eq!(m.front.permission_mode, PermissionMode::Bypass);
+        assert!(parse("---\nname: a\nmodel: m\npermission_mode: yolo\n---\n").is_err());
+    }
+
+    #[test]
+    fn a_looser_permission_mode_is_a_widening() {
+        let f = |mode: &str| {
+            parse(&format!(
+                "---\nname: a\nmodel: m\nbudget: {{monthly_tokens: 1}}\npermission_mode: {mode}\n---\n"
+            ))
+            .unwrap()
+            .front
+        };
+        let (manual, auto, bypass) = (f("manual"), f("auto"), f("bypass"));
+        assert!(grants_beyond(&auto, Some(&auto), &bypass));
+        assert!(grants_beyond(&bypass, Some(&manual), &auto), "moving up, whoever edits");
+        assert!(grants_beyond(&auto, Some(&bypass), &bypass), "editing a looser agent");
+        assert!(grants_beyond(&manual, None, &auto), "creating a looser agent");
+        assert!(!grants_beyond(&auto, Some(&bypass), &auto), "tightening");
+        assert!(!grants_beyond(&auto, Some(&auto), &manual));
     }
 
     #[test]

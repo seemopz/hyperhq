@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::agents;
 use super::api::{self, ApiError, ApiResult, TaskUpdate, WorkerState, db, task_or_404};
 use super::audit::{self, Who};
-use super::authz::{Actor, ActorKind, Object};
+use super::authz::{Actor, ActorKind, Object, visible};
 use super::documents;
 use super::domain;
 use super::store::{self, Choice, Choices, NewTask};
@@ -49,12 +49,20 @@ pub fn mentioned(trigger: &str) -> bool {
 
 /// What an agent may do from a chat: read, and answer its own permission prompts. Everything that
 /// changes work goes through a task ("turn into task").
-const CHAT_TOOLS: &[&str] = &["get_task", "get_comments", "read_knowledge", "approve"];
+const CHAT_TOOLS: &[&str] = &["get_task", "get_comments", "search", "read_knowledge", "approve"];
 
 impl RunCaller {
     /// The runner whose root helper this run may ask for a command.
     fn sudo_runner(&self) -> Option<&str> {
-        self.runner.as_deref().filter(|_| !self.chat && !self.mentioned)
+        // Not review or triage: the wake of a later decision is dropped for a non-assignee.
+        let own_task = !self.chat && !self.mentioned && !self.reviewing && !self.triaging;
+        self.runner.as_deref().filter(|_| own_task)
+    }
+
+    /// A run on a task that is not its agent's (mention, review, triage): a person's decision
+    /// would wake a run `not_runnable` drops, so it gets no card and no pass and asks in a comment.
+    pub(super) fn not_assignee(&self) -> bool {
+        self.mentioned || self.reviewing || self.triaging
     }
 
     pub(super) fn actor(&self) -> Actor {
@@ -123,6 +131,8 @@ pub fn tools() -> Vec<Value> {
                "inputSchema": schema(json!({"task_id": task_id}), &[])}),
         json!({"name": "get_comments", "description": "Read a task's comments, newest first. Page back with `before` (the id of the oldest comment you have).",
                "inputSchema": schema(json!({"task_id": task_id, "before": {"type": "string"}, "before_ms": {"type": "integer"}, "limit": {"type": "integer", "maximum": 50}}), &[])}),
+        json!({"name": "search", "description": "Search earlier work: tasks, comments, documents and result file names. Every word must appear (as the start of a word), so use two or three words. Read a hit with get_task, get_comments or read_knowledge. Result files of other tasks are named but cannot be opened.",
+               "inputSchema": schema(json!({"query": {"type": "string"}}), &["query"])}),
         json!({"name": "comment", "description": "Post a comment to a task's thread.",
                "inputSchema": schema(json!({"body": {"type": "string"}, "task_id": task_id}), &["body"])}),
         json!({"name": "set_status", "description": "Set a task's status: in_progress, in_review, done or blocked.",
@@ -140,10 +150,14 @@ pub fn tools() -> Vec<Value> {
                        "consequence": {"type": "string", "maxLength": MAX_CONSEQUENCE, "description": "What picking it leads to, in one sentence"}},
                        "required": ["label"]}},
                    "recommended": {"type": "integer", "minimum": 0, "description": "Required with options: the index (from 0) of the one you recommend"}}), &["question"])}),
-        json!({"name": "propose_agent_change", "description": "Propose a new AGENT.md for an agent (yourself or one reporting to you). Applied directly only if you may edit agents and it does not widen your own permissions; otherwise a person decides. A name no agent has yet proposes a new agent: a person always decides, it starts in your department, and it gets no permission, secret or connector you lack.",
+        json!({"name": "propose_agent_change", "description": "Propose a new AGENT.md for an agent (yourself or one reporting to you). Applied directly only if you may edit agents and it does not widen your own permissions; otherwise a person decides. A name no agent has yet proposes a new agent: a person always decides, it starts in your department, and it gets no permission, secret or connector you lack. Its `permission_mode` (manual < auto < bypass, auto when left out) may not be looser than yours: if you are `manual`, write `permission_mode: manual`.",
                "inputSchema": schema(json!({"agent": {"type": "string", "description": "Agent name (an existing one, or a new one for a new agent)"}, "agent_md": {"type": "string"}, "reason": {"type": "string"}}), &["agent", "agent_md", "reason"])}),
         json!({"name": "approve", "description": "Permission prompts of the claude CLI (internal; not for agents).",
                "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"}, "input": {"type": "object"}}, "additionalProperties": true}}),
+        json!({"name": "pre_tool_use", "description": "Hands a person's decision back to the claude CLI (internal; not for agents).",
+               "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"}, "tool_input": {"type": "string"}}, "additionalProperties": true}}),
+        json!({"name": "permission_denied", "description": "Turns a block by auto mode into a card for a person (internal; not for agents).",
+               "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"}, "tool_input": {"type": "string"}, "reason": {"type": "string"}}, "additionalProperties": true}}),
         json!({"name": "report", "description": "Set the short report posted to the task thread when this run ends (instead of your last message).",
                "inputSchema": schema(json!({"text": {"type": "string"}}), &["text"])}),
         json!({"name": "propose_plan", "description": "Managers in projects with plan approval, and anyone handing work to another department: propose all sub-tasks of this task at once. A person approves or rejects the plan; this run ends and you are woken with the decision. On approval the sub-tasks are created and assigned.",
@@ -312,6 +326,10 @@ fn linked_tasks(c: &Connection, filter: &str, task: &str) -> anyhow::Result<Vec<
 }
 
 async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value) -> ApiResult<Value> {
+    // The hooks answer for the CLI, not the agent: in a chat they pass nothing and file nothing.
+    if caller.chat && matches!(name, "pre_tool_use" | "permission_denied") {
+        return Ok(json!({}));
+    }
     if caller.chat && !CHAT_TOOLS.contains(&name) {
         return Err(ApiError::BadRequest(
             "Not available in a chat. If this needs doing, suggest that the person turns the chat into a task.".into(),
@@ -325,6 +343,13 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
     let task_id = arg_str(&args, "task_id").unwrap_or_else(|| caller.task_id.clone());
     match name {
         "request_sudo" => {
+            if caller.reviewing || caller.triaging {
+                return Err(ApiError::BadRequest(
+                    "This task is not yours to work on, so you cannot run root commands here; ask its assignee or a \
+                     person in a comment instead."
+                        .into(),
+                ));
+            }
             let runner = caller
                 .sudo_runner()
                 .ok_or_else(|| ApiError::BadRequest("Only runs on a Mac that work on a task can use this.".into()))?;
@@ -343,6 +368,41 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                 let children = linked_tasks(c, "t.parent_task_id=?1", &task_id)?;
                 let documents = api::seen_documents(&actor, documents::attached(c, &task_id)?);
                 Ok(json!({ "task": task, "depends_on": deps, "children": children, "documents": documents }))
+            })
+            .await
+        }
+        "search" => {
+            let query = required(&args, "query")?;
+            let caller = caller.clone();
+            db(st, move |c| {
+                // The run's own thread would fill the hits; a chat has no task of its own.
+                let own = (!caller.chat).then_some(caller.task_id.as_str());
+                let project = match own {
+                    Some(id) => task_or_404(c, id)?.project_id,
+                    None => None,
+                };
+                let actor = caller.actor();
+                // A hit carries page text: documents must be on here and in the page's own project.
+                let here = api::documents_on(c, project.as_deref()).is_ok();
+                let mut hits = super::search::query(c, &query, own, |o| {
+                    visible(&actor, o)
+                        && match *o {
+                            Object::Document { project } => here && api::documents_on(c, project).is_ok(),
+                            _ => true,
+                        }
+                })?;
+                // The highlight marks are for the UI.
+                let all = [
+                    &mut hits.tasks,
+                    &mut hits.comments,
+                    &mut hits.documents,
+                    &mut hits.results,
+                ];
+                for hit in all.into_iter().flatten() {
+                    let (start, end) = super::search::MARK;
+                    hit.snippet = hit.snippet.replace(start, "").replace(end, "");
+                }
+                Ok(json!(hits))
             })
             .await
         }
@@ -713,7 +773,9 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             let choices = choices_arg(&args).map_err(ApiError::BadRequest)?;
             ask_human(st, caller, question, choices).await
         }
-        "approve" => approve(st, caller, args).await,
+        "approve" => super::approvals::approve(st, caller, args).await,
+        "pre_tool_use" => super::approvals::pre_tool_use(st, caller, args).await,
+        "permission_denied" => super::approvals::permission_denied(st, caller, args).await,
         "propose_plan" => propose_plan(st, caller, args).await,
         "request_approval" => request_approval(st, caller, args).await,
         "get_approval" => {
@@ -1102,7 +1164,7 @@ fn checked_choices(mut options: Vec<Choice>, recommended: usize) -> Result<Choic
 
 /// The options of the CLI's own question tool. None (the question is then asked without them) if
 /// there are several questions, one click can't answer it, or they don't fit `checked_choices`.
-fn cli_choices(questions: &[Value]) -> Option<Choices> {
+pub(super) fn cli_choices(questions: &[Value]) -> Option<Choices> {
     const MARK: &str = "(Recommended)";
     let [q] = questions else { return None };
     if q["multiSelect"] == true {
@@ -1142,7 +1204,7 @@ fn with_choices(question: &str, choices: Option<&Choices>) -> String {
 
 /// Spec §6.9: waiting for a person never holds a run slot. The question goes to the thread and the
 /// inbox, the task is blocked, and this run ends; the answer wakes a fresh run.
-async fn ask_human(
+pub(super) async fn ask_human(
     st: &WorkerState,
     caller: &RunCaller,
     question: String,
@@ -1199,110 +1261,6 @@ async fn ask_human(
     ))
 }
 
-const APPROVAL_TTL_MS: i64 = 24 * 3_600_000;
-
-/// The permission-prompt tool. Answers in the CLI's format: `{"behavior":"allow","updatedInput":…}`
-/// or `{"behavior":"deny","message":…}`.
-async fn approve(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult<Value> {
-    let tool = args.get("tool_name").and_then(Value::as_str).unwrap_or("").to_owned();
-    let input = args.get("input").cloned().unwrap_or(json!({}));
-    let deny = |m: &str| Ok(json!(json!({"behavior": "deny", "message": m}).to_string()));
-    if tool == "AskUserQuestion" {
-        // Questions a person must answer go the same way as `ask_human`.
-        let questions = input["questions"].as_array().map_or(&[][..], Vec::as_slice);
-        let text: Vec<&str> = questions.iter().filter_map(|q| q["question"].as_str()).collect();
-        let reply = ask_human(st, caller, text.join(" / "), cli_choices(questions)).await?;
-        return deny(reply.as_str().unwrap_or("Question recorded."));
-    }
-    if caller.mentioned {
-        return deny("You were only mentioned on this task; ask its assignee or a person in a comment instead.");
-    }
-    // serde_json maps keep keys sorted, so equal inputs give equal keys. The agent is part of the
-    // key: an approval given to one agent never lets another agent do the same thing.
-    let key = crate::auth::sha256_hex(&format!("{}\n{tool}\n{input}", caller.agent_id));
-    let (c2, k, t, i) = (caller.clone(), key.clone(), tool.clone(), input.clone());
-    let state: Option<(String, Option<String>)> = db(st, move |c| {
-        let row = c
-            .query_row(
-                "SELECT status, reason, COALESCE(decided_ms, 0) FROM approvals WHERE task_id=?1 AND key=?2",
-                params![c2.task_id, k],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        // An allowance holds for a day; after that the same action needs a fresh decision.
-        let row = match row {
-            Some((st, _, decided)) if st == "allowed" && crate::db::now_ms() - decided > APPROVAL_TTL_MS => {
-                c.execute(
-                    "DELETE FROM approvals WHERE task_id=?1 AND key=?2",
-                    params![c2.task_id, k],
-                )?;
-                None
-            }
-            Some((st, reason, _)) => Some((st, reason)),
-            None => None,
-        };
-        if let Some((st, _)) = &row
-            && st == "pending"
-        {
-            // Hit again while waiting (e.g. after a wake): the task is waiting for a person.
-            store::set_task_status(c, c2.actor().who(), &c2.task_id, "blocked")?;
-        }
-        if row.is_none() {
-            let tx = c.transaction()?;
-            let aid = crate::db::new_id();
-            tx.execute(
-                "INSERT INTO approvals(id, task_id, agent_id, run_id, key, tool_name, input, status, created_ms)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
-                params![
-                    aid,
-                    c2.task_id,
-                    c2.agent_id,
-                    c2.run_id,
-                    k,
-                    t,
-                    i.to_string(),
-                    crate::db::now_ms()
-                ],
-            )?;
-            let input = i.to_string();
-            let summary: String = input.chars().take(300).collect();
-            // Buttons only for a request the message shows in full: Allow must not cover an unseen tail.
-            let whole = summary.len() == input.len();
-            store::upsert_inbox_ref(
-                &tx,
-                "approval",
-                Some(&c2.task_id),
-                Some(&c2.run_id),
-                whole.then_some(aid.as_str()),
-                &format!("{} wants to use {t}: {summary}", c2.agent_name),
-            )?;
-            store::set_task_status(&tx, c2.actor().who(), &c2.task_id, "blocked")?;
-            tx.commit()?;
-        }
-        Ok(row)
-    })
-    .await?;
-    match state {
-        Some((s, _)) if s == "allowed" => Ok(json!(json!({"behavior": "allow", "updatedInput": input}).to_string())),
-        Some((s, reason)) if s == "denied" => {
-            deny(format!("A person denied this. {}", reason.unwrap_or_default()).trim())
-        }
-        // New or still pending: the run ends and a person decides.
-        _ => {
-            st.sched.stop_run_soon(caller.run_id.clone(), StopReason::WaitingHuman);
-            deny(
-                "This needs a person's approval. It is in their inbox; stop now, this run ends and you will be woken with the decision.",
-            )
-        }
-    }
-}
-
 /// Spec §5/§7: agents may edit agents only with `may_edit_agents`, only themselves or their direct
 /// reports, and never widen their own permissions; everything else becomes a proposal.
 async fn propose_agent_change(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult<Value> {
@@ -1335,10 +1293,12 @@ async fn propose_agent_change(st: &WorkerState, caller: &RunCaller, args: Value)
         let current = agents::doc_of(c, &target_id)?;
         let widens = agents::grants_beyond(&me.front, current.as_ref().map(|d| &d.front), &doc.front);
         // Telegram shows only the reason, so its buttons may apply only a change that gives the
-        // agent nothing it lacks now (no new right, secret, host, connector, budget or limit).
-        let harmless = current
-            .as_ref()
-            .is_some_and(|d| !agents::grants_beyond(&d.front, Some(&d.front), &doc.front));
+        // agent nothing it lacks now (no new right, secret, host, connector, budget or limit). Nor
+        // may they rewrite an agent that runs in a looser mode than its proposer.
+        let harmless = current.as_ref().is_some_and(|d| {
+            d.front.permission_mode <= me.front.permission_mode
+                && !agents::grants_beyond(&d.front, Some(&d.front), &doc.front)
+        });
         let tx = c.transaction()?;
         if may_edit && (is_self || is_report) && !widens && !c2.mentioned {
             agents::save(&tx, Some(&target_id), &doc, c2.actor().who()).map_err(|e| match e {
@@ -1404,7 +1364,7 @@ fn propose_new_agent(
     }
     if agents::grants_beyond(me, None, &doc.front) {
         return Err(ApiError::BadRequest(
-            "the new agent would get a permission, secret, connector or limit you lack; leave it out, a person can add it later".into(),
+            "the new agent would get a permission, secret, connector or limit you lack; leave it out, a person can add it later. Its `permission_mode` (auto when left out) may not be looser than yours either: if you are `manual`, write `permission_mode: manual`".into(),
         ));
     }
     let tx = c.transaction()?;
@@ -2554,6 +2514,45 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn no_one_tap_apply_for_an_agent_looser_than_its_proposer() {
+        let fx = fx().await;
+        add_admin(&fx).await;
+        let helper_id = fx
+            .st
+            .sched
+            .db()
+            .call(|c| {
+                Ok(c.query_row("SELECT id FROM agents WHERE name='helper'", [], |r| {
+                    r.get::<_, String>(0)
+                })?)
+            })
+            .await
+            .unwrap();
+        let md = |job: &str| format!("---\nname: helper\nmodel: m\npermission_mode: bypass\n---\n{job}");
+        let (s, _) = human(
+            &fx,
+            "PUT",
+            &format!("/agents/{helper_id}/agent.md"),
+            json!({"agent_md": md("old")}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "propose_agent_change",
+            json!({"agent": "helper", "agent_md": md("new"), "reason": "focus"}),
+        )
+        .await;
+        assert!(text(&v).contains("Proposed"), "{v}");
+        assert_eq!(
+            notified_refs(&fx, "agent_change").await,
+            [None],
+            "an auto agent's new job for a bypass agent is read before it is applied"
+        );
+    }
+
+    #[tokio::test]
     async fn a_new_agent_is_always_a_persons_decision() {
         let fx = fx().await;
         let db = fx.st.sched.db().clone();
@@ -2663,7 +2662,12 @@ pub(crate) mod tests {
     }
 
     /// A second run of `helper`, started by an @mention on the lead's task.
-    async fn mention_run(fx: &Fx) -> String {
+    pub(crate) async fn mention_run(fx: &Fx) -> String {
+        helper_run(fx, "mention").await
+    }
+
+    /// A running run of the agent `helper` (not the assignee) on the task; returns its token.
+    pub(crate) async fn helper_run(fx: &Fx, trigger: &'static str) -> String {
         let (token, hash) = crate::auth::new_token();
         let t = fx.task.clone();
         fx.st
@@ -2671,7 +2675,7 @@ pub(crate) mod tests {
             .db()
             .call(move |c| {
                 let helper: String = c.query_row("SELECT id FROM agents WHERE name='helper'", [], |r| r.get(0))?;
-                let run = store::enqueue_run(c, &helper, &t, "mention", 1, 0)?.unwrap();
+                let run = store::enqueue_run(c, &helper, &t, trigger, 1, 0)?.unwrap();
                 store::mark_running(c, &run)?;
                 c.execute("UPDATE runs SET token_hash=?2 WHERE id=?1", params![run, hash])?;
                 Ok(())
@@ -3268,6 +3272,85 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn search_finds_earlier_work_but_not_the_runs_own_task() {
+        let fx = fx().await;
+        let (own, other) = (fx.task.clone(), fx.other_task.clone());
+        fx.st
+            .sched
+            .db()
+            .call(move |c| {
+                store::insert_comment(c, &own, "human", None, "quokka in my own thread")?;
+                store::insert_comment(c, &other, "human", None, "the quokka export failed")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (_, v) = call(&fx, &fx.token, "search", json!({"query": "quok"})).await;
+        assert_eq!(v["isError"], false, "{v}");
+        let hits: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(hits["comments"].as_array().unwrap().len(), 1, "{hits}");
+        assert_eq!(hits["comments"][0]["task_id"], fx.other_task.as_str());
+        let snippet = hits["comments"][0]["snippet"].as_str().unwrap();
+        assert!(
+            snippet.contains("quokka") && !snippet.contains(['\u{2}', '\u{3}']),
+            "{snippet:?}"
+        );
+
+        let (_, v) = call(&fx, &fx.token, "search", json!({"query": "!!!"})).await;
+        assert_eq!(v["isError"], false, "{v}");
+        let hits: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(
+            hits,
+            json!({"tasks": [], "comments": [], "documents": [], "results": []})
+        );
+        let (_, v) = call(&fx, &fx.token, "search", json!({"query": "  "})).await;
+        assert_eq!(v["isError"], true);
+        assert!(text(&v).contains("`query` is required"), "{v}");
+    }
+
+    #[tokio::test]
+    async fn search_leaves_out_documents_that_are_switched_off() {
+        let fx = fx().await;
+        let (_, ops) = human(&fx, "POST", "/projects", json!({"name": "ops"})).await;
+        let (_, app) = human(&fx, "POST", "/projects", json!({"name": "app"})).await;
+        human(&fx, "POST", "/documents", json!({"title": "Company quokka"})).await;
+        human(
+            &fx,
+            "POST",
+            "/documents",
+            json!({"title": "Ops quokka", "project_id": ops["id"]}),
+        )
+        .await;
+        let titles = async || {
+            let (_, v) = call(&fx, &fx.token, "search", json!({"query": "quokka"})).await;
+            assert_eq!(v["isError"], false, "{v}");
+            let hits: Value = serde_json::from_str(&text(&v)).unwrap();
+            let mut t: Vec<String> = hits["documents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["title"].as_str().unwrap().to_owned())
+                .collect();
+            t.sort();
+            t
+        };
+        assert_eq!(titles().await, ["Company quokka", "Ops quokka"]);
+        let off = |project: &Value| json!({"value": "off", "project_id": project["id"]});
+        human(&fx, "PUT", "/settings/documents", off(&ops)).await;
+        assert_eq!(titles().await, ["Company quokka"]);
+        // Off in the run's own project: no pages at all.
+        let (task, project) = (fx.task.clone(), app["id"].as_str().unwrap().to_owned());
+        fx.st
+            .sched
+            .db()
+            .call(move |c| Ok(c.execute("UPDATE tasks SET project_id=?2 WHERE id=?1", params![task, project])?))
+            .await
+            .unwrap();
+        human(&fx, "PUT", "/settings/documents", off(&app)).await;
+        assert!(titles().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_chat_reads_but_does_not_change_work() {
         let fx = fx().await;
         let (token, hash) = crate::auth::new_token();
@@ -3298,13 +3381,38 @@ pub(crate) mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["get_task", "get_comments", "approve", "read_knowledge"]);
+        assert_eq!(
+            names,
+            ["get_task", "get_comments", "search", "approve", "read_knowledge"]
+        );
         let (_, v) = call(&fx, &token, "comment", json!({"body": "x", "task_id": fx.task})).await;
         assert!(text(&v).contains("Not available in a chat"), "{v}");
         let (_, v) = call(&fx, &token, "get_task", json!({"task_id": fx.task})).await;
         assert_eq!(v["isError"], false, "{v}");
         let (_, v) = call(&fx, &token, "read_knowledge", json!({})).await;
         assert_eq!(v["isError"], false, "{v}");
+        let (_, v) = call(&fx, &token, "search", json!({"query": "main"})).await;
+        assert_eq!(v["isError"], false, "{v}");
+        assert!(text(&v).contains(&fx.task), "a chat has no own task to skip: {v}");
+        // The company's switch is the chat's own: off there hides every page, whatever a project says.
+        let (_, ops) = human(&fx, "POST", "/projects", json!({"name": "ops"})).await;
+        let on = json!({"value": "on", "project_id": ops["id"]});
+        human(&fx, "PUT", "/settings/documents", on).await;
+        human(
+            &fx,
+            "POST",
+            "/documents",
+            json!({"title": "Ops handbook", "project_id": ops["id"]}),
+        )
+        .await;
+        let documents = async || {
+            let (_, v) = call(&fx, &token, "search", json!({"query": "handbook"})).await;
+            let hits: Value = serde_json::from_str(&text(&v)).unwrap();
+            hits["documents"].as_array().unwrap().len()
+        };
+        assert_eq!(documents().await, 1);
+        human(&fx, "PUT", "/settings/documents", json!({"value": "off"})).await;
+        assert_eq!(documents().await, 0);
         let (_, v) = call(
             &fx,
             &token,
@@ -3313,6 +3421,12 @@ pub(crate) mod tests {
         )
         .await;
         assert!(text(&v).contains("deny"), "{v}");
+        // The hooks never answer in a chat: no card, no pass.
+        for hook in ["pre_tool_use", "permission_denied"] {
+            let args = json!({"tool_name": "Bash", "tool_input": "{\"command\":\"ls\"}", "reason": "[Block]"});
+            let (_, v) = call(&fx, &token, hook, args).await;
+            assert_eq!((text(&v).as_str(), &v["isError"]), ("{}", &json!(false)), "{hook}: {v}");
+        }
     }
 
     async fn agent_named(fx: &Fx, name: &str) -> String {

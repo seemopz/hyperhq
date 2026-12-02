@@ -97,8 +97,8 @@ pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
              exist now (get_task lists them): do not propose the plan again, do not do the sub-tasks here and do \
              not set a status. End this run; you are woken when they are all done. If it was rejected, read the \
              reason and act on it.\n\
-             - A tool you were waiting to use (also request_sudo): call it again with exactly the same input; it \
-             now runs (request_sudo returns the command's output) or tells you it was denied and why.\n\
+             - A tool you were waiting to use (also request_sudo): call it again for the same command or file. \
+             HyperHQ runs exactly what the person saw; if you had written something else, read the file again.\n\
              - A gate request: get_approval has the outcome (and a credential if approved).\n\n\
              Unless an approved plan is under way, set the status to done with the set_status tool when the work \
              is finished.\n",
@@ -271,7 +271,9 @@ mod tests {
         let approval = trigger_note("approval", "in_progress").unwrap();
         assert!(approval.contains("do not propose the plan again"), "{approval}");
         assert!(
-            approval.contains("get_approval") && approval.contains("call it again"),
+            approval.contains("get_approval")
+                && approval.contains("call it again")
+                && approval.contains("exactly what the person saw"),
             "{approval}"
         );
         let resume = trigger_note("resume_after_shutdown", "in_progress").unwrap();

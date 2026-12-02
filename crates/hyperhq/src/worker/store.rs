@@ -16,6 +16,17 @@ pub enum AskHuman {
     Assume,
 }
 
+/// How much an agent does without a person. Ordered from strictest to loosest: `grants_beyond`
+/// relies on it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    Manual,
+    #[default]
+    Auto,
+    Bypass,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct AgentLimits {
@@ -43,6 +54,7 @@ pub struct AgentConfig {
     pub limits: AgentLimits,
     pub retry: RetryPolicy,
     pub ask_human: AskHuman,
+    pub permission_mode: PermissionMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

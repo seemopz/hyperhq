@@ -147,6 +147,14 @@ fn tool_error(text: &str) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": true })
 }
 
+/// The CLI runs the call when its `PreToolUse` hook fails, so a person's "no" would be lost: a hook
+/// HyperHQ cannot answer denies the call instead.
+fn hook_denial() -> Value {
+    let text = json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+        "permissionDecisionReason": "HyperHQ could not check this call; do not retry it now."}});
+    json!({ "content": [{ "type": "text", "text": text.to_string() }], "isError": false })
+}
+
 /// One JSON-RPC message in, at most one reply out (notifications get none).
 pub async fn handle(worker: &Transport, token: &str, line: &str) -> Option<Value> {
     let Ok(msg) = serde_json::from_str::<Value>(line) else {
@@ -183,7 +191,7 @@ pub async fn handle(worker: &Transport, token: &str, line: &str) -> Option<Value
                 "name": msg.pointer("/params/name").cloned().unwrap_or(Value::Null),
                 "arguments": msg.pointer("/params/arguments").cloned().unwrap_or(json!({})),
             });
-            match worker
+            let result = match worker
                 .request(Method::POST, "/call", &auth, Bytes::from(body.to_string()))
                 .await
             {
@@ -191,6 +199,11 @@ pub async fn handle(worker: &Transport, token: &str, line: &str) -> Option<Value
                 Ok(r) if r.status == hyper::StatusCode::UNAUTHORIZED => tool_error("This run is not active any more."),
                 Ok(r) => tool_error(&format!("HyperHQ refused the call: {}", r.status)),
                 Err(e) => tool_error(&format!("HyperHQ is not reachable: {e}")),
+            };
+            if body["name"] == "pre_tool_use" && result["isError"] == true {
+                hook_denial()
+            } else {
+                result
             }
         }
         _ => return Some(error(id, -32601, "method not found")),
@@ -330,6 +343,32 @@ mod tests {
             .unwrap();
         assert_eq!(denied["error"]["code"], -32000);
         assert_eq!(handle(&w, "t0k", "garbage").await.unwrap()["error"]["code"], -32700);
+    }
+
+    /// The CLI runs the call when its `PreToolUse` hook fails, so every failure must say "deny".
+    #[tokio::test]
+    async fn a_failed_pre_tool_use_hook_denies_the_call() {
+        let app = Router::new().route(
+            "/call",
+            post(|| async { Json(json!({"content": [{"type": "text", "text": "db is locked"}], "isError": true})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let broken = Transport::url(&format!("http://{addr}")).unwrap();
+        let gone = Transport::url("http://127.0.0.1:9").unwrap();
+        for worker in [broken, gone] {
+            let ask = |name: &str| {
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{name}"}}}}"#)
+            };
+            let hook = handle(&worker, "tok", &ask("pre_tool_use")).await.unwrap();
+            assert_eq!(hook["result"]["isError"], false, "{hook}");
+            let out: Value = serde_json::from_str(hook["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+            assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
+            let other = handle(&worker, "tok", &ask("get_task")).await.unwrap();
+            assert_eq!(other["result"]["isError"], true, "{other}");
+        }
     }
 
     /// A worker whose `request_sudo` result wants a confirmation. The first `fail` confirmations
