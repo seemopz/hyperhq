@@ -21,6 +21,7 @@ export interface Front {
   limits: { silence_timeout_min: number; max_run_min: number; chat_idle_min: number };
   retry: { mode: "backoff"; notify_after: number } | { mode: "fixed"; attempts: number };
   ask_human: "block" | "assume";
+  permission_mode?: "manual" | "auto" | "bypass";
   budget?: { monthly_tokens?: number } | null;
   session?: string | null;
   avatar?: string | null;
@@ -60,7 +61,7 @@ export function summaries(f: Front, secrets = f.secrets?.length ?? 0) {
   const allowed = PERMISSIONS.filter(([k]) => f.permissions?.[k]).length;
   return {
     access: `${many(f.skills?.length ?? 0, "skill")} · ${many(f.connectors?.length ?? 0, "connector")} · ${many(secrets, "secret")}`,
-    allowed: `${allowed} of ${PERMISSIONS.length} allowed`,
+    allowed: `${f.permission_mode ?? "auto"} mode · ${allowed} of ${PERMISSIONS.length} allowed`,
     limits: `${f.limits.max_run_min ? `${f.limits.max_run_min} min per run` : "no run limit"} · ${f.budget?.monthly_tokens ? `${f.budget.monthly_tokens.toLocaleString()} tokens a month` : "no budget"}`,
     wrong: `retry ${f.retry.mode === "fixed" ? `${f.retry.attempts} times` : "with backoff"} · ${f.ask_human === "block" ? "waits for answers" : "assumes and goes on"}`,
   };
@@ -187,6 +188,8 @@ export function AgentEditor(
 
       <Pane name="allowed" title="allowed without asking" className="half">
         <Fold summary={sum.allowed}>
+          <Segmented label="Permission mode" value={f.permission_mode ?? "auto"} options={[["manual", "manual"], ["auto", "auto"], ["bypass", "bypass"]]} onChange={(v) => set({ permission_mode: v as Front["permission_mode"] })} />
+          {f.permission_mode === "bypass" && <span className="hint">No questions and no checks: only the sandbox, refused rights and credentials limit this agent. Remote hosts are not sandboxed.</span>}
           {PERMISSIONS.map(([key, text, hint]) => (
             <label key={key} className="inline ag-switch">
               <input type="checkbox" checked={!!f.permissions?.[key]} onChange={(e) => set({ permissions: { ...f.permissions, [key]: e.target.checked } })} />

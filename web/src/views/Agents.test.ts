@@ -83,7 +83,7 @@ suite("agent helpers", () => {
     };
     expect(summaries(f)).toEqual({
       access: "1 skill · 0 connectors · 0 secrets",
-      allowed: "1 of 7 allowed",
+      allowed: "auto mode · 1 of 7 allowed",
       limits: "no run limit · no budget",
       wrong: "retry 2 times · assumes and goes on",
     });

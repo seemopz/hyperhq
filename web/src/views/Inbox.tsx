@@ -6,7 +6,7 @@ import { useHotkeys } from "../hotkeys";
 import { inMine } from "../board";
 import { Avatar, Button, Empty, ErrorLine, Key, Pane, useAction, useDraft, usePhone, useShell, useToast, when } from "./common";
 
-interface Approval { id: string; task_id: string; agent: string; tool_name: string; input: Record<string, unknown>; status: string; created_ms: number; sudo?: Sudo | null }
+interface Approval { id: string; task_id: string; agent: string; tool_name: string; input: Record<string, unknown>; status: string; created_ms: number; blocked_by?: string | null; sudo?: Sudo | null }
 /// Set by the server only for a real sudo request; the tool name alone proves nothing.
 interface Sudo { runner: string; run_as: string; reason: string; decidable: boolean }
 interface PlanStep { title: string; description: string; assignee_agent_id: string | null; assignee_user_id: string | null; after: number[] }
@@ -51,6 +51,23 @@ export interface Entry {
 export const answerWith = (call: Call, task: string, label: string) =>
   call("POST", `/tasks/${task}/comments`, { body: `Answer: ${label}` });
 
+/// What an approval card shows of a tool call. A yes runs the stored input, so the card never shows less than
+/// it changes; every line of an Edit is marked, so its text cannot pose as the other side or as a note.
+export function approvalCode(tool: string, input: Record<string, unknown>): string {
+  const { command, file_path: path, old_string: from, new_string: to, content, replace_all } = input;
+  if (tool === "Bash" && typeof command === "string") {
+    // The description only talks about the command; anything else changes how it runs.
+    const rest = Object.entries(input).filter(([k]) => k !== "command" && k !== "description");
+    return rest.length ? `${command}\n${JSON.stringify(Object.fromEntries(rest))}` : command;
+  }
+  if (tool === "Edit" && typeof path === "string" && typeof from === "string" && typeof to === "string") {
+    const mark = (sign: string, text: string) => text.split("\n").map((l) => `${sign} ${l}`);
+    return [path, ...(replace_all ? ["(every occurrence)"] : []), ...mark("-", from), ...mark("+", to)].join("\n");
+  }
+  if (tool === "Write" && typeof path === "string" && typeof content === "string") return `${path}\n${content}`;
+  return JSON.stringify(input);
+}
+
 type Call = typeof co;
 /// `names`: agent id → name, for the sender of inbox items.
 interface Sources { items: InboxItem[]; approvals: Approval[]; plans: Plan[]; mails: Mail[]; gates: GateRequest[]; proposals: Proposal[]; names: Map<string, string> }
@@ -62,7 +79,9 @@ export function toEntries(s: Sources, call: Call): Entry[] {
     ...s.approvals.map((a): Entry => ({
       id: `approval:${a.id}`, kind: "approval", label: "Approval", from: a.agent, ms: a.created_ms, task: a.task_id,
       title: a.sudo ? `${a.agent} wants to run a command as ${a.sudo.run_as} on ${a.sudo.runner}` : `${a.agent} wants to use ${a.tool_name}`,
-      code: typeof a.input.command === "string" ? a.input.command : JSON.stringify(a.input),
+      // A sudo request is not a tool call of the CLI: its input carries the command that runs.
+      code: a.sudo && typeof a.input.command === "string" ? a.input.command : approvalCode(a.tool_name, a.input),
+      ...(a.blocked_by && { body: `Blocked by auto mode: ${a.blocked_by}` }),
       ...(a.sudo && { body: a.sudo.reason, note: a.sudo.decidable ? "Files this command uses can change until it runs." : "Only a company admin can decide this." }),
       ...(a.sudo?.decidable !== false && {
         reason: true, yes: "Allow", no: "Deny",

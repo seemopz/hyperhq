@@ -1,5 +1,47 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { undoWindow } from "./Inbox";
+import { approvalCode, toEntries, undoWindow } from "./Inbox";
+
+describe("approvalCode", () => {
+  it("shows what a file tool would change", () => {
+    expect(approvalCode("Bash", { command: "ls -l", description: "x" })).toBe("ls -l");
+    expect(approvalCode("Edit", { file_path: "/w/a", old_string: "one", new_string: "two" })).toBe("/w/a\n- one\n+ two");
+    expect(approvalCode("Write", { file_path: "/w/a", content: "hi" })).toBe("/w/a\nhi");
+    expect(approvalCode("mcp__x__y", { id: 1 })).toBe('{"id":1}');
+  });
+
+  it("says when an Edit changes every occurrence and marks every changed line", () => {
+    const edit = { file_path: "/w/a", old_string: "one\n+ x", new_string: "two\nthree", replace_all: true };
+    expect(approvalCode("Edit", edit)).toBe("/w/a\n(every occurrence)\n- one\n- + x\n+ two\n+ three");
+  });
+
+  it("shows what else a Bash call sets", () => {
+    expect(approvalCode("Bash", { command: "ls", description: "x", timeout: 5, run_in_background: true }))
+      .toBe('ls\n{"timeout":5,"run_in_background":true}');
+  });
+
+  it("shows the whole input of any other tool, even one with a command", () => {
+    expect(approvalCode("mcp__x__y", { command: "ls", host: "prod" })).toBe('{"command":"ls","host":"prod"}');
+  });
+});
+
+describe("approval entries", () => {
+  it("say why auto mode blocked the call", () => {
+    const approval = { id: "a", task_id: "t", agent: "coder", tool_name: "Bash", input: { command: "ls" }, status: "pending", created_ms: 1 };
+    const none = { items: [], approvals: [], plans: [], mails: [], gates: [], proposals: [], names: new Map<string, string>() };
+    const approvals = [{ ...approval, blocked_by: "[Production Deploy]" }, { ...approval, blocked_by: null }];
+    const [blocked, asked] = toEntries({ ...none, approvals }, (async () => undefined) as never);
+    expect(blocked.body).toBe("Blocked by auto mode: [Production Deploy]");
+    expect(asked.body).toBeUndefined();
+  });
+
+  it("keep a sudo request's own reason and never print a missing command", () => {
+    const sudo = { runner: "mac", run_as: "root", reason: "to test", decidable: true };
+    const approval = { id: "a", task_id: "t", agent: "ios", tool_name: "request_sudo", input: { run_as: "root" }, status: "pending", created_ms: 1, blocked_by: "x", sudo };
+    const none = { items: [], approvals: [], plans: [], mails: [], gates: [], proposals: [], names: new Map<string, string>() };
+    const [e] = toEntries({ ...none, approvals: [approval] }, (async () => undefined) as never);
+    expect([e.body, e.code]).toEqual(["to test", '{"run_as":"root"}']);
+  });
+});
 
 describe("undoWindow", () => {
   afterEach(() => vi.useRealTimers());
