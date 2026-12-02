@@ -20,6 +20,7 @@ use super::audit;
 use super::authz::{self, Actor, ActorKind, Object, Permission, ProjectRight, Role, visible};
 use super::departments::{self, DepartmentFields};
 use super::domain::{self, GoalFields, ProjectFields};
+use super::project_removal::{self, Contents, Refused};
 use super::runners;
 use super::scheduler::Scheduler;
 use super::store::{self, AgentConfig, NewTask, PRIORITIES};
@@ -313,7 +314,10 @@ pub fn router(state: Arc<WorkerState>) -> Router {
             put(put_grant).delete(delete_grant),
         )
         .route("/projects", get(list_projects).post(create_project))
-        .route("/projects/{id}", get(get_project).patch(update_project))
+        .route(
+            "/projects/{id}",
+            get(get_project).patch(update_project).delete(delete_project),
+        )
         .route(
             "/projects/{id}/archive",
             post(archive_project).delete(unarchive_project),
@@ -1019,6 +1023,33 @@ async fn set_project_archived(st: Arc<WorkerState>, actor: Actor, id: String, ar
         Ok(StatusCode::NO_CONTENT)
     })
     .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveQuery {
+    contents: Contents,
+}
+
+async fn delete_project(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Query(q): Query<RemoveQuery>,
+) -> ApiResult<StatusCode> {
+    let layout = st.sched.layout();
+    let pid = id.clone();
+    let left = db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        project_removal::remove(c, &pid, q.contents, actor.who()).map_err(|e| match e {
+            Refused::NotFound => ApiError::NotFound(format!("project {pid}")),
+            Refused::Busy(why) => ApiError::Conflict(why.into()),
+            Refused::Other(e) => e.into(),
+        })
+    })
+    .await?;
+    project_removal::clean_files(&layout, &id, q.contents, &left).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -10703,5 +10734,50 @@ mod tests {
         assert_eq!(call(&app, "POST", "/tasks", new).await.0, StatusCode::CREATED);
         let (_, list) = call(&app, "GET", "/routines", json!(null)).await;
         assert_eq!(list[0]["enabled"], false, "unarchiving leaves routines paused");
+    }
+
+    #[tokio::test]
+    async fn only_a_company_admin_removes_a_project() {
+        let (app, st, _d) = app();
+        member(&app, "m", "member").await;
+        let (_, p) = call(&app, "POST", "/projects", json!({"name": "infra"})).await;
+        let pid = p["id"].as_str().unwrap().to_owned();
+        call(
+            &app,
+            "PUT",
+            &format!("/projects/{pid}/rights/m"),
+            json!({"right": "manage"}),
+        )
+        .await;
+        let (_, t) = call(&app, "POST", "/tasks", json!({"title": "t", "project_id": pid})).await;
+        let tid = t["id"].as_str().unwrap().to_owned();
+        // A result kept from a cleaned task folder.
+        let layout = st.sched.layout();
+        let kept = layout.project_results(&pid).join(&tid);
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("out.md"), "done").unwrap();
+        let uri = format!("/projects/{pid}?contents=keep");
+
+        let m = Some(("m", false));
+        assert_eq!(
+            call_as(&app, m, "DELETE", &uri, json!(null)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let bare = format!("/projects/{pid}");
+        assert_eq!(
+            call(&app, "DELETE", &bare, json!(null)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let unknown = "/projects/nope?contents=keep";
+        assert_eq!(
+            call(&app, "DELETE", unknown, json!(null)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(call(&app, "DELETE", &uri, json!(null)).await.0, StatusCode::NO_CONTENT);
+
+        assert_eq!(call(&app, "GET", &bare, json!(null)).await.0, StatusCode::NOT_FOUND);
+        let (_, after) = call(&app, "GET", &format!("/tasks/{tid}"), json!(null)).await;
+        assert!(after["task"]["project_id"].is_null(), "{after}");
+        assert!(layout.project_results("_none").join(&tid).join("out.md").is_file());
     }
 }

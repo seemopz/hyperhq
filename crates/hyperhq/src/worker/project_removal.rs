@@ -1,0 +1,308 @@
+//! Removing a project for good (archiving is `domain::set_archived`). Every table that refers to a
+//! project is listed here: rows without a foreign key would otherwise stay behind unnoticed.
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
+use serde_json::json;
+
+use super::audit::{self, Who};
+use super::workspace::Layout;
+use super::{domain, nextcloud};
+use crate::db::now_ms;
+
+/// What happens to the project's tasks, documents and routines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Contents {
+    Keep,
+    Delete,
+}
+
+#[derive(Debug)]
+pub enum Refused {
+    NotFound,
+    Busy(&'static str),
+    Other(anyhow::Error),
+}
+
+impl From<rusqlite::Error> for Refused {
+    fn from(e: rusqlite::Error) -> Self {
+        Refused::Other(e.into())
+    }
+}
+
+impl From<anyhow::Error> for Refused {
+    fn from(e: anyhow::Error) -> Self {
+        Refused::Other(e)
+    }
+}
+
+/// What the committed removal leaves to do on disk.
+#[derive(Debug, Default)]
+pub struct Leftovers {
+    pub task_ids: Vec<String>,
+}
+
+const TASKS: &str = "(SELECT id FROM tasks WHERE project_id=?1)";
+
+/// Removes the project in one transaction. The audit log, the `runs` rows (cost history), and
+/// whatever lies outside HyperHQ's data (repository, folder, Nextcloud) stay.
+pub fn remove(c: &mut Connection, id: &str, contents: Contents, who: Who) -> Result<Leftovers, Refused> {
+    let tx = c.transaction()?;
+    let project = domain::get_project(&tx, id)?.ok_or(Refused::NotFound)?;
+    let busy = |sql: &str| -> rusqlite::Result<bool> { tx.query_row(sql, [id], |r| r.get(0)) };
+    if busy(&format!(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE status IN ('queued','running') AND task_id IN {TASKS})"
+    ))? {
+        return Err(Refused::Busy(
+            "a run of this project is queued or running: stop it first",
+        ));
+    }
+    // Dropping the row would strand the credential in the secret store.
+    if busy(&format!(
+        "SELECT EXISTS(SELECT 1 FROM gate_requests WHERE (state='pending' OR credential_kind IS NOT NULL) AND task_id IN {TASKS})"
+    ))? {
+        return Err(Refused::Busy(
+            "a task of this project waits for an approval gate or still holds its credential",
+        ));
+    }
+    // The mappings go first, so no mirror pass reads a removal as something to repeat in Nextcloud.
+    nextcloud::set_board(&tx, id, None)?;
+    nextcloud::set_folder(&tx, Some(id), None)?;
+    let leftovers = match contents {
+        Contents::Keep => {
+            keep_contents(&tx, id, &project.name)?;
+            Leftovers::default()
+        }
+        Contents::Delete => return Err(Refused::Busy("deleting the contents is not built yet")),
+    };
+    for sql in [
+        "DELETE FROM project_rights WHERE project_id=?1",
+        "DELETE FROM settings WHERE project_id=?1",
+        "DELETE FROM budgets WHERE scope='project' AND scope_id=?1",
+        "DELETE FROM grants WHERE scope='project' AND scope_id=?1",
+        "DELETE FROM note_shares WHERE kind='project' AND target_id=?1",
+        "DELETE FROM inbox WHERE kind LIKE 'budget\\_%:project:' || ?1 || ':%' ESCAPE '\\'",
+        "DELETE FROM projects WHERE id=?1",
+    ] {
+        tx.execute(sql, [id])?;
+    }
+    audit::record(
+        &tx,
+        who,
+        "project.delete",
+        id,
+        &json!({"name": project.name, "contents": if contents == Contents::Keep { "keep" } else { "delete" }}),
+    )?;
+    tx.commit()?;
+    Ok(leftovers)
+}
+
+/// The disk half, after the commit. A failure is logged, never an error: the rows are gone.
+pub async fn clean_files(layout: &Layout, id: &str, contents: Contents, _left: &Leftovers) {
+    if contents == Contents::Keep {
+        // Tasks without a project look for results under `_none`. A repository's bare clone
+        // stays: working copies of kept tasks borrow its objects.
+        let to = layout.project_results("_none");
+        let Ok(mut kept) = tokio::fs::read_dir(layout.project_results(id)).await else {
+            return;
+        };
+        if let Err(e) = tokio::fs::create_dir_all(&to).await {
+            tracing::warn!("keeping results of project {id}: {e}");
+            return;
+        }
+        while let Ok(Some(entry)) = kept.next_entry().await {
+            if let Err(e) = tokio::fs::rename(entry.path(), to.join(entry.file_name())).await {
+                tracing::warn!("keeping results of project {id}: {e}");
+            }
+        }
+    }
+}
+
+/// Tasks, documents and routines go on without a project.
+fn keep_contents(c: &Connection, id: &str, name: &str) -> Result<(), Refused> {
+    let docs: Vec<(String, String)> = c
+        .prepare("SELECT id, title FROM documents WHERE project_id=?1")?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (doc, title) in docs {
+        let mut free = title.clone();
+        let mut n = 1;
+        while c
+            .query_row(
+                "SELECT 1 FROM documents WHERE project_id IS NULL AND title=?1",
+                [&free],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some()
+        {
+            free = match n {
+                1 => format!("{title} ({name})"),
+                _ => format!("{title} ({name}) {n}"),
+            };
+            n += 1;
+        }
+        // Forgetting the file makes the mirror write it again where the page lives now.
+        c.execute("DELETE FROM doc_files WHERE document_id=?1", [&doc])?;
+        c.execute(
+            "UPDATE documents SET project_id=NULL, title=?2 WHERE id=?1",
+            params![doc, free],
+        )?;
+    }
+    c.execute(
+        "UPDATE tasks SET project_id=NULL, updated_ms=?2 WHERE project_id=?1",
+        params![id, now_ms()],
+    )?;
+    c.execute(
+        "UPDATE routines SET project_id=NULL, enabled=0 WHERE project_id=?1",
+        [id],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{COMPANY_MIGRATIONS, open_memory};
+
+    const ADMIN: Who<'static> = Who { kind: "human", id: "u" };
+
+    /// Project `p` ("infra") with a row in every table that refers to it or to its task `t1`, and
+    /// a task `o` without a project that hangs on both.
+    fn seeded() -> Connection {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        c.execute_batch(
+            "INSERT INTO agents(id,name,model,effort,prompt,config,created_ms,department_id) VALUES('a','a','m','low','','{}',0,'general');
+             INSERT INTO projects(id,name,created_ms,department_id) VALUES('p','infra',0,'general');
+             INSERT INTO project_rights VALUES('m','p','read');
+             INSERT INTO settings(key,project_id,value) VALUES('documents','p','on');
+             INSERT INTO budgets VALUES('project','p',100);
+             INSERT INTO grants VALUES('project','p','secret','K');
+             INSERT INTO routines(id,name,task_title,project_id,enabled,created_ms,department_id) VALUES('r1','r','x','p',1,0,'general');
+             INSERT INTO tasks(id,title,description,status,created_ms,updated_ms,department_id,project_id,routine_id) VALUES('t1','Zebra plan','','open',0,0,'general','p','r1');
+             INSERT INTO tasks(id,title,description,status,created_ms,updated_ms,department_id,parent_task_id,routine_id) VALUES('o','other','','open',0,0,'general','t1','r1');
+             INSERT INTO task_deps VALUES('o','t1');
+             INSERT INTO comments(id,task_id,author_kind,body,created_ms) VALUES('c1','t1','human','zebra comment',0);
+             INSERT INTO runs(id,agent_id,task_id,kind,trigger,status,not_before_ms,created_ms,ended_ms,tokens,cost_usd,department_id,report) VALUES('run1','a','t1','task','assignment','finished',0,0,5,40,0.5,'general','secret');
+             INSERT INTO run_events VALUES('run1',1,0,'{}');
+             INSERT INTO inbox(id,kind,task_id,message,created_ms,updated_ms) VALUES('i1','question','t1','?',0,0);
+             INSERT INTO inbox(id,kind,run_id,message,created_ms,updated_ms) VALUES('i2','run_failed','run1','!',0,0);
+             INSERT INTO inbox(id,kind,message,created_ms,updated_ms) VALUES('i3','budget_exhausted:project:p:2026-01','!',0,0);
+             INSERT INTO notifications(id,user_id,kind,task_id,message,created_ms) VALUES('n1','u','question','t1','?',0);
+             INSERT INTO approvals(id,task_id,agent_id,key,tool_name,input,status,created_ms) VALUES('ap','t1','a','k','Bash','{}','pending',0);
+             INSERT INTO proposals(id,agent_id,body,reason,task_id,status,created_ms) VALUES('pr','a','b','r','t1','pending',0);
+             INSERT INTO plans(id,task_id,agent_id,summary,steps,created_ms) VALUES('pl','t1','a','s','[]',0);
+             INSERT INTO mails(id,task_id,agent_id,recipients,subject,body,created_ms) VALUES('ml','t1','a','x','s','b',0);
+             INSERT INTO gate_requests(id,gate,gate_id,task_id,agent_id,action,detail,state,created_ms) VALUES('g1','g','1','t1','a','x','{}','denied',0);
+             INSERT INTO chats(id,agent_id,created_by,task_id,created_ms,updated_ms) VALUES('ch','a','u','t1',0,0);
+             INSERT INTO notes(id,author_id,body,task_id,created_ms,updated_ms) VALUES('no','u','n','t1',0,0);
+             INSERT INTO note_shares VALUES('no','project','p');
+             INSERT INTO documents(id,project_id,title,body,revision,created_ms,updated_ms) VALUES('dc',NULL,'Runbook','company',1,0,0);
+             INSERT INTO documents(id,project_id,title,body,revision,created_ms,updated_ms) VALUES('d1','p','Runbook','zebra doc',1,0,0);
+             INSERT INTO document_revisions(document_id,revision,title,body,author_kind,created_ms) VALUES('d1',1,'Runbook','zebra doc','human',0);
+             INSERT INTO document_comments(id,document_id,revision,quote,body,author_kind,created_ms) VALUES('dm','d1',1,'q','b','human',0);
+             INSERT INTO task_documents VALUES('o','d1');
+             INSERT INTO task_documents VALUES('t1','dc');
+             INSERT INTO hosts(name,config,updated_ms) VALUES('h','{}',0);
+             INSERT INTO task_hosts VALUES('t1','l','h');
+             INSERT INTO task_runners VALUES('t1','mac');
+             INSERT INTO deck_boards VALUES('p',1,'{}');
+             INSERT INTO deck_cards(task_id,board_id,card_id,stack_id,card_modified,task_updated_ms) VALUES('t1',1,2,3,0,0);
+             INSERT INTO nextcloud_folders VALUES('p','Docs/infra');
+             INSERT INTO doc_files VALUES('d1','Docs/infra/Runbook.md','e',1);",
+        )
+        .unwrap();
+        c
+    }
+
+    fn count(c: &Connection, table: &str, whre: &str) -> i64 {
+        c.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE {whre}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// No row is left that names the project, and no foreign key dangles.
+    fn gone(c: &Connection) {
+        for (table, whre) in [
+            ("projects", "id='p'"),
+            ("project_rights", "project_id='p'"),
+            ("settings", "project_id='p'"),
+            ("budgets", "scope_id='p'"),
+            ("grants", "scope_id='p'"),
+            ("note_shares", "target_id='p'"),
+            ("deck_boards", "project_id='p'"),
+            ("deck_cards", "task_id='t1'"),
+            ("nextcloud_folders", "project_id='p'"),
+            ("tasks", "project_id='p'"),
+            ("documents", "project_id='p'"),
+            ("routines", "project_id='p'"),
+            ("inbox", "kind LIKE 'budget_%:project:p:%'"),
+        ] {
+            assert_eq!(count(c, table, whre), 0, "{table} {whre}");
+        }
+        assert_eq!(count(c, "pragma_foreign_key_check", "1"), 0);
+    }
+
+    fn totals(c: &Connection) -> (i64, f64, i64) {
+        c.query_row(
+            "SELECT SUM(tokens), SUM(cost_usd), COUNT(*) FROM runs WHERE department_id='general'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn keeping_contents_moves_them_to_the_company() {
+        let mut c = seeded();
+        let before = totals(&c);
+        remove(&mut c, "p", Contents::Keep, ADMIN).unwrap();
+        gone(&c);
+        assert_eq!(totals(&c), before);
+        assert_eq!(count(&c, "tasks", "project_id IS NULL"), 2);
+        assert_eq!(count(&c, "comments", "1"), 1);
+        assert_eq!(count(&c, "routines", "id='r1' AND project_id IS NULL AND enabled=0"), 1);
+        assert_eq!(count(&c, "documents", "id='d1' AND title='Runbook (infra)'"), 1);
+        assert_eq!(count(&c, "documents", "id='dc' AND title='Runbook'"), 1);
+        assert_eq!(count(&c, "doc_files", "1"), 0, "mirrored again where it lives now");
+        assert_eq!(count(&c, "audit", "action='project.delete' AND target='p'"), 1);
+    }
+
+    #[test]
+    fn a_taken_title_gets_a_number() {
+        let mut c = seeded();
+        c.execute(
+            "INSERT INTO documents(id,title,body,revision,created_ms,updated_ms) VALUES('dx','Runbook (infra)','',1,0,0)",
+            [],
+        )
+        .unwrap();
+        remove(&mut c, "p", Contents::Keep, ADMIN).unwrap();
+        assert_eq!(count(&c, "documents", "id='d1' AND title='Runbook (infra) 2'"), 1);
+    }
+
+    #[test]
+    fn a_busy_project_is_not_removed() {
+        for busy in [
+            "UPDATE runs SET status='queued'",
+            "UPDATE runs SET status='running'",
+            "UPDATE gate_requests SET state='pending'",
+            "UPDATE gate_requests SET credential_kind='token'",
+        ] {
+            let mut c = seeded();
+            c.execute(busy, []).unwrap();
+            for contents in [Contents::Keep, Contents::Delete] {
+                let e = remove(&mut c, "p", contents, ADMIN).err();
+                assert!(matches!(e, Some(Refused::Busy(_))), "{busy}: {e:?}");
+            }
+            assert_eq!(count(&c, "projects", "id='p'"), 1);
+            assert_eq!(count(&c, "tasks", "project_id='p'"), 1);
+        }
+    }
+
+    #[test]
+    fn an_unknown_project_is_not_found() {
+        let mut c = seeded();
+        let e = remove(&mut c, "nope", Contents::Keep, ADMIN).err();
+        assert!(matches!(e, Some(Refused::NotFound)), "{e:?}");
+    }
+}
