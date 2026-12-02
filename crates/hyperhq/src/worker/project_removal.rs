@@ -74,7 +74,7 @@ pub fn remove(c: &mut Connection, id: &str, contents: Contents, who: Who) -> Res
             keep_contents(&tx, id, &project.name)?;
             Leftovers::default()
         }
-        Contents::Delete => return Err(Refused::Busy("deleting the contents is not built yet")),
+        Contents::Delete => delete_contents(&tx, id)?,
     };
     for sql in [
         "DELETE FROM project_rights WHERE project_id=?1",
@@ -98,8 +98,51 @@ pub fn remove(c: &mut Connection, id: &str, contents: Contents, who: Who) -> Res
     Ok(leftovers)
 }
 
+/// Everything of the project goes; what other tasks had linked to it is cut loose. Children first:
+/// most references do not cascade.
+fn delete_contents(c: &Connection, id: &str) -> Result<Leftovers, Refused> {
+    let task_ids = c
+        .prepare("SELECT id FROM tasks WHERE project_id=?1")?
+        .query_map([id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let runs = format!("(SELECT id FROM runs WHERE task_id IN {TASKS})");
+    let docs = "(SELECT id FROM documents WHERE project_id=?1)";
+    for sql in [
+        format!("DELETE FROM run_events WHERE run_id IN {runs}"),
+        format!("DELETE FROM inbox WHERE task_id IN {TASKS} OR run_id IN {runs}"),
+        format!("DELETE FROM comments WHERE task_id IN {TASKS}"),
+        format!("DELETE FROM notifications WHERE task_id IN {TASKS}"),
+        format!("DELETE FROM approvals WHERE task_id IN {TASKS}"),
+        format!("DELETE FROM plans WHERE task_id IN {TASKS}"),
+        format!("DELETE FROM mails WHERE task_id IN {TASKS}"),
+        format!("DELETE FROM gate_requests WHERE task_id IN {TASKS}"),
+        format!("DELETE FROM task_documents WHERE task_id IN {TASKS} OR document_id IN {docs}"),
+        format!("DELETE FROM task_deps WHERE task_id IN {TASKS} OR depends_on IN {TASKS}"),
+        format!("UPDATE chats SET task_id=NULL WHERE task_id IN {TASKS}"),
+        format!("UPDATE notes SET task_id=NULL WHERE task_id IN {TASKS}"),
+        format!("UPDATE proposals SET task_id=NULL WHERE task_id IN {TASKS}"),
+        // The run stays as a bare number: budgets and totals must not change.
+        format!(
+            "UPDATE runs SET task_id=NULL, report=NULL, agent_report=NULL, outcome_detail=NULL,
+             token_hash=NULL, session_id=NULL, resumed_from=NULL WHERE task_id IN {TASKS}"
+        ),
+        format!("UPDATE tasks SET parent_task_id=NULL WHERE parent_task_id IN {TASKS}"),
+        "UPDATE tasks SET routine_id=NULL WHERE routine_id IN (SELECT id FROM routines WHERE project_id=?1)".into(),
+        // `task_hosts` and `task_runners` go with their task.
+        "DELETE FROM tasks WHERE project_id=?1".into(),
+        "DELETE FROM routines WHERE project_id=?1".into(),
+        format!("DELETE FROM document_comments WHERE document_id IN {docs}"),
+        format!("DELETE FROM document_revisions WHERE document_id IN {docs}"),
+        format!("DELETE FROM doc_files WHERE document_id IN {docs}"),
+        "DELETE FROM documents WHERE project_id=?1".into(),
+    ] {
+        c.execute(&sql, [id])?;
+    }
+    Ok(Leftovers { task_ids })
+}
+
 /// The disk half, after the commit. A failure is logged, never an error: the rows are gone.
-pub async fn clean_files(layout: &Layout, id: &str, contents: Contents, _left: &Leftovers) {
+pub async fn clean_files(layout: &Layout, id: &str, contents: Contents, left: &Leftovers) {
     if contents == Contents::Keep {
         // Tasks without a project look for results under `_none`. A repository's bare clone
         // stays: working copies of kept tasks borrow its objects.
@@ -115,6 +158,25 @@ pub async fn clean_files(layout: &Layout, id: &str, contents: Contents, _left: &
             if let Err(e) = tokio::fs::rename(entry.path(), to.join(entry.file_name())).await {
                 tracing::warn!("keeping results of project {id}: {e}");
             }
+        }
+        return;
+    }
+    let mut gone = vec![
+        layout.company_dir.join("projects").join(id),
+        layout.company_dir.join("repos").join(format!("{id}.git")),
+    ];
+    for t in &left.task_ids {
+        gone.push(layout.task_dir(t));
+        gone.push(layout.company_dir.join("staging").join(t));
+        gone.push(layout.project_results("_none").join(t));
+    }
+    for dir in gone {
+        // Never follows links: the project folder a task links to stays as it is.
+        match tokio::fs::remove_dir_all(&dir).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!("removing {}: {e}", dir.display())
+            }
+            _ => {}
         }
     }
 }
@@ -278,6 +340,62 @@ mod tests {
         .unwrap();
         remove(&mut c, "p", Contents::Keep, ADMIN).unwrap();
         assert_eq!(count(&c, "documents", "id='d1' AND title='Runbook (infra) 2'"), 1);
+    }
+
+    #[test]
+    fn deleting_everything_leaves_only_bare_runs() {
+        let mut c = seeded();
+        // A sub-task inside the project: the order of the deletes must not matter.
+        c.execute(
+            "INSERT INTO tasks(id,title,description,status,created_ms,updated_ms,department_id,project_id,parent_task_id) VALUES('t2','Zebra sub','','done',0,0,'general','p','t1')",
+            [],
+        )
+        .unwrap();
+        let before = totals(&c);
+        let mut left = remove(&mut c, "p", Contents::Delete, ADMIN).unwrap().task_ids;
+        left.sort();
+        assert_eq!(left, ["t1", "t2"]);
+        gone(&c);
+        assert_eq!(totals(&c), before);
+        for table in [
+            "comments",
+            "run_events",
+            "inbox",
+            "notifications",
+            "approvals",
+            "plans",
+            "mails",
+            "gate_requests",
+            "deck_cards",
+            "task_documents",
+            "task_deps",
+            "task_hosts",
+            "task_runners",
+            "document_revisions",
+            "document_comments",
+            "doc_files",
+            "routines",
+        ] {
+            assert_eq!(count(&c, table, "1"), 0, "{table}");
+        }
+        assert_eq!(count(&c, "tasks", "1"), 1, "only the other project's task is left");
+        assert_eq!(
+            count(&c, "tasks", "id='o' AND parent_task_id IS NULL AND routine_id IS NULL"),
+            1
+        );
+        assert_eq!(count(&c, "documents", "1"), 1);
+        assert_eq!(count(&c, "chats", "task_id IS NULL"), 1);
+        assert_eq!(count(&c, "notes", "task_id IS NULL"), 1);
+        assert_eq!(count(&c, "proposals", "task_id IS NULL"), 1);
+        assert_eq!(
+            count(
+                &c,
+                "runs",
+                "id='run1' AND task_id IS NULL AND report IS NULL AND tokens=40 AND cost_usd=0.5"
+            ),
+            1
+        );
+        assert_eq!(count(&c, "search", "search MATCH 'zebra'"), 0);
     }
 
     #[test]

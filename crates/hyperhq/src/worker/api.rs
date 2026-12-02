@@ -10780,4 +10780,42 @@ mod tests {
         assert!(after["task"]["project_id"].is_null(), "{after}");
         assert!(layout.project_results("_none").join(&tid).join("out.md").is_file());
     }
+
+    #[tokio::test]
+    async fn deleting_everything_removes_the_task_files_and_nothing_outside() {
+        let (app, st, _d) = app();
+        // Temporary directories share a parent with the test's data, so use the repository.
+        let outside = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        std::fs::write(outside.path().join("keep.txt"), "mine").unwrap();
+        let body = json!({"name": "infra", "folder": outside.path().to_str().unwrap()});
+        let (s, p) = call(&app, "POST", "/projects", body).await;
+        assert_eq!(s, StatusCode::CREATED, "{p}");
+        let pid = p["id"].as_str().unwrap().to_owned();
+        let (_, t) = call(&app, "POST", "/tasks", json!({"title": "t", "project_id": pid})).await;
+        let tid = t["id"].as_str().unwrap().to_owned();
+        let layout = st.sched.layout();
+        let dirs = [
+            layout.task_dir(&tid),
+            layout.company_dir.join("staging").join(&tid),
+            layout.project_results(&pid),
+            layout.company_dir.join("repos").join(format!("{pid}.git")),
+        ];
+        for d in &dirs {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("f"), "x").unwrap();
+        }
+        // The task folder links the project folder, as a run leaves it.
+        std::os::unix::fs::symlink(outside.path(), dirs[0].join("project")).unwrap();
+
+        let uri = format!("/projects/{pid}?contents=delete");
+        assert_eq!(call(&app, "DELETE", &uri, json!(null)).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(
+            call(&app, "GET", &format!("/tasks/{tid}"), json!(null)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        for d in &dirs {
+            assert!(!d.exists(), "{}", d.display());
+        }
+        assert!(outside.path().join("keep.txt").is_file());
+    }
 }
