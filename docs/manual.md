@@ -1205,7 +1205,7 @@ The UI shows some buttons to people who may not use them. The action then fails 
 
 | Where | Limit |
 |---|---|
-| Agent rights | The `may_*` rules match command prefixes. A script can get around them. The real locks for the top risks are in the credentials: no merge token without `may_merge`, no mail without a person. Pushing has no such lock: `may_push` is only the command rule. |
+| Agent rights | The `may_*` rules match command prefixes. A script can get around them. The real locks for the top risks are in the credentials: no merge token without `may_merge`, no mail without a person. Pushing has no lock of its own: `may_push` is only the command rule, so a script can push if a token or SSH key the run has allows it. |
 | Plan approval | Sub-tasks of an approved plan are created one by one. If one fails midway, the earlier ones stay, and a note goes into the thread. |
 | Result previews | Markdown previews have no tables, nested lists or images. |
 | Result listing | If an agent swaps a folder for a link while the list is built, the list may show names from elsewhere. File contents are never read through links. |
