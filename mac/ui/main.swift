@@ -62,6 +62,7 @@ final class AXNode: Element {
             title: text(attribute(element, kAXTitleAttribute)) ?? "",
             description: text(attribute(element, kAXDescriptionAttribute)) ?? "",
             identifier: text(attribute(element, kAXIdentifierAttribute)) ?? "",
+            placeholder: text(attribute(element, kAXPlaceholderValueAttribute)) ?? "",
             value: text(attribute(element, kAXValueAttribute)),
             focused: attribute(element, kAXFocusedAttribute) as? Bool ?? false,
             enabled: attribute(element, kAXEnabledAttribute) as? Bool ?? true)
@@ -132,13 +133,29 @@ func check(_ error: AXError, _ what: String) {
     }
 }
 
-// MARK: keys
+// MARK: focus and keys
+
+/// A window in the back keeps no keyboard focus.
+func bringForward(_ app: NSRunningApplication) {
+    AXUIElementSetAttributeValue(open(app).element, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+    usleep(200_000)
+}
+
+/// Gives an element the keyboard; false when it takes none.
+func focus(_ app: NSRunningApplication, _ node: AXNode) -> Bool {
+    var settable: DarwinBoolean = false
+    AXUIElementIsAttributeSettable(node.element, kAXFocusedAttribute as CFString, &settable)
+    guard settable.boolValue else { return false }
+    bringForward(app)
+    let error = AXUIElementSetAttributeValue(
+        node.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    usleep(100_000)
+    return error == .success
+}
 
 /// Brings the app forward and gives it the key events, whatever else is in front by then.
 func send(_ app: NSRunningApplication, _ keys: [(code: UInt16, flags: CGEventFlags, text: String?)]) {
-    let target = open(app).element
-    AXUIElementSetAttributeValue(target, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-    usleep(200_000)
+    bringForward(app)
     // A state of its own: keys someone holds down meanwhile do not mix in.
     let source = CGEventSource(stateID: .privateState)
     for key in keys {
@@ -192,30 +209,39 @@ case ("tree", 1...):
 
 case ("click", 2):
     guard parseRef(arguments[1]) != nil else { wrongUsage() }
-    let node = element(running(arguments[0]), arguments[1])
+    let app = running(arguments[0])
+    let node = element(app, arguments[1])
+    // The names before the press: the element may be gone afterwards.
+    let what = named(node.labels)
     var actions: CFArray?
     AXUIElementCopyActionNames(node.element, &actions)
     let names = actions as? [String] ?? []
     guard names.contains(kAXPressAction) else {
+        // A text field has no press: a click on it gives it the keyboard.
+        if focus(app, node) {
+            print("focused \(what)")
+            exit(0)
+        }
         let others = names.isEmpty ? "none" : names.joined(separator: ", ")
-        fail("\(describe(node.labels)) cannot be pressed (its actions: \(others))")
+        fail("\(what) cannot be pressed or focused (its actions: \(others))")
     }
-    // The element's labels before the press: it may be gone afterwards.
-    let what = describe(node.labels)
     check(AXUIElementPerformAction(node.element, kAXPressAction as CFString), "press \(what)")
     print("pressed \(what)")
 
 case ("set", 3):
     guard parseRef(arguments[1]) != nil else { wrongUsage() }
-    let node = element(running(arguments[0]), arguments[1])
+    let app = running(arguments[0])
+    let node = element(app, arguments[1])
+    let what = named(node.labels)
     var settable: DarwinBoolean = false
     AXUIElementIsAttributeSettable(node.element, kAXValueAttribute as CFString, &settable)
-    guard settable.boolValue else { fail("the value of \(describe(node.labels)) cannot be set") }
+    guard settable.boolValue else { fail("the value of \(what) cannot be set") }
     var value: CFTypeRef = arguments[2] as CFString
     if attribute(node.element, kAXValueAttribute) is NSNumber, let number = Double(arguments[2]) {
         value = number as CFNumber
     }
-    let what = describe(node.labels)
+    // A field without the keyboard shows the new value, but a SwiftUI app never takes it over.
+    _ = focus(app, node)
     check(AXUIElementSetAttributeValue(node.element, kAXValueAttribute as CFString, value), "set \(what)")
     print("set \(what)")
 

@@ -20,8 +20,8 @@ Run as `/usr/local/hyperhq/bin/hyperhq ui …` (that folder is not on a run's PA
 |---|---|
 | `ui apps` | Running apps with a user interface: name, bundle id, pid |
 | `ui tree <app> [--find TEXT] [--depth N] [--menu]` | The elements of the app's windows (`--menu`: also the menu bar) |
-| `ui click <app> <ref>` | The element's press action (`AXPress`) |
-| `ui set <app> <ref> <text>` | Replaces the element's value (`AXValue`) |
+| `ui click <app> <ref>` | The element's press action (`AXPress`); an element without one (a text field) gets the keyboard focus |
+| `ui set <app> <ref> <text>` | Focuses the element and replaces its value (`AXValue`) |
 | `ui type <app> <text>` | Key events for the text, sent to the app's focused element |
 | `ui key <app> <combo>` | One key: `return`, `tab`, `escape`, arrows, `delete`, a letter or digit, with `cmd`, `shift`, `alt`, `ctrl` |
 
@@ -39,7 +39,7 @@ Counter (com.example.Counter, pid 812)
 
 Roles without the `AX` prefix, indentation by depth, values cut at 80 characters. At most 300 lines;
 a cut tree says how many were left out and names `--find` and `--depth`. `--find` matches title,
-description, identifier and value, ignoring case. Reading stops after 5000 elements, and an app that
+placeholder, description, identifier and value, ignoring case. Reading stops after 5000 elements, and an app that
 does not answer gives up after 5 s.
 
 `click`, `set`, `type` and `key` print one line (`pressed Button "Increment"`). Exit codes: 0 done,
@@ -48,7 +48,8 @@ does not answer gives up after 5 s.
 ## Addressing
 
 A ref is the element's index path from the application plus four hex digits over its role, title,
-description and identifier (not its value, which changes while the element stays the same):
+description, identifier and placeholder (not its value, which changes while the element stays the
+same):
 `0.1#a3f2`. Each call is a new process, so the path is walked again. If the element there does not
 match the digits, nothing happens and the error says to run `ui tree` again.
 

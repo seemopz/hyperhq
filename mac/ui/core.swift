@@ -7,6 +7,7 @@ struct Labels {
     var title = ""
     var description = ""
     var identifier = ""
+    var placeholder = ""
     var value: String? = nil
     var focused = false
     var enabled = true
@@ -20,7 +21,7 @@ protocol Element {
 /// Four hex digits over what names an element. Not its value, which changes while it stays the same.
 func digits(_ l: Labels) -> String {
     var hash: UInt32 = 2_166_136_261
-    for byte in [l.role, l.title, l.description, l.identifier].joined(separator: "\0").utf8 {
+    for byte in [l.role, l.title, l.description, l.identifier, l.placeholder].joined(separator: "\0").utf8 {
         hash = (hash ^ UInt32(byte)) &* 16_777_619
     }
     return String(format: "%04x", hash & 0xffff)
@@ -78,12 +79,22 @@ func quoted(_ text: String) -> String {
 func describe(_ l: Labels) -> String {
     var words = [String(l.role.filter { $0.isLetter || $0.isNumber }.prefix(40))]
     if !l.title.isEmpty { words.append(quoted(l.title)) }
+    if !l.placeholder.isEmpty { words.append("placeholder=\(quoted(l.placeholder))") }
     if !l.identifier.isEmpty { words.append("id=\(quoted(l.identifier))") }
     if !l.description.isEmpty { words.append("desc=\(quoted(l.description))") }
     if let value = l.value { words.append("value=\(quoted(value))") }
     if l.focused { words.append("focused") }
     if !l.enabled { words.append("disabled") }
     return words.joined(separator: " ")
+}
+
+/// The element's role and names, without its state: what a command says it acted on.
+func named(_ labels: Labels) -> String {
+    var l = labels
+    l.value = nil
+    l.focused = false
+    l.enabled = true
+    return describe(l)
 }
 
 struct TreeOptions {
@@ -115,7 +126,7 @@ func render<E: Element>(
             let here = path + [index]
             let matches =
                 find.map { needle in
-                    [l.title, l.description, l.identifier, l.value ?? ""]
+                    [l.title, l.placeholder, l.description, l.identifier, l.value ?? ""]
                         .contains { $0.lowercased().contains(needle) }
                 } ?? true
             if matches && lines.count < maxLines {

@@ -90,6 +90,19 @@ check(render(hidden, TreeOptions(find: "panel")).count, 1, "by description")
 check(render(hidden, TreeOptions(find: "root-")).count, 1, "by identifier")
 check(render(app, TreeOptions(find: "nothing here")), ["no element matches"], "no match")
 
+// The placeholder is often the only name a text field has.
+let first = Labels(role: "TextField", placeholder: "Name", value: "")
+let second = Labels(role: "TextField", placeholder: "Other", value: "")
+check(digits(first) == digits(second), false, "the placeholder is part of a ref")
+check(describe(first), "TextField placeholder=\"Name\" value=\"\"", "shown")
+let form = Fake(Labels(role: "Application"), [Fake(first), Fake(second)])
+check(render(form, TreeOptions(find: "oth")).count, 1, "found by placeholder")
+
+// What a command says it acted on: the names only, the state may be gone by then.
+check(
+    named(Labels(role: "TextField", title: "T", value: "old", focused: true, enabled: false)),
+    "TextField \"T\"", "no value and no state")
+
 // Limits.
 let wide = Fake(
     Labels(role: "Application"),

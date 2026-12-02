@@ -107,8 +107,9 @@ They run outside your sandbox, where only `kill -9` reaches them (a plain `kill`
 To click and type in them (also in the Simulator), use `/usr/local/hyperhq/bin/hyperhq ui`, not \
 `osascript` with System Events, which fails in the sandbox. `ui apps` lists the apps; \
 `ui tree <app> [--find TEXT]` lists their elements, each with a ref; `ui click <app> <ref>` presses \
-one; `ui set <app> <ref> <text>` replaces a field's value; `ui type <app> <text>` and \
-`ui key <app> <combo>` (e.g. return, cmd+s) send key events. A ref goes stale when the interface \
+one, or puts the cursor into a text field; `ui set <app> <ref> <text>` replaces a field's value; \
+`ui type <app> <text>` types where the cursor is and `ui key <app> <combo>` sends one key (e.g. \
+return, tab, cmd+a). A ref goes stale when the interface \
 changes: run `tree` again, and check there or with a screenshot that a step did what you meant. \
 Homebrew is read-only, so `brew install` and a plain `npm install -g` fail: use `npx` or \
 `npm install -g --prefix \"$HOME/.npm-global\"` (then call the tool by its path in `$HOME/.npm-global/bin`, \
