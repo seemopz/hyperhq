@@ -258,7 +258,7 @@ function ProjectEdit({ project, members, close, done }: { project: Project; memb
         ))}
       </div>
       <div className="stack gap2 co-rights">
-        <h3>Secrets and connectors of this project</h3>
+        <h3>Connectors of this project</h3>
         <Grants scope="project" id={project.id} />
       </div>
     </Modal>

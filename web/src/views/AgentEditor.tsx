@@ -1,7 +1,8 @@
 import { useCallback, useState, type ReactNode } from "react";
-import { co, type Agent } from "../api";
+import { co, type Agent, type Department } from "../api";
 import { usePoll } from "../poll";
-import { Pane, SaveBar, useAction, useDraft, usePhone } from "./common";
+import { Button, ErrorLine, hasDraft, Pane, SaveBar, useAction, useDraft, usePhone, useShell, useToast } from "./common";
+import { accessList, grantable, type Access, type Gate, type Grant, type Secret } from "./company/model";
 import "./Agents.css";
 
 /// AGENT.md frontmatter as the API sends it (crates/hyperhq/src/worker/agents.rs `Front`).
@@ -55,10 +56,10 @@ export function useJsonDraft<T>(key: string): [T | null, (v: T | null) => void] 
 }
 
 /// The editor's one-line summaries of the folded panes (phones show them closed).
-export function summaries(f: Front) {
+export function summaries(f: Front, secrets = f.secrets?.length ?? 0) {
   const allowed = PERMISSIONS.filter(([k]) => f.permissions?.[k]).length;
   return {
-    access: `${many(f.skills?.length ?? 0, "skill")} · ${many(f.connectors?.length ?? 0, "connector")} · ${many(f.secrets?.length ?? 0, "secret")}`,
+    access: `${many(f.skills?.length ?? 0, "skill")} · ${many(f.connectors?.length ?? 0, "connector")} · ${many(secrets, "secret")}`,
     allowed: `${allowed} of ${PERMISSIONS.length} allowed`,
     limits: `${f.limits.max_run_min ? `${f.limits.max_run_min} min per run` : "no run limit"} · ${f.budget?.monthly_tokens ? `${f.budget.monthly_tokens.toLocaleString()} tokens a month` : "no budget"}`,
     wrong: `retry ${f.retry.mode === "fixed" ? `${f.retry.attempts} times` : "with backoff"} · ${f.ask_human === "block" ? "waits for answers" : "assumes and goes on"}`,
@@ -78,12 +79,38 @@ export function AgentEditor(
   const lists = usePoll(
     async () => {
       const names = (p: Promise<unknown>) => p.then((l) => (l as { name: string }[]).map((x) => x.name)).catch(() => [] as string[]);
-      const [skills, connectors, secrets] = await Promise.all([names(call("GET", "/skills")), names(call("GET", "/connectors")), names(call("GET", "/secrets"))]);
-      return { skills, connectors, secrets };
+      const [skills, connectors] = await Promise.all([names(call("GET", "/skills")), names(call("GET", "/connectors"))]);
+      return { skills, connectors };
     },
     0,
     [],
   ).data;
+  const admin = useShell().role === "admin";
+  const toast = useToast();
+  const grants = usePoll(
+    async () => {
+      // Secrets and gates only feed the admin's add list; anyone may read the grants.
+      const [grants, departments, secrets, gates] = await Promise.all([
+        call("GET", "/grants") as Promise<Grant[]>,
+        call("GET", "/departments") as Promise<Department[]>,
+        admin ? (call("GET", "/secrets") as Promise<Secret[]>).catch(() => [] as Secret[]) : [],
+        admin ? (call("GET", "/gates") as Promise<Gate[]>).catch(() => [] as Gate[]) : [],
+      ]);
+      return { grants, departments, secrets, gates };
+    },
+    0,
+    [agent.id, admin],
+  );
+  const access = grants.data && accessList(grants.data.grants, agent, grants.data.departments);
+  const granting = useAction();
+  const grant = (method: "PUT" | "DELETE", name: string) => {
+    // Removing makes a new revision, and saving an older draft could take a new grant away again.
+    if (hasDraft(`agent-doc:${agent.id}`) || hasDraft(`agent-md:${agent.id}`)) return toast("Save or discard your AGENT.md edits first.");
+    return granting.run(
+      () => call(method, `/grants/agent/${encodeURIComponent(agent.id)}/secret/${encodeURIComponent(name)}`),
+      () => Promise.all([grants.reload(), saved()]),
+    );
+  };
   const d = draft?.doc ?? doc;
   const f = d.front;
   const change = (next: Doc) => setDraft({ doc: next, from: draft ? draft.from : base });
@@ -106,7 +133,7 @@ export function AgentEditor(
   };
   const num = (v: string) => Math.max(0, Math.floor(Number(v) || 0));
   const models = [...new Set([...agents.map((a) => a.model), ...MODELS])];
-  const sum = summaries(f);
+  const sum = summaries(f, access?.length);
   const number = (label: string, value: number | "", min: number, onChange: (v: string) => void, placeholder?: string) => (
     <label>{label}
       <input type="number" min={min} step={1} inputMode="numeric" value={value} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} />
@@ -149,8 +176,12 @@ export function AgentEditor(
         <Fold summary={sum.access}>
           <Chips label="Skills" values={f.skills ?? []} options={lists?.skills ?? []} onChange={(skills) => set({ skills })} />
           <Chips label="Connectors" values={f.connectors ?? []} options={lists?.connectors ?? []} onChange={(connectors) => set({ connectors })} />
-          <Chips label="Secrets" values={f.secrets ?? []} options={lists?.secrets ?? []} onChange={(secrets) => set({ secrets })} />
-          <span className="hint">Type a name and press enter. A secret may be set later.</span>
+          <span className="hint">Type a name and press enter.</span>
+          <SecretAccess
+            access={access} listed={f.secrets ?? []} personal={!!agent.owner_user_id} busy={granting.busy}
+            free={admin ? (grants.data?.secrets ?? []).map((s) => s.name).filter((n) => grantable(n, grants.data!.gates) && !access?.some((x) => x.name === n && x.direct)) : null}
+            error={grants.error ?? granting.error} grant={grant} drop={(name) => set({ secrets: (f.secrets ?? []).filter((n) => n !== name) })}
+          />
         </Fold>
       </Pane>
 
@@ -192,6 +223,44 @@ export function AgentEditor(
         </div>
       )}
     </fieldset>
+  );
+}
+
+/// Every secret the agent can reach and why. `free`: what an admin may give it directly (null: not an admin).
+/// `access` is null until the grants loaded, so nothing is called "not granted" too early.
+export function SecretAccess(
+  { access, listed, personal, free, busy, error, grant, drop }:
+  { access: Access[] | null; listed: string[]; personal: boolean; free: string[] | null; busy: boolean; error: string | null; grant: (method: "PUT" | "DELETE", name: string) => unknown; drop: (name: string) => void },
+) {
+  const unreached = access ? listed.filter((n) => !access.some((a) => a.name === n)) : [];
+  return (
+    <div className="field" role="group" aria-label="Secrets">
+      <span>Secrets</span>
+      <ErrorLine error={error} />
+      {access?.length === 0 && unreached.length === 0 && <span className="muted">No secret reaches this agent.</span>}
+      {access?.map((a) => (
+        <div key={a.name} className="row wrap ag-line">
+          <span className="fill break"><span className="vio">{a.name}</span> <span className="muted">{a.conditions.join("; ")}</span></span>
+          {free && a.direct && <Button size="sm" disabled={busy} aria-label={`Remove direct grant of ${a.name}`} onClick={() => grant("DELETE", a.name)}>Remove direct</Button>}
+        </div>
+      ))}
+      {unreached.map((n) => (
+        <div key={n} className="row wrap ag-line">
+          <span className="fill break"><span className="vio">{n}</span> <span className="warn">listed, not granted</span></span>
+          <Button size="sm" aria-label={`Drop ${n} from the list`} onClick={() => drop(n)}>Drop from list</Button>
+        </div>
+      ))}
+      {free && free.length > 0 && (
+        <select aria-label="Give this agent a secret" value="" disabled={busy} onChange={(e) => grant("PUT", e.target.value)}>
+          <option value="">give a secret…</option>
+          {free.map((n) => <option key={n} value={n}>{n}</option>)}
+        </select>
+      )}
+      <span className="hint">
+        {personal ? "A personal agent gets only secrets given to it directly." : "Secrets also arrive when given to everyone or to its department."}
+        {free ? " Giving and removing saves at once." : " Admins give and remove them."}
+      </span>
+    </div>
   );
 }
 

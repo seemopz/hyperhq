@@ -3,7 +3,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Agent, Department, Task } from "../api";
 import { blocks, defaultDepartment, DepartmentField, inDepartment, orgOrder, OrgRows, shortModel, spend, tokens } from "./Agents";
-import { summaries, type Front } from "./AgentEditor";
+import { SecretAccess, summaries, type Front } from "./AgentEditor";
 
 suite("new agent department", () => {
   const dept = (id: string, created_ms: number) => ({ id, name: id, created_ms }) as Department;
@@ -87,5 +87,21 @@ suite("agent helpers", () => {
       limits: "no run limit · no budget",
       wrong: "retry 2 times · assumes and goes on",
     });
+  });
+});
+
+suite("secret access", () => {
+  const props = { listed: ["HELD", "LOOSE"], personal: false, busy: false, error: null, grant: () => undefined, drop: () => undefined };
+  const html = (p: Partial<Parameters<typeof SecretAccess>[0]>) =>
+    renderToStaticMarkup(createElement(SecretAccess, { ...props, access: [{ name: "HELD", direct: true, conditions: ["direct · tasks and chats"] }], free: null, ...p }));
+
+  it("shows listed names no grant reaches, and controls to admins only", () => {
+    expect(html({})).toContain("listed, not granted");
+    expect(html({}).match(/listed, not granted/g)?.length).toBe(1);
+    expect(html({})).not.toContain("Remove direct grant");
+    expect(html({ free: ["NEW"] })).toContain('aria-label="Remove direct grant of HELD"');
+    expect(html({ free: ["NEW"] })).toContain('<option value="NEW">');
+    // Grants not loaded yet: nothing is called ungranted.
+    expect(html({ access: null })).not.toContain("not granted");
   });
 });

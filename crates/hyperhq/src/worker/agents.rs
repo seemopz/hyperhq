@@ -413,6 +413,21 @@ pub fn save_in(
     Ok(store::get_agent(c, &id)?.expect("just saved"))
 }
 
+/// Takes a secret off the agent's list as a new revision (its direct grant was removed). The stored
+/// document is not validated again: a removal must not fail over something else in it.
+pub fn unlist_secret(c: &Connection, id: &str, name: &str, who: Who) -> anyhow::Result<()> {
+    let Some(mut doc) = doc_of(c, id)? else { return Ok(()) };
+    if !doc.front.secrets.iter().any(|s| s == name) {
+        return Ok(());
+    }
+    doc.front.secrets.retain(|s| s != name);
+    c.execute(
+        "UPDATE agents SET front=?2 WHERE id=?1",
+        params![id, serde_json::to_string(&doc.front)?],
+    )?;
+    add_revision(c, id, &doc, who, "agent.update")
+}
+
 /// Stores `doc` as the agent's next revision and records it in the audit log.
 fn add_revision(c: &Connection, id: &str, doc: &AgentDoc, who: Who, action: &str) -> anyhow::Result<()> {
     let rev: i64 = c.query_row(

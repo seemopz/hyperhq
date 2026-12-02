@@ -269,8 +269,8 @@ impl Scheduler {
                 .mode(0o700)
                 .create(&private)?;
         }
-        // The agent's document: its rights become permission rules, its `secrets:` list decides
-        // which secrets this run receives (spec §7).
+        // The agent's document: its rights become permission rules. Grants, not its `secrets:`
+        // list, decide which secrets the run receives (spec §7); the list is checked against them.
         let aid = agent_id.to_owned();
         let front = self
             .db
@@ -324,57 +324,67 @@ impl Scheduler {
         }
         if let Some(setup) = &self.cfg.secrets {
             let dir = private.join("secrets");
-            let names = secret_names.clone();
+            let mut listed = secret_names.clone();
+            listed.sort();
+            listed.dedup();
             let (vault, d, aid, rid) = (setup.vault.clone(), dir.clone(), agent_id.to_owned(), run_id.to_owned());
-            let missing = self
+            let files = self
                 .db
                 .call(move |c| {
-                    let granted = super::grants::for_run(c, &rid)?.secrets;
+                    use super::secrets;
+                    let mut names: Vec<String> = super::grants::for_run(c, &rid)?.secrets.into_iter().collect();
+                    names.sort();
                     let who = Who {
                         kind: "agent",
                         id: &aid,
                     };
-                    let out = super::secrets::materialize(&vault, c, &names, &granted, &d, who, may_merge)?;
-                    // Secrets that exist and only lack a grant: tell people, like a missing connector.
-                    let mut ungranted = Vec::new();
-                    for n in out.iter().filter(|n| !granted.contains(*n)) {
-                        let exists: bool =
-                            c.query_row("SELECT EXISTS(SELECT 1 FROM secrets WHERE name=?1)", [n], |r| r.get(0))?;
-                        if exists && !super::secrets::worker_only(c, n)? {
+                    let missing = secrets::materialize(&vault, c, &names, &d, who, may_merge)?;
+                    // Tell people what the agent expected or should have had.
+                    let reaching = super::grants::reaching(c, &aid)?;
+                    let (mut ungranted, mut unknown, mut problems) = (Vec::new(), Vec::new(), Vec::new());
+                    for n in &listed {
+                        if secrets::worker_only(c, n)? {
+                            continue;
+                        }
+                        if !secrets::exists(c, n)? {
+                            unknown.push(n.as_str());
+                        } else if !reaching.contains(n) {
                             ungranted.push(n.as_str());
                         }
                     }
                     if !ungranted.is_empty() {
-                        let (tid, agent, dept): (Option<String>, String, String) = c.query_row(
-                            "SELECT r.task_id, a.name, d.name FROM runs r JOIN agents a ON a.id=r.agent_id
-                             JOIN departments d ON d.id=r.department_id WHERE r.id=?1",
-                            [&rid],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                        )?;
-                        let msg = format!(
-                            "Agent {agent} ran without secrets it lists: {}. The department {dept} was not granted them. \
-                             An admin grants them on the department's page under \"secrets and connectors\".",
-                            ungranted.join(", ")
-                        );
-                        store::upsert_inbox(c, "secret_not_granted", tid.as_deref(), Some(&rid), &msg)?;
+                        problems.push(format!("Listed but not granted to it: {}.", ungranted.join(", ")));
                     }
-                    Ok(out)
+                    if !unknown.is_empty() {
+                        problems.push(format!("Listed but no such secret: {}.", unknown.join(", ")));
+                    }
+                    for n in &missing {
+                        let twin = secrets::locked_name(n, may_merge);
+                        if twin != n && !secrets::exists(c, twin)? {
+                            problems.push(format!(
+                                "{n} was withheld: the agent may not merge and the secret {twin} does not exist."
+                            ));
+                        }
+                    }
+                    if !problems.is_empty() {
+                        let agent: String = c.query_row("SELECT name FROM agents WHERE id=?1", [&aid], |r| r.get(0))?;
+                        let msg = format!(
+                            "Agent {agent} ran without some secrets. {} An admin sets and grants secrets under \
+                             Admin → Integrations → Secrets & keys.",
+                            problems.join(" ")
+                        );
+                        store::upsert_notice(c, "secret_not_granted", &rid, &msg)?;
+                    }
+                    names.retain(|n| !missing.contains(n));
+                    Ok(names)
                 })
                 .await?;
-            let files: Vec<&String> = secret_names.iter().filter(|n| !missing.contains(n)).collect();
             if !files.is_empty() {
                 prompt_note.push_str(&format!(
                     "\n\nYour secrets are files in {} ({}). Read them only when a task needs them and never print them.",
                     place.see(&dir).display(),
-                    files.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                    files.join(", ")
                 ));
-            }
-            let missing: Vec<&String> = missing
-                .iter()
-                .filter(|m| !super::credentials::is_credential(m))
-                .collect();
-            if !missing.is_empty() {
-                tracing::warn!(run = %run_id, ?missing, "agent lists secrets that do not exist or are not granted");
             }
         }
         // Remote hosts this run picked (`hosts`): an ssh config with their keys in the private dir.
@@ -3309,7 +3319,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_gets_only_listed_and_granted_secrets_and_they_vanish() {
+    async fn run_gets_the_granted_secrets_and_they_vanish() {
         let f = fixture(Limits::default());
         let md = "---\nname: ops\nmodel: fake:success\nsecrets: [github:token, other:token, CLAUDE_CODE_OAUTH_TOKEN]\n---\np";
         let vault = f.s.vault().unwrap().clone();
@@ -3319,11 +3329,13 @@ mod tests {
                     vault.put(c, "github:token", "ghp", Who::SYSTEM)?;
                     vault.put(c, "mail:password", "pw", Who::SYSTEM)?;
                     vault.put(c, "other:token", "x", Who::SYSTEM)?;
+                    vault.put(c, "extra", "e", Who::SYSTEM)?;
                     vault.put(c, "CLAUDE_CODE_OAUTH_TOKEN", "old-fixed-secret", Who::SYSTEM)?;
                     crate::worker::credentials::add(&vault, c, None, "subscription", None, "sk-oauth", Who::SYSTEM)?;
-                    // The task's department may use one of the agent's two secrets.
+                    // One of the two listed secrets is granted, and one the agent does not list.
                     c.execute(
-                        "INSERT INTO grants(scope, scope_id, kind, name) VALUES('department', 'general', 'secret', 'github:token')",
+                        "INSERT INTO grants(scope, scope_id, kind, name) VALUES
+                         ('department', 'general', 'secret', 'github:token'), ('company', 'company', 'secret', 'extra')",
                         [],
                     )?;
                     let doc = crate::worker::agents::parse(md).map_err(|e| anyhow::anyhow!(e))?;
@@ -3364,17 +3376,16 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(reads.len(), 2);
+        assert_eq!(reads.len(), 3, "both granted secrets and the credential");
+        assert!(reads.contains(&"extra".to_owned()), "granted is enough");
         assert!(
             !reads.contains(&"mail:password".to_owned()),
-            "unlisted secrets are never read"
+            "ungranted secrets are never read"
         );
-        assert!(
-            !reads.contains(&"other:token".to_owned()),
-            "nor are listed ones the department was not granted"
-        );
-        // The withheld secret is one open notice, however often the agent runs; the granted one is none.
-        f.s.enqueue(&a, &t, "comment").await.unwrap();
+        assert!(!reads.contains(&"other:token".to_owned()), "listed or not");
+        // The withheld secret is one open notice, however many tasks run into it.
+        let second = task(&f.s, &a).await;
+        f.s.enqueue(&a, &second, "assignment").await.unwrap();
         f.s.tick().await.unwrap();
         wait_idle(&f.s).await;
         let notices: Vec<(String, i64)> =
@@ -3390,10 +3401,102 @@ mod tests {
         let (msg, count) = &notices[0];
         assert_eq!(*count, 2);
         assert!(
-            msg.contains("other:token") && msg.contains("Agent ops") && msg.contains("General"),
+            msg.contains("Agent ops") && msg.contains("not granted to it: other:token."),
             "{msg}"
         );
-        assert!(!msg.contains("github:token"), "{msg}");
+        assert!(!msg.contains("github:token") && !msg.contains("extra"), "{msg}");
+    }
+
+    /// Prepares one run's private files (not `in_task`: a chat) and returns the prompt note.
+    async fn setup_note(f: &Fixture, agent: &str, run: &str, in_task: bool) -> String {
+        let t = if in_task { Some(task(&f.s, agent).await) } else { None };
+        let (a, r) = (agent.to_owned(), run.to_owned());
+        f.s.db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO runs(id, agent_id, task_id, kind, trigger, status, not_before_ms, created_ms, department_id)
+                     VALUES(?1, ?2, ?3, IIF(?3 IS NULL, 'chat', 'task'), 'x', 'running', 0, 0, 'general')",
+                    rusqlite::params![r, a, t],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let setup =
+            f.s.process_setup(run, agent, &super::super::place::Place::local())
+                .await
+                .unwrap();
+        f.s.drop_private(run).await;
+        setup.prompt_note
+    }
+
+    async fn secret_notices(s: &Scheduler) -> Vec<String> {
+        s.db.call(|c| {
+            let mut q = c.prepare("SELECT message FROM inbox WHERE kind='secret_not_granted' ORDER BY message")?;
+            Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn secret_notice_names_each_case_and_only_then() {
+        let f = fixture(Limits::default());
+        let vault = f.s.vault().unwrap().clone();
+        f.s.db
+            .call(move |c| {
+                for n in ["dept", "GITHUB_TOKEN"] {
+                    vault.put(c, n, "v", Who::SYSTEM)?;
+                }
+                c.execute(
+                    "INSERT INTO grants(scope, scope_id, kind, name) VALUES('department', 'general', 'secret', 'dept')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let a = doc_agent(&f.s, "---\nname: ops\nmodel: fake:success\nsecrets: [dept]\n---\np").await;
+        // A department secret is granted under a condition: nothing to report, in a chat neither.
+        assert!(setup_note(&f, &a, "r1", true).await.contains("(dept)"));
+        assert!(!setup_note(&f, &a, "r2", false).await.contains("dept"));
+        assert!(secret_notices(&f.s).await.is_empty());
+
+        // A listed secret that does not exist.
+        let b = doc_agent(&f.s, "---\nname: lost\nmodel: fake:success\nsecrets: [nope]\n---\np").await;
+        setup_note(&f, &b, "r3", false).await;
+        let n = secret_notices(&f.s).await;
+        assert!(n.len() == 1 && n[0].contains("no such secret: nope."), "{n:?}");
+
+        // A granted GITHUB_TOKEN whose merge-less twin is missing, listed or not: one item for all
+        // tasks.
+        f.s.db
+            .call(|c| {
+                c.execute_batch(
+                    "UPDATE inbox SET resolved_ms=1;
+                     INSERT INTO grants(scope, scope_id, kind, name)
+                     VALUES('company', 'company', 'secret', 'GITHUB_TOKEN')",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(!setup_note(&f, &a, "r4", true).await.contains("GITHUB_TOKEN"));
+        setup_note(&f, &a, "r5", true).await;
+        let open: Vec<(String, i64)> =
+            f.s.db
+                .call(|c| {
+                    let mut q = c.prepare("SELECT message, count FROM inbox WHERE resolved_ms IS NULL")?;
+                    Ok(q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<Result<_, _>>()?)
+                })
+                .await
+                .unwrap();
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert!(
+            open[0].0.contains("GITHUB_TOKEN_NO_MERGE") && open[0].1 == 2,
+            "{open:?}"
+        );
     }
 
     #[tokio::test]

@@ -238,7 +238,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `template_sources`, `template_approvals` | 016 | Git sources of agent templates pinned to a commit; templates approved for personal agents. |
 | `notifications` | 017, 032 | Outbox of messages to people (written with the inbox item); `ref_id` names the item it is about (approval, plan, mail, gate request, harmless proposal or held task; for a question with options `<inbox id>:<updated_ms>`, which is that wording of it), so Telegram can offer buttons. |
 | `connectors` | 018 | Connector library (MCP servers) as JSON. |
-| `grants` | 018 | What a department or project may use: `(scope, scope_id, kind, name)` with scope `department`/`project` and kind `secret`/`connector`. |
+| `grants` | 018, 037 | Who gets what: `(scope, scope_id, kind, name)`. Kind `secret` with scope `company`/`department`/`agent`, kind `connector` with scope `department`/`project`. |
 | `mails` | 019 | Agent mail drafts and their fate (`draft`/`sending`/`sent`/`discarded`). |
 | `gates`, `gate_requests` | 020 | External approval gates and requests sent to them. |
 | `nextcloud_config`, `deck_boards`, `deck_cards` | 021, 024 | Deck mirror configuration and card ↔ task mapping with fingerprints. |
@@ -315,7 +315,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/worker/sudo.rs` | Commands as root on a runner (§8.10): `request_sudo`, its wait, what the root helper fetches and reports. The helper itself is `src/runner/root.rs`. |
 | `src/worker/hosts.rs` | Remote hosts (§8.9): table and validation, the in-memory `Board` (health, which run holds which host, `claim`/`release`), the run's ssh files, key generation, the probe loop. |
 | `src/worker/skills.rs` | Skill library; copy an agent's skills into the run's private dir. |
-| `src/worker/grants.rs` | Grants of secrets and connectors to departments and projects; `for_run` gives what one run may receive. |
+| `src/worker/grants.rs` | Grants of secrets (everyone, department, agent) and connectors (department, project); `for_run` gives what one run may receive. |
 | `src/worker/gates.rs` | External approval gates (`docs/approval-gate-interface.md`): submit, poll, decide, store credentials. |
 | `src/worker/mail.rs` | Agent mail drafts and sending them after a person decides. |
 | `src/worker/nextcloud.rs` | Deck board ↔ tasks and WebDAV folder ↔ documents mirror. |
@@ -607,9 +607,9 @@ name); with the fallback key the subscription stays first.
    never put in the environment.
 4. **Process setup** (`process_setup`, line 233) in `run-secrets/<run>/` (0700):
    - environment = the worker's allow-listed variables (`PASS_ENV`, `src/worker/mod.rs:38`) plus
-     secrets: the agent's `secrets:` list, limited to what the run's department or the task's
-     project was granted (`grants::for_run`), materialised by `secrets::materialize` (§7.4); an
-     existing secret withheld for lack of a grant files a `secret_not_granted` inbox item; plus
+     secrets: those granted to the run (`grants::for_run`, §7.4), materialised by
+     `secrets::materialize`; the agent's `secrets:` list is only checked against them, and a
+     mismatch files a `secret_not_granted` inbox item; plus
      exactly one Claude credential chosen by `credentials::choose` (§6.2), stored in
      `runs.credential`;
    - in the sandbox a fresh `CLAUDE_CONFIG_DIR` and `HOME` inside the private dir;
@@ -814,11 +814,22 @@ file allows `mcp__hyperhq__*`, so auto mode's classifier never decides on HyperH
 - API: `GET /secrets` lists names only; `PUT/DELETE /secrets/{name}` need `ManageCompany`.
 - Grants (`src/worker/grants.rs`): `GET /grants` (everyone, names only),
   `PUT/DELETE /grants/{scope}/{scope_id}/{kind}/{name}` (`ManageCompany`, audit `grant.add` /
-  `grant.remove`). Only existing, not worker-only secrets and existing connectors can be granted;
-  deleting a secret, connector or department deletes its grants, merging a department moves them.
-- Per run (`materialize`): names from the agent's `secrets:`; names without a grant for the
-  run's department or the task's project, worker-only (including Claude credentials) and invalid
-  names are skipped; the rest go into `<private>/secrets/<NAME>` (0600, dir 0700) and the prompt
+  `grant.remove`). Secrets take scope `company` (`scope_id` `company`), `department` or `agent`;
+  connectors `department` or `project`. Only existing, not worker-only secrets and existing
+  connectors can be granted; deleting a secret, connector or department deletes its grants,
+  merging a department moves them. Removing an `agent` secret grant also takes the name off that
+  agent's list (new revision, same transaction).
+- An admin's save of an agent (`ManageCompany`: API saves, restore, applying a proposal) turns
+  names added to `secrets:` into `agent` grants and removes the grants of removed names
+  (`grants::sync_agent_list`). Agents, templates and the admin CLI grant nothing.
+- Delivery (`grants::for_run`): `agent` grants of this agent; for company (not personal) agents
+  also `company` grants, and `department` grants in task runs where the agent's and the task's
+  department are both the grant's. The agent's list plays no part.
+- Notice `secret_not_granted` (one open item per distinct message, tied to no task): a listed
+  secret that no grant gives this agent in any kind of run (`grants::reaching`), a listed secret
+  that does not exist, or a granted `GITHUB_TOKEN` withheld because the merge-less twin is missing.
+- Per run (`materialize`): the granted names; worker-only (including Claude credentials) and
+  invalid names are skipped; the rest go into `<private>/secrets/<NAME>` (0600, dir 0700) and the prompt
   tells the agent where. The one Claude credential goes into the environment (§6.2). The private dir is removed when the run ends and on worker start.
 - `WORKER_ONLY_SECRETS` (line 142): `MAIL_SMTP_URL`, `MAIL_FROM`, `NEXTCLOUD_MIRROR_PASSWORD`,
   `ANTHROPIC_API_KEY_FALLBACK` (moved at start), plus the Claude credentials

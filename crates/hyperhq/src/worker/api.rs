@@ -1220,6 +1220,26 @@ async fn create_agent(
         .map(|a| (StatusCode::CREATED, Json(a)))
 }
 
+/// A person's save of an agent. An admin's also moves the agent's own secret grants along with the
+/// changes to its `secrets:` list; agents' and templates' saves go straight to `agents::save`.
+fn save_and_grant(
+    c: &Connection,
+    actor: &Actor,
+    id: Option<&str>,
+    doc: &agents::AgentDoc,
+    department: Option<&str>,
+) -> ApiResult<store::Agent> {
+    let before = match id {
+        Some(id) => agents::doc_of(c, id)?.map(|d| d.front.secrets).unwrap_or_default(),
+        None => vec![],
+    };
+    let agent = agents::save_in(c, id, doc, actor.who(), department).map_err(save_error)?;
+    if actor.can(Permission::ManageCompany, None) {
+        grants::sync_agent_list(c, &agent.id, &before, &doc.front.secrets, actor.who())?;
+    }
+    Ok(agent)
+}
+
 async fn save_agent(
     st: &WorkerState,
     actor: Actor,
@@ -1246,8 +1266,7 @@ async fn save_agent(
         if let Some(d) = &department {
             department_or_404(&tx, d)?;
         }
-        let agent =
-            agents::save_in(&tx, id.as_deref(), &doc, actor.who(), department.as_deref()).map_err(save_error)?;
+        let agent = save_and_grant(&tx, &actor, id.as_deref(), &doc, department.as_deref())?;
         tx.commit()?;
         Ok(agent)
     })
@@ -4396,7 +4415,7 @@ async fn host_key(
 
 use super::grants::{self, Grant};
 
-/// Everyone sees what a department or project was granted (names only).
+/// Everyone sees who was granted what (names only).
 async fn list_grants(State(st): S, actor: Actor) -> ApiResult<Json<Vec<Grant>>> {
     db(&st, move |c| {
         see(&actor, &Object::Company)?;
@@ -4448,6 +4467,10 @@ async fn delete_grant(
             return Err(ApiError::NotFound(format!("grant of {}", g.name)));
         }
         audit::record(&tx, actor.who(), "grant.remove", &g.name, &json!(g))?;
+        // Left on the list, the removed secret would raise a notice on every run.
+        if g.scope == "agent" && g.kind == "secret" {
+            agents::unlist_secret(&tx, &g.scope_id, &g.name, actor.who())?;
+        }
         tx.commit()?;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -5453,7 +5476,7 @@ async fn decide_proposal(
                     })
                     .optional()?,
             };
-            agents::save_in(&tx, target.as_deref(), &doc, actor.who(), department.as_deref()).map_err(save_error)?;
+            save_and_grant(&tx, &actor, target.as_deref(), &doc, department.as_deref())?;
         }
         tx.execute(
             "UPDATE proposals SET status=?2, decided_by=?3, decided_ms=?4 WHERE id=?1",
@@ -7144,6 +7167,97 @@ mod tests {
         );
         assert_eq!(call(&app, "DELETE", uri, json!(null)).await.0, StatusCode::NO_CONTENT);
         assert_eq!(call(&app, "DELETE", uri, json!(null)).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn only_an_admins_list_change_grants_a_secret_to_the_agent() {
+        let (app, st, _d) = app();
+        for s in ["A", "B", "MAIL_FROM"] {
+            call(&app, "PUT", &format!("/secrets/{s}"), json!({"value": "v"})).await;
+        }
+        let md = |secrets: &str| format!("---\nname: ops\nmodel: m\nsecrets: [{secrets}]\n---\np");
+        // Names that cannot be granted are skipped; the save succeeds.
+        let (s, a) = call(
+            &app,
+            "POST",
+            "/agents/import",
+            json!({"agent_md": md("A, MAIL_FROM, nope")}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{a}");
+        let id = a["id"].as_str().unwrap().to_owned();
+        let granted = || async {
+            let (_, list) = call(&app, "GET", "/grants", json!(null)).await;
+            list.as_array()
+                .unwrap()
+                .iter()
+                .map(|g| {
+                    assert_eq!((&g["scope"], &g["scope_id"]), (&json!("agent"), &json!(id)));
+                    g["name"].as_str().unwrap().to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(granted().await, ["A"]);
+
+        // The agent's own change grants nothing, and neither does a later unrelated save.
+        let (aid, own) = (id.clone(), md("A, B"));
+        st.sched
+            .db()
+            .call(move |c| {
+                let doc = agents::parse(&own).map_err(|e| anyhow::anyhow!(e))?;
+                let who = audit::Who {
+                    kind: "agent",
+                    id: &aid,
+                };
+                agents::save(c, Some(&aid), &doc, who).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let uri = format!("/agents/{id}/agent.md");
+        let (s, _) = call(&app, "PUT", &uri, json!({"agent_md": md("A, B") + " more"})).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(granted().await, ["A"]);
+
+        // Removing a name takes its grant; adding it back (here: by restoring) grants it again.
+        call(&app, "PUT", &uri, json!({"agent_md": md("B")})).await;
+        assert!(granted().await.is_empty());
+        let (s, _) = call(&app, "POST", &format!("/agents/{id}/revisions/1/restore"), json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(granted().await, ["A"]);
+
+        // Removing the grant takes the name off the list, as a new revision.
+        let revisions = || async {
+            let (_, revs) = call(&app, "GET", &format!("/agents/{id}/revisions"), json!(null)).await;
+            revs.as_array().unwrap().len()
+        };
+        let before = revisions().await;
+        let grant = format!("/grants/agent/{id}/secret/A");
+        assert_eq!(
+            call(&app, "DELETE", &grant, json!(null)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(revisions().await, before + 1);
+        let (_, doc) = call(&app, "GET", &format!("/agents/{id}/doc"), json!(null)).await;
+        assert_eq!(doc["front"]["secrets"], json!(["MAIL_FROM", "nope"]));
+
+        // Approving an agent's proposal is an admin's save too.
+        let (aid, body) = (id.clone(), md("MAIL_FROM, nope, B"));
+        st.sched
+            .db()
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO proposals(id, agent_id, target_agent_id, body, reason, status, created_ms)
+                     VALUES('pr', ?1, ?1, ?2, 'r', 'pending', 0)",
+                    [&aid, &body],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (s, b) = call(&app, "POST", "/proposals/pr/decide", json!({"apply": true})).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+        assert_eq!(granted().await, ["B"]);
     }
 
     #[tokio::test]

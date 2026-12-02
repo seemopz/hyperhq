@@ -86,7 +86,7 @@ Import existing Claude Code skills once, with front and worker running. The impo
 
 ### Grants
 
-A stored secret or connector reaches no agent run by itself. An admin grants it to a department (Team → Departments → the department → "secrets and connectors") or to a project (Projects → edit); a run then gets what its agent lists **and** the task's department or project was granted. `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_API_KEY` need no grant. After a fresh install, grant "General" what its agents need, or they run without secrets and connectors.
+A stored secret or connector reaches no agent run by itself. A **secret** is given to everyone, a department or an agent (Admin → Integrations → Secrets & keys → "give to…"); the grant alone delivers it, a department's only in that department's tasks. A **connector** is granted to a department (Team → Departments → the department → "secrets and connectors") or to a project (Projects → edit), and a run gets it if its agent lists it. `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_API_KEY` need no grant. After a fresh install, give out what the agents need, or they run without secrets and connectors.
 
 Each department can also get a monthly token budget (Costs → "Set a budget") and a limit on concurrent runs (the department's page → Edit → "Runs at once"), so one department cannot use every run slot of `[limits] global_tasks`.
 
