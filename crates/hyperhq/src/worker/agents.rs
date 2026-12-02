@@ -413,6 +413,15 @@ pub fn save_in(
     Ok(store::get_agent(c, &id)?.expect("just saved"))
 }
 
+/// The agent's newest revision number; 0 before its first.
+pub fn latest_rev(c: &Connection, id: &str) -> rusqlite::Result<i64> {
+    c.query_row(
+        "SELECT COALESCE(MAX(rev), 0) FROM agent_revisions WHERE agent_id=?1",
+        [id],
+        |r| r.get(0),
+    )
+}
+
 /// Takes a secret off the agent's list as a new revision (its direct grant was removed). The stored
 /// document is not validated again: a removal must not fail over something else in it.
 pub fn unlist_secret(c: &Connection, id: &str, name: &str, who: Who) -> anyhow::Result<()> {

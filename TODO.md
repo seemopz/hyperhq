@@ -58,8 +58,6 @@
    - [x] Decided (2026-12-02): S5b ships without clicks in the iOS Simulator; `xcodebuild test` and screenshots stay the way for iOS. `hyperhq ui` does not reach into it on its own: the elements appear only after an unsandboxed client has read Device Hub once (cause not found, `docs/spikes/mac-runner-vm.md`)
    - [ ] S6 `hyperhq mac` · S7 runners page and docs
 
-- [ ] **Stale agent proposals** (found 2026-12-02): approving applies the stored `AGENT.md`, so a right, or a secret on the list, that an admin removed after the proposal was made comes back (a secret is then granted again). The Telegram "harmless" flag is computed when the proposal is created. Recompute both at decision time, or reject proposals whose target changed.
-
 ## From the Paperclip comparison (2026-11-17)
 
 - [x] **Company-wide full-text search** over tasks, comments, documents and results (SQLite FTS5), reachable from the nav search (`f`, ⌘K), which today matches sections, agents and task titles only. ~1–2 days.

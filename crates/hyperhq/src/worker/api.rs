@@ -5616,27 +5616,47 @@ async fn create_plan_steps(
     Ok(())
 }
 
+/// The secrets applying a proposal would grant (`target`: none for a new agent).
+fn proposal_grants(c: &Connection, target: Option<&str>, doc: &agents::AgentDoc) -> anyhow::Result<Vec<String>> {
+    let old = match target {
+        Some(id) => agents::doc_of(c, id)?.map(|d| d.front.secrets).unwrap_or_default(),
+        None => vec![],
+    };
+    grants::newly_listed(c, &old, &doc.front.secrets)
+}
+
 async fn list_proposals(State(st): S, actor: Actor) -> ApiResult<Json<serde_json::Value>> {
     db(&st, move |c| {
         see(&actor, &Object::Company)?;
         let mut q = c.prepare(
-            "SELECT p.id, a.name, t.name, p.body, p.reason, p.status, p.created_ms FROM proposals p
+            "SELECT p.id, a.name, t.name, p.body, p.reason, p.status, p.created_ms, p.target_agent_id FROM proposals p
              JOIN agents a ON a.id=p.agent_id LEFT JOIN agents t ON t.id=p.target_agent_id
              ORDER BY p.created_ms DESC LIMIT 200",
         )?;
-        let rows: Vec<serde_json::Value> = q
+        let mut rows: Vec<(serde_json::Value, Option<String>)> = q
             .query_map([], |r| {
                 let target = r.get::<_, Option<String>>(2)?;
                 let body = r.get::<_, String>(3)?;
                 // No target: a new agent, named in its AGENT.md.
                 let new_agent = target.is_none().then(|| agents::parse(&body).ok().map(|d| d.front.name)).flatten();
-                Ok(json!({
+                let proposal = json!({
                     "id": r.get::<_, String>(0)?, "from": r.get::<_, String>(1)?, "target": target, "new_agent": new_agent,
                     "agent_md": body, "reason": r.get::<_, String>(4)?, "status": r.get::<_, String>(5)?,
                     "created_ms": r.get::<_, i64>(6)?,
-                }))
+                });
+                Ok((proposal, r.get(7)?))
             })?
             .collect::<Result<_, _>>()?;
+        for (p, target) in &mut rows {
+            if p["status"] != "pending" {
+                continue;
+            }
+            // An AGENT.md that no longer parses cannot be applied, so it grants nothing.
+            if let Ok(doc) = agents::parse(p["agent_md"].as_str().unwrap_or_default()) {
+                p["grants"] = json!(proposal_grants(c, target.as_deref(), &doc)?);
+            }
+        }
+        let rows: Vec<serde_json::Value> = rows.into_iter().map(|(p, _)| p).collect();
         Ok(Json(json!(rows)))
     })
     .await
@@ -5646,6 +5666,9 @@ async fn list_proposals(State(st): S, actor: Actor) -> ApiResult<Json<serde_json
 #[serde(deny_unknown_fields)]
 struct ProposalDecision {
     apply: bool,
+    /// The secrets the approver was shown; applying grants no others.
+    #[serde(default)]
+    grants: Vec<String>,
 }
 
 /// A person applies (as a new revision under their name) or rejects an agent's proposal.
@@ -5659,7 +5682,7 @@ async fn decide_proposal(
         check(c, &actor, Permission::ManageAgents, None)?;
         let row = c
             .query_row(
-                "SELECT target_agent_id, body, status, task_id, agent_id FROM proposals WHERE id=?1",
+                "SELECT target_agent_id, body, status, task_id, agent_id, base_rev FROM proposals WHERE id=?1",
                 [&id],
                 |r| {
                     let target: Option<String> = r.get(0)?;
@@ -5670,17 +5693,37 @@ async fn decide_proposal(
                         r.get::<_, String>(2)?,
                         task,
                         r.get::<_, String>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
                     ))
                 },
             )
             .optional()?;
-        let (target, body, status, task, proposer) = row.ok_or_else(|| ApiError::NotFound(format!("proposal {id}")))?;
+        let (target, body, status, task, proposer, base_rev) =
+            row.ok_or_else(|| ApiError::NotFound(format!("proposal {id}")))?;
         if status != "pending" {
             return Err(bad("this proposal was already decided"));
         }
         let tx = c.transaction()?;
         if d.apply {
             let doc = agents::parse(&body).map_err(bad)?;
+            // Applied over a newer revision, it would undo that change, e.g. a revoked secret.
+            if let Some(id) = target.as_deref()
+                && base_rev != Some(agents::latest_rev(&tx, id)?)
+            {
+                return Err(ApiError::Conflict(
+                    "AGENT.md changed since this was proposed; reject it, the agent can propose again".into(),
+                ));
+            }
+            let unseen: Vec<String> = proposal_grants(&tx, target.as_deref(), &doc)?
+                .into_iter()
+                .filter(|n| !d.grants.contains(n))
+                .collect();
+            if !unseen.is_empty() {
+                return Err(ApiError::Conflict(format!(
+                    "applying would also grant the secrets {}; reload and decide again",
+                    unseen.join(", ")
+                )));
+            }
             // A proposed new agent starts in its proposer's department.
             let department: Option<String> = match target {
                 Some(_) => None,
@@ -7617,15 +7660,22 @@ mod tests {
             .db()
             .call(move |c| {
                 c.execute(
-                    "INSERT INTO proposals(id, agent_id, target_agent_id, body, reason, status, created_ms)
-                     VALUES('pr', ?1, ?1, ?2, 'r', 'pending', 0)",
+                    "INSERT INTO proposals(id, agent_id, target_agent_id, body, reason, status, created_ms, base_rev)
+                     VALUES('pr', ?1, ?1, ?2, 'r', 'pending', 0,
+                            (SELECT MAX(rev) FROM agent_revisions WHERE agent_id=?1))",
                     [&aid, &body],
                 )?;
                 Ok(())
             })
             .await
             .unwrap();
-        let (s, b) = call(&app, "POST", "/proposals/pr/decide", json!({"apply": true})).await;
+        let (s, b) = call(
+            &app,
+            "POST",
+            "/proposals/pr/decide",
+            json!({"apply": true, "grants": ["B"]}),
+        )
+        .await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
         assert_eq!(granted().await, ["B"]);
     }

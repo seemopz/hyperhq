@@ -34,6 +34,10 @@ names removed from it lose theirs. Names that cannot be granted (missing, HyperH
 and the save still succeeds. Lists written by anyone else, by agents or from templates grant nothing:
 they show as "listed, not granted". The migration creates no grants from lists.
 
+Approving a proposal grants only the secrets the approver was shown (the Inbox names them, the
+decision sends them back). A proposal whose target got a newer revision since it was filed can only be
+rejected, so an old one cannot restore a removed secret or right.
+
 Removing an `agent` grant (DELETE) also removes the name from that agent's list (new revision, same
 transaction), so a removal does not keep raising notices.
 

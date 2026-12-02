@@ -10,3 +10,6 @@ CREATE TABLE grants_new (
 INSERT INTO grants_new SELECT scope, scope_id, kind, name FROM grants WHERE NOT (kind = 'secret' AND scope = 'project');
 DROP TABLE grants;
 ALTER TABLE grants_new RENAME TO grants;
+-- A proposal applies only while its target is unchanged: the target's newest revision when it was
+-- filed. Proposals filed before this have none and can only be rejected.
+ALTER TABLE proposals ADD COLUMN base_rev INTEGER;

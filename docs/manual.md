@@ -832,6 +832,7 @@ Secrets and connectors reach a run only if an admin **granted** them, in two dif
 - Personal agents get only secrets granted to them directly.
 - An agent working on another department's task gets neither its own department's secrets nor that department's.
 - An agent's `secrets:` list delivers nothing by itself. When an admin saves an agent (form, `AGENT.md`, restoring a revision, applying an agent's proposal), names added to the list are granted to that agent and removed names lose that grant. Names that cannot be granted are skipped. Lists written by agents or taken from templates grant nothing.
+- The Inbox names the secrets an agent's proposal would grant before you apply it. A proposal whose agent changed after it was filed can only be rejected; this includes agent proposals still open from before this update.
 - Removing an agent's direct grant also removes the name from its list.
 
 **Connectors**: an agent's `connectors:` list says what the agent wants; the grants say what a department or project may use. A run gets what is in both.

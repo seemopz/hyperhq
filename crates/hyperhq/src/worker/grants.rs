@@ -75,6 +75,17 @@ pub fn add(c: &Connection, g: &Grant) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The names an admin's save of `new` over `old` grants to the agent: added ones `add` accepts.
+pub fn newly_listed(c: &Connection, old: &[String], new: &[String]) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for name in new.iter().filter(|n| !old.contains(n)) {
+        if secrets::exists(c, name)? && !secrets::worker_only(c, name)? {
+            out.push(name.clone());
+        }
+    }
+    Ok(out)
+}
+
 /// Follows an admin's change of an agent's `secrets:` list: an added name is granted to the agent,
 /// a removed one loses that grant. Only the difference counts, so a name somebody else put on the
 /// list earlier is never granted by a later save. Names `add` would refuse are skipped.
@@ -85,12 +96,10 @@ pub fn sync_agent_list(c: &Connection, agent_id: &str, old: &[String], new: &[St
         kind: "secret".into(),
         name: name.clone(),
     };
-    for name in new.iter().filter(|n| !old.contains(n)) {
-        if secrets::exists(c, name)? && !secrets::worker_only(c, name)? {
-            let g = grant(name);
-            add(c, &g)?;
-            audit::record(c, who, "grant.add", name, &serde_json::json!(g))?;
-        }
+    for name in newly_listed(c, old, new)? {
+        let g = grant(&name);
+        add(c, &g)?;
+        audit::record(c, who, "grant.add", &name, &serde_json::json!(g))?;
     }
     for name in old.iter().filter(|n| !new.contains(n)) {
         let g = grant(name);
