@@ -225,6 +225,15 @@ impl Scheduler {
 
     /// Posts a person's message: to the live process, or by starting one with the history.
     pub async fn chat_send(self: &Arc<Self>, chat_id: &str, user: &str, text: &str) -> Result<(), ChatError> {
+        // A task of its own: a caller that hangs up must not stop a start halfway, which would
+        // keep its chat slot and its host or runner until the worker restarts.
+        let (this, chat_id, user, text) = (self.clone(), chat_id.to_owned(), user.to_owned(), text.to_owned());
+        tokio::spawn(async move { this.send_or_start(&chat_id, &user, &text).await })
+            .await
+            .map_err(anyhow::Error::from)?
+    }
+
+    async fn send_or_start(self: &Arc<Self>, chat_id: &str, user: &str, text: &str) -> Result<(), ChatError> {
         if self.stopping() {
             return Err(ChatError::Refused(
                 "HyperHQ is restarting; try again in a minute".into(),
