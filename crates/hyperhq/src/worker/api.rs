@@ -3360,6 +3360,9 @@ async fn agent_from_template(
             if actor.kind != ActorKind::Human {
                 return Err(ApiError::Forbidden);
             }
+            if doc.front.permission_mode == store::PermissionMode::Bypass {
+                return Err(bad("a personal agent cannot run in bypass"));
+            }
             if !domain::is_on(&tx, "personal_agents", None)? {
                 return Err(bad("personal agents are switched off in this company"));
             }
@@ -7329,6 +7332,30 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn permission_mode_bypass_is_refused_for_personal_agents() {
+        let (app, _st, d) = app();
+        let body = "---\nname: reviewer\nmodel: m\npermission_mode: bypass\n---\nReview.";
+        let (src, commit) = crate::worker::templates::tests::sample_repo(d.path(), body);
+        let (s, source) = call(
+            &app,
+            "POST",
+            "/templates/sources",
+            json!({"name": "cat", "url": src.to_str().unwrap(), "commit": commit}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{source}");
+        let from =
+            |personal: bool| json!({"source_id": source["id"], "path": "reviewer/AGENT.md", "personal": personal});
+        let (s, e) = call(&app, "POST", "/agents/from-template", from(true)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+        assert!(e.to_string().contains("a personal agent cannot run in bypass"), "{e}");
+        // A company agent may: only agent managers create one.
+        let (s, a) = call(&app, "POST", "/agents/from-template", from(false)).await;
+        assert_eq!(s, StatusCode::CREATED, "{a}");
+        assert_eq!(a["config"]["permission_mode"], "bypass");
     }
 
     #[tokio::test]

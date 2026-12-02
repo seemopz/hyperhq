@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::audit::{self, Who};
 use super::departments;
-use super::store::{self, Agent, AgentConfig, AgentLimits, AskHuman};
+use super::store::{self, Agent, AgentConfig, AgentLimits, AskHuman, PermissionMode};
 use crate::db::{new_id, now_ms};
 use crate::run::retry::RetryPolicy;
 
@@ -69,6 +69,8 @@ pub struct Front {
     pub retry: RetryPolicy,
     #[serde(default)]
     pub ask_human: AskHuman,
+    #[serde(default, skip_serializing_if = "is_default_mode")]
+    pub permission_mode: PermissionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<Budget>,
     /// `fresh` (default) or `resume` (spec §6.4).
@@ -77,6 +79,10 @@ pub struct Front {
     /// Seed of the generated pixel avatar; without one the name is the seed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
+}
+
+fn is_default_mode(mode: &PermissionMode) -> bool {
+    *mode == PermissionMode::default()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -118,6 +124,7 @@ pub fn front_from(name: &str, model: &str, effort: Option<&str>, config: &AgentC
         limits: config.limits.clone(),
         retry: config.retry,
         ask_human: config.ask_human.clone(),
+        permission_mode: config.permission_mode,
         budget: None,
         session: None,
         avatar: None,
@@ -335,6 +342,7 @@ pub fn save_in(
         limits: f.limits.clone(),
         retry: f.retry,
         ask_human: f.ask_human.clone(),
+        permission_mode: f.permission_mode,
     };
     let config_json = serde_json::to_string(&config).map_err(anyhow::Error::from)?;
     let front_json = serde_json::to_string(f).map_err(anyhow::Error::from)?;
@@ -510,7 +518,10 @@ pub fn grants_beyond(editor: &Front, current: Option<&Front>, new: &Front) -> bo
             // Where it runs moves its secrets and working copy: a runner and the server alike.
             || c.run_on != new.run_on
     });
+    let looser_mode = current.is_some_and(|c| new.permission_mode > c.permission_mode)
+        || new.permission_mode > editor.permission_mode;
     new_perm
+        || looser_mode
         || new_secret
         || new_host
         || new_runner
@@ -818,6 +829,34 @@ You are Heimdall, the server operator… (job description = prompt)
         ] {
             assert!(grants_beyond(&lead, Some(&helper), &f(md)), "{md}");
         }
+    }
+
+    #[test]
+    fn permission_mode_defaults_to_auto_and_round_trips() {
+        let plain = parse("---\nname: a\nmodel: m\n---\n").unwrap();
+        assert_eq!(plain.front.permission_mode, PermissionMode::Auto);
+        assert!(!render(&plain).contains("permission_mode"));
+        let m = parse("---\nname: a\nmodel: m\npermission_mode: bypass\n---\n").unwrap();
+        assert_eq!(m.front.permission_mode, PermissionMode::Bypass);
+        assert!(parse("---\nname: a\nmodel: m\npermission_mode: yolo\n---\n").is_err());
+    }
+
+    #[test]
+    fn a_looser_permission_mode_is_a_widening() {
+        let f = |mode: &str| {
+            parse(&format!(
+                "---\nname: a\nmodel: m\nbudget: {{monthly_tokens: 1}}\npermission_mode: {mode}\n---\n"
+            ))
+            .unwrap()
+            .front
+        };
+        let (manual, auto, bypass) = (f("manual"), f("auto"), f("bypass"));
+        assert!(grants_beyond(&auto, Some(&auto), &bypass));
+        assert!(grants_beyond(&bypass, Some(&manual), &auto), "moving up, whoever edits");
+        assert!(grants_beyond(&auto, Some(&bypass), &bypass), "editing a looser agent");
+        assert!(grants_beyond(&manual, None, &auto), "creating a looser agent");
+        assert!(!grants_beyond(&auto, Some(&bypass), &auto), "tightening");
+        assert!(!grants_beyond(&auto, Some(&auto), &manual));
     }
 
     #[test]
