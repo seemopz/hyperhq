@@ -13,6 +13,8 @@ pub struct Place {
     /// (server dir, the run's view of it)
     dirs: Vec<(PathBuf, PathBuf)>,
     home: Option<PathBuf>,
+    /// A runner that reports no working sandbox (`--no-sandbox`, taken only with `dev = true`).
+    unsandboxed: bool,
 }
 
 impl Place {
@@ -26,7 +28,17 @@ impl Place {
         Place {
             dirs: Vec::new(),
             home: Some(home.to_owned()),
+            unsandboxed: false,
         }
+    }
+
+    pub fn unsandboxed(mut self) -> Place {
+        self.unsandboxed = true;
+        self
+    }
+
+    pub fn is_unsandboxed(&self) -> bool {
+        self.unsandboxed
     }
 
     /// Maps the server's `local` dir to `<home>/hyperhq/<rel>` on the runner.

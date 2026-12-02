@@ -391,6 +391,42 @@ async fn permission_hooks() {
             .any(|e| e.contains("tool_result") && e.contains("not today")),
         "the refusal with the reason: {events:#?}"
     );
+
+    // `rm -r` is an `ask` rule here, which prompts although the hook allowed: the prompt gets the
+    // same yes, so the command runs and no second card appears.
+    let old = dir.join("old-cache");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join("entry"), "x").unwrap();
+    let desc = format!(
+        "Run exactly this Bash command once: rm -r {}\nNothing else is needed; then set the status to done.",
+        old.display()
+    );
+    let t3 = s
+        .api(
+            "POST",
+            "/tasks",
+            json!({"title": "Clean up", "description": desc, "assignee_agent_id": a}),
+        )
+        .await;
+    let t3 = t3["id"].as_str().unwrap().to_owned();
+    long_wait(&s, &t3, 1).await;
+    let cards = || async {
+        let all = s.api("GET", "/approvals", Value::Null).await;
+        let all = all.as_array().unwrap().clone();
+        all.into_iter()
+            .filter(|c| c["task_id"] == t3.as_str())
+            .collect::<Vec<_>>()
+    };
+    let first = cards().await;
+    assert_eq!(first.len(), 1, "{first:#?}");
+    assert!(old.exists(), "ran without a yes");
+    let id = first[0]["id"].as_str().unwrap();
+    s.api("POST", &format!("/approvals/{id}/decide"), json!({"allow": true}))
+        .await;
+    let woken = long_wait(&s, &t3, 2).await;
+    let events = run_events(&s, &woken).await;
+    assert!(!old.exists(), "{woken}\n{events:#?}");
+    assert_eq!(cards().await.len(), 1, "a second card: {events:#?}");
 }
 
 /// Waits up to 10 minutes until `task` has `n` finished runs; returns the newest.

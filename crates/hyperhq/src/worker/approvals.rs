@@ -62,13 +62,20 @@ struct Row {
     input: Value,
 }
 
-/// The row this call matches, without marking it used. An expired allowance loses its key and
-/// counts as absent; the row stays for the timeline and `GET /approvals`.
+/// Whether handing out this decision uses it up: a file change is other content next time, and an
+/// allowed command may do something else when run again. A "no" to a command holds for its day.
+fn counts_once(tool: &str, status: &str) -> bool {
+    single_use(tool) || (tool == "Bash" && status == "allowed")
+}
+
+/// The row this call matches, without marking it used. A decision older than a day, or a spent
+/// command allowance, loses its key and counts as absent; the row stays for the timeline and
+/// `GET /approvals`.
 fn find(c: &Connection, caller: &RunCaller, tool: &str, input: &Value) -> anyhow::Result<Option<Row>> {
     let key = target_key(&caller.agent_id, tool, input);
     let row = c
         .query_row(
-            "SELECT id, status, reason, COALESCE(decided_ms, 0), input FROM approvals
+            "SELECT id, status, reason, COALESCE(decided_ms, 0), input, used_ms IS NOT NULL FROM approvals
              WHERE task_id=?1 AND key=?2 AND id NOT IN (SELECT id FROM sudo_commands)",
             params![caller.task_id, key],
             |r| {
@@ -78,14 +85,17 @@ fn find(c: &Connection, caller: &RunCaller, tool: &str, input: &Value) -> anyhow
                     r.get::<_, Option<String>>(2)?,
                     r.get::<_, i64>(3)?,
                     r.get::<_, String>(4)?,
+                    r.get::<_, bool>(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((id, status, reason, decided, stored)) = row else {
+    let Some((id, status, reason, decided, stored, used)) = row else {
         return Ok(None);
     };
-    if status == "allowed" && now_ms() - decided > APPROVAL_TTL_MS {
+    let expired = status != "pending" && now_ms() - decided > APPROVAL_TTL_MS;
+    // Used and still keyed: a command row of an earlier build.
+    if expired || (used && counts_once(tool, &status)) {
         free_key(c, &id)?;
         return Ok(None);
     }
@@ -103,14 +113,67 @@ fn free_key(c: &Connection, id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Hands a decided row's decision out: marks it used, and a single-use row then counts as absent.
-fn deliver(c: &Connection, row: Row, tool: &str) -> anyhow::Result<Pass> {
+/// The id the CLI gives one tool call, in its hooks and in its permission prompt. An older CLI may
+/// leave the hook's placeholder empty or as it is.
+fn call_id(args: &Value) -> Option<&str> {
+    args.get("tool_use_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && !id.starts_with("${"))
+}
+
+/// The key of a yes the hook spent, so that the same call's permission prompt (an `ask` rule wins
+/// over the hook) still gets it. `call` is the call's id, or its target where there is none.
+fn call_key(run_id: &str, call: &str) -> String {
+    format!("call:{run_id}:{call}")
+}
+
+/// Takes a kept yes off its `call_key`: no prompt gets it any more.
+fn drop_kept(c: &Connection, key: &str) -> anyhow::Result<()> {
+    c.execute("UPDATE approvals SET key = key || ':' || id WHERE key=?1", [key])?;
+    Ok(())
+}
+
+/// The yes the hook spent on this very call, handed to its permission prompt once.
+fn redeem(
+    c: &Connection,
+    caller: &RunCaller,
+    tool: &str,
+    input: &Value,
+    call: Option<&str>,
+) -> anyhow::Result<Option<Value>> {
+    let target = target_key(&caller.agent_id, tool, input);
+    for call in call.into_iter().chain([target.as_str()]) {
+        let row: Option<(String, String)> = c
+            .query_row(
+                "SELECT id, input FROM approvals WHERE task_id=?1 AND key=?2 AND tool_name=?3",
+                params![caller.task_id, call_key(&caller.run_id, call), tool],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((id, stored)) = row {
+            free_key(c, &id)?;
+            return Ok(Some(serde_json::from_str(&stored)?));
+        }
+    }
+    Ok(None)
+}
+
+/// Hands a decided row's decision out: marks it used, and a row that counts once then counts as
+/// absent. `keep_for` is the `call_key` a hook spends it on.
+fn deliver(c: &Connection, row: Row, tool: &str, keep_for: Option<&str>) -> anyhow::Result<Pass> {
     c.execute(
         "UPDATE approvals SET used_ms=COALESCE(used_ms, ?2) WHERE id=?1",
         params![row.id, now_ms()],
     )?;
-    if single_use(tool) {
-        free_key(c, &row.id)?;
+    if counts_once(tool, &row.status) {
+        match keep_for.filter(|_| row.status == "allowed") {
+            Some(key) => {
+                // At most one row per call; one left by a call without a prompt gives way.
+                drop_kept(c, key)?;
+                c.execute("UPDATE approvals SET key=?2 WHERE id=?1", params![row.id, key])?;
+            }
+            None => free_key(c, &row.id)?,
+        }
     }
     Ok(if row.status == "allowed" {
         Pass::Allow(row.input)
@@ -130,7 +193,7 @@ pub fn file(
     let tx = c.transaction()?;
     match find(&tx, caller, tool, input)? {
         Some(row) if row.status != "pending" => {
-            let pass = deliver(&tx, row, tool)?;
+            let pass = deliver(&tx, row, tool, None)?;
             tx.commit()?;
             return Ok(match pass {
                 Pass::Allow(v) => Filed::Allowed(v),
@@ -183,10 +246,23 @@ pub fn file(
 }
 
 /// The decision matching this call, marked used. Never files a card.
-pub fn take(c: &mut Connection, caller: &RunCaller, tool: &str, input: &Value) -> anyhow::Result<Option<Pass>> {
+pub fn take(
+    c: &mut Connection,
+    caller: &RunCaller,
+    tool: &str,
+    input: &Value,
+    call: Option<&str>,
+) -> anyhow::Result<Option<Pass>> {
+    let target = target_key(&caller.agent_id, tool, input);
+    let keep_for = call_key(&caller.run_id, call.unwrap_or(&target));
     let tx = c.transaction()?;
+    // Without ids a kept yes is told apart by its target only. A call's prompt comes before the
+    // next hook for that target, so one still kept here has had its chance.
+    if call.is_none() {
+        drop_kept(&tx, &keep_for)?;
+    }
     let pass = match find(&tx, caller, tool, input)? {
-        Some(row) if row.status != "pending" => Some(deliver(&tx, row, tool)?),
+        Some(row) if row.status != "pending" => Some(deliver(&tx, row, tool, Some(&keep_for))?),
         _ => None,
     };
     tx.commit()?;
@@ -251,11 +327,15 @@ pub async fn approve(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiRe
     if caller.not_assignee() {
         return deny("This task is not yours to work on; ask its assignee or a person in a comment instead.");
     }
+    let call = call_id(&args).map(str::to_owned);
     let c2 = caller.clone();
     let (filed, manual) = db(st, move |c| {
         let manual =
             store::get_agent(c, &c2.agent_id)?.is_some_and(|a| a.config.permission_mode == PermissionMode::Manual);
-        let filed = file(c, &c2, &tool, &input, None)?;
+        let filed = match redeem(c, &c2, &tool, &input, call.as_deref())? {
+            Some(stored) => Filed::Allowed(stored),
+            None => file(c, &c2, &tool, &input, None)?,
+        };
         match &filed {
             // The call waits for the person, so their decision wakes nobody (`waiting`).
             Filed::Pending(id) if manual => {
@@ -345,7 +425,7 @@ fn step(c: &mut Connection, caller: &RunCaller, id: &str, late: bool, stopping: 
                     reason,
                     input: serde_json::from_str(&input)?,
                 };
-                Step::Answer(deliver(&tx, row, &tool)?)
+                Step::Answer(deliver(&tx, row, &tool, None)?)
             } else if late {
                 park(&tx, caller)?;
                 Step::Unanswered
@@ -485,8 +565,9 @@ pub async fn pre_tool_use(st: &WorkerState, caller: &RunCaller, args: Value) -> 
     let Some((tool, input)) = hook_call(&args).filter(|_| !caller.chat && !caller.not_assignee()) else {
         return Ok(json!({}));
     };
+    let call = call_id(&args).map(str::to_owned);
     let c2 = caller.clone();
-    let pass = db(st, move |c| Ok(take(c, &c2, &tool, &input)?)).await?;
+    let pass = db(st, move |c| Ok(take(c, &c2, &tool, &input, call.as_deref())?)).await?;
     let out = match pass {
         // Only the stored input runs: exactly what the person saw.
         Some(Pass::Allow(stored)) => {
@@ -550,7 +631,7 @@ pub fn add_hooks(settings: &mut Value, mode: PermissionMode, has_decisions: bool
             "PreToolUse".into(),
             hook(
                 "pre_tool_use",
-                json!({"tool_name": "${tool_name}", "tool_input": "${tool_input}"}),
+                json!({"tool_name": "${tool_name}", "tool_input": "${tool_input}", "tool_use_id": "${tool_use_id}"}),
             ),
         );
     }
@@ -573,11 +654,26 @@ pub fn has_decisions(c: &Connection, task_id: &str, agent_id: &str) -> anyhow::R
     Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM approvals WHERE task_id=?1 AND agent_id=?2 AND status<>'pending'
            AND id NOT IN (SELECT id FROM sudo_commands)
-           AND (status='denied' OR decided_ms>?3)
-           AND (used_ms IS NULL OR tool_name NOT IN ('Edit', 'Write', 'NotebookEdit')))",
+           AND decided_ms>?3
+           AND (used_ms IS NULL OR NOT (tool_name IN ('Edit', 'Write', 'NotebookEdit')
+                OR (tool_name='Bash' AND status='allowed'))))",
         params![task_id, agent_id, now_ms() - APPROVAL_TTL_MS],
         |r| r.get(0),
     )?)
+}
+
+/// A file yes that the woken run did not use ends with it: applied later it could overwrite newer
+/// work. A woken run is one that started after the decision. `used_ms` takes the row out of the
+/// wake note.
+pub fn lapse(c: &Connection, run_id: &str) -> anyhow::Result<()> {
+    c.execute(
+        "UPDATE approvals SET used_ms=?2, key = key || ':' || id
+         WHERE status='allowed' AND used_ms IS NULL AND tool_name IN ('Edit', 'Write', 'NotebookEdit')
+           AND EXISTS(SELECT 1 FROM runs r WHERE r.id=?1 AND r.task_id=approvals.task_id
+                      AND r.agent_id=approvals.agent_id AND r.started_ms>=approvals.decided_ms)",
+        params![run_id, now_ms()],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -697,6 +793,116 @@ mod tests {
         assert_eq!(a["behavior"], "deny", "{a}");
         pending(&fx).await;
         assert_eq!(approvals(&fx).await.len(), 2);
+    }
+
+    /// The CLI's `PreToolUse` and permission prompt of one call share `tool_use_id`.
+    async fn before_id(fx: &Fx, token: &str, command: &str, id: &str) -> Value {
+        let input = json!({"command": command}).to_string();
+        let args = json!({"tool_name": "Bash", "tool_input": input, "tool_use_id": id});
+        hook(fx, token, "pre_tool_use", args).await
+    }
+
+    async fn ask_id(fx: &Fx, token: &str, command: &str, id: &str) -> Value {
+        let args = json!({"tool_name": "Bash", "input": {"command": command}, "tool_use_id": id});
+        let (_, v) = call(fx, token, "approve", args).await;
+        serde_json::from_str(&text(&v)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_command_yes_counts_once() {
+        let fx = fx().await;
+        blocked(&fx, &fx.token, "./deploy.sh", "[Production Deploy]").await;
+        let token = decide(&fx, &pending(&fx).await, true).await;
+        let a = before_id(&fx, &token, "./deploy.sh", "toolu_1").await;
+        assert_eq!(a["hookSpecificOutput"]["permissionDecision"], "allow", "{a}");
+        assert_eq!(before_id(&fx, &token, "./deploy.sh", "toolu_2").await, json!({}));
+        let a = ask_id(&fx, &token, "./deploy.sh", "toolu_2").await;
+        assert_eq!(a["behavior"], "deny", "{a}");
+        pending(&fx).await;
+    }
+
+    /// An `ask` rule prompts although the hook allowed: that prompt gets the same yes, once.
+    #[tokio::test]
+    async fn the_prompt_of_the_call_the_hook_allowed_gets_the_same_yes() {
+        // An older CLI may not fill in the id for the hook.
+        for hook_id in ["toolu_1", "${tool_use_id}", ""] {
+            let fx = fx().await;
+            ask(&fx, &fx.token, "Bash", json!({"command": "rm -rf x"})).await;
+            let token = decide(&fx, &pending(&fx).await, true).await;
+            before_id(&fx, &token, "rm -rf x", hook_id).await;
+            let a = ask_id(&fx, &token, "rm -rf x", "toolu_1").await;
+            assert_eq!(a["behavior"], "allow", "{hook_id}: {a}");
+            assert_eq!(approvals(&fx).await.len(), 1, "{hook_id}");
+            let a = ask_id(&fx, &token, "rm -rf x", "toolu_1").await;
+            assert_eq!(a["behavior"], "deny", "{hook_id}: {a}");
+        }
+    }
+
+    /// Another call's prompt does not take the yes the hook spent.
+    #[tokio::test]
+    async fn the_spent_yes_belongs_to_its_call() {
+        let fx = fx().await;
+        ask(&fx, &fx.token, "Bash", json!({"command": "rm -rf x"})).await;
+        let token = decide(&fx, &pending(&fx).await, true).await;
+        before_id(&fx, &token, "rm -rf x", "toolu_1").await;
+        let a = ask_id(&fx, &token, "rm -rf x", "toolu_2").await;
+        assert_eq!(a["behavior"], "deny", "{a}");
+    }
+
+    /// Without ids the kept yes is only for the prompt that follows its hook: once the same command
+    /// comes round again, that prompt has passed.
+    #[tokio::test]
+    async fn without_ids_the_next_such_command_asks_again() {
+        let fx = fx().await;
+        ask(&fx, &fx.token, "Bash", json!({"command": "rm -rf x"})).await;
+        let token = decide(&fx, &pending(&fx).await, true).await;
+        let a = before_id(&fx, &token, "rm -rf x", "").await;
+        assert_eq!(a["hookSpecificOutput"]["permissionDecision"], "allow", "{a}");
+        assert_eq!(before_id(&fx, &token, "rm -rf x", "").await, json!({}));
+        let a = ask_id(&fx, &token, "rm -rf x", "toolu_2").await;
+        assert_eq!(a["behavior"], "deny", "{a}");
+    }
+
+    /// Moves every decision `hours` into the past.
+    async fn age(fx: &Fx, hours: i64) {
+        fx.st
+            .sched
+            .db()
+            .call(move |c| Ok(c.execute("UPDATE approvals SET decided_ms=decided_ms-?1", [hours * 3_600_000])?))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_no_holds_for_a_day() {
+        let fx = fx().await;
+        blocked(&fx, &fx.token, "./deploy.sh", "[Production Deploy]").await;
+        let token = decide(&fx, &pending(&fx).await, false).await;
+        for id in ["toolu_1", "toolu_2"] {
+            let a = before_id(&fx, &token, "./deploy.sh", id).await;
+            assert_eq!(a["hookSpecificOutput"]["permissionDecision"], "deny", "{id}: {a}");
+        }
+        age(&fx, 25).await;
+        assert_eq!(before_id(&fx, &token, "./deploy.sh", "toolu_3").await, json!({}));
+        let agent = approvals(&fx).await[0]["agent_id"].as_str().unwrap().to_owned();
+        let task = fx.task.clone();
+        let left = fx.st.sched.db().call(move |c| has_decisions(c, &task, &agent)).await;
+        assert!(!left.unwrap());
+    }
+
+    /// Databases of earlier builds hold spent command rows that kept their key.
+    #[tokio::test]
+    async fn a_command_row_already_used_passes_nothing() {
+        let fx = fx().await;
+        blocked(&fx, &fx.token, "./deploy.sh", "[Production Deploy]").await;
+        let token = decide(&fx, &pending(&fx).await, true).await;
+        fx.st
+            .sched
+            .db()
+            .call(|c| Ok(c.execute("UPDATE approvals SET used_ms=1", [])?))
+            .await
+            .unwrap();
+        assert_eq!(before_id(&fx, &token, "./deploy.sh", "toolu_1").await, json!({}));
     }
 
     #[tokio::test]
@@ -1358,7 +1564,8 @@ mod tests {
         assert_eq!(
             s["hooks"]["PreToolUse"][0],
             json!({"matcher": "*", "hooks": [{"type": "mcp_tool", "server": "hyperhq", "tool": "pre_tool_use",
-                   "input": {"tool_name": "${tool_name}", "tool_input": "${tool_input}"}}]})
+                   "input": {"tool_name": "${tool_name}", "tool_input": "${tool_input}",
+                             "tool_use_id": "${tool_use_id}"}}]})
         );
         assert_eq!(
             s["hooks"]["PermissionDenied"][0]["hooks"][0]["input"]["reason"],

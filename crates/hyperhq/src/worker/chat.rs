@@ -429,7 +429,8 @@ impl Scheduler {
                     self.db()
                         .call(move |c| Ok(c.execute("UPDATE runs SET runner=?2 WHERE id=?1", params![rid, name])?))
                         .await?;
-                    super::place::Place::runner(&self.runner_home(r).await?)
+                    self.runner_place(r)
+                        .await?
                         .dir(&dir, &format!("chats/{}", chat.id))
                         .dir(&self.run_private_dir(&run_id), &format!("runs/{run_id}"))
                         .dir(&self.agent_memory_dir(&agent.id), &format!("memory/{}", agent.id))
