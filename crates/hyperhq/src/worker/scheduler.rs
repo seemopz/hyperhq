@@ -403,10 +403,8 @@ impl Scheduler {
                 })
                 .await?;
             let cfg = super::hosts::write_ssh_dir(&private.join("ssh"), &entries)?;
-            // git runs this through sh and rsync splits it on spaces; both honour single quotes.
-            // shortcut: a data dir with a ' in its path breaks it, quote properly if one shows up.
             let cfg = place.see(&cfg);
-            let ssh = format!("ssh -F '{}'", cfg.display());
+            let ssh = super::hosts::ssh_command(&cfg);
             env.retain(|(k, _)| !matches!(k.as_str(), "HYPERHQ_SSH_CONFIG" | "GIT_SSH_COMMAND" | "RSYNC_RSH"));
             env.push(("HYPERHQ_SSH_CONFIG".into(), cfg.display().to_string()));
             env.push(("GIT_SSH_COMMAND".into(), ssh.clone()));
