@@ -258,6 +258,21 @@ async fn smoke_real_claude_success() {
             "{tool} missing in {init}"
         );
     }
+    // `alwaysLoad` took effect: the agent used HyperHQ's tools without searching for them first.
+    let lines: Vec<&str> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["event"].as_str())
+        .collect();
+    assert!(
+        lines.iter().any(|l| l.contains("\"name\":\"mcp__hyperhq__")),
+        "no HyperHQ tool used: {events}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("\"name\":\"ToolSearch\"")),
+        "the tools were deferred: {events}"
+    );
 }
 
 #[tokio::test]

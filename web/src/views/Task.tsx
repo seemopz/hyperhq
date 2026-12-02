@@ -6,8 +6,9 @@ import { useHotkeys } from "../hotkeys";
 import { href, useRoute } from "../router";
 import { usePoll } from "../poll";
 import { Markdown } from "../markdown";
+import { filePath, filesProblem, startTask, uploadFailure, uploadFiles } from "../files";
 import { splitLabels, STATUSES } from "./Board";
-import { Avatar, Button, Empty, ErrorLine, Key, Leader, Pane, Spinner, useAction, useDraft, usePhone, when } from "./common";
+import { Avatar, Button, Empty, ErrorLine, Key, Leader, Modal, Pane, Spinner, useAction, useDraft, usePhone, when } from "./common";
 import { answerWith, Options, Release } from "./Inbox";
 import { tokens } from "./Agents";
 import "./Task.css";
@@ -337,6 +338,7 @@ export function TaskView({ id }: { id: string }) {
         </Pane>
         <Links task={task} dependsOn={data.depends_on} subtasks={data.children} docs={data.documents} tasks={data.tasks} done={reload}
           add={data.may_write && !closed && <AddSubtask parent={task.id} agents={agents} members={data.members} tasks={data.tasks} done={reload} />} />
+        <TaskFiles key={id} id={id} mayWrite={data.may_write} />
         <Results id={id} />
         <Pane name="runs" title={<>runs {runs.length}{live && <> · <Spinner className="sky" /> #{liveN} live</>}</>}>
           {runs.length === 0 ? <Empty title="No runs yet." hint="Runs start when an agent works on the task." /> : (
@@ -539,14 +541,12 @@ function size(bytes: number): string {
   return bytes < 1024 ? `${bytes} B` : bytes < 1 << 20 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / (1 << 20)).toFixed(1)} MB`;
 }
 
-/// Files the agent put into `results/` (spec §12): text, Markdown and images open inline, others open in a new tab.
-function Results({ id }: { id: string }) {
-  const { data } = usePoll(() => co("GET", `/tasks/${id}/artifacts`) as Promise<ResultFile[]>, 15_000, [id]);
+/// Rows of files below `base`: text, Markdown and images open inline, others open in a new tab.
+function FileRows({ base, files, remove }: { base: string; files: ResultFile[]; remove?: (path: string) => void }) {
   const [open, setOpen] = useState<string | null>(null);
   const [text, setText] = useState<string | null>(null);
   const shown = useRef<string | null>(null);
-  const url = (p: string) =>
-    `/api/company/tasks/${encodeURIComponent(id)}/artifacts/${p.split("/").map(encodeURIComponent).join("/")}`;
+  const url = (p: string) => `${base}/${filePath(p)}`;
   const kind = (p: string) => (/\.(png|jpe?g|gif|webp)$/i.test(p) ? "image" : /\.(md|markdown|txt|log|csv|json|ya?ml|toml|diff|patch)$/i.test(p) ? "text" : "file");
   const show = async (p: string) => {
     shown.current = open === p ? null : p;
@@ -558,33 +558,82 @@ function Results({ id }: { id: string }) {
     // Another file may have been opened meanwhile; its text must not be replaced by this one.
     if (shown.current === p) setText(body);
   };
+  return (
+    <Fold summary={`${files.length} files`} className="tk-rows">
+      {files.map((f) => {
+        const k = kind(f.path);
+        const meta = <><br /><span className="muted">{size(f.bytes)} · {when(f.modified_ms)}</span></>;
+        return (
+          <div key={f.path} className="stack gap6 tk-line">
+            <div className="row">
+              {k === "file" ? (
+                <a className="tk-link fill" href={url(f.path)} target="_blank" rel="noopener"><span className="vio">{f.path}</span> <span className="muted" aria-hidden="true">↗</span>{meta}</a>
+              ) : (
+                <button type="button" className="tk-link fill" aria-expanded={open === f.path} onClick={() => show(f.path)}>
+                  <span className="muted" aria-hidden="true">{open === f.path ? "▾" : "▸"}</span> <span className="vio">{f.path}</span>{meta}
+                </button>
+              )}
+              <a className="btn sm" href={url(f.path)} download aria-label={`Download ${f.path}`} title="Download"><span aria-hidden="true">↓</span></a>
+              {remove && <Button size="sm" aria-label={`Remove ${f.path}`} title="Remove" onClick={() => remove(f.path)}><span aria-hidden="true">×</span></Button>}
+            </div>
+            {open === f.path && k === "image" && <img src={url(f.path)} alt={f.path} className="preview" />}
+            {open === f.path && k === "text" && (text === null ? <p className="muted">Loading…</p>
+              : /\.(md|markdown)$/i.test(f.path) ? <div className="tk-preview"><Markdown text={text} /></div>
+              : <pre className="code">{text}</pre>)}
+          </div>
+        );
+      })}
+    </Fold>
+  );
+}
+
+/// Files people attached: every run of the task gets a copy.
+function TaskFiles({ id, mayWrite }: { id: string; mayWrite: boolean }) {
+  const path = `/tasks/${encodeURIComponent(id)}/files`;
+  const { data, reload } = usePoll(() => co("GET", path) as Promise<ResultFile[]>, 15_000, [id]);
+  const [removing, setRemoving] = useState<string | null>(null);
+  const act = useAction();
+  if (!data || (data.length === 0 && !mayWrite)) return null;
+  const add = (picked: File[]) =>
+    act.run(async () => {
+      const problem = filesProblem(picked);
+      if (problem) throw new Error(problem);
+      // Files before a failed one are there already: the list shows them either way.
+      await uploadFiles(id, picked).finally(reload);
+    });
+  return (
+    <Pane name="files" title={data.length ? `files ${data.length}` : "files"}>
+      {data.length > 0 && <FileRows base={`/api/company${path}`} files={data} remove={mayWrite ? setRemoving : undefined} />}
+      {mayWrite && (
+        <input type="file" multiple aria-label="Add files" disabled={act.busy}
+          onChange={(e) => { const picked = [...(e.target.files ?? [])]; e.target.value = ""; if (picked.length) add(picked); }} />
+      )}
+      {mayWrite && data.length === 0 && <p className="hint">Every run of the task gets a copy of the files here.</p>}
+      <ErrorLine error={act.error ?? uploadFailure.get(id) ?? null} />
+      {mayWrite && uploadFailure.has(id) && (
+        <div><Button size="sm" disabled={act.busy} onClick={() => act.run(() => startTask(id), reload)}>Start the agent</Button></div>
+      )}
+      {removing && (
+        <Modal title="remove file" onClose={() => setRemoving(null)} narrow>
+          <p>Remove {removing}? It cannot be brought back.</p>
+          <div className="row wrap">
+            <Button variant="danger" disabled={act.busy}
+              onClick={() => { act.run(() => co("DELETE", `${path}/${filePath(removing)}`), reload); setRemoving(null); }}>Remove</Button>
+            <Button onClick={() => setRemoving(null)} autoFocus>Cancel</Button>
+          </div>
+        </Modal>
+      )}
+    </Pane>
+  );
+}
+
+/// Files the agent put into `results/` (spec §12).
+function Results({ id }: { id: string }) {
+  const { data } = usePoll(() => co("GET", `/tasks/${id}/artifacts`) as Promise<ResultFile[]>, 15_000, [id]);
   if (!data || data.length === 0) return null;
   return (
     <Pane name="results" title={`results ${data.length}`}>
-      <Fold summary={`${data.length} files`} className="tk-rows">
-        {data.map((f) => {
-          const k = kind(f.path);
-          const meta = <><br /><span className="muted">{size(f.bytes)} · {when(f.modified_ms)}</span></>;
-          return (
-            <div key={f.path} className="stack gap6 tk-line">
-              <div className="row">
-                {k === "file" ? (
-                  <a className="tk-link fill" href={url(f.path)} target="_blank" rel="noopener"><span className="vio">{f.path}</span> <span className="muted" aria-hidden="true">↗</span>{meta}</a>
-                ) : (
-                  <button type="button" className="tk-link fill" aria-expanded={open === f.path} onClick={() => show(f.path)}>
-                    <span className="muted" aria-hidden="true">{open === f.path ? "▾" : "▸"}</span> <span className="vio">{f.path}</span>{meta}
-                  </button>
-                )}
-                <a className="btn sm" href={url(f.path)} download aria-label={`Download ${f.path}`} title="Download"><span aria-hidden="true">↓</span></a>
-              </div>
-              {open === f.path && k === "image" && <img src={url(f.path)} alt={f.path} className="preview" />}
-              {open === f.path && k === "text" && (text === null ? <p className="muted">Loading…</p>
-                : /\.(md|markdown)$/i.test(f.path) ? <div className="tk-preview"><Markdown text={text} /></div>
-                : <pre className="code">{text}</pre>)}
-            </div>
-          );
-        })}
-      </Fold>
+      <FileRows key={id} base={`/api/company/tasks/${encodeURIComponent(id)}/artifacts`} files={data} />
     </Pane>
   );
 }

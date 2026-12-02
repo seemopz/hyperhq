@@ -26,10 +26,10 @@
 3. [x] ~~**Claude login via web terminal.**~~ Dropped 2026-11-18, superseded by 1: a `claude setup-token` token pasted into Admin → Claude access does the job. A Paperclip-style CLI login on the server would not reach sandboxed runs (each gets a fresh `CLAUDE_CONFIG_DIR`), and copying its OAuth login into parallel runs breaks when one refreshes the token.
 4. [x] **Remote hosts** (replaces "remote worker, variant A", decided 2026-11-19): agents tied to SSH hosts by label (first a Mac with Xcode), probed every 30 s, runs wait for a usable host and pause when it goes away, Mac set up with `ops/mac-host-setup.sh` (design `docs/superpowers/specs/2026-11-19-remote-hosts-design.md`). Tailscale SSH was ruled out: it forwards Unix sockets only under the login user's home, `/tmp` or `/run/user/<uid>`. Still open:
    - Try it on a real Mac: the setup script, whether the Simulator boots over SSH for a user without a graphical session, and watching the agent live (Screen Sharing into its own session through an SSH tunnel).
-   - Never run on the server: `ssh -F …` inside bubblewrap on Debian, and the probe under the worker unit's hardening (needs the test VM).
+   - [x] On the server (2026-12-02, test VM): `ssh -F …` inside bubblewrap, and the probe under the worker unit's hardening, both with a successful login over loopback and a real run (details in `docs/HANDOFF.md`).
    - [x] Done 2026-11-20: "waiting for host" as the dashboard's queue reason; a task bound to the host its first run got per label (`task_hosts`); the 2026-11-19 review minors.
    - A bound task waits for its host however long it is gone; the only way out is deleting the host or removing the label from it. Consider a "move to another host" action if that hurts.
-   - A data dir with a `'` in its path breaks `GIT_SSH_COMMAND`/`RSYNC_RSH` (single-quoted, rsync knows no backslash escapes).
+   - [x] A data dir with a `'` in its path broke `GIT_SSH_COMMAND`/`RSYNC_RSH`: the `'` is now written as `'"'"'`, which `sh` and rsync both read (2026-12-02).
 5. [x] **Pick a design.** 2026-11-17: the tty rework (#54) is merged, with key symbols and the nav search taken over from the fresh design; #59 is closed.
 6. [x] **Open points from the 2026-11-16 live test** (fixed items are in PRs #52–#83; state in `docs/HANDOFF.md`):
    - [x] The `github` connector exposes every default toolset (incl. `delete_repository`): the preset now sends `default,actions` and excludes `delete_repository`.
@@ -54,7 +54,9 @@
    - [x] S4b-2 launcher app, clean runner stop, cleanup after a run (`hyperhq-procs`, off unless `runner.toml` turns it on), a limit on repeated host-loss requeues, results over 2 MB, macOS release asset; tested on hq-ios with the real runner (a script stood in for the `claude` CLI)
    - [x] S5 sudo approvals: `request_sudo` on runners (an admin allows one run of one command, the call waits 4 minutes, a later yes wakes the agent), root helper `hyperhq runner --root` with its own token (`ghq_rr_`), a command goes out at most once and stops with its run, the cleanup waits for it, "agents may sudo" (one run at a time, no sudoers rule). Tested on the VM, with one run of the real `claude` CLI (plan 5.8)
    - [x] S5 open points: late root polls count for nothing, a person's no answers the same command for a day, no new run while an ended run's command is stopped (what is left: plan, Task 5.7 "Known limits")
-   - [ ] S5b click command for agents · S6 `hyperhq mac` · S7 runners page and docs
+   - [x] S5b `hyperhq ui`: agents on a runner read, click and type through the Accessibility API (Swift helper `mac/ui`); tested on the VM with a stand-in for the CLI
+   - [x] Decided (2026-12-02): S5b ships without clicks in the iOS Simulator; `xcodebuild test` and screenshots stay the way for iOS. `hyperhq ui` does not reach into it on its own: the elements appear only after an unsandboxed client has read Device Hub once (cause not found, `docs/spikes/mac-runner-vm.md`)
+   - [ ] S6 `hyperhq mac` · S7 runners page and docs
 
 ## From the Paperclip comparison (2026-11-17)
 
@@ -69,6 +71,7 @@
   - [x] Telegram slice 1 leftovers (branch `fix/telegram-leftovers`): the review bugs and test gaps, plus re-checking the LDAP role before a Telegram reply, unlinking Telegram on a password change and ending the repeat window when a question is answered. Left as they are (reasons in the PR): the link hook in every channel pane (it does nothing until Connect is clicked).
 - [x] **Dashboard** (step 1; the timeline is item 6 above): one page with what runs now, what waits or hangs, what finished today and the budget state, plus a timeline of runs and status changes. Overlaps the ideas "Agent wall" and "Morning standup". ~2 days.
 - [x] **Create a sub-task by hand** in the task view (today only agents create them via `create_subtask`).
+- [x] File upload on tasks (2026-12-02, design `docs/superpowers/specs/2026-12-02-task-file-upload-design.md`)
 - [ ] *Low priority (dropped for now, 2026-11-17):* **Per-tool connector permissions**: each connector tool is allowed, ask first or off. Covers the `github` toolset point above (`delete_repository`). ~1–2 days. Brainstormed so far:
   - Tool names: a curated list for the `github` preset plus names learned from runs (the CLI's `init` event, else `tool_use` calls; check whether `init` lists deferred MCP tools).
   - Tools without an entry behave as today (no rule, auto mode decides).
