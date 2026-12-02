@@ -713,7 +713,7 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             let choices = choices_arg(&args).map_err(ApiError::BadRequest)?;
             ask_human(st, caller, question, choices).await
         }
-        "approve" => approve(st, caller, args).await,
+        "approve" => super::approvals::approve(st, caller, args).await,
         "propose_plan" => propose_plan(st, caller, args).await,
         "request_approval" => request_approval(st, caller, args).await,
         "get_approval" => {
@@ -1102,7 +1102,7 @@ fn checked_choices(mut options: Vec<Choice>, recommended: usize) -> Result<Choic
 
 /// The options of the CLI's own question tool. None (the question is then asked without them) if
 /// there are several questions, one click can't answer it, or they don't fit `checked_choices`.
-fn cli_choices(questions: &[Value]) -> Option<Choices> {
+pub(super) fn cli_choices(questions: &[Value]) -> Option<Choices> {
     const MARK: &str = "(Recommended)";
     let [q] = questions else { return None };
     if q["multiSelect"] == true {
@@ -1142,7 +1142,7 @@ fn with_choices(question: &str, choices: Option<&Choices>) -> String {
 
 /// Spec §6.9: waiting for a person never holds a run slot. The question goes to the thread and the
 /// inbox, the task is blocked, and this run ends; the answer wakes a fresh run.
-async fn ask_human(
+pub(super) async fn ask_human(
     st: &WorkerState,
     caller: &RunCaller,
     question: String,
@@ -1197,110 +1197,6 @@ async fn ask_human(
     Ok(json!(
         "Your question is with a person. Stop working now: this run ends, and you will be woken with the answer."
     ))
-}
-
-const APPROVAL_TTL_MS: i64 = 24 * 3_600_000;
-
-/// The permission-prompt tool. Answers in the CLI's format: `{"behavior":"allow","updatedInput":…}`
-/// or `{"behavior":"deny","message":…}`.
-async fn approve(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult<Value> {
-    let tool = args.get("tool_name").and_then(Value::as_str).unwrap_or("").to_owned();
-    let input = args.get("input").cloned().unwrap_or(json!({}));
-    let deny = |m: &str| Ok(json!(json!({"behavior": "deny", "message": m}).to_string()));
-    if tool == "AskUserQuestion" {
-        // Questions a person must answer go the same way as `ask_human`.
-        let questions = input["questions"].as_array().map_or(&[][..], Vec::as_slice);
-        let text: Vec<&str> = questions.iter().filter_map(|q| q["question"].as_str()).collect();
-        let reply = ask_human(st, caller, text.join(" / "), cli_choices(questions)).await?;
-        return deny(reply.as_str().unwrap_or("Question recorded."));
-    }
-    if caller.mentioned {
-        return deny("You were only mentioned on this task; ask its assignee or a person in a comment instead.");
-    }
-    // serde_json maps keep keys sorted, so equal inputs give equal keys. The agent is part of the
-    // key: an approval given to one agent never lets another agent do the same thing.
-    let key = crate::auth::sha256_hex(&format!("{}\n{tool}\n{input}", caller.agent_id));
-    let (c2, k, t, i) = (caller.clone(), key.clone(), tool.clone(), input.clone());
-    let state: Option<(String, Option<String>)> = db(st, move |c| {
-        let row = c
-            .query_row(
-                "SELECT status, reason, COALESCE(decided_ms, 0) FROM approvals WHERE task_id=?1 AND key=?2",
-                params![c2.task_id, k],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        // An allowance holds for a day; after that the same action needs a fresh decision.
-        let row = match row {
-            Some((st, _, decided)) if st == "allowed" && crate::db::now_ms() - decided > APPROVAL_TTL_MS => {
-                c.execute(
-                    "DELETE FROM approvals WHERE task_id=?1 AND key=?2",
-                    params![c2.task_id, k],
-                )?;
-                None
-            }
-            Some((st, reason, _)) => Some((st, reason)),
-            None => None,
-        };
-        if let Some((st, _)) = &row
-            && st == "pending"
-        {
-            // Hit again while waiting (e.g. after a wake): the task is waiting for a person.
-            store::set_task_status(c, c2.actor().who(), &c2.task_id, "blocked")?;
-        }
-        if row.is_none() {
-            let tx = c.transaction()?;
-            let aid = crate::db::new_id();
-            tx.execute(
-                "INSERT INTO approvals(id, task_id, agent_id, run_id, key, tool_name, input, status, created_ms)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
-                params![
-                    aid,
-                    c2.task_id,
-                    c2.agent_id,
-                    c2.run_id,
-                    k,
-                    t,
-                    i.to_string(),
-                    crate::db::now_ms()
-                ],
-            )?;
-            let input = i.to_string();
-            let summary: String = input.chars().take(300).collect();
-            // Buttons only for a request the message shows in full: Allow must not cover an unseen tail.
-            let whole = summary.len() == input.len();
-            store::upsert_inbox_ref(
-                &tx,
-                "approval",
-                Some(&c2.task_id),
-                Some(&c2.run_id),
-                whole.then_some(aid.as_str()),
-                &format!("{} wants to use {t}: {summary}", c2.agent_name),
-            )?;
-            store::set_task_status(&tx, c2.actor().who(), &c2.task_id, "blocked")?;
-            tx.commit()?;
-        }
-        Ok(row)
-    })
-    .await?;
-    match state {
-        Some((s, _)) if s == "allowed" => Ok(json!(json!({"behavior": "allow", "updatedInput": input}).to_string())),
-        Some((s, reason)) if s == "denied" => {
-            deny(format!("A person denied this. {}", reason.unwrap_or_default()).trim())
-        }
-        // New or still pending: the run ends and a person decides.
-        _ => {
-            st.sched.stop_run_soon(caller.run_id.clone(), StopReason::WaitingHuman);
-            deny(
-                "This needs a person's approval. It is in their inbox; stop now, this run ends and you will be woken with the decision.",
-            )
-        }
-    }
 }
 
 /// Spec §5/§7: agents may edit agents only with `may_edit_agents`, only themselves or their direct

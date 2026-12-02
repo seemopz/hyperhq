@@ -1261,6 +1261,16 @@ impl Scheduler {
                 } else {
                     String::new()
                 };
+                // After a decision: which calls to make again, since the note has no inputs.
+                let decided = match trigger.as_str() {
+                    "approval" => super::approvals::wake_list(c, &tid, &agent.id)?,
+                    _ => String::new(),
+                };
+                let decided = if decided.is_empty() {
+                    decided
+                } else {
+                    format!("\nDecided calls:\n\n{decided}")
+                };
                 let answer = if answer { briefing::ANSWER_NOTE } else { "" };
                 let roll_up = if roll_up_due(c, &tid, &rid)? {
                     briefing::ROLL_UP_NOTE
@@ -1273,10 +1283,12 @@ impl Scheduler {
                     |r| r.get(0),
                 )?;
                 let me = briefing::identity(&agent.name, agent.title.as_deref(), &dept);
-                Ok(Some((agent, task, comments, why, names, team, answer, roll_up, me)))
+                Ok(Some((
+                    agent, task, comments, why, names, team, answer, roll_up, me, decided,
+                )))
             })
             .await?;
-        let Some((agent, task, comments, why, names, team, answer, roll_up, me)) = ready else {
+        let Some((agent, task, comments, why, names, team, answer, roll_up, me, decided)) = ready else {
             return Ok(());
         };
 
@@ -1349,6 +1361,7 @@ impl Scheduler {
         };
         let note = [
             briefing::trigger_note(&run.trigger, &task.status).unwrap_or_default(),
+            &decided,
             answer,
             briefing::title_note(&run.trigger, &task.title, &task.description),
             &team,
