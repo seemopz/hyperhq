@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::agents;
 use super::api::{self, ApiError, ApiResult, TaskUpdate, WorkerState, db, task_or_404};
 use super::audit::{self, Who};
-use super::authz::{Actor, ActorKind, Object};
+use super::authz::{Actor, ActorKind, Object, visible};
 use super::documents;
 use super::domain;
 use super::store::{self, Choice, Choices, NewTask};
@@ -49,12 +49,14 @@ pub fn mentioned(trigger: &str) -> bool {
 
 /// What an agent may do from a chat: read, and answer its own permission prompts. Everything that
 /// changes work goes through a task ("turn into task").
-const CHAT_TOOLS: &[&str] = &["get_task", "get_comments", "read_knowledge", "approve"];
+const CHAT_TOOLS: &[&str] = &["get_task", "get_comments", "search", "read_knowledge", "approve"];
 
 impl RunCaller {
     /// The runner whose root helper this run may ask for a command.
     fn sudo_runner(&self) -> Option<&str> {
-        self.runner.as_deref().filter(|_| !self.chat && !self.mentioned)
+        // Not review or triage: the wake of a later decision is dropped for a non-assignee.
+        let own_task = !self.chat && !self.mentioned && !self.reviewing && !self.triaging;
+        self.runner.as_deref().filter(|_| own_task)
     }
 
     /// A run on a task that is not its agent's (mention, review, triage): a person's decision
@@ -129,6 +131,8 @@ pub fn tools() -> Vec<Value> {
                "inputSchema": schema(json!({"task_id": task_id}), &[])}),
         json!({"name": "get_comments", "description": "Read a task's comments, newest first. Page back with `before` (the id of the oldest comment you have).",
                "inputSchema": schema(json!({"task_id": task_id, "before": {"type": "string"}, "before_ms": {"type": "integer"}, "limit": {"type": "integer", "maximum": 50}}), &[])}),
+        json!({"name": "search", "description": "Search earlier work: tasks, comments, documents and result file names. Every word must appear (as the start of a word), so use two or three words. Read a hit with get_task, get_comments or read_knowledge. Result files of other tasks are named but cannot be opened.",
+               "inputSchema": schema(json!({"query": {"type": "string"}}), &["query"])}),
         json!({"name": "comment", "description": "Post a comment to a task's thread.",
                "inputSchema": schema(json!({"body": {"type": "string"}, "task_id": task_id}), &["body"])}),
         json!({"name": "set_status", "description": "Set a task's status: in_progress, in_review, done or blocked.",
@@ -339,6 +343,13 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
     let task_id = arg_str(&args, "task_id").unwrap_or_else(|| caller.task_id.clone());
     match name {
         "request_sudo" => {
+            if caller.reviewing || caller.triaging {
+                return Err(ApiError::BadRequest(
+                    "This task is not yours to work on, so you cannot run root commands here; ask its assignee or a \
+                     person in a comment instead."
+                        .into(),
+                ));
+            }
             let runner = caller
                 .sudo_runner()
                 .ok_or_else(|| ApiError::BadRequest("Only runs on a Mac that work on a task can use this.".into()))?;
@@ -357,6 +368,41 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                 let children = linked_tasks(c, "t.parent_task_id=?1", &task_id)?;
                 let documents = api::seen_documents(&actor, documents::attached(c, &task_id)?);
                 Ok(json!({ "task": task, "depends_on": deps, "children": children, "documents": documents }))
+            })
+            .await
+        }
+        "search" => {
+            let query = required(&args, "query")?;
+            let caller = caller.clone();
+            db(st, move |c| {
+                // The run's own thread would fill the hits; a chat has no task of its own.
+                let own = (!caller.chat).then_some(caller.task_id.as_str());
+                let project = match own {
+                    Some(id) => task_or_404(c, id)?.project_id,
+                    None => None,
+                };
+                let actor = caller.actor();
+                // A hit carries page text: documents must be on here and in the page's own project.
+                let here = api::documents_on(c, project.as_deref()).is_ok();
+                let mut hits = super::search::query(c, &query, own, |o| {
+                    visible(&actor, o)
+                        && match *o {
+                            Object::Document { project } => here && api::documents_on(c, project).is_ok(),
+                            _ => true,
+                        }
+                })?;
+                // The highlight marks are for the UI.
+                let all = [
+                    &mut hits.tasks,
+                    &mut hits.comments,
+                    &mut hits.documents,
+                    &mut hits.results,
+                ];
+                for hit in all.into_iter().flatten() {
+                    let (start, end) = super::search::MARK;
+                    hit.snippet = hit.snippet.replace(start, "").replace(end, "");
+                }
+                Ok(json!(hits))
             })
             .await
         }
@@ -3226,6 +3272,85 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn search_finds_earlier_work_but_not_the_runs_own_task() {
+        let fx = fx().await;
+        let (own, other) = (fx.task.clone(), fx.other_task.clone());
+        fx.st
+            .sched
+            .db()
+            .call(move |c| {
+                store::insert_comment(c, &own, "human", None, "quokka in my own thread")?;
+                store::insert_comment(c, &other, "human", None, "the quokka export failed")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (_, v) = call(&fx, &fx.token, "search", json!({"query": "quok"})).await;
+        assert_eq!(v["isError"], false, "{v}");
+        let hits: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(hits["comments"].as_array().unwrap().len(), 1, "{hits}");
+        assert_eq!(hits["comments"][0]["task_id"], fx.other_task.as_str());
+        let snippet = hits["comments"][0]["snippet"].as_str().unwrap();
+        assert!(
+            snippet.contains("quokka") && !snippet.contains(['\u{2}', '\u{3}']),
+            "{snippet:?}"
+        );
+
+        let (_, v) = call(&fx, &fx.token, "search", json!({"query": "!!!"})).await;
+        assert_eq!(v["isError"], false, "{v}");
+        let hits: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(
+            hits,
+            json!({"tasks": [], "comments": [], "documents": [], "results": []})
+        );
+        let (_, v) = call(&fx, &fx.token, "search", json!({"query": "  "})).await;
+        assert_eq!(v["isError"], true);
+        assert!(text(&v).contains("`query` is required"), "{v}");
+    }
+
+    #[tokio::test]
+    async fn search_leaves_out_documents_that_are_switched_off() {
+        let fx = fx().await;
+        let (_, ops) = human(&fx, "POST", "/projects", json!({"name": "ops"})).await;
+        let (_, app) = human(&fx, "POST", "/projects", json!({"name": "app"})).await;
+        human(&fx, "POST", "/documents", json!({"title": "Company quokka"})).await;
+        human(
+            &fx,
+            "POST",
+            "/documents",
+            json!({"title": "Ops quokka", "project_id": ops["id"]}),
+        )
+        .await;
+        let titles = async || {
+            let (_, v) = call(&fx, &fx.token, "search", json!({"query": "quokka"})).await;
+            assert_eq!(v["isError"], false, "{v}");
+            let hits: Value = serde_json::from_str(&text(&v)).unwrap();
+            let mut t: Vec<String> = hits["documents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["title"].as_str().unwrap().to_owned())
+                .collect();
+            t.sort();
+            t
+        };
+        assert_eq!(titles().await, ["Company quokka", "Ops quokka"]);
+        let off = |project: &Value| json!({"value": "off", "project_id": project["id"]});
+        human(&fx, "PUT", "/settings/documents", off(&ops)).await;
+        assert_eq!(titles().await, ["Company quokka"]);
+        // Off in the run's own project: no pages at all.
+        let (task, project) = (fx.task.clone(), app["id"].as_str().unwrap().to_owned());
+        fx.st
+            .sched
+            .db()
+            .call(move |c| Ok(c.execute("UPDATE tasks SET project_id=?2 WHERE id=?1", params![task, project])?))
+            .await
+            .unwrap();
+        human(&fx, "PUT", "/settings/documents", off(&app)).await;
+        assert!(titles().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_chat_reads_but_does_not_change_work() {
         let fx = fx().await;
         let (token, hash) = crate::auth::new_token();
@@ -3256,13 +3381,38 @@ pub(crate) mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["get_task", "get_comments", "approve", "read_knowledge"]);
+        assert_eq!(
+            names,
+            ["get_task", "get_comments", "search", "approve", "read_knowledge"]
+        );
         let (_, v) = call(&fx, &token, "comment", json!({"body": "x", "task_id": fx.task})).await;
         assert!(text(&v).contains("Not available in a chat"), "{v}");
         let (_, v) = call(&fx, &token, "get_task", json!({"task_id": fx.task})).await;
         assert_eq!(v["isError"], false, "{v}");
         let (_, v) = call(&fx, &token, "read_knowledge", json!({})).await;
         assert_eq!(v["isError"], false, "{v}");
+        let (_, v) = call(&fx, &token, "search", json!({"query": "main"})).await;
+        assert_eq!(v["isError"], false, "{v}");
+        assert!(text(&v).contains(&fx.task), "a chat has no own task to skip: {v}");
+        // The company's switch is the chat's own: off there hides every page, whatever a project says.
+        let (_, ops) = human(&fx, "POST", "/projects", json!({"name": "ops"})).await;
+        let on = json!({"value": "on", "project_id": ops["id"]});
+        human(&fx, "PUT", "/settings/documents", on).await;
+        human(
+            &fx,
+            "POST",
+            "/documents",
+            json!({"title": "Ops handbook", "project_id": ops["id"]}),
+        )
+        .await;
+        let documents = async || {
+            let (_, v) = call(&fx, &token, "search", json!({"query": "handbook"})).await;
+            let hits: Value = serde_json::from_str(&text(&v)).unwrap();
+            hits["documents"].as_array().unwrap().len()
+        };
+        assert_eq!(documents().await, 1);
+        human(&fx, "PUT", "/settings/documents", json!({"value": "off"})).await;
+        assert_eq!(documents().await, 0);
         let (_, v) = call(
             &fx,
             &token,

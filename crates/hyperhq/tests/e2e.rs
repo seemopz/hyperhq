@@ -249,6 +249,7 @@ async fn smoke_real_claude_success() {
         "create_subtask",
         "propose_plan",
         "read_knowledge",
+        "search",
         "write_knowledge",
         "send_mail",
         "request_approval",

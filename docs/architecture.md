@@ -466,7 +466,7 @@ claude CLI ──stdin──▶ hyperhq mcp-stdio (src/mcp_stdio.rs:45)
                worker mcp_router → RunCaller extractor (src/worker/mcp.rs:54)
                  sha256(token) = runs.token_hash AND runs.status='running'
                  → run id, agent, task, mentioned?, reviewing?, chat?
-               call_tool → dispatch (src/worker/mcp.rs:226) → tool → reuse api::*_as helpers
+               call_tool → dispatch (src/worker/mcp.rs:328) → tool → reuse api::*_as helpers
                          ▼
    {"content":[{"type":"text","text":…}],"isError":false|true}  ──stdout──▶ CLI
 ```
@@ -477,16 +477,16 @@ claude CLI ──stdin──▶ hyperhq mcp-stdio (src/mcp_stdio.rs:45)
   is stored, and `finish` sets `token_hash = NULL`, so a token is valid only while its run runs.
 - Tool errors become `isError: true` text the agent can read; `approve` (the CLI's
   `--permission-prompt-tool mcp__hyperhq__approve`) always answers a decision JSON, even on
-  internal errors (`src/worker/mcp.rs:209`). `approve` itself is in `src/worker/approvals.rs`.
+  internal errors (`src/worker/mcp.rs:213`). `approve` itself is in `src/worker/approvals.rs`.
 - The bridge handles one message at a time, so a waiting call (`approve` of a `manual` agent,
   `request_sudo`) holds the run's other HyperHQ calls.
 
-Tools (`src/worker/mcp.rs:125`): `get_task`, `get_comments`, `comment`, `set_status`, `set_title`,
-`create_subtask`, `ask_human`, `propose_agent_change`, `approve`, `report`, `propose_plan`,
-`send_mail`, `request_approval`, `get_approval`, `read_knowledge`, `write_knowledge`. A chat run
-gets only `get_task`, `get_comments`, `read_knowledge`, `approve` (`CHAT_TOOLS`, line 52), and
-`approve` in a chat always denies. `pre_tool_use` and `permission_denied` are for CLI hooks only
-(every run's settings deny them to the model); in a chat they answer `{}`.
+Tools (`src/worker/mcp.rs:127`): `get_task`, `get_comments`, `search`, `comment`, `set_status`,
+`set_title`, `create_subtask`, `ask_human`, `propose_agent_change`, `approve`, `report`,
+`propose_plan`, `send_mail`, `request_approval`, `get_approval`, `read_knowledge`, `write_knowledge`.
+A chat run gets only `get_task`, `get_comments`, `search`, `read_knowledge`, `approve` (`CHAT_TOOLS`,
+line 52), and `approve` in a chat always denies. `pre_tool_use` and `permission_denied` are for CLI
+hooks only (every run's settings deny them to the model); in a chat they answer `{}`.
 
 `ask_human` takes 2–4 `options` (`label` of at most 40 characters without `@`, optional
 `consequence`) and then needs `recommended`, an index from 0. The thread comment lists them and
@@ -789,7 +789,7 @@ refuses while stopping, for a paused agent or an exhausted agent/company budget,
 |---|---|
 | A | Session cookie (`HttpOnly`, `SameSite=Lax`, `Secure`), `csrf_ok` (writes are `application/json`, or `application/octet-stream` for `PUT` uploads; both need a CORS preflight cross-site, which is never granted; `Origin` must match `Host`), login throttle, argon2 (`src/auth.rs`, `src/front.rs`). |
 | B | Workers accept a person's identity only with the front's secret, whose sha256 they learn from `front.sock` (`WorkerState::is_front_secret`, `src/worker/api.rs:50`). Needed because agent processes share the worker's OS user. Service keys are checked against `service_keys` and limited to `KEY_ROUTES`. |
-| C | Run tokens valid only while the run is `running`; tools act as the agent and `may_write` (`src/worker/mcp.rs:195`) limits writes to the run's task, its sub-tasks and tasks the agent created; mentioned runs may only read and comment in that thread. Reads (`get_task`, `get_comments`, `read_knowledge`, `list_inbox`, `get_approval`) are not limited to the agent's own task: they go through `authz::visible` as the agent (§7.6), which is open in v1. |
+| C | Run tokens valid only while the run is `running`; tools act as the agent and `may_write` (`src/worker/mcp.rs:283`) limits writes to the run's task, its sub-tasks and tasks the agent created; mentioned runs may only read and comment in that thread. Reads (`get_task`, `get_comments`, `search`, `read_knowledge`, `list_inbox`, `get_approval`) are not limited to the agent's own task: they go through `authz::visible` as the agent (§7.6), which is open in v1. |
 | D | bubblewrap plan (§6.4), `.claude/` masks, secrets only in the run's private dir, hardened git, `O_NOFOLLOW` for result files and memory files, symlink-safe cleanup. |
 | E | One OS user and one 0700 directory per company; the front cannot read company dirs (`InaccessiblePaths`); `speaks_for` on `front.sock`; notifications from a worker only reach that company's members (`src/notify.rs:559`). |
 
@@ -1135,6 +1135,8 @@ script ran again.
 An agent on a remote runner (a macOS VM) calls `request_sudo(command, reason)`. Root's commands
 never go through the runner, whose user and token runs may reach.
 
+- **Who may ask**: only a run working on a task for its assignee. Mention, review and triage runs
+  do not get the tool, also with "agents may sudo": a later decision could not wake them.
 - **What a yes covers**: one run of one command text, for this agent, task and runner, within 24
   hours. It does not cover the files the command uses: a run can change a script in its folder
   after the yes, and the inbox says so. Only a person with `ManageCompany` can decide. The command
@@ -1337,7 +1339,7 @@ built UI on `http://localhost:8470` (`dev@example.org` / `development password`,
 
 ### A new MCP tool
 
-1. Add its schema to `mcp::tools()` (`src/worker/mcp.rs:96`) — the description is what the agent
+1. Add its schema to `mcp::tools()` (`src/worker/mcp.rs:127`) — the description is what the agent
    reads.
 2. Add an arm in `dispatch` (line 226). For writes use `writable_task`/`may_write`; refuse
    `caller.mentioned` where a mentioned run must not act; reuse `api::create_task_as`,

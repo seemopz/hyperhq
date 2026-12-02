@@ -1421,7 +1421,7 @@ impl Scheduler {
         prompt.push_str(&setup.prompt_note);
         if remote.is_some() {
             prompt.push_str(briefing::MAC_NOTE);
-            if !super::mcp::mentioned(&run.trigger) {
+            if !super::mcp::mentioned(&run.trigger) && !matches!(run.trigger.as_str(), "review" | "triage") {
                 prompt.push_str(briefing::SUDO_NOTE);
             }
         }
@@ -2679,7 +2679,7 @@ mod tests {
         let found = |s: &Arc<Scheduler>, q: &'static str| {
             let s = s.clone();
             async move {
-                s.db.call(move |c| super::super::search::query(c, q, |_| true))
+                s.db.call(move |c| super::super::search::query(c, q, None, |_| true))
                     .await
                     .unwrap()
                     .results
