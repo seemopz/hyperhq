@@ -323,6 +323,26 @@ Xcode on the host is not copied into the VM in this change (the default image ha
 change does: stream it (`tar | ssh 'sudo tar -x'`); a `--dir` share breaks Xcode's symlinks
 (tested).
 
+**As built (S6, 2026-12-02)** – where it differs from the list above:
+
+- Owner's decisions: SIP is not required, `setup` says when it is off; macOS' automatic updates in
+  the VM are switched off (a new macOS comes with `upgrade --image`); there is no `mac sudo` (the
+  client has no admin credential; the switch comes with the runners page); Tart is the client's own
+  pinned copy.
+- The client's key goes into the VM through `tart exec` (guest agent), so the image's default
+  password is not used. After that, SSH reads keys from a root-owned file, runs no `~/.ssh/rc`, and
+  `admin`'s `~/.zshenv` is locked with `chflags schg`: both run before the client's commands, which
+  carry `admin`'s password.
+- `runner.log` is truncated by the runner above 10 MB. `newsyslog` renames the file, which launchd
+  keeps writing to.
+- The CLI is the npm package's native binary, checked against the registry's checksum and unpacked
+  by root. No `npm` runs as root (Homebrew's files belong to `admin`).
+- The privacy step takes no test screenshot, and `setup` runs no self-test that reports "ready":
+  neither can be done from outside the launcher yet.
+- `reset` cannot make the runner upload; it lists unpushed and uncommitted work, says when a run is
+  active and that results which did not reach HyperHQ are lost, and deletes only after a typed `yes`.
+- `open` prints how to get the password instead of handing it to Screen Sharing.
+
 ### Inside the VM
 
 ```

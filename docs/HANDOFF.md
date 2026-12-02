@@ -12,7 +12,7 @@ State on 2026-12-02.
 
 ## Merged from 2026-11-29 to 2026-12-02
 
-- **Mac remote runner** (TODO item 7), slices S1 to S5: remote runs and pairing (#113, #115, #116), the `hyperhq runner` program (#117), Seatbelt per run (#118), fixes from the VM spike, launcher, cleanup and macOS release (#121, #122), sudo approvals with a root helper (#124). Design and plan: `docs/superpowers/specs/2026-11-20-mac-remote-runner-design.md`, `docs/superpowers/plans/2026-11-22-mac-remote-runner.md`; VM results in `docs/spikes/mac-runner-vm.md`. Open: S5 leftovers, S5b (click command), S6 (`hyperhq mac`), S7 (runners page and docs).
+- **Mac remote runner** (TODO item 7), slices S1 to S5: remote runs and pairing (#113, #115, #116), the `hyperhq runner` program (#117), Seatbelt per run (#118), fixes from the VM spike, launcher, cleanup and macOS release (#121, #122), sudo approvals with a root helper (#124). Design and plan: `docs/superpowers/specs/2026-11-20-mac-remote-runner-design.md`, `docs/superpowers/plans/2026-11-22-mac-remote-runner.md`; VM results in `docs/spikes/mac-runner-vm.md`. S5b (#138) and the S5 open points (#139) followed. S6 (`hyperhq mac`) is on branch `feat/mac-client`, tested with fake tools only: run the VM checks (plan 6.8) with the owner before relying on it. Open: S7 (runners page and docs).
 - **Telegram**: gate, agent-change and delivery-review buttons, answering without a reply, chat with an agent (#114, #119, #120); the poll offset is persisted (#123).
 - **Web and notifications**: blocked agents on avatars (#123), decision cards for `ask_human` (#125), sub-task notices through the coordinator (#126).
 - **Chat**: a chat start whose request is dropped now finishes (#127).

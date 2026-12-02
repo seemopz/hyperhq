@@ -63,6 +63,7 @@ admin subcommands, plus a React single-page app served by the front.
 | `claude` CLI (one per task run or live chat) | the worker (`src/run/supervisor.rs:127`) | `hq-<slug>`, inside bubblewrap when `sandbox = "bwrap"` | The agent | `src/adapter/claude.rs` |
 | `hyperhq mcp-stdio` | the CLI, from the run's `mcp.json` | same as the CLI, inside the sandbox | Bridges MCP JSON-RPC on stdio to the worker's MCP socket; needs no config file (`src/main.rs:152`) | `src/mcp_stdio.rs` |
 | `hyperhq ui …` | an agent in a run on a macOS runner | same as the CLI, inside the sandbox | Reads, clicks and types in apps through the Accessibility API, with the launcher's grant; execs the Swift helper `hyperhq-ui` next to it, because `unsafe` is forbidden in Rust (design `docs/superpowers/specs/2026-12-02-mac-runner-ui-design.md`) | `mac/ui/` |
+| `hyperhq mac …` | the owner, on their own Mac | the owner (never root) | Creates the Tart VM, installs the runner, launcher and root helper in it over SSH, pairs it (with `fresh_vm` the server unbinds the runner's tasks; `GET runner/cli` names the CLI to install), opens its screen, starts, stops, resets and removes it. State in `~/.config/hyperhq/mac/<vm>/`, the VM's password in the login keychain | `src/mac/` |
 | `hyperhq admin …` | an operator | `hyperhq` or root (see §9) | Users, the company, CLI versions, update/rollback, snapshots, skill import | `src/main.rs:43`, `src/ops.rs`, `src/cli.rs` |
 
 Logs go to stderr for every role (`src/main.rs:145`), because stdout is the JSON-RPC channel of

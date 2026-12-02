@@ -50,7 +50,7 @@ Each slice is one branch and one PR, in this order. Slices S1–S3 are proven by
 | S3 | `feat/runner-binary` | `hyperhq runner` (OS-neutral): poll loop, run dir, clone, spawn, stream, control, exit, uploads, 120 s rule, cleanup. E2E against the real front with `fake-claude` and `--no-sandbox`. | 1.5 d |
 | S4 | `feat/runner-seatbelt` | `seatbelt_profile`, `sandbox-exec` launch, self-check, CLI version report, post-run process cleanup, briefing notes, macOS CI job, release asset + `HyperHQ Runner.app`. | 1.5 d |
 | S5 | `feat/runner-sudo` | `request_sudo` MCP tool, approval, root helper (`hyperhq runner --root`, own token), "agents may sudo". | 1.5 d |
-| S6 | `feat/mac-client` | `hyperhq mac setup|open|start|stop|pause|status|reset|upgrade|remove|sudo|password`, Softnet, privacy step. Tested against fake `tart`/`ssh`/`security` scripts. | 2.5 d |
+| S6 | `feat/mac-client` | `hyperhq mac setup|open|start|stop|pause|status|reset|upgrade|remove|password`, Softnet, privacy step. Tested against fake `tart`/`ssh`/`security` scripts. | 2.5 d |
 | S7 | `feat/runners-page` | Runners page (add/pairing code, pause, revoke, sudo, show password, open screen), docs (`architecture.md`, `ops/README.md`, `manual.md`), TODO follow-ups. | 1 d |
 
 Total ≈ 12 days plus the spike on `hq-ios`. Until S7, pairing on the real VM goes through the API (`POST runners`).
@@ -954,13 +954,15 @@ From the spike:
 - **Shell commands:** the client uses absolute paths and no login shell in the VM. The login PATH
   lists `~/Library/pnpm`, which runs can write, before the system folders.
 
-### Open decisions (owner, before the tasks they block)
+### Decisions (owner, 2026-12-02)
 
-- **D1 SIP** (Task 6.3): require it, or only show it in `status`.
-- **D2 Guest updates** (Task 6.3): setup switches the VM's automatic macOS updates off, or leaves them.
-- **D3 `sudo on|off`** (Task 6.5): the client has no admin credential (service keys may only write
-  tasks, the runner token must not change settings). Where is the switch?
-- **D4 Tart** (Task 6.2): own pinned copy in `~/Applications` (spec), or the owner's Homebrew one.
+- **D1 SIP:** not required. `setup` and `status` say when it is off. TODO: try the runner with SIP on.
+- **D2 Guest updates:** `setup` switches the VM's automatic checks, downloads and installs off. A
+  new macOS comes with `upgrade --image` (a new VM).
+- **D3 `sudo on|off`:** not part of the client (it has no admin credential). The switch is on the
+  runners page (S7).
+- **D4 Tart:** the client's own pinned copy in `~/Applications`, whatever else is installed. VMs and
+  images in `~/.tart` are shared with it.
 
 ### Rules for this slice
 
@@ -1008,7 +1010,7 @@ Softnet sudo rule: `<user> ALL=(root) NOPASSWD: /usr/local/libexec/hyperhq/softn
 **Files:** `mac/setup.rs`, new `tests/mac.rs`.
 `hyperhq mac setup --server <url> [--image xcode|base] [--cpu n] [--memory gb] [--allow-http]`.
 Steps, each with a probe and printed before it runs: check (arm64, macOS ≥ 26, free disk ≥ 20 GB, plus
-the image size if it is not cached) → Tart (D4) → Softnet (asks; remembers a no) → DHCP lease →
+the image size if it is not cached) → Tart (own copy) → Softnet (asks; remembers a no) → DHCP lease →
 `tart pull` → `tart clone` and `tart set --cpu --memory --disk-size 140 --display 1280x800
 --display-refit` (a VM that exists is kept and not resized) → LaunchAgent
 `dev.hyperhq.vm.<vm>` (`RunAtLoad`, no `KeepAlive`) → `tart ip <vm> --wait 120`.
@@ -1026,7 +1028,7 @@ Order: `key` (through `tart exec`, so the image's default password is never used
 `/etc/sudoers.d/admin-nopasswd`) → `sshd` (no password logins) → `guest-agent` (root-owned copy in
 `/usr/local/hyperhq/guest/`, daemon points at it; report other files root runs that `admin` can
 change) → `xcode` (xcode image: licence, first launch, SwiftPM sandbox defaults) → `locale` (time zone,
-keyboard layout of the Mac) → `updates` (D2) → SIP (D1) → `files` (binary, `hyperhq-procs`,
+keyboard layout of the Mac) → `updates` (off) → SIP (reported only) → `files` (binary, `hyperhq-procs`,
 `hyperhq-ui`, launcher when its version differs, both plists, `/usr/local/hyperhq` root-owned; from
 the folder of the running binary, streamed into a root `tar`, no staging folder `admin` can write).
 `runner.log`: **instead of `newsyslog`** (it cannot make launchd reopen the file) the runner truncates
@@ -1052,7 +1054,7 @@ Print the Xcode "External Agent Access: Never" step.
 **Files:** `mac/control.rs`.
 `open [--window]` (marker first; without it, no screen), `start [--window]`, `stop` (shutdown inside,
 wait for `stopped`, disable the LaunchAgent), `pause` (`tart suspend`), `status` (VM, IP, Softnet,
-runner, root helper, current runs, SIP, free disk, last log lines), `password`, `sudo on|off` (D3).
+runner, root helper, current runs, SIP, free disk, last log lines), `password`.
 - [ ] Tests: `open_without_the_marker_opens_nothing`, `stop_shuts_down_from_inside`, status shows a
   stopped helper and a declined Softnet.
 
