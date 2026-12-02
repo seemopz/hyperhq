@@ -627,7 +627,7 @@ mod tests {
             }
             assert!(!sent, "SIG{signal} reached a process outside the sandbox");
         }
-        // TERM comes last: it ends even a stopped process at once, and a later signal could miss it.
+        // TERM last: on macOS it ends a stopped process at once, so a later CONT could find none.
         let own =
             sh("/bin/sleep 30 & kill -STOP $! && kill -CONT $! && kill -TERM $! && wait $!; test $? = 143".into());
         assert!(

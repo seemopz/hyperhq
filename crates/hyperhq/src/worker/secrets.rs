@@ -1,7 +1,6 @@
 //! Encrypted company secrets (spec §7, §9). XChaCha20-Poly1305 with a per-company key file; the
 //! secret's name is bound to its ciphertext as associated data, so values cannot be swapped.
 
-use std::collections::HashSet;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -141,6 +140,14 @@ pub fn list(c: &Connection) -> anyhow::Result<Vec<SecretInfo>> {
         .collect::<Result<_, _>>()?)
 }
 
+pub fn exists(c: &Connection, name: &str) -> anyhow::Result<bool> {
+    Ok(
+        c.query_row("SELECT EXISTS(SELECT 1 FROM secrets WHERE name=?1)", [name], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
 pub fn delete(c: &Connection, name: &str, who: Who) -> anyhow::Result<bool> {
     let n = c.execute("DELETE FROM secrets WHERE name=?1", [name])?;
     // A later secret of the same name starts without grants.
@@ -196,15 +203,13 @@ pub fn locked_name(name: &str, may_merge: bool) -> &str {
 /// Name/value pairs for a run's environment.
 pub type EnvVars = Vec<(String, String)>;
 
-/// Writes the listed secrets for one run as files in a fresh 0700 directory (mode 0600 each). Only
-/// secrets in `granted` (org model §7: granted to the task's department or project) are handed
-/// out; the CLI credential is not among them (the worker chooses it). Missing and ungranted
-/// secrets are reported, not fatal.
+/// Writes `names`, the secrets granted to one run (`grants::for_run`), as files in a fresh 0700
+/// directory (mode 0600 each). Worker-only ones are refused even if granted; the CLI credential is
+/// among those (the worker chooses it). What is not written is returned, not fatal.
 pub fn materialize(
     vault: &Vault,
     c: &Connection,
     names: &[String],
-    granted: &HashSet<String>,
     dir: &Path,
     who: Who,
     may_merge: bool,
@@ -213,7 +218,7 @@ pub fn materialize(
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     let mut missing = Vec::new();
     for name in names {
-        if !granted.contains(name) || !valid_name(name) || worker_only(c, name)? {
+        if !valid_name(name) || worker_only(c, name)? {
             missing.push(name.clone());
             continue;
         }
@@ -283,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn materialize_writes_only_listed_secrets() {
+    fn materialize_writes_only_the_given_secrets() {
         let dir = tempfile::tempdir().unwrap();
         let vault = Vault::open(&dir.path().join("k")).unwrap();
         let c = open_memory(COMPANY_MIGRATIONS).unwrap();
@@ -297,24 +302,20 @@ mod tests {
             "github:token".to_owned(),
             "CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
             "nope".to_owned(),
-            "mail:password".to_owned(),
         ];
-        // Listed by the agent but not granted: `mail:password`. The CLI credential is never handed
-        // out by listing it, granted or not: the worker chooses it.
-        let granted = HashSet::from([
-            "github:token".to_owned(),
-            "nope".to_owned(),
-            "CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
-        ]);
+        // The CLI credential is never handed out, granted or not: the worker chooses it.
         let run = Who {
             kind: "agent",
             id: "a1",
         };
-        let missing = materialize(&vault, &c, &names, &granted, &out, run, true).unwrap();
-        assert_eq!(missing, ["CLAUDE_CODE_OAUTH_TOKEN", "nope", "mail:password"]);
+        let missing = materialize(&vault, &c, &names, &out, run, true).unwrap();
+        assert_eq!(missing, ["CLAUDE_CODE_OAUTH_TOKEN", "nope"]);
         assert!(!out.join("CLAUDE_CODE_OAUTH_TOKEN").exists());
         assert_eq!(std::fs::read_to_string(out.join("github:token")).unwrap(), "ghp");
-        assert!(!out.join("mail:password").exists(), "ungranted secret not written");
+        assert!(
+            !out.join("mail:password").exists(),
+            "a secret not asked for is not written"
+        );
         let reads: i64 = c
             .query_row("SELECT COUNT(*) FROM audit WHERE action='secret.read'", [], |r| {
                 r.get(0)
@@ -337,21 +338,20 @@ mod tests {
         let vault = Vault::open(&dir.path().join("k")).unwrap();
         vault.put(&c, "GITHUB_TOKEN", "can-merge", Who::SYSTEM).unwrap();
         let names = vec!["GITHUB_TOKEN".to_owned()];
-        let granted = &HashSet::from(["GITHUB_TOKEN".to_owned(), "MAIL_SMTP_URL".to_owned()]);
         // No twin yet: the merging token is not handed out instead.
-        let missing = materialize(&vault, &c, &names, granted, &dir.path().join("r1"), Who::SYSTEM, false).unwrap();
+        let missing = materialize(&vault, &c, &names, &dir.path().join("r1"), Who::SYSTEM, false).unwrap();
         assert_eq!(missing, names);
         vault.put(&c, "MAIL_SMTP_URL", "smtps://u:p@mail", Who::SYSTEM).unwrap();
         let smtp = vec!["MAIL_SMTP_URL".to_owned()];
-        let missing = materialize(&vault, &c, &smtp, granted, &dir.path().join("r0"), Who::SYSTEM, true).unwrap();
+        let missing = materialize(&vault, &c, &smtp, &dir.path().join("r0"), Who::SYSTEM, true).unwrap();
         assert_eq!(missing, smtp, "the mail access never reaches a run");
         vault.put(&c, "GITHUB_TOKEN_NO_MERGE", "no-merge", Who::SYSTEM).unwrap();
-        materialize(&vault, &c, &names, granted, &dir.path().join("r2"), Who::SYSTEM, false).unwrap();
+        materialize(&vault, &c, &names, &dir.path().join("r2"), Who::SYSTEM, false).unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join("r2/GITHUB_TOKEN")).unwrap(),
             "no-merge"
         );
-        materialize(&vault, &c, &names, granted, &dir.path().join("r3"), Who::SYSTEM, true).unwrap();
+        materialize(&vault, &c, &names, &dir.path().join("r3"), Who::SYSTEM, true).unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join("r3/GITHUB_TOKEN")).unwrap(),
             "can-merge"

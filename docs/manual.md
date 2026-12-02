@@ -246,7 +246,7 @@ Notices show a kind, a message, a count if it happened several times, **Open tas
 | **auth failure** | A stored credential was refused: runs use the next one and try the refused one again every 30 minutes, and the notice names both. With none left, or when the CLI's own login expired, the task is `blocked`. | If it stays refused, an admin replaces the credential (see [Claude access](#claude-access)); a blocked task is then reopened. |
 | **credential exhausted** | A run found the credit of an API key used up. The notice says which credential runs use now, or that none is left and runs wait. | Add credit and click **Use again** under [Claude access](#claude-access) (or on the department's page), or add another credential. |
 | **connector missing** | A connector an agent should get is not available. | An admin fixes the connector or the agent. |
-| **secret not granted** | An agent lists a secret that the task's department or project was not granted. The run started without it. | An admin grants it on the department's page under **secrets and connectors** (see [Grants](#grants)), or removes it from the agent. |
+| **secret not granted** | A run started without a secret: the agent lists one that is not granted to it or does not exist, or it should get `GITHUB_TOKEN` and the merge-less twin is missing. The notice says which. | An admin sets or grants the secret (see [Secrets](#secrets)), or removes it from the agent. |
 | **dependency cancelled** | A task this one waits for was cancelled. This task is `blocked`. | Remove the dependency or cancel this task. |
 | **assignee without rights** | A person's rights changed and they can no longer work on this task. | Reassign the task. |
 | **member left** | A member was removed. Their personal agents were paused. | Reassign their open tasks. |
@@ -463,7 +463,7 @@ Report what you changed and why.
 | `reports_to` | no | An agent or member name | Places the agent in the org chart. Loops are refused. |
 | `connectors` | no | Names from the company's connectors | MCP servers the agent's runs get. |
 | `skills` | no | Names from the company's skills | Skills each run gets a copy of. |
-| `secrets` | no | Secret names | Secrets the runs receive (see [Secrets](#secrets)). |
+| `secrets` | no | Secret names | Secrets the agent expects. The list delivers nothing by itself: grants do (see [Secrets](#secrets)). |
 | `hosts` | no | Remote host labels (`a-z`, `0-9`, `-`) | The agent works on these machines over SSH (e.g. `[xcode]` for a Mac). Its runs start only while a host with each label is reachable, not paused and has room; the run gets `ssh -F "$HYPERHQ_SSH_CONFIG" <label>`. Admins set hosts up under Admin → Remote hosts. |
 | `permissions` | no | `may_*: true/false`, default all `false` | See [Rights](#rights-may_). |
 | `limits.silence_timeout_min` | no | minutes, default `10`, `0` = off | A run with no output this long is stopped. |
@@ -805,7 +805,7 @@ A department's page has:
 - **inbox**: tasks handed to the department that nobody has been given yet. Pick a project and **give to…** an agent or person of the department. Anyone with write right can do this, not only the lead.
 - **budget this month** and **runs at once**: the department's token budget (see [Costs](#9-costs-and-budgets)) and how many of its tasks agents may work on at the same time. Without a limit of its own only the company's limit applies. A run over the limit waits; other departments' runs still start.
 - **people**, **agents**, **projects**: who and what belongs to it.
-- **secrets and connectors**: what the department was granted (see [Grants](#grants)).
+- **secrets and connectors**: what the department was granted (see [Secrets](#secrets) and [Grants](#grants)).
 - **routines**: see below.
 
 What admins do:
@@ -818,14 +818,31 @@ What admins do:
 
 ### Grants
 
-A secret or connector reaches a run only if an admin **granted** it to the task's department or project. An agent's `secrets:` and `connectors:` lists say what the agent wants; the grants say what the department or project may use. A run gets what is in both.
+Secrets and connectors reach a run only if an admin **granted** them, in two different ways.
+
+**Secrets**: the grant alone delivers. An admin picks who gets the secret:
+
+| Recipient | Who gets it | When |
+|---|---|---|
+| everyone | every company agent | tasks and chats |
+| a department | the agents of that department | tasks of that department only, not chats |
+| an agent | that agent | tasks and chats |
+
+- Recipients add up. Pick them on the secret under **Secrets**; a department can also be granted on its page, an agent on the agent's page. Projects take no secrets.
+- Personal agents get only secrets granted to them directly.
+- An agent working on another department's task gets neither its own department's secrets nor that department's.
+- An agent's `secrets:` list delivers nothing by itself. When an admin saves an agent (form, `AGENT.md`, restoring a revision, applying an agent's proposal), names added to the list are granted to that agent and removed names lose that grant. Names that cannot be granted are skipped. Lists written by agents or taken from templates grant nothing.
+- The Inbox names the secrets an agent's proposal would grant before you apply it. A proposal whose agent changed after it was filed can only be rejected; this includes agent proposals still open from before this update.
+- Removing an agent's direct grant also removes the name from its list.
+
+**Connectors**: an agent's `connectors:` list says what the agent wants; the grants say what a department or project may use. A run gets what is in both.
 
 1. Open the department's page, or **edit** the project on **Projects**.
-2. Under **secrets and connectors**, pick from **grant a secret…** or **grant a connector…**. It saves at once. **Remove** takes a grant back.
+2. Under **secrets and connectors** (on a project: connectors only), pick from **grant a connector…**. It saves at once. **Remove** takes a grant back.
 
 - A connector brings the secrets it refers to (`secret:NAME`); the list names them. They need no grant of their own, but an agent gets them as secret files only with a secret grant.
 - A connector listed on a project for every run counts as granted to that project.
-- A chat has no task: the grants of the agent's department apply.
+- A chat has no task: for connectors, the grants of the agent's department apply.
 - Something an agent lists without a grant is skipped. A **connector missing** or **secret not granted** notice appears in the inbox.
 - Claude credentials are not granted: the worker picks one per run (see [Claude access](#claude-access)). An agent that lists one under `secrets:` does not get it.
 - Deleting a secret or connector removes its grants.
@@ -941,7 +958,7 @@ Values go in and never come out. Admins manage them.
 
 **delete** removes a secret.
 
-Agents get the secrets their `AGENT.md` lists under `secrets:`, if the task's department or project was granted them (see [Grants](#grants)). Each run gets them as files in a private folder that only this run can read; the agent is told where. Missing and ungranted secrets are skipped.
+Agents get the secrets granted to them, to their department or to everyone (see [Grants](#grants)). Each run gets them as files in a private folder that only this run can read; the agent is told where.
 
 These names have a fixed meaning:
 
@@ -949,7 +966,7 @@ These names have a fixed meaning:
 |---|---|
 | `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_API_KEY_FALLBACK` | Not secrets any more: Claude credentials live under [Claude access](#claude-access). Older installs' values move there when the worker starts. |
 | `GITHUB_TOKEN` | A token that may merge. Only agents with `may_merge` get it. |
-| `GITHUB_TOKEN_NO_MERGE` | The merge-less twin. Agents without `may_merge` that list `GITHUB_TOKEN` get this one under the name `GITHUB_TOKEN`. If it is missing, they get none. |
+| `GITHUB_TOKEN_NO_MERGE` | The merge-less twin. Agents without `may_merge` that are granted `GITHUB_TOKEN` get this one under the name `GITHUB_TOKEN`; it needs no grant of its own for that. If it is missing, they get none. |
 | `MAIL_SMTP_URL`, `MAIL_FROM` | Used to send mail drafts people approved, e.g. `smtps://user:password@mail.example.org:465`. Runs never get them. |
 | `NEXTCLOUD_MIRROR_PASSWORD` | The Nextcloud mirror's app password. Runs never get it. |
 
@@ -1087,7 +1104,7 @@ Open **System** in the admin block of the navigation (`#/admin/system`). Each pa
 - **A briefing**: the mission and goal chain, the task, the last 10 comments and what to do at the end (set the status), capped at 32 KB. Older comments are fetched with `get_comments`.
 - **A task folder.** In a repository project it is the task's own clone. In a folder project the folder is linked in.
 - **A `results/` folder** for files meant for people.
-- **Its secrets, skills and connectors**, as listed in its `AGENT.md`.
+- **Its secrets**, as granted (see [Grants](#grants)), and **its skills and connectors**, as listed in its `AGENT.md`.
 - **Its memory**, one folder per agent, kept between runs.
 - **HyperHQ's tools** over MCP (below). They act as the agent, limited to its run's task, that task's sub-tasks, and tasks it created.
 

@@ -31,7 +31,7 @@ The instance runs one company, `home`. There is no separate test company: the fi
 
 ## 3. Homelab agents
 
-1. Rebuild each homelab agent from its Paperclip definition by hand (AGENT.md), with budgets and `may_*` rights no wider than in Paperclip. Secrets go in as company secrets and are granted to the department (Team → Departments); `GITHUB_TOKEN_NO_MERGE` for agents without `may_merge`.
+1. Rebuild each homelab agent from its Paperclip definition by hand (AGENT.md), with budgets and `may_*` rights no wider than in Paperclip. Secrets go in as company secrets and are given to a department or agent (Admin → Integrations → Secrets & keys); `GITHUB_TOKEN_NO_MERGE` for agents without `may_merge`.
 2. Projects with their repositories or folders; routines (cron) re-entered and **left disabled**.
 3. People: members, roles, departments and their leads; notification channels per person.
 4. Optional mirrors: Deck board and documents folder (`Admin → Nextcloud mirror`).

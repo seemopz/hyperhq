@@ -1,20 +1,22 @@
 import { co } from "../../api";
 import { usePoll } from "../../poll";
 import { Button, ErrorLine, useAction, useShell } from "../common";
-import { connectorSecrets, grantsOf, isCredential, type Connector, type Grant, type Secret } from "./model";
+import { connectorSecrets, grantable, grantsOf, type Connector, type Gate, type Grant, type Secret } from "./model";
 
-/// What a department or project may use: a run gets a secret or connector of its agent only if its task's
-/// department or project was granted it. Admins grant and remove; a change saves at once.
+/// What a department (secrets and connectors) or a project (connectors) was granted. Admins grant and
+/// remove; a change saves at once.
 export function Grants({ scope, id }: { scope: "department" | "project"; id: string }) {
   const admin = useShell().role === "admin";
   const { data, error, reload } = usePoll(
     async () => {
-      const [grants, connectors, secrets] = await Promise.all([
+      const secretsHere = admin && scope === "department";
+      const [grants, connectors, secrets, gates] = await Promise.all([
         co("GET", "/grants") as Promise<Grant[]>,
         co("GET", "/connectors") as Promise<Connector[]>,
-        admin ? (co("GET", "/secrets") as Promise<Secret[]>).catch(() => [] as Secret[]) : [],
+        secretsHere ? (co("GET", "/secrets") as Promise<Secret[]>).catch(() => [] as Secret[]) : [],
+        secretsHere ? (co("GET", "/gates") as Promise<Gate[]>).catch(() => [] as Gate[]) : [],
       ]);
-      return { grants, connectors, secrets };
+      return { grants, connectors, secrets, gates };
     },
     0,
     [scope, id],
@@ -31,13 +33,15 @@ export function Grants({ scope, id }: { scope: "department" | "project"; id: str
   return (
     <div className="stack gap2">
       <p className="muted">
-        A run gets a secret or connector of its agent only if the task's department or project was granted it.
+        {scope === "department" && "A secret granted here reaches this department's agents only in its tasks, not in chats; personal agents never get it. "}
+        An agent gets a connector it lists only if the task's department or project was granted it.
         A connector brings the secrets it refers to.
       </p>
       <ErrorLine error={error ?? act.error} />
-      {data && (["secret", "connector"] as const).map((kind) => {
+      {data && (scope === "department" ? ["secret", "connector"] : ["connector"]).map((kind) => {
         const has = grantsOf(data.grants, scope, id, kind);
-        const free = (kind === "secret" ? data.secrets : data.connectors).map((x) => x.name).filter((n) => !has.includes(n) && !isCredential(n));
+        const all = kind === "secret" ? data.secrets.filter((x) => grantable(x.name, data.gates)) : data.connectors;
+        const free = all.map((x) => x.name).filter((n) => !has.includes(n));
         return (
           <div key={kind} className="stack gap2" role="group" aria-label={`Granted ${kind}s`}>
             {has.length === 0 && <span className="co-line muted">No {kind}s granted.</span>}

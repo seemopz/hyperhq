@@ -254,6 +254,13 @@ suite("inbox entries", () => {
     expect([change.label, change.yes, change.title]).toEqual(["Agent change", "Apply", "lead proposes a change to scout"]);
     expect([fresh.label, fresh.yes, fresh.title]).toEqual(["New agent", "Create", "lead proposes a new agent scribe"]);
   });
+  it("warns which secrets applying a proposal grants and confirms exactly those", async () => {
+    const prop = { id: "p", from: "lead", target: "scout", agent_md: "", reason: "r", status: "pending" };
+    const [plain, grants] = toEntries({ ...none, proposals: [{ ...prop, grants: [] }, { ...prop, grants: ["A", "B"] }] }, call);
+    expect([plain.warn, grants.warn]).toEqual([undefined, "Apply also grants this agent the secrets: A, B"]);
+    await grants.decide!(true, "");
+    expect(calls.pop()).toEqual(["POST", "/proposals/p/decide", { apply: true, grants: ["A", "B"] }]);
+  });
 });
 
 suite("nav", () => {

@@ -230,7 +230,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `service_keys` | 005 | Scoped API keys: name, scopes JSON, `sha256(token)`, last used, revoked. |
 | `approvals` | 006 | CLI permission prompts waiting for / decided by a person, keyed per task by `sha256(agent, tool, input)`. |
 | `sudo_commands` | 035 | Commands agents on a runner ask to run as root (§8.10): the runner, the run that asked last, the state (`asked`, `parked`, `ready`, `running`, `done`) and the result. Same id as its `approvals` row, which holds the yes or no. |
-| `proposals` | 006 | Proposed AGENT.md changes waiting for a person. |
+| `proposals` | 006, 038 | Proposed AGENT.md changes waiting for a person; `base_rev` is the target's newest revision when filed. |
 | `secrets` | 007 | Encrypted secrets: name, nonce, ciphertext. |
 | `budgets` | 008 | Monthly token budgets per project, per department or for the company (agent budgets live in AGENT.md). |
 | `routines` | 009 | Cron/manual/webhook routines: task template, overlap policy, `webhook_hash`, `enabled`, next/last fire; `pass_body` (037). |
@@ -241,7 +241,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `template_sources`, `template_approvals` | 016 | Git sources of agent templates pinned to a commit; templates approved for personal agents. |
 | `notifications` | 017, 032 | Outbox of messages to people (written with the inbox item); `ref_id` names the item it is about (approval, plan, mail, gate request, harmless proposal or held task; for a question with options `<inbox id>:<updated_ms>`, which is that wording of it), so Telegram can offer buttons. |
 | `connectors` | 018 | Connector library (MCP servers) as JSON. |
-| `grants` | 018 | What a department or project may use: `(scope, scope_id, kind, name)` with scope `department`/`project` and kind `secret`/`connector`. |
+| `grants` | 018, 038 | Who gets what: `(scope, scope_id, kind, name)`. Kind `secret` with scope `company`/`department`/`agent`, kind `connector` with scope `department`/`project`. |
 | `mails` | 019 | Agent mail drafts and their fate (`draft`/`sending`/`sent`/`discarded`). |
 | `gates`, `gate_requests` | 020 | External approval gates and requests sent to them. |
 | `nextcloud_config`, `deck_boards`, `deck_cards` | 021, 024 | Deck mirror configuration and card ↔ task mapping with fingerprints. |
@@ -318,7 +318,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/worker/sudo.rs` | Commands as root on a runner (§8.10): `request_sudo`, its wait, what the root helper fetches and reports. The helper itself is `src/runner/root.rs`. |
 | `src/worker/hosts.rs` | Remote hosts (§8.9): table and validation, the in-memory `Board` (health, which run holds which host, `claim`/`release`), the run's ssh files, key generation, the probe loop. |
 | `src/worker/skills.rs` | Skill library; copy an agent's skills into the run's private dir. |
-| `src/worker/grants.rs` | Grants of secrets and connectors to departments and projects; `for_run` gives what one run may receive. |
+| `src/worker/grants.rs` | Grants of secrets (everyone, department, agent) and connectors (department, project); `for_run` gives what one run may receive. |
 | `src/worker/gates.rs` | External approval gates (`docs/approval-gate-interface.md`): submit, poll, decide, store credentials. |
 | `src/worker/mail.rs` | Agent mail drafts and sending them after a person decides. |
 | `src/worker/nextcloud.rs` | Deck board ↔ tasks and WebDAV folder ↔ documents mirror. |
@@ -479,10 +479,10 @@ claude CLI ──stdin──▶ hyperhq mcp-stdio (src/mcp_stdio.rs:45)
   `--permission-prompt-tool mcp__hyperhq__approve`) always answers a decision JSON, even on
   internal errors (`src/worker/mcp.rs:157`).
 
-Tools (`src/worker/mcp.rs:96`): `get_task`, `get_comments`, `comment`, `set_status`, `set_title`,
+Tools (`src/worker/mcp.rs:96`): `get_task`, `get_comments`, `search`, `comment`, `set_status`, `set_title`,
 `create_subtask`, `ask_human`, `propose_agent_change`, `approve`, `report`, `propose_plan`,
 `send_mail`, `request_approval`, `get_approval`, `read_knowledge`, `write_knowledge`. A chat run
-gets only `get_task`, `get_comments`, `read_knowledge`, `approve` (`CHAT_TOOLS`, line 40), and
+gets only `get_task`, `get_comments`, `search`, `read_knowledge`, `approve` (`CHAT_TOOLS`, line 40), and
 `approve` in a chat always denies.
 
 `ask_human` takes 2–4 `options` (`label` of at most 40 characters without `@`, optional
@@ -618,9 +618,9 @@ name); with the fallback key the subscription stays first.
    never put in the environment.
 4. **Process setup** (`process_setup`, line 233) in `run-secrets/<run>/` (0700):
    - environment = the worker's allow-listed variables (`PASS_ENV`, `src/worker/mod.rs:38`) plus
-     secrets: the agent's `secrets:` list, limited to what the run's department or the task's
-     project was granted (`grants::for_run`), materialised by `secrets::materialize` (§7.4); an
-     existing secret withheld for lack of a grant files a `secret_not_granted` inbox item; plus
+     secrets: those granted to the run (`grants::for_run`, §7.4), materialised by
+     `secrets::materialize`; the agent's `secrets:` list is only checked against them, and a
+     mismatch files a `secret_not_granted` inbox item; plus
      exactly one Claude credential chosen by `credentials::choose` (§6.2), stored in
      `runs.credential`;
    - in the sandbox a fresh `CLAUDE_CONFIG_DIR` and `HOME` inside the private dir;
@@ -776,7 +776,7 @@ refuses while stopping, for a paused agent or an exhausted agent/company budget,
 |---|---|
 | A | Session cookie (`HttpOnly`, `SameSite=Lax`, `Secure`), `csrf_ok` (writes are `application/json`, or `application/octet-stream` for `PUT` uploads; both need a CORS preflight cross-site, which is never granted; `Origin` must match `Host`), login throttle, argon2 (`src/auth.rs`, `src/front.rs`). |
 | B | Workers accept a person's identity only with the front's secret, whose sha256 they learn from `front.sock` (`WorkerState::is_front_secret`, `src/worker/api.rs:50`). Needed because agent processes share the worker's OS user. Service keys are checked against `service_keys` and limited to `KEY_ROUTES`. |
-| C | Run tokens valid only while the run is `running`; tools act as the agent and `may_write` (`src/worker/mcp.rs:195`) limits writes to the run's task, its sub-tasks and tasks the agent created; mentioned runs may only read and comment in that thread. Reads (`get_task`, `get_comments`, `read_knowledge`, `list_inbox`, `get_approval`) are not limited to the agent's own task: they go through `authz::visible` as the agent (§7.6), which is open in v1. |
+| C | Run tokens valid only while the run is `running`; tools act as the agent and `may_write` (`src/worker/mcp.rs:195`) limits writes to the run's task, its sub-tasks and tasks the agent created; mentioned runs may only read and comment in that thread. Reads (`get_task`, `get_comments`, `search`, `read_knowledge`, `list_inbox`, `get_approval`) are not limited to the agent's own task: they go through `authz::visible` as the agent (§7.6), which is open in v1. |
 | D | bubblewrap plan (§6.4), `.claude/` masks, secrets only in the run's private dir, hardened git, `O_NOFOLLOW` for result files and memory files, symlink-safe cleanup. |
 | E | One OS user and one 0700 directory per company; the front cannot read company dirs (`InaccessiblePaths`); `speaks_for` on `front.sock`; notifications from a worker only reach that company's members (`src/notify.rs:559`). |
 
@@ -807,7 +807,7 @@ API, and `speaks_for`/the member filter keep it from other companies on `front.s
 | **Approvals** | Tool use that the CLI's permission rules mark `ask` goes to `mcp__hyperhq__approve` (`src/worker/mcp.rs:798`): a pending `approvals` row keyed per task by `sha256(agent, tool, input)`, an inbox item, the task blocked, the run ended. A decision wakes the agent (`approval`); an allowance holds 24 h. `AskUserQuestion` becomes `ask_human`. |
 | **Commands as root** | Only on a remote runner, through `request_sudo` (§8.10). A company admin says yes to one run of one command. Only a `sudo_commands` row makes an approval a sudo request, never its tool name. |
 | **Approval gates** | `request_approval` submits to an external gate (§8.4); the gate's bearer token is worker-only (`secrets::worker_only` checks `gates.token_secret`); the credential is stored encrypted and readable only through `get_approval` by that agent on that task until it expires. |
-| **Agent self-edit** | `propose_agent_change` applies directly only with `may_edit_agents`, for itself or a direct report, and never when `agents::grants_beyond` finds rights, budget or limits beyond the editor's; otherwise a `proposals` row for a person. A new agent (a name no agent has) is always a `proposals` row with no `target_agent_id`, refused when it would get more than its proposer; applying it creates the agent in the proposer's department. |
+| **Agent self-edit** | `propose_agent_change` applies directly only with `may_edit_agents`, for itself or a direct report, and never when `agents::grants_beyond` finds rights, budget or limits beyond the editor's; otherwise a `proposals` row for a person. A new agent (a name no agent has) is always a `proposals` row with no `target_agent_id`, refused when it would get more than its proposer; applying it creates the agent in the proposer's department. A proposal applies only while its target's newest revision is still `base_rev` (else 409; it can still be rejected; none filed before 038 has one), and only if the decision's `grants` names every secret applying would grant (`grants` on `GET /proposals`). |
 | **Delivery to people** | With `review_before_delivery` (default on), a task an agent creates for a person is `held` until the person leading the task's department (else an admin) releases it (`src/worker/api.rs:1183`). |
 | **Plans** | With `plan_approval` (default on), `create_subtask` refuses and managers must use `propose_plan`, decided by a person. The same holds for any agent whose sub-task names another `department`: handing work over needs a plan step. |
 | **Department inbox** | The MCP tools `list_inbox` and `triage` work only for the agent in `departments.lead_agent_id`, and `triage` only on tasks of that department with `triage = 1`, assigning to agents, members and projects of that department. |
@@ -826,11 +826,22 @@ file allows `mcp__hyperhq__*`, so auto mode's classifier never decides on HyperH
 - API: `GET /secrets` lists names only; `PUT/DELETE /secrets/{name}` need `ManageCompany`.
 - Grants (`src/worker/grants.rs`): `GET /grants` (everyone, names only),
   `PUT/DELETE /grants/{scope}/{scope_id}/{kind}/{name}` (`ManageCompany`, audit `grant.add` /
-  `grant.remove`). Only existing, not worker-only secrets and existing connectors can be granted;
-  deleting a secret, connector or department deletes its grants, merging a department moves them.
-- Per run (`materialize`): names from the agent's `secrets:`; names without a grant for the
-  run's department or the task's project, worker-only (including Claude credentials) and invalid
-  names are skipped; the rest go into `<private>/secrets/<NAME>` (0600, dir 0700) and the prompt
+  `grant.remove`). Secrets take scope `company` (`scope_id` `company`), `department` or `agent`;
+  connectors `department` or `project`. Only existing, not worker-only secrets and existing
+  connectors can be granted; deleting a secret, connector or department deletes its grants,
+  merging a department moves them. Removing an `agent` secret grant also takes the name off that
+  agent's list (new revision, same transaction).
+- An admin's save of an agent (`ManageCompany`: API saves, restore, applying a proposal) turns
+  names added to `secrets:` into `agent` grants and removes the grants of removed names
+  (`grants::sync_agent_list`). Agents, templates and the admin CLI grant nothing.
+- Delivery (`grants::for_run`): `agent` grants of this agent; for company (not personal) agents
+  also `company` grants, and `department` grants in task runs where the agent's and the task's
+  department are both the grant's. The agent's list plays no part.
+- Notice `secret_not_granted` (one open item per distinct message, tied to no task): a listed
+  secret that no grant gives this agent in any kind of run (`grants::reaching`), a listed secret
+  that does not exist, or a granted `GITHUB_TOKEN` withheld because the merge-less twin is missing.
+- Per run (`materialize`): the granted names; worker-only (including Claude credentials) and
+  invalid names are skipped; the rest go into `<private>/secrets/<NAME>` (0600, dir 0700) and the prompt
   tells the agent where. The one Claude credential goes into the environment (§6.2). The private dir is removed when the run ends and on worker start.
 - `WORKER_ONLY_SECRETS` (line 142): `MAIL_SMTP_URL`, `MAIL_FROM`, `NEXTCLOUD_MIRROR_PASSWORD`,
   `ANTHROPIC_API_KEY_FALLBACK` (moved at start), plus the Claude credentials
@@ -1106,6 +1117,8 @@ script ran again.
 An agent on a remote runner (a macOS VM) calls `request_sudo(command, reason)`. Root's commands
 never go through the runner, whose user and token runs may reach.
 
+- **Who may ask**: only a run working on a task for its assignee. Mention, review and triage runs
+  do not get the tool, also with "agents may sudo": a later decision could not wake them.
 - **What a yes covers**: one run of one command text, for this agent, task and runner, within 24
   hours. It does not cover the files the command uses: a run can change a script in its folder
   after the yes, and the inbox says so. Only a person with `ManageCompany` can decide. The command
