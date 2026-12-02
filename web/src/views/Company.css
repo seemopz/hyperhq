@@ -22,7 +22,7 @@
 .co-sethint { padding-left: 24px; }
 .co-rights { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line-soft); }
 .co-diff { max-height: 50dvh; overflow: auto; }
-.co-seg button[aria-pressed="true"], .co-seg button[aria-pressed="true"] .muted { background: var(--vio); color: var(--on-vio); }
+.co-seg button[aria-pressed="true"], .co-seg button[aria-pressed="true"] .muted { background: var(--vio-fill); color: var(--on-fill); }
 .co .co-audit > summary { color: var(--fg); overflow-wrap: anywhere; }
 .co .co-audit > summary::before { color: var(--vio); }
 .co-audit > pre { margin-top: 6px; }
