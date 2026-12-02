@@ -413,10 +413,8 @@ impl Scheduler {
                 })
                 .await?;
             let cfg = super::hosts::write_ssh_dir(&private.join("ssh"), &entries)?;
-            // git runs this through sh and rsync splits it on spaces; both honour single quotes.
-            // shortcut: a data dir with a ' in its path breaks it, quote properly if one shows up.
             let cfg = place.see(&cfg);
-            let ssh = format!("ssh -F '{}'", cfg.display());
+            let ssh = super::hosts::ssh_command(&cfg);
             env.retain(|(k, _)| !matches!(k.as_str(), "HYPERHQ_SSH_CONFIG" | "GIT_SSH_COMMAND" | "RSYNC_RSH"));
             env.push(("HYPERHQ_SSH_CONFIG".into(), cfg.display().to_string()));
             env.push(("GIT_SSH_COMMAND".into(), ssh.clone()));
@@ -541,7 +539,7 @@ impl Scheduler {
             })
             .await?;
         let mut servers = rendered.servers;
-        let bridge = if place.is_runner() {
+        let mut bridge = if place.is_runner() {
             serde_json::json!({
                 "type": "stdio",
                 "command": super::place::RUNNER_EXE,
@@ -555,6 +553,8 @@ impl Scheduler {
                 "args": ["mcp-stdio", "--socket", mcp.socket, "--token-file", token_file],
             })
         };
+        // Otherwise the CLI defers MCP tools: the agent would see only their names until it searches.
+        bridge["alwaysLoad"] = true.into();
         servers.insert("hyperhq".into(), bridge);
         let config = serde_json::json!({ "mcpServers": servers });
         write_private(&config_file, config.to_string().as_bytes()).await?;
@@ -1373,6 +1373,14 @@ impl Scheduler {
                 task.id
             ));
         }
+        // The task's attached files, as copies in the private folder: mounted in a local run, packed
+        // into a runner's job like everything else there.
+        let (layout, tid, attached) = (self.layout(), task.id.clone(), private.join("attachments"));
+        let to = attached.clone();
+        let names = tokio::task::spawn_blocking(move || super::files::copy_into(&layout, &tid, &to)).await??;
+        if !names.is_empty() {
+            prompt.push_str(&super::files::prompt_note(&place.see(&attached), &names));
+        }
         let prompt_file = private.join("prompt.md");
         tokio::fs::write(&prompt_file, &prompt).await?;
 
@@ -2076,8 +2084,11 @@ fn not_runnable(
     waiting_on_deps: bool,
     answered: bool,
 ) -> Option<&'static str> {
-    // A review of finished work runs on a done task; nothing else does.
-    if matches!(task.status.as_str(), "done" | "cancelled") && trigger != "review" {
+    // A review of finished work runs on a done task, and so does an agent a person mentions on it.
+    // shortcut: a `mention_retry` that started from an agent's mention passes too; record who
+    // mentioned on the run if agents ever take tasks over unasked.
+    let on_done = task.status == "done" && matches!(trigger, "mention" | "mention_retry");
+    if matches!(task.status.as_str(), "done" | "cancelled") && trigger != "review" && !on_done {
         return Some("task is done or cancelled");
     }
     if trigger == "triage" && !task.triage {
@@ -2204,6 +2215,18 @@ mod tests {
             not_runnable(&t, "lead", "triage", true, false).is_some(),
             "not in the inbox"
         );
+        let done = store::Task {
+            status: "done".into(),
+            ..t.clone()
+        };
+        assert_eq!(not_runnable(&done, "helper", "mention", false, false), None);
+        assert_eq!(not_runnable(&done, "helper", "mention_retry", false, false), None);
+        assert!(not_runnable(&done, "helper", "agent_mention", false, false).is_some());
+        let cancelled = store::Task {
+            status: "cancelled".into(),
+            ..t.clone()
+        };
+        assert!(not_runnable(&cancelled, "helper", "mention", false, false).is_some());
         let t = store::Task { triage: true, ..t };
         assert_eq!(not_runnable(&t, "lead", "triage", true, false), None);
         assert!(not_runnable(&t, "lead", "assignment", false, false).is_some());
@@ -4551,6 +4574,7 @@ mod tests {
         let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file.unwrap()).unwrap()).unwrap();
         let hq = &cfg["mcpServers"]["hyperhq"];
         assert_eq!(hq["command"], crate::worker::place::RUNNER_EXE);
+        assert_eq!(hq["alwaysLoad"], true);
         assert_eq!(
             hq["args"],
             serde_json::json!([
@@ -4582,6 +4606,11 @@ mod tests {
         let (file, _) = f.s.write_mcp_config(&setup, &r, &a, Some(&t), &local).await.unwrap();
         let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file.unwrap()).unwrap()).unwrap();
         assert_eq!(cfg["mcpServers"]["hyperhq"]["command"], exe.display().to_string());
+        assert_eq!(cfg["mcpServers"]["hyperhq"]["alwaysLoad"], true);
+        assert!(
+            cfg["mcpServers"]["gh"].get("alwaysLoad").is_none(),
+            "connectors stay deferred"
+        );
         assert!(cfg["mcpServers"]["gh"].is_object());
         f.s.drop_private(&r).await;
     }
@@ -4649,6 +4678,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_runner_job_carries_the_tasks_files() {
+        use base64ct::{Base64, Encoding};
+        let f = fixture(Limits::default());
+        runner(&f.s, "mac", &["xcode"], true).await;
+        let a = doc_agent(&f.s, "---\nname: ios\nmodel: fake:success\nrun_on: xcode\n---\np").await;
+        let t = task(&f.s, &a).await;
+        crate::worker::files::add(&f.s.layout(), &t, "Über sicht.txt", b"hello").unwrap();
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        let (run, job) = next_job(&f.s, "mac").await.expect("a job for the runner");
+        let file = |name: &str| {
+            Base64::decode_vec(
+                job["files"][name]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{name} in the job")),
+            )
+            .unwrap()
+        };
+        assert_eq!(file("attachments/Über sicht.txt"), b"hello");
+        let prompt = String::from_utf8(file("prompt.md")).unwrap();
+        assert!(
+            prompt.contains(&format!("/Users/admin/hyperhq/runs/{run}/attachments"))
+                && prompt.contains("- Über sicht.txt"),
+            "{prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_run_reads_the_tasks_files_from_its_private_folder() {
+        let f = fixture(Limits::default());
+        let a = doc_agent(&f.s, "---\nname: dev\nmodel: fake:silence\n---\np").await;
+        let t = task(&f.s, &a).await;
+        crate::worker::files::add(&f.s.layout(), &t, "a.txt", b"hello").unwrap();
+        let run = f.s.enqueue(&a, &t, "assignment").await.unwrap().expect("a run");
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        let started = f.s.cfg.tasks_dir.join(&t).join(".fake-claude");
+        for _ in 0..500 {
+            if started.is_dir() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let private = f.s.run_private_dir(&run);
+        let attached = private.join("attachments");
+        assert_eq!(std::fs::read(attached.join("a.txt")).unwrap(), b"hello");
+        let prompt = std::fs::read_to_string(private.join("prompt.md")).unwrap();
+        assert!(
+            prompt.contains(&attached.display().to_string()) && prompt.contains("- a.txt"),
+            "{prompt}"
+        );
+        f.s.stop_task_runs(&t, |_, _| false).await;
+    }
+
+    #[tokio::test]
     async fn a_run_on_task_run_goes_to_its_runner_and_succeeds() {
         let f = fixture(Limits::default());
         runner(&f.s, "mac", &["xcode"], true).await;
@@ -4694,6 +4777,7 @@ mod tests {
         );
         assert!(file("xcode.xcconfig").contains("ENABLE_USER_SCRIPT_SANDBOXING = NO"));
         let prompt = file("prompt.md");
+        assert!(!prompt.contains("attachments"), "no files, no note: {prompt}");
         assert!(
             prompt.contains("swift build --disable-sandbox"),
             "the Xcode note: {prompt}"
@@ -4703,8 +4787,14 @@ mod tests {
             !prompt.contains("click or type through"),
             "System Events fails in the sandbox: {prompt}"
         );
-        for limit in ["cannot click or type", "brew install", "npm install -g --prefix"] {
-            assert!(prompt.contains(limit), "{limit}: {prompt}");
+        for said in [
+            "/usr/local/hyperhq/bin/hyperhq ui",
+            "ui tree <app>",
+            "cannot click or type inside the iOS Simulator",
+            "brew install",
+            "npm install -g --prefix",
+        ] {
+            assert!(prompt.contains(said), "{said}: {prompt}");
         }
         let env = |k: &str| {
             job["env"]

@@ -102,7 +102,7 @@ pub fn public_router(st: Arc<FrontState>) -> Router {
 
 /// A routine's webhook (spec §6.6, off unless enabled). No session: the routine's token, checked by
 /// the worker, is the credential.
-async fn routine_hook(State(st): S, Path(routine): Path<String>, headers: HeaderMap) -> Response {
+async fn routine_hook(State(st): S, Path(routine): Path<String>, headers: HeaderMap, body: Body) -> Response {
     let token = headers
         .get("x-hyperhq-token")
         .and_then(|v| v.to_str().ok())
@@ -114,13 +114,21 @@ async fn routine_hook(State(st): S, Path(routine): Path<String>, headers: Header
     let Ok(Some(slug)) = the_company(&st.db).await else {
         return error(StatusCode::UNAUTHORIZED, "token required");
     };
-    let hdrs = [("x-hyperhq-token", token.as_str())];
+    // The worker decides whether an oversized body matters: only a routine that takes it refuses.
+    let mut hdrs = vec![("x-hyperhq-token", token.as_str())];
+    let body = match axum::body::to_bytes(body, crate::worker::routines::WEBHOOK_BODY_MAX).await {
+        Ok(b) => b,
+        Err(_) => {
+            hdrs.push(("x-hyperhq-body-too-large", "1"));
+            Bytes::new()
+        }
+    };
     match worker(&st, &slug)
         .request(
             Method::POST,
             &format!("/internal/routines/{routine}/webhook"),
             &hdrs,
-            Bytes::new(),
+            body,
         )
         .await
     {
@@ -180,16 +188,20 @@ pub(crate) enum Caller {
 
 const MUTATING: &[Method] = &[Method::POST, Method::PUT, Method::PATCH, Method::DELETE];
 
-/// Cookie-authenticated writes must be JSON and, when the browser says where they come from,
+/// Cookie-authenticated writes must be JSON (or an upload's raw bytes) and, when the browser says where they come from,
 /// come from this host. Together with `SameSite=Lax` this stops cross-site request forgery.
 pub(crate) fn csrf_ok(method: &Method, headers: &HeaderMap) -> bool {
     if !MUTATING.contains(method) {
         return true;
     }
-    let json = headers
+    // JSON, or the raw bytes of a file upload: neither crosses sites without a CORS preflight, which
+    // is never granted. Raw bytes only for `PUT`, which is preflighted whatever its type.
+    let typed = headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("application/json"));
+        .is_some_and(|v| {
+            v.starts_with("application/json") || (*method == Method::PUT && v == "application/octet-stream")
+        });
     let origin_ok = match (headers.get("origin"), headers.get("host")) {
         (None, _) => true,
         (Some(o), Some(h)) => {
@@ -198,7 +210,7 @@ pub(crate) fn csrf_ok(method: &Method, headers: &HeaderMap) -> bool {
         }
         (Some(_), None) => false,
     };
-    json && origin_ok
+    typed && origin_ok
 }
 
 async fn authenticate(
@@ -1067,6 +1079,34 @@ pub fn rename_user(cfg: &Config, old: &str, new: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The way back in for someone locked out: a sole Owner has nobody to reset them in the UI.
+// shortcut: Telegram link codes live in the running front's memory, so one requested before the
+// reset stays usable until it expires (10 min); restart the front if that matters.
+pub fn reset_password(cfg: &Config, username: &str, password: &str) -> anyhow::Result<()> {
+    auth::check_new_password(password)?;
+    // Hashing is slow on purpose: done before the transaction, next to a running front.
+    let hash = auth::hash_password(password)?;
+    let mut c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
+    let tx = c.transaction()?;
+    let (id, name): (String, String) = tx
+        .query_row(
+            "SELECT id,username FROM users WHERE username=?1",
+            [username.trim().to_lowercase()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .with_context(|| format!("no user {username:?}"))?;
+    auth::set_password_hash(&tx, &id, &hash, None)?;
+    crate::telegram::unlink(&tx, &id, "system:admin-cli")?;
+    tx.execute("DELETE FROM login_failures WHERE email=?1", [auth::throttle_key(&name)])?;
+    tx.execute(
+        "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, 'system:admin-cli', 'user.password', ?2, '{}')",
+        params![now_ms(), id],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// `hyperhq admin` commands write the instance database directly.
 pub fn add_company(cfg: &Config, slug: &str) -> anyhow::Result<()> {
     validate_slug(slug)?;
@@ -1211,6 +1251,33 @@ pub(crate) mod tests {
         Arc::new(FrontState::new(c, db).unwrap())
     }
 
+    #[test]
+    fn password_set_lets_a_locked_out_user_back_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg(dir.path());
+        add_user(&cfg, "ada", "ada@example.org", "Ada", PW, true).unwrap();
+        let c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS).unwrap();
+        let auth::Login::Ok { token, .. } = auth::login(&c, "ada", PW).unwrap() else {
+            panic!("login");
+        };
+        for _ in 0..5 {
+            auth::login_lookup(&c, "ada").unwrap();
+        }
+        assert!(matches!(auth::login(&c, "ada", PW).unwrap(), auth::Login::Throttled));
+
+        let new = "a brand new password";
+        reset_password(&cfg, " Ada ", new).unwrap();
+        assert!(auth::session_user(&c, &token).unwrap().is_none());
+        assert!(matches!(auth::login(&c, "ada", new).unwrap(), auth::Login::Ok { .. }));
+        assert!(matches!(auth::login(&c, "ada", PW).unwrap(), auth::Login::Invalid));
+
+        let e = reset_password(&cfg, "bob", new).unwrap_err().to_string();
+        assert!(e.contains("no user"), "{e}");
+        let e = reset_password(&cfg, "ada", "short").unwrap_err().to_string();
+        assert!(e.contains("at least 12"), "{e}");
+        assert!(matches!(auth::login(&c, "ada", new).unwrap(), auth::Login::Ok { .. }));
+    }
+
     #[tokio::test]
     async fn a_second_company_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -1278,11 +1345,23 @@ pub(crate) mod tests {
         let listener = uds::bind_exclusive(&sock).unwrap();
         let app = Router::new().route(
             "/internal/routines/{id}/webhook",
-            post(|Path(id): Path<String>| async move { Json(json!({"fired": id})) }),
+            post(|Path(id): Path<String>, headers: HeaderMap, body: String| async move {
+                let too_large = headers.contains_key("x-hyperhq-body-too-large");
+                Json(json!({"fired": id, "len": body.len(), "too_large": too_large}))
+            }),
         );
         tokio::spawn(async move { axum::serve(listener, app).await });
-        let ((s, v), _) = send_with(public_router(st), "POST", "/hooks/r1", "", &h).await;
-        assert_eq!((s, v), (StatusCode::OK, json!({"fired": "r1"})));
+        for (sent, len, too_large) in [(0, 0, false), (16 * 1024, 16 * 1024, false), (16 * 1024 + 1, 0, true)] {
+            let ((s, v), _) = send_with(public_router(st.clone()), "POST", "/hooks/r1", &"a".repeat(sent), &h).await;
+            assert_eq!(
+                (s, v),
+                (
+                    StatusCode::OK,
+                    json!({"fired": "r1", "len": len, "too_large": too_large})
+                ),
+                "{sent} bytes"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2258,6 +2337,23 @@ pub(crate) mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_ne!(v["user"], "forged");
         assert_eq!(v["admin"], "0");
+    }
+
+    /// File uploads: raw bytes pass for `PUT` only, which a browser preflights cross-site.
+    #[test]
+    fn raw_bytes_are_a_write_only_for_put_from_this_origin() {
+        let headers = |origin: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("content-type", HeaderValue::from_static("application/octet-stream"));
+            h.insert("host", HeaderValue::from_static("ghq.local"));
+            h.insert("origin", HeaderValue::from_str(origin).unwrap());
+            h
+        };
+        assert!(csrf_ok(&Method::PUT, &headers("https://ghq.local")));
+        assert!(!csrf_ok(&Method::PUT, &headers("https://evil.example")));
+        for m in [Method::POST, Method::PATCH, Method::DELETE] {
+            assert!(!csrf_ok(&m, &headers("https://ghq.local")), "{m}");
+        }
     }
 
     #[tokio::test]

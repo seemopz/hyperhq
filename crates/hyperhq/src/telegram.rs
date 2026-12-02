@@ -656,7 +656,7 @@ async fn still_open(
         let Some(sent) = sent.get(task).filter(|s| **s >= asked) else {
             continue;
         };
-        // Finishing a task leaves its question open, but an answer would wake nobody.
+        // Finishing a task leaves its question open, but free text must not reopen finished work.
         let Some(t) = get_as(st, company, user, &format!("/tasks/{task}")).await? else {
             continue;
         };

@@ -330,6 +330,7 @@ change does: stream it (`tar | ssh 'sudo tar -x'`); a `--dir` share breaks Xcode
                                       /Applications, which admin can write)
 /usr/local/hyperhq/bin/hyperhq        runner binary (root-owned)
 /usr/local/hyperhq/bin/hyperhq-procs  lists processes for the cleanup (root-owned)
+/usr/local/hyperhq/bin/hyperhq-ui     what `hyperhq ui` runs to click and type (root-owned)
 /usr/local/hyperhq/in-use             the owner's marker (root-owned)
 /usr/local/hyperhq/cli/<version>/     pinned claude CLI versions (root-owned)
 /usr/local/hyperhq/root/              root.toml and the root token (root-owned, 0700/0600)
@@ -363,9 +364,8 @@ stopped itself. The hardened runtime and a `__RESTRICT` section keep libraries n
 section does. If the launcher goes away, the runner stops.
 
 **Clicking and typing.** System Events (`osascript`) refuses every sandboxed caller we tried
-(error -10004, even under `(allow default)`). The Accessibility API works there. A `hyperhq`
-command will use it to read, click and type (its own slice, S5b, before S6). Until then agents are
-told that they cannot click or type.
+(error -10004, even under `(allow default)`). The Accessibility API works there, and `hyperhq ui`
+uses it to read, click and type (slice S5b, `2026-12-02-mac-runner-ui-design.md`).
 
 **The guest agent runs as root from Homebrew.** The image's `tart-guest-daemon` LaunchDaemon runs
 `/opt/homebrew/bin/tart-guest-agent` as root, but `admin` owns that file. A process of `admin`
@@ -387,7 +387,9 @@ opened. A folder swapped after that has no effect. A command starts only while i
 still running and has called `request_sudo`, and the server hands it out at most once. Right before
 the start, the helper asks the server once more, because its answer can be old (the VM slept). If the
 helper restarts or an answer is lost, the command is not run again, and the agent is told that it
-may have run.
+may have run. A poll that arrives late, or still waits after a newer one of the helper, counts for
+nothing. A person's no answers the same call for a day, without asking again, until a person
+comments on the task.
 
 Exception: Homebrew refuses `brew install` as root. If the first word is `brew`, the whole line
 runs as `admin` (with the group `admin`), outside the run's sandbox. A run can kill such a command
@@ -397,7 +399,9 @@ runs as `admin` (with the group `admin`), outside the run's sandbox. A run can k
 itself, only after the exit report): SIGTERM to its group, SIGKILL after 10 s.
 The cleanup after a run never ends a command that still runs below the helper. It fails instead, so
 the runner takes no new work until the helper has stopped the command. It looks again after the
-server has taken the exit report, because a command can be handed out until then. After that, what `brew` left
+server has taken the exit report, because a command can be handed out until then. A second look
+waits for a cleanup that is going on, and the server gives the runner no new run while its helper
+still runs the command of a run that is over. After that, what `brew` left
 running as `admin` is ended like everything else the run left. Processes of root that left the
 command's group stay, and so do all changed files. A command that runs as root can also set the
 owner's marker, change the runner or read its token: that is part of saying yes to it.
@@ -520,7 +524,7 @@ refused, of the signals only SIGKILL reaches processes outside.
   `process_setup` and `write_mcp_config` take a `Place` (`Local` or `Runner { home }`) and render
   every path the run sees for that place; `stdio` connectors are dropped with a
   `connector_missing` inbox item; the briefing gets the Xcode note and "you have a screen: use
-  `open` and `screencapture` to test GUI apps", that clicking and typing do not work yet, and
+  `open` and `screencapture` to test GUI apps", how to click and type with `hyperhq ui`, and
   that `brew install` and a plain `npm install -g` fail.
 - **Supervise**: `supervise` runs over a `RunProcess` that is either a local child or a remote run
   fed by the events route; stop actions become control messages. Watchdog, rate limits, events
