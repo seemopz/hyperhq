@@ -486,7 +486,7 @@ Unknown fields are refused.
 
 ### Rights (`may_*`)
 
-Without a right, the action is either refused outright or needs a person's approval in the inbox. In `permission_mode: bypass` the refusals stay and the approvals are dropped: what "needs approval" below, and a force push with `may_push`, runs unasked.
+Without a right, the action is either refused outright or needs a person's approval in the inbox. In `permission_mode: bypass` the refusals stay and the approvals are dropped: what "needs approval" below, and a force push with `may_push`, runs unasked. In `permission_mode: manual`, "Allowed" only means the right adds no rule: every command that is not read-only still needs a yes.
 
 | Right | Without it | With it |
 |---|---|---|
@@ -606,13 +606,15 @@ Still sent at once: questions, approvals, plans, mails, gate and sudo requests, 
 
 Each agent has a `permission_mode`. Its [rights](#rights-may_) apply on top. An agent without the field is `auto`.
 
+**After the upgrade** every existing agent is `auto`. A block by auto mode now blocks the task and waits for your card; before, the agent got the reason and tried another way.
+
 | Mode | What runs without a person | When a card appears |
 |---|---|---|
 | `manual` | Reading files, read-only commands such as `ls` or `cat` (the CLI's own list), and HyperHQ's tools. | Everything else the CLI asks about: file edits, other commands, web fetches, connector tools. |
 | `auto` (default) | Whatever Claude's auto mode lets through. | An action the rights mark "needs approval", and a block by auto mode's classifier. |
 | `bypass` | Everything, without questions or classifier. The `may_push` and `may_merge` refusals stay. | Normally none. Plans, mail drafts, gate requests, `request_sudo` and agent questions work as before. |
 
-**A block ends the run (`auto`).** The first blocked action files a card, sets the task to `blocked` and stops the run, so the agent does not look for a way around it. After your decision the agent is woken. If the classifier gave no verdict (it was unavailable), there is no card.
+**A block ends the run (`auto`).** The first blocked action files a card, sets the task to `blocked` and stops the run, so the agent does not look for a way around it. After your decision the agent is woken. If the classifier gave no verdict (it was unavailable), there is no card. If HyperHQ cannot read the blocked call, the card shows the raw data and a yes on it lets nothing run.
 
 **`manual` waits.** The run waits 4 minutes for your decision. In time, the same run goes on. After that the task is `blocked`, the run ends and a later decision wakes the agent. While it waits, the run's other HyperHQ tool calls wait too.
 
@@ -626,7 +628,7 @@ What runs is the input shown on the card, even if the agent wrote something else
 
 **`bypass` needs a sandbox** (bubblewrap on the server, or the runner's own). On a server without it the run is in `auto`, with a **bypass refused** notice. Remote hosts reached over SSH are never sandboxed. Chats, and runs where the agent was only @mentioned, are in `auto`.
 
-**Chats and mention runs** file no approval cards, in any mode: what would need a yes is refused.
+**Chats, mention runs, review runs and a lead's triage runs** file no approval cards, in any mode: what would need a yes is refused, and the agent is told to ask in a comment. These agents are not the task's assignee, so a decision could not wake them.
 
 **Who may loosen a mode** (`manual` < `auto` < `bypass`): admins. An agent cannot do it on its own: a looser mode in its `propose_agent_change` becomes a proposal that a person decides, and a new agent looser than its proposer is refused.
 
@@ -1176,7 +1178,7 @@ A `blocked` task only runs again after a person acts (comment, reopen, assignmen
 | `write_knowledge` | Create or update a document, found by title the same way `read_knowledge` finds it (the project's page, else the company's). New pages belong to the task's project and are attached to the task. Updates need `base_revision`. | Only pages of its task's project or company-wide pages. Not for mentioned agents. |
 | `propose_agent_change` | Propose a new `AGENT.md` for itself or a direct report, or a new agent under a name no agent has. | A change is applied directly only with `may_edit_agents`, for itself or a direct report, and when it gives nothing the agent lacks. Otherwise a person decides. A new agent is always a person's decision (inbox: **New agent**, **Create**); it starts in the proposer's department and may not get a permission, secret, connector or limit the proposer lacks, or a looser `permission_mode`. |
 | `approve` | Internal: the CLI's permission prompts. Creates approval cards. | Not for agents to call. In chats it always denies. |
-| `pre_tool_use`, `permission_denied` | Internal: CLI hooks that hand out a person's decision and turn an auto mode block into a card. | Hidden from agents. Do nothing in chats and mention runs. |
+| `pre_tool_use`, `permission_denied` | Internal: CLI hooks that hand out a person's decision and turn an auto mode block into a card. | Hidden from agents. Do nothing in chats, mention, review and triage runs. |
 
 In a chat, only `get_task`, `get_comments` and `read_knowledge` work.
 
@@ -1212,6 +1214,7 @@ The UI shows some buttons to people who may not use them. The action then fails 
 ### Other limits
 
 - An allowance in an approval card holds for 24 hours (for a file edit: once). After that the same action asks again.
+- `rm` of a critical path (such as `/` or the home folder) is a check of the CLI that no hook can approve: its card is information only, and Allow does not make it run. This comes from the CLI's documentation and is untested.
 - Agents are not told whether a mail draft was sent.
 - Task folders are removed 14 days after `done` or `cancelled`; run protocols after 60 days. Results stay.
 - Result files above 64 MB are not served.

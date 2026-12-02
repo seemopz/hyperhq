@@ -477,11 +477,11 @@ claude CLI ──stdin──▶ hyperhq mcp-stdio (src/mcp_stdio.rs:45)
   is stored, and `finish` sets `token_hash = NULL`, so a token is valid only while its run runs.
 - Tool errors become `isError: true` text the agent can read; `approve` (the CLI's
   `--permission-prompt-tool mcp__hyperhq__approve`) always answers a decision JSON, even on
-  internal errors (`src/worker/mcp.rs:207`). `approve` itself is in `src/worker/approvals.rs`.
+  internal errors (`src/worker/mcp.rs:209`). `approve` itself is in `src/worker/approvals.rs`.
 - The bridge handles one message at a time, so a waiting call (`approve` of a `manual` agent,
   `request_sudo`) holds the run's other HyperHQ calls.
 
-Tools (`src/worker/mcp.rs:119`): `get_task`, `get_comments`, `comment`, `set_status`, `set_title`,
+Tools (`src/worker/mcp.rs:125`): `get_task`, `get_comments`, `comment`, `set_status`, `set_title`,
 `create_subtask`, `ask_human`, `propose_agent_change`, `approve`, `report`, `propose_plan`,
 `send_mail`, `request_approval`, `get_approval`, `read_knowledge`, `write_knowledge`. A chat run
 gets only `get_task`, `get_comments`, `read_knowledge`, `approve` (`CHAT_TOOLS`, line 52), and
@@ -619,7 +619,7 @@ name); with the fallback key the subscription stays first.
 3. **Briefing** (`src/run/briefing.rs:51`): mission/goal chain ("why"), the task, the last 10
    comments (4 KiB each), capped at 32 KiB, plus a trigger note for reviews. It is piped to stdin,
    never put in the environment.
-4. **Process setup** (`process_setup`, line 233) in `run-secrets/<run>/` (0700):
+4. **Process setup** (`process_setup`, line 265) in `run-secrets/<run>/` (0700):
    - environment = the worker's allow-listed variables (`PASS_ENV`, `src/worker/mod.rs:38`) plus
      secrets: those granted to the run (`grants::for_run`, §7.4), materialised by
      `secrets::materialize`; the agent's `secrets:` list is only checked against them, and a
@@ -630,7 +630,7 @@ name); with the fallback key the subscription stays first.
    - the agent's `skills:` copied to `skills/.claude/skills/<name>/` (passed with `--add-dir`);
    - `settings.json`: permission rules from AGENT.md flags (`agents::permission_rules`,
      `src/worker/agents.rs:517`) and `autoMemoryDirectory = agents/<id>/memory`. Task runs that are
-     not mention runs also get hooks (`approvals::add_hooks`, `mcp_tool` on the `hyperhq` server):
+     not mention, review or triage runs also get hooks (`approvals::add_hooks`, `mcp_tool` on the `hyperhq` server):
      `PermissionDenied` in `auto`, `PreToolUse` when the agent has a decision on the task that
      still applies.
 5. **Prompt file** `prompt.md`: the agent prompt + secret-file note + language note (setting
@@ -820,7 +820,7 @@ masks `.claude/` there either, so a hook in a repository's settings could allow 
 | **Merge** | For agents without `may_merge`, `secrets::locked_name` (`src/worker/secrets.rs:175`) hands out `GITHUB_TOKEN_NO_MERGE` under the name `GITHUB_TOKEN` (as a run secret file and as a connector `secret:` value); if the twin is missing they get nothing. Settings also deny `gh pr merge *` and `git merge *` (`agents::permission_rules`). |
 | **Mail** | Agents only call `send_mail`, which stores a draft, comments and files a `mail` inbox item. Sending is a person's `POST /mails/{id}/decide` (humans only, `src/worker/api.rs:2767`): claim `draft→sending`, send over `MAIL_SMTP_URL` (TLS required) from `MAIL_FROM`, then `sent` or back to `draft` with the error. Both secrets are worker-only. |
 | **Approvals** | What the CLI would prompt for (rules marked `ask`, and in `manual` its own prompts) goes to `mcp__hyperhq__approve` (`src/worker/approvals.rs:240`): a pending `approvals` row and an inbox item. For `auto` and `bypass` agents the task is blocked and the run ended; a decision wakes the agent (`approval`). For `manual` agents the call waits up to 240 s: decided in time it is answered and nothing is woken, else the task is blocked and the run ended. `AskUserQuestion` becomes `ask_human`. |
-| **Auto mode blocks** | The `PermissionDenied` hook files the same card with the classifier's reason, blocks the task and stops the run. Denials without a verdict, chats and mention runs get no card. |
+| **Auto mode blocks** | The `PermissionDenied` hook files the same card with the classifier's reason, blocks the task and stops the run. Denials without a verdict, chats, and mention, review and triage runs get no card (`RunCaller::not_assignee`; `approve` there tells the agent to ask in a comment). Any other block files a card, an unreadable call one that a yes runs nothing for. |
 | **Handing out a decision** | The target (`approvals::target_key`) is `command`, `run_in_background` and `timeout` for Bash, the path for `Edit`/`Write`/`NotebookEdit`, else the whole input. The `PreToolUse` hook and `approve` answer an allowance with the stored input, never the incoming one. An allowance holds 24 h; a file tool's decision, yes or no, is used once. CLI `deny` rules win over the hook, `ask` rules still reach `approve`. |
 | **Commands as root** | Only on a remote runner, through `request_sudo` (§8.10). A company admin says yes to one run of one command. Only a `sudo_commands` row makes an approval a sudo request, never its tool name. |
 | **Approval gates** | `request_approval` submits to an external gate (§8.4); the gate's bearer token is worker-only (`secrets::worker_only` checks `gates.token_secret`); the credential is stored encrypted and readable only through `get_approval` by that agent on that task until it expires. |

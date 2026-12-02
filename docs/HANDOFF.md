@@ -9,7 +9,7 @@ State on 2026-12-02.
 **Upgrade notes**
 
 - Existing agents are `auto`. A block by auto mode now files a card, blocks the task and ends the run; before, the agent got the reason and went on.
-- Migration 037. Approvals of Bash and file tools filed before the upgrade no longer match, so the same call raises one new card.
+- Migration 038 (after main's 037). Approvals of Bash and file tools filed before the upgrade no longer match, so the same call raises one new card.
 
 **Live check on the Linux test VM** (ask the owner before deploying)
 
@@ -19,7 +19,7 @@ State on 2026-12-02.
 4. `bypass`: starts inside bubblewrap; `git push` without `may_push` is still refused. Not run.
 5. A web or connector tool allowed through the `PreToolUse` hook runs. Not run.
 
-**Not verified against the real CLI**: `manual` and `bypassPermissions` end to end through HyperHQ, bubblewrap on Linux, whether the silence timer pauses while a permission prompt waits (matters for agents with `silence_timeout_min` from 1 to 4).
+**Not verified against the real CLI**: `manual` and `bypassPermissions` end to end through HyperHQ, bubblewrap on Linux, whether the silence timer pauses while a permission prompt waits (matters for agents with `silence_timeout_min` from 1 to 4). The modes and hooks were only tried on Claude Code 2.1.312; a newer CLI may change hook input or the auto mode texts. Runs on the Mac runner are unverified too.
 
 **Follow-ups** (not yet in `TODO.md`)
 
