@@ -2635,6 +2635,28 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn taking_over_lifts_a_mention_that_was_still_waiting() {
+        let fx = fx().await;
+        let token = mention_run(&fx).await;
+        let t = fx.task.clone();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| {
+                c.execute("UPDATE tasks SET status='done'", [])?;
+                let helper: String = c.query_row("SELECT id FROM agents WHERE name='helper'", [], |r| r.get(0))?;
+                // A second mention arrived while the first run was still going.
+                store::enqueue_run(c, &helper, &t, "mention", 1, 0)?.unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (_, v) = call(&fx, &token, "take_over", json!({})).await;
+        assert_eq!(v["isError"], false, "{v}");
+        assert_eq!(queued_triggers(&fx).await, ["assignment"]);
+    }
+
+    #[tokio::test]
     async fn approval_for_one_agent_does_not_cover_another() {
         let fx = fx().await;
         let req = json!({"tool_name": "Bash", "input": {"command": "systemctl restart jellyfin"}});
