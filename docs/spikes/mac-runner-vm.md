@@ -198,18 +198,22 @@ wrote what it received to a file. macOS 27.2, SIP off.
 | Stale ref, not pressable element | refused with a message |
 | iOS Simulator (Xcode 27.2 calls the app "Device Hub") | **not from a run alone:** `ui tree` shows Device Hub's own controls, not the iOS app on the screen (6 tries over 30 s on a freshly booted simulator) |
 
-**The iOS elements and the sandbox.** After one query by an unsandboxed process with the grant (the
-guest agent), the same run listed them (e.g. `Button id="com.apple.settings.general"`). Pressing
-them was not tried. From a fresh state, such a process under `(allow default)` got them on its third
-query (about 8 s); with the run's own profile it did not in five, nor in sandboxes that only denied
-signals (four) or writes (four). Those two were not followed by a control, so which rule matters is
-**not known**. No denial for the client showed in the sandbox log. `MAC_NOTE` says that clicking and
+**The iOS elements and the sandbox.** Two results are solid: in six tries inside the run the tree had
+75–76 lines and no iOS element, and after one query by an unsandboxed process with the grant (the
+guest agent) the same run listed them (e.g. `Button id="com.apple.settings.general"`). Pressing them
+was not tried. **Which sandbox rule matters is not known.** From a fresh state, the guest agent under
+`(allow default)` got them on its third query (about 8 s). With the run's own profile (five tries),
+and with sandboxes that only denied signals (four), writes (four) or reads of one folder (three, then
+the next call did not return), they did not appear. Those later tries printed only a match count, so
+a failed read also shows as 0, the VM was already heavily loaded, and no unsandboxed control
+followed. No denial for the client showed in the sandbox log. `MAC_NOTE` says that clicking and
 typing do not work inside the Simulator.
 
-**Load.** After three boots of the iOS simulator in this session the VM's load average was above
-500 (about 125 runnable simulator processes), and one `tree` call did not return. `simctl shutdown
-all` brought the load down. The cause was not examined. The Mac's free space fell from 50 to 19 GB
-while the VM ran.
+**Load and disk.** With the iOS simulator booted (three boots in this session) the VM's load average
+went above 500 (about 125 runnable simulator processes), and one `tree` call did not return. `simctl
+shutdown all` brought the load down. The cause was not examined. Free space on the VM's disk fell
+from 22 to 19 GB; the Mac's fell from 50 to 21 GB, of which the image's growth (112 to 115 GB) explains
+only a part.
 
 Not tested: a run with the real `claude` CLI calling `hyperhq ui`, the installed layout in
 `/usr/local/hyperhq/bin`, pressing anything inside the Simulator, an XCUITest, apps other than the
