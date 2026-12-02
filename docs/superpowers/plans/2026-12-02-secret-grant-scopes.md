@@ -1,6 +1,6 @@
 # Secret grant scopes Implementation Plan
 
-> **For agentic workers:** one subagent per task, both in the same worktree. Commit only your own paths.
+> **For agentic workers:** one subagent per task, both in the same worktree. Subagents do not commit.
 
 **Goal:** Picking a recipient on a secret delivers it (everyone, department, agent).
 

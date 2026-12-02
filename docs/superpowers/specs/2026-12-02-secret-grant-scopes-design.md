@@ -28,16 +28,21 @@ secret the agent can reach and under which condition.
 
 ## AGENT.md `secrets:`
 
-The list no longer delivers anything by itself. When an admin saves an agent (editor, AGENT.md,
-restore, approving a proposal), names added to the list become `agent` grants and names removed
-from it lose theirs. Lists written by agents or templates grant nothing: they show as
-"listed, not granted" and raise the inbox notice. The migration creates no grants from lists.
+The list no longer delivers anything by itself. When someone with `ManageCompany` saves an agent
+(editor, AGENT.md, restore, approving a proposal), names added to the list become `agent` grants and
+names removed from it lose theirs. Names that cannot be granted (missing, HyperHQ-only) are skipped
+and the save still succeeds. Lists written by anyone else, by agents or from templates grant nothing:
+they show as "listed, not granted". The migration creates no grants from lists.
+
+Removing an `agent` grant (DELETE) also removes the name from that agent's list (new revision, same
+transaction), so a removal does not keep raising notices.
 
 ## Notices
 
-A run raises `secret_not_granted` when a listed secret is not granted, does not exist, or when
-`GITHUB_TOKEN` is granted but `GITHUB_TOKEN_NO_MERGE` is missing for an agent without `may_merge`.
-The message names the case.
+A run raises `secret_not_granted` when a listed secret has no grant that reaches this agent under
+**any** condition (so a department secret raises nothing in a chat), when a listed secret does not
+exist, or when `GITHUB_TOKEN` should be delivered but `GITHUB_TOKEN_NO_MERGE` is missing for an agent
+without `may_merge`. The message names the case. Repeats do not pile up one notice per task.
 
 ## UI
 
