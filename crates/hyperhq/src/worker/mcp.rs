@@ -57,6 +57,12 @@ impl RunCaller {
         self.runner.as_deref().filter(|_| !self.chat && !self.mentioned)
     }
 
+    /// A run on a task that is not its agent's (mention, review, triage): a person's decision
+    /// would wake a run `not_runnable` drops, so it gets no card and no pass and asks in a comment.
+    pub(super) fn not_assignee(&self) -> bool {
+        self.mentioned || self.reviewing || self.triaging
+    }
+
     pub(super) fn actor(&self) -> Actor {
         Actor {
             kind: ActorKind::Agent,
@@ -2611,6 +2617,11 @@ pub(crate) mod tests {
 
     /// A second run of `helper`, started by an @mention on the lead's task.
     pub(crate) async fn mention_run(fx: &Fx) -> String {
+        helper_run(fx, "mention").await
+    }
+
+    /// A running run of the agent `helper` (not the assignee) on the task; returns its token.
+    pub(crate) async fn helper_run(fx: &Fx, trigger: &'static str) -> String {
         let (token, hash) = crate::auth::new_token();
         let t = fx.task.clone();
         fx.st
@@ -2618,7 +2629,7 @@ pub(crate) mod tests {
             .db()
             .call(move |c| {
                 let helper: String = c.query_row("SELECT id FROM agents WHERE name='helper'", [], |r| r.get(0))?;
-                let run = store::enqueue_run(c, &helper, &t, "mention", 1, 0)?.unwrap();
+                let run = store::enqueue_run(c, &helper, &t, trigger, 1, 0)?.unwrap();
                 store::mark_running(c, &run)?;
                 c.execute("UPDATE runs SET token_hash=?2 WHERE id=?1", params![run, hash])?;
                 Ok(())

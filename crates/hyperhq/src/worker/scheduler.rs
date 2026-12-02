@@ -491,14 +491,26 @@ impl Scheduler {
         let memory = self.agent_memory_dir(agent_id);
         tokio::fs::create_dir_all(&memory).await?;
         settings["autoMemoryDirectory"] = serde_json::json!(place.see(&memory));
-        // Chats and mention runs get no hooks: no card and no pass there.
+        // Chats, mention, review and triage runs get no hooks: no card and no pass there
+        // (`RunCaller::not_assignee`).
         if let Some((tid, false)) = task {
-            let (tid, aid) = (tid.to_owned(), agent_id.to_owned());
-            let decided = self
+            let (tid, aid, rid) = (tid.to_owned(), agent_id.to_owned(), run_id.to_owned());
+            let hooks = self
                 .db
-                .call(move |c| super::approvals::has_decisions(c, &tid, &aid))
+                .call(move |c| {
+                    use rusqlite::OptionalExtension;
+                    let trigger: Option<String> = c
+                        .query_row("SELECT trigger FROM runs WHERE id=?1", [&rid], |r| r.get(0))
+                        .optional()?;
+                    if matches!(trigger.as_deref(), Some("review" | "triage")) {
+                        return Ok(None);
+                    }
+                    Ok(Some(super::approvals::has_decisions(c, &tid, &aid)?))
+                })
                 .await?;
-            super::approvals::add_hooks(&mut settings, permission_mode, decided);
+            if let Some(decided) = hooks {
+                super::approvals::add_hooks(&mut settings, permission_mode, decided);
+            }
         }
         tokio::fs::write(&settings_file, settings.to_string()).await?;
         Ok(ProcessSetup {
@@ -4629,6 +4641,12 @@ mod tests {
         assert_eq!(setup.permission_mode, PermissionMode::Bypass);
         assert_eq!(ask_rules(&setup), 0);
         assert!(bypass_notices(&f.s).await.is_empty());
+        // Review and triage runs ask in comments, but keep the mode: bypass asks nobody anyway.
+        for trigger in ["review", "triage"] {
+            set_trigger(&f.s, &r, trigger).await;
+            let setup = f.s.process_setup(&r, &a, &place, Some((&t, false))).await.unwrap();
+            assert_eq!(setup.permission_mode, PermissionMode::Bypass, "{trigger}");
+        }
         f.s.drop_private(&r).await;
     }
 
@@ -4668,7 +4686,25 @@ mod tests {
             let setup = f.s.process_setup(&r, &a, &local, other).await.unwrap();
             assert_eq!(hooks(&setup), None, "{other:?}");
         }
+        // A reviewer or a triaging lead is not the assignee: no card and no pass there either.
+        for trigger in ["review", "triage"] {
+            set_trigger(&f.s, &r, trigger).await;
+            let setup = f.s.process_setup(&r, &a, &local, Some((&t, false))).await.unwrap();
+            assert_eq!(hooks(&setup), None, "{trigger}");
+        }
         f.s.drop_private(&r).await;
+    }
+
+    async fn set_trigger(s: &Scheduler, run: &str, trigger: &'static str) {
+        let run = run.to_owned();
+        s.db.call(move |c| {
+            Ok(c.execute(
+                "UPDATE runs SET trigger=?2 WHERE id=?1",
+                rusqlite::params![run, trigger],
+            )?)
+        })
+        .await
+        .unwrap();
     }
 
     /// A repository's `.claude/settings.json` could carry a hook that allows everything.

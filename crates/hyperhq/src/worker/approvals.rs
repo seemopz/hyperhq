@@ -248,8 +248,8 @@ pub async fn approve(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiRe
         let reply = ask_human(st, caller, text.join(" / "), cli_choices(questions)).await?;
         return deny(reply.as_str().unwrap_or("Question recorded."));
     }
-    if caller.mentioned {
-        return deny("You were only mentioned on this task; ask its assignee or a person in a comment instead.");
+    if caller.not_assignee() {
+        return deny("This task is not yours to work on; ask its assignee or a person in a comment instead.");
     }
     let c2 = caller.clone();
     let (filed, manual) = db(st, move |c| {
@@ -462,7 +462,7 @@ fn hook_call(args: &Value) -> Option<(String, Value)> {
 /// `PreToolUse`: {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":…}},
 /// or "deny" with "permissionDecisionReason" for a denied call, or {}.
 pub async fn pre_tool_use(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult<Value> {
-    let Some((tool, input)) = hook_call(&args).filter(|_| !caller.chat && !caller.mentioned) else {
+    let Some((tool, input)) = hook_call(&args).filter(|_| !caller.chat && !caller.not_assignee()) else {
         return Ok(json!({}));
     };
     let c2 = caller.clone();
@@ -483,7 +483,10 @@ pub async fn pre_tool_use(st: &WorkerState, caller: &RunCaller, args: Value) -> 
 pub async fn permission_denied(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult<Value> {
     let reason = args.get("reason").and_then(Value::as_str).unwrap_or("").to_owned();
     let call = hook_call(&args).filter(|_| {
-        !caller.chat && !caller.mentioned && !reason.is_empty() && !NO_VERDICT.iter().any(|p| reason.starts_with(p))
+        !caller.chat
+            && !caller.not_assignee()
+            && !reason.is_empty()
+            && !NO_VERDICT.iter().any(|p| reason.starts_with(p))
     });
     let Some((tool, input)) = call else {
         return Ok(json!({}));
@@ -551,7 +554,9 @@ pub fn has_decisions(c: &Connection, task_id: &str, agent_id: &str) -> anyhow::R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worker::mcp::tests::{Fx, call, fx_with, human, mention_run, queued_triggers, task_status, text};
+    use crate::worker::mcp::tests::{
+        Fx, call, fx_with, helper_run, human, mention_run, queued_triggers, task_status, text,
+    };
     use axum::http::StatusCode;
     use rusqlite::params;
     use std::time::Duration;
@@ -817,6 +822,45 @@ mod tests {
         );
         assert!(approvals(&fx).await.is_empty());
         assert_ne!(task_status(&fx).await, "blocked");
+    }
+
+    /// A reviewer or a triaging lead is not the assignee: the wake of a decision would be dropped
+    /// and the task stay blocked, so they ask in a comment like a mentioned agent.
+    #[tokio::test]
+    async fn no_card_in_review_and_triage_runs() {
+        for trigger in ["review", "triage"] {
+            let fx = fx().await;
+            let token = helper_run(&fx, trigger).await;
+            let a = ask(&fx, &token, "Bash", json!({"command": "./deploy.sh"})).await;
+            assert_eq!(a["behavior"], "deny", "{trigger}: {a}");
+            assert!(a["message"].as_str().unwrap().contains("comment"), "{trigger}: {a}");
+            assert_eq!(
+                blocked(&fx, &token, "./deploy.sh", "[Production Deploy]").await,
+                json!({}),
+                "{trigger}"
+            );
+            assert!(approvals(&fx).await.is_empty(), "{trigger}");
+            assert_ne!(task_status(&fx).await, "blocked", "{trigger}");
+            // Even a decision for exactly this agent and call is not handed out there.
+            let task = fx.task.clone();
+            fx.st
+                .sched
+                .db()
+                .call(move |c| {
+                    let helper: String = c.query_row("SELECT id FROM agents WHERE name='helper'", [], |r| r.get(0))?;
+                    let input = json!({"command": "./deploy.sh"});
+                    c.execute(
+                        "INSERT INTO approvals(id, task_id, agent_id, key, tool_name, input, status, created_ms, decided_ms)
+                         VALUES('ap', ?1, ?2, ?3, 'Bash', ?4, 'allowed', 0, ?5)",
+                        params![task, helper, target_key(&helper, "Bash", &input), input.to_string(), now_ms()],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let a = before(&fx, &token, "Bash", json!({"command": "./deploy.sh"})).await;
+            assert_eq!(a, json!({}), "{trigger}");
+        }
     }
 
     #[tokio::test]
