@@ -5402,10 +5402,14 @@ async fn decide_approval(
         if status != "pending" {
             return Err(bad("this request was already decided"));
         }
+        // A waiting call answers with the decision; otherwise the wake below hands it over, and a
+        // call of an ended run must not see it any more.
+        let answered = super::approvals::waiting(&tx, &id)?;
         let verdict = if d.allow { "allowed" } else { "denied" };
         tx.execute(
-            "UPDATE approvals SET status=?2, reason=?3, decided_by=?4, decided_ms=?5 WHERE id=?1",
-            params![id, verdict, d.reason, actor.id, now_ms()],
+            "UPDATE approvals SET status=?2, reason=?3, decided_by=?4, decided_ms=?5,
+               waiting_run=CASE WHEN ?6 THEN waiting_run END WHERE id=?1",
+            params![id, verdict, d.reason, actor.id, now_ms(), answered],
         )?;
         let still_pending: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM approvals WHERE task_id=?1 AND status='pending'
@@ -5433,7 +5437,7 @@ async fn decide_approval(
             &json!({"allow": d.allow, "reason": d.reason}),
         )?;
         tx.commit()?;
-        Ok((sudo != Some(true)).then_some((agent_id, task_id)))
+        Ok((sudo != Some(true) && !answered).then_some((agent_id, task_id)))
     })
     .await?;
     st.sched.sudo_wake.notify_waiters();

@@ -1,11 +1,15 @@
 //! Permission prompts of the claude CLI: a person decides a tool call on a card; the decision
 //! matches later calls by their target and hands back the input the person saw.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use super::api::{ApiResult, WorkerState, db};
 use super::mcp::{RunCaller, ask_human, cli_choices};
+use super::scheduler::Scheduler;
 use super::store::{self, PermissionMode};
 use crate::db::{new_id, now_ms};
 use crate::run::outcome::StopReason;
@@ -248,25 +252,183 @@ pub async fn approve(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiRe
         return deny("You were only mentioned on this task; ask its assignee or a person in a comment instead.");
     }
     let c2 = caller.clone();
-    let filed = db(st, move |c| {
+    let (filed, manual) = db(st, move |c| {
+        let manual =
+            store::get_agent(c, &c2.agent_id)?.is_some_and(|a| a.config.permission_mode == PermissionMode::Manual);
         let filed = file(c, &c2, &tool, &input, None)?;
-        if matches!(filed, Filed::Pending(_)) {
+        match &filed {
+            // The call waits for the person, so their decision wakes nobody (`waiting`).
+            Filed::Pending(id) if manual => {
+                c.execute(
+                    "UPDATE approvals SET waiting_run=?2 WHERE id=?1",
+                    params![id, c2.run_id],
+                )?;
+            }
             // New, or hit again while waiting (e.g. after a wake): the task waits for a person.
-            store::set_task_status(c, c2.actor().who(), &c2.task_id, "blocked")?;
+            Filed::Pending(_) => store::set_task_status(c, c2.actor().who(), &c2.task_id, "blocked")?,
+            _ => {}
         }
-        Ok(filed)
+        Ok((filed, manual))
     })
     .await?;
+    let parked = "This needs a person's approval. It is in their inbox; stop now, this run ends and you will be woken with the decision.";
+    let filed = match filed {
+        Filed::Pending(id) if manual => {
+            // A task of its own: a dropped connection must not leave the request half parked.
+            let waiting = tokio::spawn(wait(st.sched.clone(), caller.clone(), id, st.sudo_wait));
+            match waiting.await.map_err(anyhow::Error::from)?? {
+                Step::Answer(Pass::Allow(v)) => Filed::Allowed(v),
+                Step::Answer(Pass::Deny(r)) => Filed::Denied(r),
+                // `wait` has stopped the run if it is the one that gave up.
+                Step::Wait | Step::Parked | Step::Unanswered => return deny(parked),
+            }
+        }
+        f => f,
+    };
     match filed {
         Filed::Allowed(stored) => Ok(json!(json!({"behavior": "allow", "updatedInput": stored}).to_string())),
         Filed::Denied(reason) => deny(format!("A person denied this. {}", reason.unwrap_or_default()).trim()),
         Filed::Pending(_) => {
             st.sched.stop_run_soon(caller.run_id.clone(), StopReason::WaitingHuman);
-            deny(
-                "This needs a person's approval. It is in their inbox; stop now, this run ends and you will be woken with the decision.",
-            )
+            deny(parked)
         }
     }
+}
+
+/// Where a waiting `approve` call stands.
+enum Step {
+    Wait,
+    /// Decided in time: the call's answer.
+    Answer(Pass),
+    /// The call no longer waits for it: a decision reaches the agent as a wake.
+    Parked,
+    /// Nobody decided in time: this call parked its run's requests, and the run must stop.
+    Unanswered,
+}
+
+/// Moves a waiting request on as far as it goes now. One transaction, so a decision is either
+/// this call's answer or (via `park` or `decide_approval`) a wake, never both or neither.
+fn step(c: &mut Connection, caller: &RunCaller, id: &str, late: bool) -> anyhow::Result<Step> {
+    let tx = c.transaction()?;
+    let row = tx
+        .query_row(
+            "SELECT status, reason, input, tool_name, waiting_run FROM approvals WHERE id=?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let alive: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1 AND status='running')",
+        [&caller.run_id],
+        |r| r.get(0),
+    )?;
+    let out = match row {
+        Some((status, reason, input, tool, waiting)) if waiting.as_deref() == Some(caller.run_id.as_str()) => {
+            if !alive {
+                park(&tx, caller)?;
+                Step::Parked
+            } else if status != "pending" {
+                // shortcut: a run being stopped still counts as alive, so a decision then goes to
+                // its dying CLI and no wake follows; mark ending runs in the DB if that matters.
+                tx.execute("UPDATE approvals SET waiting_run=NULL WHERE id=?1", [id])?;
+                let row = Row {
+                    id: id.to_owned(),
+                    status,
+                    reason,
+                    input: serde_json::from_str(&input)?,
+                };
+                Step::Answer(deliver(&tx, row, &tool)?)
+            } else if late {
+                park(&tx, caller)?;
+                Step::Unanswered
+            } else {
+                Step::Wait
+            }
+        }
+        // Parked by another prompt of this run, decided while nobody waited (which woke the agent),
+        // or replaced by a card for newer content.
+        _ => Step::Parked,
+    };
+    tx.commit()?;
+    Ok(out)
+}
+
+/// No call of this run waits any more: a decision nobody was told wakes the agent, and a pending
+/// card blocks the task until a person decides (which then wakes it).
+fn park(c: &Connection, caller: &RunCaller) -> anyhow::Result<()> {
+    let any = |status: &str| -> anyhow::Result<bool> {
+        Ok(c.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM approvals WHERE waiting_run=?1 AND status {status})"),
+            [&caller.run_id],
+            |r| r.get(0),
+        )?)
+    };
+    let (decided, pending) = (any("<> 'pending'")?, any("= 'pending'")?);
+    c.execute(
+        "UPDATE approvals SET waiting_run=NULL WHERE waiting_run=?1",
+        [&caller.run_id],
+    )?;
+    if decided {
+        store::enqueue_run(c, &caller.agent_id, &caller.task_id, "approval", 1, now_ms())?;
+    }
+    let closed: bool = c.query_row(
+        "SELECT status IN ('done', 'cancelled') FROM tasks WHERE id=?1",
+        [&caller.task_id],
+        |r| r.get(0),
+    )?;
+    if pending && !closed {
+        store::set_task_status(c, caller.actor().who(), &caller.task_id, "blocked")?;
+    }
+    Ok(())
+}
+
+/// Waits until a person decides `id`, the wait ends or the run does.
+async fn wait(sched: Arc<Scheduler>, caller: RunCaller, id: String, limit: Duration) -> anyhow::Result<Step> {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let woken = sched.sudo_wake.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        let late = tokio::time::Instant::now() >= deadline;
+        let (me, aid) = (caller.clone(), id.clone());
+        let now = sched.db().call(move |c| step(c, &me, &aid, late)).await?;
+        match now {
+            Step::Wait => {}
+            Step::Unanswered => {
+                // Here, not in `approve`, which ends with its connection: a parked request must
+                // never leave its run going. The other waiting calls of the run answer now.
+                sched.stop_run_soon(caller.run_id.clone(), StopReason::WaitingHuman);
+                sched.sudo_wake.notify_waiters();
+                sched.poke();
+                return Ok(now);
+            }
+            _ => {
+                sched.poke();
+                return Ok(now);
+            }
+        }
+        // The run's end does not wake this, so it looks again every second.
+        let next = deadline.min(tokio::time::Instant::now() + Duration::from_secs(1));
+        let _ = tokio::time::timeout_at(next, woken).await;
+    }
+}
+
+/// Whether a call of a running run waits for the decision on `id` (which then needs no wake).
+pub fn waiting(c: &Connection, id: &str) -> anyhow::Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM approvals a JOIN runs r ON r.id=a.waiting_run
+                       WHERE a.id=?1 AND r.status='running')",
+        [id],
+        |r| r.get(0),
+    )?)
 }
 
 /// Denials of auto mode that carry no verdict: they file no card.
@@ -381,7 +543,7 @@ pub fn has_decisions(c: &Connection, task_id: &str, agent_id: &str) -> anyhow::R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worker::mcp::tests::{Fx, call, fx_with, human, mention_run, task_status, text};
+    use crate::worker::mcp::tests::{Fx, call, fx_with, human, mention_run, queued_triggers, task_status, text};
     use axum::http::StatusCode;
     use rusqlite::params;
     use std::time::Duration;
@@ -731,6 +893,217 @@ mod tests {
         let a = before(&fx, &fx.token, "Bash", json!({"command": "./deploy.sh"})).await;
         assert_eq!(a, json!({}));
         pending(&fx).await;
+    }
+
+    /// Switches the run's agent to manual mode.
+    async fn manual(fx: &Fx) {
+        let run = fx.run.clone();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| {
+                let agent: String = c.query_row("SELECT agent_id FROM runs WHERE id=?1", [run], |r| r.get(0))?;
+                let mut doc = crate::worker::agents::doc_of(c, &agent)?.unwrap();
+                doc.front.permission_mode = PermissionMode::Manual;
+                let tx = c.transaction()?;
+                crate::worker::agents::save(&tx, Some(&agent), &doc, crate::worker::audit::Who::SYSTEM)
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// The pending card's id, once there is one.
+    async fn filed(fx: &Fx) -> String {
+        for _ in 0..500 {
+            let list = approvals(fx).await;
+            if let Some(a) = list.iter().find(|a| a["status"] == "pending") {
+                return a["id"].as_str().unwrap().to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no card is pending");
+    }
+
+    async fn allow(fx: &Fx, id: &str) {
+        let (s, _) = human(fx, "POST", &format!("/approvals/{id}/decide"), json!({"allow": true})).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+    }
+
+    async fn one<T: rusqlite::types::FromSql + Send + 'static>(fx: &Fx, q: &str) -> T {
+        let q = q.to_owned();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| Ok(c.query_row(&q, [], |r| r.get(0))?))
+            .await
+            .unwrap()
+    }
+
+    /// The fixture run as the caller of its tools.
+    async fn caller(fx: &Fx) -> RunCaller {
+        let (agent_id, agent_name): (String, String) = (
+            one(fx, "SELECT agent_id FROM runs").await,
+            one(fx, "SELECT a.name FROM runs r JOIN agents a ON a.id=r.agent_id").await,
+        );
+        RunCaller {
+            run_id: fx.run.clone(),
+            agent_id,
+            agent_name,
+            task_id: fx.task.clone(),
+            mentioned: false,
+            takes_over: false,
+            reviewing: false,
+            triaging: false,
+            chat: false,
+            runner: None,
+        }
+    }
+
+    /// A card a call of the fixture run waits for, as `approve` leaves it.
+    async fn waiting_card(fx: &Fx, me: &RunCaller, command: &str) -> String {
+        let (me, input) = (me.clone(), json!({"command": command}));
+        fx.st
+            .sched
+            .db()
+            .call(move |c| {
+                let Filed::Pending(id) = file(c, &me, "Bash", &input, None)? else {
+                    panic!("not filed")
+                };
+                c.execute(
+                    "UPDATE approvals SET waiting_run=?2 WHERE id=?1",
+                    params![id, me.run_id],
+                )?;
+                Ok(id)
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_quick_yes_answers_the_call() {
+        let fx = fx().await;
+        manual(&fx).await;
+        let (a, _) = tokio::join!(ask(&fx, &fx.token, "Bash", json!({"command": "rm -rf x"})), async {
+            let id = filed(&fx).await;
+            assert_ne!(task_status(&fx).await, "blocked", "the task waits with its run");
+            allow(&fx, &id).await;
+        });
+        assert_eq!(a["behavior"], "allow", "{a}");
+        assert_eq!(a["updatedInput"]["command"], "rm -rf x");
+        assert_ne!(task_status(&fx).await, "blocked");
+        assert!(queued_triggers(&fx).await.is_empty(), "the call had the answer");
+        let used: Option<i64> = one(&fx, "SELECT used_ms FROM approvals").await;
+        assert!(used.is_some());
+    }
+
+    #[tokio::test]
+    async fn no_answer_parks_the_request() {
+        let fx = fx_with(Duration::from_millis(50)).await;
+        manual(&fx).await;
+        let a = ask(&fx, &fx.token, "Bash", json!({"command": "rm -rf x"})).await;
+        assert_eq!(a["behavior"], "deny", "{a}");
+        assert_eq!(task_status(&fx).await, "blocked");
+        let waiting: Option<String> = one(&fx, "SELECT waiting_run FROM approvals").await;
+        assert_eq!(waiting, None);
+        allow(&fx, &pending(&fx).await).await;
+        assert_eq!(queued_triggers(&fx).await, ["approval"]);
+    }
+
+    /// Review focus 1: a yes after the call gave up reaches the agent once, as a wake.
+    #[tokio::test]
+    async fn a_yes_after_parking_wakes_once() {
+        let fx = fx_with(Duration::from_millis(50)).await;
+        manual(&fx).await;
+        let mut stopped = fx.st.sched.watch_stop(&fx.run).await;
+        ask(&fx, &fx.token, "Bash", json!({"command": "rm -rf x"})).await;
+        let end = tokio::time::timeout(Duration::from_secs(5), stopped.wait_for(Option::is_some)).await;
+        assert_eq!(*end.unwrap().unwrap(), Some(StopReason::WaitingHuman));
+        // The run has not ended yet: the yes must still wake the agent, not a call.
+        allow(&fx, &pending(&fx).await).await;
+        assert_eq!(queued_triggers(&fx).await, ["approval"]);
+        let used: Option<i64> = one(&fx, "SELECT used_ms FROM approvals").await;
+        assert_eq!(used, None, "the decision is the woken run's");
+    }
+
+    /// Review focus 1: a decision there when the wait ends is the call's answer, not a wake.
+    #[tokio::test]
+    async fn a_decision_found_at_the_deadline_is_delivered() {
+        let fx = fx().await;
+        manual(&fx).await;
+        let me = caller(&fx).await;
+        let id = waiting_card(&fx, &me, "rm -rf x").await;
+        allow(&fx, &id).await;
+        assert!(queued_triggers(&fx).await.is_empty(), "a call waits for it");
+        let got = wait(fx.st.sched.clone(), me, id, Duration::ZERO).await.unwrap();
+        assert!(matches!(got, Step::Answer(Pass::Allow(_))));
+        assert_ne!(task_status(&fx).await, "blocked");
+        assert!(queued_triggers(&fx).await.is_empty());
+        let used: Option<i64> = one(&fx, "SELECT used_ms FROM approvals").await;
+        assert!(used.is_some());
+    }
+
+    /// Review focus 1: the run ends after a yes the call was waiting for, before the call saw it.
+    #[tokio::test]
+    async fn a_yes_its_run_missed_wakes_the_agent() {
+        let fx = fx().await;
+        manual(&fx).await;
+        let me = caller(&fx).await;
+        let id = waiting_card(&fx, &me, "rm -rf x").await;
+        allow(&fx, &id).await;
+        let run = fx.run.clone();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| Ok(c.execute("UPDATE runs SET status='finished' WHERE id=?1", [run])?))
+            .await
+            .unwrap();
+        let got = wait(fx.st.sched.clone(), me, id, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert!(matches!(got, Step::Parked));
+        assert_eq!(queued_triggers(&fx).await, ["approval"]);
+        let used: Option<i64> = one(&fx, "SELECT used_ms FROM approvals").await;
+        assert_eq!(used, None);
+    }
+
+    /// Review focus 2.
+    #[tokio::test]
+    async fn parallel_prompts_park_together() {
+        let fx = fx_with(Duration::from_millis(50)).await;
+        manual(&fx).await;
+        let mut stopped = fx.st.sched.watch_stop(&fx.run).await;
+        let (a, b) = tokio::join!(
+            ask(&fx, &fx.token, "Bash", json!({"command": "rm -rf a"})),
+            ask(&fx, &fx.token, "Bash", json!({"command": "rm -rf b"}))
+        );
+        assert_eq!((&a["behavior"], &b["behavior"]), (&json!("deny"), &json!("deny")));
+        let list = approvals(&fx).await;
+        assert_eq!(list.iter().filter(|a| a["status"] == "pending").count(), 2, "{list:?}");
+        let waiting: i64 = one(&fx, "SELECT COUNT(*) FROM approvals WHERE waiting_run IS NOT NULL").await;
+        assert_eq!(waiting, 0);
+        assert_eq!(task_status(&fx).await, "blocked");
+        let end = tokio::time::timeout(Duration::from_secs(5), stopped.wait_for(Option::is_some)).await;
+        assert_eq!(*end.unwrap().unwrap(), Some(StopReason::WaitingHuman));
+        // Only the call that times out stops the run; the other one is parked with it at once
+        // instead of waiting out its own 30 s.
+        let me = caller(&fx).await;
+        let (x, y) = (
+            waiting_card(&fx, &me, "rm -rf c").await,
+            waiting_card(&fx, &me, "rm -rf d").await,
+        );
+        let sched = &fx.st.sched;
+        let (x, y) = tokio::join!(
+            wait(sched.clone(), me.clone(), x, Duration::ZERO),
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                wait(sched.clone(), me.clone(), y, Duration::from_secs(30))
+            )
+        );
+        assert!(matches!(x.unwrap(), Step::Unanswered));
+        assert!(matches!(y.unwrap().unwrap(), Step::Parked));
     }
 
     #[test]
