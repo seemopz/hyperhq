@@ -1071,6 +1071,34 @@ pub fn rename_user(cfg: &Config, old: &str, new: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The way back in for someone locked out: a sole Owner has nobody to reset them in the UI.
+// shortcut: Telegram link codes live in the running front's memory, so one requested before the
+// reset stays usable until it expires (10 min); restart the front if that matters.
+pub fn reset_password(cfg: &Config, username: &str, password: &str) -> anyhow::Result<()> {
+    auth::check_new_password(password)?;
+    // Hashing is slow on purpose: done before the transaction, next to a running front.
+    let hash = auth::hash_password(password)?;
+    let mut c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS)?;
+    let tx = c.transaction()?;
+    let (id, name): (String, String) = tx
+        .query_row(
+            "SELECT id,username FROM users WHERE username=?1",
+            [username.trim().to_lowercase()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .with_context(|| format!("no user {username:?}"))?;
+    auth::set_password_hash(&tx, &id, &hash, None)?;
+    crate::telegram::unlink(&tx, &id, "system:admin-cli")?;
+    tx.execute("DELETE FROM login_failures WHERE email=?1", [auth::throttle_key(&name)])?;
+    tx.execute(
+        "INSERT INTO instance_audit(ts_ms, actor, action, target, detail) VALUES(?1, 'system:admin-cli', 'user.password', ?2, '{}')",
+        params![now_ms(), id],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// `hyperhq admin` commands write the instance database directly.
 pub fn add_company(cfg: &Config, slug: &str) -> anyhow::Result<()> {
     validate_slug(slug)?;
@@ -1213,6 +1241,33 @@ pub(crate) mod tests {
         add_user(&c, "ada", "ada@example.org", "Ada", PW, false).unwrap();
         let db = open_instance(&c).unwrap();
         Arc::new(FrontState::new(c, db).unwrap())
+    }
+
+    #[test]
+    fn password_set_lets_a_locked_out_user_back_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg(dir.path());
+        add_user(&cfg, "ada", "ada@example.org", "Ada", PW, true).unwrap();
+        let c = open(&cfg.instance_db(), INSTANCE_MIGRATIONS).unwrap();
+        let auth::Login::Ok { token, .. } = auth::login(&c, "ada", PW).unwrap() else {
+            panic!("login");
+        };
+        for _ in 0..5 {
+            auth::login_lookup(&c, "ada").unwrap();
+        }
+        assert!(matches!(auth::login(&c, "ada", PW).unwrap(), auth::Login::Throttled));
+
+        let new = "a brand new password";
+        reset_password(&cfg, " Ada ", new).unwrap();
+        assert!(auth::session_user(&c, &token).unwrap().is_none());
+        assert!(matches!(auth::login(&c, "ada", new).unwrap(), auth::Login::Ok { .. }));
+        assert!(matches!(auth::login(&c, "ada", PW).unwrap(), auth::Login::Invalid));
+
+        let e = reset_password(&cfg, "bob", new).unwrap_err().to_string();
+        assert!(e.contains("no user"), "{e}");
+        let e = reset_password(&cfg, "ada", "short").unwrap_err().to_string();
+        assert!(e.contains("at least 12"), "{e}");
+        assert!(matches!(auth::login(&c, "ada", new).unwrap(), auth::Login::Ok { .. }));
     }
 
     #[tokio::test]

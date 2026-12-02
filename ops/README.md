@@ -67,7 +67,15 @@ sudo tailscale serve --bg --https=443 http://127.0.0.1:8470
 
 The company starts with one department, "General". The first admin added to it (`member-add … --role admin`, run as `hq-<slug>`; the wizard does this for the Owner) becomes its lead; further departments are made in the UI (Team → Departments).
 
-Further people get their login in the UI (People → "New login") and are then added to the company ("Add person"). Everyone changes their own password on their profile page; the Owner resets a forgotten one next to the member ("reset password"), which logs that person out everywhere.
+Further people get their login in the UI (People → "New login") and are then added to the company ("Add person"). Everyone changes their own password under Settings (foot of the left column) → "Change password"; the Owner resets a forgotten one next to the member ("reset password"), which logs that person out everywhere.
+
+If the Owner is locked out, set a new password on the server:
+
+```bash
+sudo -u hyperhq hyperhq --config /etc/hyperhq/hyperhq.toml admin password-set <username>   # new password on stdin (shown as you type)
+```
+
+It works for any local login (not LDAP ones), ends all of that person's sessions, removes their Telegram link and lifts the block after too many wrong passwords.
 
 There is no claim URL: the first admin exists before the first start.
 

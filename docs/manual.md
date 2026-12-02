@@ -177,8 +177,8 @@ If the owner configured LDAP, enter your LDAP uid as the username and your LDAP 
 
 ### Change your password
 
-1. Click your name at the top right. This opens the **Notifications** page.
-2. Under **Password**, enter your **Current password** and a **New password (at least 12 characters)**.
+1. Click **Settings** under **account** at the foot of the left column (not **admin** → **Settings**).
+2. Open **Change password** and enter your **Current password** and a **New password (at least 12 characters)**.
 3. Click **Change password**.
 
 All your other sessions end, and your Telegram link is removed: connect Telegram again under Notifications.
@@ -190,6 +190,8 @@ All your other sessions end, and your Telegram link is removed: connect Telegram
 3. Enter a new password with 12 or more characters and click **Set**.
 
 The person is logged out everywhere, and their Telegram link is removed.
+
+There is no "forgot password" link. If the Owner is locked out, someone with access to the server runs `hyperhq admin password-set <username>`; see [ops/README.md](../ops/README.md#first-start).
 
 ---
 
