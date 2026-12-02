@@ -15,6 +15,7 @@ use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -298,6 +299,9 @@ fn set(stop: &watch::Sender<Option<&'static str>>, why: &'static str) {
 
 struct Helper {
     server: String,
+    /// This process and its polls so far, so the server can tell a late one.
+    id: String,
+    polls: AtomicU64,
     token: String,
     user: Account,
     http: reqwest::Client,
@@ -319,7 +323,8 @@ impl Helper {
     /// took or refused its result: the server gives up one that is missing from a poll. `Ok(None)`:
     /// the token is not valid any more.
     async fn poll(&self, running: Option<&str>, wait_ms: u64) -> anyhow::Result<Option<Value>> {
-        let body = json!({"running": running, "wait_ms": wait_ms});
+        let seq = self.polls.fetch_add(1, Ordering::Relaxed);
+        let body = json!({"running": running, "wait_ms": wait_ms, "helper": self.id, "seq": seq});
         let r = self
             .post("poll", &body, Duration::from_millis(wait_ms + 15_000))
             .await?;
@@ -370,8 +375,8 @@ impl Helper {
     /// Asks whether `id` may still start, until the server answers or `stop` is set: the answer
     /// that handed it out can be old, for example when the VM slept.
     // shortcut: the run can also end between this answer and the start (the VM may even sleep
-    // then), and new work may start beside the command; the next poll then stops it. To close
-    // this, the server must know of the start.
+    // then), and the command starts for an ended run; the next poll then stops it. The server
+    // gives the runner no new run meanwhile, but a job already fetched may start its CLI.
     async fn confirm(&self, id: &str, stop: &watch::Sender<Option<&'static str>>) {
         let mut stopped = stop.subscribe();
         let ask = async {
@@ -486,6 +491,8 @@ pub async fn run(unprivileged: Option<&Path>, shutdown: impl Future<Output = ()>
         token: read_private(&dir, "token", euid)?.trim().to_owned(),
         user: account(&cfg.user, unprivileged)?,
         server: cfg.server,
+        id: crate::db::new_id(),
+        polls: AtomicU64::new(0),
         http: reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
@@ -827,6 +834,21 @@ mod tests {
         );
     }
 
+    fn test_helper(server: String) -> Helper {
+        Helper {
+            server,
+            id: crate::db::new_id(),
+            polls: AtomicU64::new(0),
+            token: "t".into(),
+            user: Account {
+                name: "me".into(),
+                ids: None,
+                home: PathBuf::new(),
+            },
+            http: reqwest::Client::new(),
+        }
+    }
+
     /// A server that answers each poll with the next of `polls` (then with the last one), and a
     /// helper for it. Returns the results it got.
     async fn against(polls: Vec<(u16, Value)>, job: Job, home: &Path) -> Vec<Value> {
@@ -854,16 +876,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
-        let helper = Helper {
-            server,
-            token: "t".into(),
-            user: Account {
-                name: "me".into(),
-                ids: None,
-                home: home.to_owned(),
-            },
-            http: reqwest::Client::new(),
-        };
+        let mut helper = test_helper(server);
+        helper.user.home = home.to_owned();
         let (stop, stopping) = (watch::Sender::new(None), watch::Sender::new(false));
         tokio::time::timeout(LONG, helper.handle(&job, &stop, &stopping))
             .await
@@ -874,6 +888,30 @@ mod tests {
             "listed in every poll: {listed:?}"
         );
         results.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn each_poll_says_which_helper_sent_it_and_its_number() {
+        use axum::{Json, Router, routing::post};
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let got = seen.clone();
+        let poll = move |Json(body): Json<Value>| async move {
+            got.lock().unwrap().push(body);
+            Json(json!({}))
+        };
+        let app = Router::new().route("/api/company/runner/root/poll", post(poll));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let (a, b) = (test_helper(server.clone()), test_helper(server));
+        for helper in [&a, &a, &b] {
+            helper.poll(None, 0).await.unwrap();
+        }
+        let seen = seen.lock().unwrap();
+        assert!(seen[0]["helper"].is_string(), "{seen:?}");
+        assert_eq!(seen[0]["helper"], seen[1]["helper"]);
+        assert_ne!(seen[0]["helper"], seen[2]["helper"], "a new process");
+        assert!(seen[0]["seq"].as_u64().unwrap() < seen[1]["seq"].as_u64().unwrap());
     }
 
     #[tokio::test]

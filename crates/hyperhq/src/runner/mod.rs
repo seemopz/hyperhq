@@ -135,6 +135,8 @@ pub struct Runner {
     cleanup: Option<cleanup::Cleanup>,
     /// Read: a run is active. Write: the cleanup works, and new runs wait for it.
     active: RwLock<()>,
+    /// Held by the cleanup that works: another one waits for it instead of being skipped.
+    cleaning: tokio::sync::Mutex<()>,
     /// Why the last cleanup did not finish: no new work until one does.
     unclean: Mutex<Option<String>>,
 }
@@ -418,6 +420,7 @@ impl Runner {
     /// the runner stops, which has little time: the next runner does it when it starts.
     async fn clean_up(&self) {
         let Some(cleanup) = &self.cleanup else { return };
+        let _one = self.cleaning.lock().await;
         let Ok(_idle) = self.active.try_write() else { return };
         let mut stopping = self.stopping.subscribe();
         let result = tokio::select! {
@@ -610,6 +613,7 @@ pub async fn run(
         no_sandbox,
         cleanup,
         active: RwLock::new(()),
+        cleaning: Default::default(),
         unclean: Mutex::new(None),
     });
     let work = async {
@@ -651,6 +655,7 @@ mod tests {
             no_sandbox: true,
             cleanup: None,
             active: RwLock::new(()),
+            cleaning: Default::default(),
             unclean: Mutex::new(None),
         }
     }
@@ -709,6 +714,11 @@ if [ -e '{dir}/helper' ]; then
   printf ',{{"pid":2000000001,"ppid":2000000000,"uid":0,"start":"2.0","path":"/bin/sh"}}'
 fi
 echo ']'
+if [ -e '{dir}/slow' ]; then
+  rm '{dir}/slow'
+  : > '{dir}/looked'
+  sleep 1
+fi
 "#,
             me = std::process::id(),
             dir = dir.display(),
@@ -803,6 +813,31 @@ echo ']'
         std::fs::remove_file(dir.join("helper")).unwrap();
         r.clean_up().await;
         assert_eq!(r.handle(&answer).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_second_look_waits_for_the_cleanup_that_is_going_on() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().canonicalize().unwrap();
+        let exe = dir.join("hyperhq");
+        std::fs::write(&exe, "").unwrap();
+        write_procs(&dir, &exe);
+        let mut r = runner();
+        r.cleanup = Some(cleanup::Cleanup::new(&dir, &exe, None));
+        let r = Arc::new(r);
+
+        std::fs::write(dir.join("slow"), "").unwrap();
+        let me = r.clone();
+        let first = tokio::spawn(async move { me.clean_up().await });
+        while !dir.join("looked").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The first one has its list already; the helper starts its command only now.
+        std::fs::write(dir.join("helper"), "").unwrap();
+        r.clean_up().await;
+        first.await.unwrap();
+        let why = r.unclean().unwrap_or_default();
+        assert!(why.contains("an approved command is still running"), "{why}");
     }
 
     #[tokio::test]

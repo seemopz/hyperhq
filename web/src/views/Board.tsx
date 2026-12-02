@@ -8,7 +8,6 @@ import { Avatar, ErrorLine, Pane, useAction, useDraft, useShell, useToast } from
 
 export const STATUSES = ["open", "in_progress", "in_review", "blocked", "done", "cancelled"];
 
-const DOT: Record<string, string> = { in_progress: "sky", in_review: "vio", blocked: "warn" };
 const PRIO: Record<string, [string, string]> = { urgent: ["!!", "warn"], high: ["!", "vio"], normal: ["·", "muted"], low: ["↓", "muted"] };
 
 /// Kanban in one pane: a card cursor (h/j/k/l), H/L or drag to move a card, a filter; one column at a time on phones.
@@ -191,7 +190,7 @@ export function Board() {
               onDragOver={(e) => { e.preventDefault(); setOver(c); }}
               onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setOver(null); }}
               onDrop={(e) => drop(e, c)}>
-              <h2><span className={DOT[c] ?? "muted"} aria-hidden="true">●</span> {label(c)} <span className="muted">{sizes[ci]}</span></h2>
+              <h2><span aria-hidden="true">●</span> {label(c)} <span>{sizes[ci]}</span></h2>
               {sizes[ci] ? cols[c].map((t, ri) => card(t, ci, ri)) : <p className="kempty muted">{data ? "No tasks" : "…"}</p>}
             </section>
           ))}

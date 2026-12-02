@@ -341,6 +341,12 @@ pub fn write_ssh_dir(dir: &Path, entries: &[(String, Host, String)]) -> anyhow::
     write("config", &config)
 }
 
+/// `ssh -F <cfg>` as the value of `GIT_SSH_COMMAND` (run by `sh`) and `RSYNC_RSH` (split by rsync,
+/// which knows no backslash escapes). Both read `'…'"'"'…'` as one word with a `'` in it.
+pub fn ssh_command(cfg: &Path) -> String {
+    format!("ssh -F '{}'", cfg.display().to_string().replace('\'', "'\"'\"'"))
+}
+
 /// A fresh ed25519 key pair from the host's `ssh-keygen`, made in `tmp` (created 0700, removed
 /// again whatever happens). Returns (private, public).
 pub async fn generate_key(keygen: &Path, tmp: &Path, comment: &str) -> anyhow::Result<(String, String)> {
@@ -807,14 +813,14 @@ mod tests {
     }
 
     #[test]
-    fn ssh_config_paths_survive_spaces() {
+    fn ssh_config_paths_survive_spaces_and_quotes() {
         let ssh = Path::new("/usr/bin/ssh");
         if !ssh.exists() {
             eprintln!("skipped: no ssh");
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("Application Support").join("ssh");
+        let dir = tmp.path().join("it's Application Support").join("ssh");
         let cfg = write_ssh_dir(&dir, &[("xcode".into(), host("mac", &[]), "K".into())]).unwrap();
         // `ssh -G` prints the config it would use without connecting.
         let out = std::process::Command::new(ssh)
@@ -829,6 +835,36 @@ mod tests {
         let want = |k: &str, f: &str| format!("{k} {}", dir.join(f).display()).to_lowercase();
         assert!(text.contains(&want("identityfile", "key-mac")), "{text}");
         assert!(text.contains(&want("userknownhostsfile", "known_hosts")), "{text}");
+    }
+
+    /// git runs `GIT_SSH_COMMAND` through `sh`; rsync splits `RSYNC_RSH` itself and knows no
+    /// backslash escapes (GNU rsync on Linux, openrsync on macOS).
+    #[test]
+    fn ssh_command_survives_sh_and_rsync() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("it's  a ''data' \"dir\" $x").join("config");
+        let ssh = tmp.path().join("ssh");
+        std::fs::write(&ssh, "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"${0%/*}/args\"\nexit 1\n").unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", tmp.path().display(), std::env::var("PATH").unwrap());
+        let command = ssh_command(&cfg);
+        let want = format!("-F\n{}\nhost\n", cfg.display());
+        let args = tmp.path().join("args");
+        let seen = |run: &mut Command| {
+            let _ = std::fs::remove_file(&args);
+            run.env("PATH", &path).current_dir(tmp.path()).output().unwrap();
+            std::fs::read_to_string(&args).unwrap_or_default()
+        };
+        let sh = seen(Command::new("sh").args(["-c", &format!("{command} host")]));
+        assert_eq!(sh, want, "sh: {command}");
+        if Command::new("rsync").arg("--version").output().is_err() {
+            eprintln!("skipped: no rsync");
+            return;
+        }
+        let rsync = seen(Command::new("rsync").args(["host:x", "."]).env("RSYNC_RSH", &command));
+        assert!(rsync.starts_with(&want), "rsync: {command}\n{rsync}");
     }
 
     #[test]

@@ -377,6 +377,15 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/tasks/{id}/runs", get(task_runs))
         .route("/tasks/{id}/artifacts", get(list_artifacts))
         .route("/tasks/{id}/artifacts/{*path}", get(get_artifact))
+        .route("/tasks/{id}/files", get(list_task_files))
+        .route(
+            "/tasks/{id}/files/{name}",
+            get(get_task_file)
+                .put(put_task_file)
+                .delete(delete_task_file)
+                .layer(DefaultBodyLimit::max(super::files::MAX_FILE)),
+        )
+        .route("/tasks/{id}/start", post(start_task))
         .route("/live", get(live_runs))
         .route("/queue", get(queued_runs))
         .route("/timeline", get(timeline))
@@ -1601,14 +1610,85 @@ async fn search(State(st): S, actor: Actor, Query(q): Query<SearchQuery>) -> Api
     .await
 }
 
-async fn create_task(State(st): S, actor: Actor, Json(n): Json<NewTask>) -> ApiResult<(StatusCode, Json<store::Task>)> {
-    create_task_as(&st, actor, n)
-        .await
-        .map(|t| (StatusCode::CREATED, Json(t)))
+#[derive(Deserialize)]
+struct NewTaskQuery {
+    /// `later`: queue no run now, `POST /tasks/{id}/start` does (the web uploads files in between).
+    start: Option<String>,
+}
+
+async fn create_task(
+    State(st): S,
+    actor: Actor,
+    Query(q): Query<NewTaskQuery>,
+    Json(n): Json<NewTask>,
+) -> ApiResult<(StatusCode, Json<store::Task>)> {
+    if q.start.as_deref().is_some_and(|s| s != "later") {
+        return Err(bad("start can only be later"));
+    }
+    let (task, waiting, lead) = insert_task_as(&st, actor, n).await?;
+    if q.start.is_none() {
+        queue_new_task(&st, &task, waiting, lead).await?;
+    }
+    Ok((StatusCode::CREATED, Json(task)))
+}
+
+/// Queues what creating the task would have queued. Does nothing for a task that has a run or is
+/// finished.
+async fn start_task(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    let found = db(&st, move |c| {
+        let task = task_or_404(c, &id)?;
+        check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
+        if let Some(a) = &task.assignee_agent_id {
+            may_use_agent(c, &actor, a)?;
+        }
+        let ran: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE task_id=?1)", [&id], |r| {
+            r.get(0)
+        })?;
+        if ran || matches!(task.status.as_str(), "done" | "cancelled") {
+            return Ok(None);
+        }
+        // Like `announce_triage`, which told a lead person already.
+        let lead = if task.triage && departments::lead_user(c, &task.department_id)?.is_none() {
+            department_or_404(c, &task.department_id)?.lead_agent_id
+        } else {
+            None
+        };
+        let waiting = domain::has_open_dependencies(c, &id)?;
+        audit::record(c, actor.who(), "task.start", &id, &json!({}))?;
+        Ok(Some((task, waiting, lead)))
+    })
+    .await?;
+    if let Some((task, waiting, lead)) = found {
+        queue_new_task(&st, &task, waiting, lead).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Creates a task as `actor`; shared by the HTTP API and the agents' MCP tools.
-pub(crate) async fn create_task_as(st: &WorkerState, actor: Actor, mut n: NewTask) -> ApiResult<store::Task> {
+pub(crate) async fn create_task_as(st: &WorkerState, actor: Actor, n: NewTask) -> ApiResult<store::Task> {
+    let (task, waiting, lead) = insert_task_as(st, actor, n).await?;
+    queue_new_task(st, &task, waiting, lead).await?;
+    Ok(task)
+}
+
+/// The runs a new task asks for: its assignee's, or the lead's of the inbox it waits in.
+async fn queue_new_task(st: &WorkerState, task: &store::Task, waiting: bool, lead: Option<String>) -> ApiResult<()> {
+    // A task with open dependencies starts when they are done, not on assignment.
+    if let Some(a) = task.assignee_agent_id.as_deref().filter(|_| !waiting) {
+        st.sched.enqueue(a, &task.id, "assignment").await?;
+    }
+    if let Some(a) = lead {
+        st.sched.enqueue(&a, &task.id, "triage").await?;
+    }
+    Ok(())
+}
+
+/// The task, whether it waits for dependencies, and the agent lead of the inbox it went to.
+async fn insert_task_as(
+    st: &WorkerState,
+    actor: Actor,
+    mut n: NewTask,
+) -> ApiResult<(store::Task, bool, Option<String>)> {
     if n.title.trim().is_empty() {
         return Err(bad("title is required"));
     }
@@ -1713,14 +1793,7 @@ pub(crate) async fn create_task_as(st: &WorkerState, actor: Actor, mut n: NewTas
         Ok((t, waiting, lead))
     })
     .await?;
-    // A task with open dependencies starts when they are done, not on assignment.
-    if let Some(a) = task.assignee_agent_id.as_deref().filter(|_| !waiting) {
-        st.sched.enqueue(a, &task.id, "assignment").await?;
-    }
-    if let Some(a) = lead {
-        st.sched.enqueue(&a, &task.id, "triage").await?;
-    }
-    Ok(task)
+    Ok((task, waiting, lead))
 }
 
 /// Whether the actor works in `department`: a person as a member or its lead, an agent as its own.
@@ -4183,6 +4256,10 @@ struct RootPoll {
     running: Option<String>,
     #[serde(default)]
     wait_ms: u64,
+    /// The helper process and its count of polls; an older helper sends neither.
+    helper: Option<String>,
+    #[serde(default)]
+    seq: u64,
 }
 
 /// The root helper's heartbeat. It answers with a command to run, or with `cancel` for the one
@@ -4190,6 +4267,14 @@ struct RootPoll {
 async fn root_poll(State(st): S, root: RootCaller, Json(b): Json<RootPoll>) -> ApiResult<Json<serde_json::Value>> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(b.wait_ms.min(POLL_WAIT_MAX_MS));
     let (name, running) = (root.name.clone(), b.running.clone());
+    // Whether no newer poll of the helper has arrived: one that is late or still waits must
+    // neither give up nor take a command.
+    let (board, of, helper, seq) = (st.sched.runners.clone(), root.name.clone(), b.helper.clone(), b.seq);
+    let newest = move || helper.as_ref().is_none_or(|h| board.root_poll(&of, h, seq));
+    let nothing = || Ok(Json(json!({"command": null, "cancel": false})));
+    if !newest() {
+        return nothing();
+    }
     // Only at the start: what another poll takes while this one waits is not lost.
     let lost = db(&st, move |c| {
         runners::record_root_poll(c, &name, now_ms())?;
@@ -4204,11 +4289,15 @@ async fn root_poll(State(st): S, root: RootCaller, Json(b): Json<RootPoll>) -> A
         tokio::pin!(woken);
         woken.as_mut().enable();
         let (name, token, running) = (root.name.clone(), root.token.clone(), b.running.clone());
-        let board = st.sched.runners.clone();
+        let (board, still) = (st.sched.runners.clone(), newest.clone());
         let (command, cancel) = db(&st, move |c| {
             // The runner may have been paired again or removed while this waited.
             if runners::by_root_token(c, &token)?.as_deref() != Some(name.as_str()) {
                 return Err(ApiError::Unauthorized);
+            }
+            // Asked here, where no other poll can take or give up in between.
+            if !still() {
+                return Ok((None, false));
             }
             Ok(match &running {
                 Some(id) => (None, super::sudo::cancelled(c, &board, &name, id)?),
@@ -4536,6 +4625,90 @@ async fn delete_grant(
     .await
 }
 
+// ---- files people attach to a task --------------------------------------------------------------
+
+use super::files;
+
+/// The task, if `actor` may change what is attached to it.
+async fn writable_task(st: &WorkerState, actor: &Actor, id: String) -> ApiResult<store::Task> {
+    let actor = actor.clone();
+    db(st, move |c| {
+        let task = task_or_404(c, &id)?;
+        check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
+        Ok(task)
+    })
+    .await
+}
+
+async fn list_task_files(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<Vec<artifacts::Entry>>> {
+    let task = db(&st, move |c| seen_task(c, &actor, &id)).await?;
+    let root = files::dir(&st.sched.layout(), &task.id);
+    Ok(Json(
+        tokio::task::spawn_blocking(move || artifacts::list(&root))
+            .await
+            .map_err(anyhow::Error::from)?,
+    ))
+}
+
+async fn get_task_file(State(st): S, actor: Actor, Path((id, name)): Path<(String, String)>) -> ApiResult<Response> {
+    let task = db(&st, move |c| seen_task(c, &actor, &id)).await?;
+    serve_file(files::dir(&st.sched.layout(), &task.id), name).await
+}
+
+async fn put_task_file(
+    State(st): S,
+    actor: Actor,
+    Path((id, name)): Path<(String, String)>,
+    body: axum::body::Bytes,
+) -> ApiResult<StatusCode> {
+    let task = writable_task(&st, &actor, id).await?;
+    let (layout, tid, n, bytes) = (st.sched.layout(), task.id.clone(), name.clone(), body.len());
+    tokio::task::spawn_blocking(move || files::add(&layout, &tid, &n, &body))
+        .await
+        .map_err(anyhow::Error::from)?
+        .map_err(|e| match e {
+            files::AddError::Name => bad(
+                "a file name is up to 200 bytes, without slashes or control characters, and does not start with a dot",
+            ),
+            files::AddError::TooLarge => bad("a file may have at most 16 MiB"),
+            files::AddError::Exists => ApiError::Conflict("the task has a file of that name".into()),
+            files::AddError::Full => ApiError::Conflict("a task takes at most 50 files and 32 MiB".into()),
+            files::AddError::Io(e) => ApiError::Internal(e.into()),
+        })?;
+    db(&st, move |c| {
+        audit::record(
+            c,
+            actor.who(),
+            "task.file_add",
+            &task.id,
+            &json!({"name": name, "bytes": bytes}),
+        )?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn delete_task_file(
+    State(st): S,
+    actor: Actor,
+    Path((id, name)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let task = writable_task(&st, &actor, id).await?;
+    let (layout, tid, n) = (st.sched.layout(), task.id.clone(), name.clone());
+    let removed = tokio::task::spawn_blocking(move || files::remove(&layout, &tid, &n))
+        .await
+        .map_err(anyhow::Error::from)?
+        .map_err(anyhow::Error::from)?;
+    if !removed {
+        return Err(ApiError::NotFound(format!("file {name} on task {}", task.id)));
+    }
+    db(&st, move |c| {
+        audit::record(c, actor.who(), "task.file_remove", &task.id, &json!({"name": name}))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
 // ---- artifacts (spec §12) ----------------------------------------------------------------------
 
 use super::artifacts;
@@ -4558,6 +4731,11 @@ async fn list_artifacts(State(st): S, actor: Actor, Path(id): Path<String>) -> A
 /// under a sandbox policy, so even a file a browser misreads cannot run in the app's origin.
 async fn get_artifact(State(st): S, actor: Actor, Path((id, path)): Path<(String, String)>) -> ApiResult<Response> {
     let root = task_results_dir(&st, actor, id).await?;
+    serve_file(root, path).await
+}
+
+/// One file below `root`, opened without following links.
+async fn serve_file(root: std::path::PathBuf, path: String) -> ApiResult<Response> {
     let p = path.clone();
     let read = tokio::task::spawn_blocking(move || -> std::io::Result<Option<Vec<u8>>> {
         use std::io::Read;
@@ -4574,7 +4752,7 @@ async fn get_artifact(State(st): S, actor: Actor, Path((id, path)): Path<(String
     let data = match read {
         Ok(Some(d)) => d,
         Ok(None) => return Err(bad("this file is larger than 64 MiB; fetch it from the server")),
-        Err(_) => return Err(ApiError::NotFound(format!("result file {path}"))),
+        Err(_) => return Err(ApiError::NotFound(format!("file {path}"))),
     };
     let name = path.rsplit('/').next().unwrap_or("file");
     let (ct, inline) = artifacts::content_type(name);
@@ -4588,8 +4766,19 @@ async fn get_artifact(State(st): S, actor: Actor, Path((id, path)): Path<(String
             }
         })
         .collect();
+    // The real name for browsers that read it (RFC 6266), the ASCII one above for the rest.
+    let encoded: String = name
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b".-_".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
     let disposition = format!(
-        "{}; filename=\"{safe_name}\"",
+        "{}; filename=\"{safe_name}\"; filename*=UTF-8''{encoded}",
         if inline { "inline" } else { "attachment" }
     );
     // Chrome's PDF viewer does not run in a sandboxed document; PDFs get no sandbox but cannot script the app.
@@ -6156,6 +6345,154 @@ mod tests {
         assert_eq!(s, StatusCode::BAD_REQUEST);
     }
 
+    /// A person's request with a raw body, as the task file routes take and give.
+    async fn raw(app: &Router, user: &str, method: &str, uri: &str, body: Vec<u8>) -> axum::response::Response {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/octet-stream")
+            .header("x-hyperhq-front", FRONT)
+            .header("x-hyperhq-user-id", user)
+            .header("x-hyperhq-user-name", user)
+            .header("x-hyperhq-instance-admin", if user == ADMIN { "1" } else { "0" });
+        app.clone().oneshot(req.body(Body::from(body)).unwrap()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn people_attach_files_to_a_task() {
+        let (app, st, _d) = app();
+        let (_, task) = call(&app, "POST", "/tasks", json!({"title": "t"})).await;
+        let base = format!("/tasks/{}/files", task["id"].as_str().unwrap());
+        let file = format!("{base}/%C3%9Cber%20sicht.txt");
+        let put = |uri: String, body: Vec<u8>| {
+            let app = app.clone();
+            async move { raw(&app, ADMIN, "PUT", &uri, body).await.status() }
+        };
+        assert_eq!(put(file.clone(), b"hello".to_vec()).await, StatusCode::NO_CONTENT);
+        let (_, list) = call(&app, "GET", &base, json!(null)).await;
+        assert_eq!(
+            (&list[0]["path"], &list[0]["bytes"]),
+            (&json!("Über sicht.txt"), &json!(5))
+        );
+        let got = raw(&app, ADMIN, "GET", &file, vec![]).await;
+        assert_eq!(got.status(), StatusCode::OK);
+        assert_eq!(got.headers()["content-type"], "text/plain; charset=utf-8");
+        assert!(got.headers().contains_key("content-security-policy"));
+        let disposition = got.headers()["content-disposition"].to_str().unwrap().to_owned();
+        assert!(
+            disposition.ends_with("filename*=UTF-8''%C3%9Cber%20sicht.txt"),
+            "{disposition}"
+        );
+        assert_eq!(&got.into_body().collect().await.unwrap().to_bytes()[..], b"hello");
+
+        assert_eq!(put(file.clone(), b"x".to_vec()).await, StatusCode::CONFLICT);
+        for bad in ["a%2Fb", ".x", "a%0Ab"] {
+            assert_eq!(
+                put(format!("{base}/{bad}"), vec![]).await,
+                StatusCode::BAD_REQUEST,
+                "{bad}"
+            );
+        }
+        let max = super::super::files::MAX_FILE;
+        assert_eq!(
+            put(format!("{base}/huge"), vec![0; max + 1]).await,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        // Far above axum's 2 MB default.
+        assert_eq!(put(format!("{base}/big"), vec![0; max]).await, StatusCode::NO_CONTENT);
+        assert_eq!(
+            put(format!("{base}/big2"), vec![0; max]).await,
+            StatusCode::CONFLICT,
+            "over the total"
+        );
+        assert_eq!(put("/tasks/nope/files/a".into(), vec![]).await, StatusCode::NOT_FOUND);
+
+        assert_eq!(call(&app, "DELETE", &file, json!(null)).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(call(&app, "DELETE", &file, json!(null)).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(call(&app, "GET", &file, json!(null)).await.0, StatusCode::NOT_FOUND);
+        let actions: Vec<String> = st
+            .sched
+            .db()
+            .call(|c| {
+                let mut q = c.prepare("SELECT action FROM audit WHERE action LIKE 'task.file%' ORDER BY rowid")?;
+                Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(actions, ["task.file_add", "task.file_add", "task.file_remove"]);
+    }
+
+    #[tokio::test]
+    async fn only_writers_attach_files() {
+        let (app, _st, _d) = app();
+        member(&app, "w", "member").await;
+        member(&app, "r", "member").await;
+        let (_, p) = call(&app, "POST", "/projects", json!({"name": "infra"})).await;
+        let pid = p["id"].as_str().unwrap().to_owned();
+        for (user, right) in [("w", "write"), ("r", "read")] {
+            let uri = format!("/projects/{pid}/rights/{user}");
+            call(&app, "PUT", &uri, json!({"right": right})).await;
+        }
+        let (_, task) = call(&app, "POST", "/tasks", json!({"title": "t", "project_id": pid})).await;
+        let base = format!("/tasks/{}/files", task["id"].as_str().unwrap());
+        let file = format!("{base}/a.txt");
+        let status = |user: &'static str, method: &'static str, uri: String| {
+            let app = app.clone();
+            async move { raw(&app, user, method, &uri, b"a".to_vec()).await.status() }
+        };
+        assert_eq!(status("w", "PUT", file.clone()).await, StatusCode::NO_CONTENT);
+        assert_eq!(status("r", "GET", base.clone()).await, StatusCode::OK);
+        assert_eq!(status("r", "GET", file.clone()).await, StatusCode::OK);
+        assert_eq!(status("r", "PUT", format!("{base}/b")).await, StatusCode::FORBIDDEN);
+        assert_eq!(status("r", "DELETE", file.clone()).await, StatusCode::FORBIDDEN);
+        assert_eq!(status("stranger", "GET", file.clone()).await, StatusCode::NOT_FOUND);
+        assert_eq!(
+            status("stranger", "PUT", format!("{base}/b")).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(status("w", "DELETE", file).await, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn a_task_can_be_created_without_starting() {
+        let (app, st, _d) = app();
+        let a = agent_id(&app, "a").await;
+        let create = |body: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let (s, task) = call(&app, "POST", "/tasks?start=later", body).await;
+                assert_eq!(s, StatusCode::CREATED);
+                format!("/tasks/{}", task["id"].as_str().unwrap())
+            }
+        };
+        let first = create(json!({"title": "t", "assignee_agent_id": a})).await;
+        assert_eq!(queued(&st).await, 0);
+        let start = |task: String| {
+            let app = app.clone();
+            async move { call(&app, "POST", &format!("{task}/start"), json!(null)).await.0 }
+        };
+        assert_eq!(start(first.clone()).await, StatusCode::NO_CONTENT);
+        assert_eq!(queued(&st).await, 1);
+        assert_eq!(start(first.clone()).await, StatusCode::NO_CONTENT);
+        assert_eq!(queued(&st).await, 1, "once");
+
+        let blocker = first.rsplit('/').next().unwrap();
+        let waits = create(json!({"title": "w", "assignee_agent_id": a, "depends_on": [blocker]})).await;
+        assert_eq!(start(waits).await, StatusCode::NO_CONTENT);
+        assert_eq!(queued(&st).await, 1, "dependencies come first");
+
+        // A department inbox led by an agent: the lead is woken by the start, not by the creation.
+        let lead = agent_id(&app, "lead").await;
+        let (_, ops) = call(&app, "POST", "/departments", json!({"name": "ops"})).await;
+        let ops = ops["id"].as_str().unwrap().to_owned();
+        let uri = format!("/departments/{ops}");
+        call(&app, "PATCH", &uri, json!({"lead_agent_id": lead})).await;
+        let inbox = create(json!({"title": "i", "department_id": ops})).await;
+        assert_eq!(queued(&st).await, 1);
+        assert_eq!(start(inbox).await, StatusCode::NO_CONTENT);
+        assert_eq!(queued(&st).await, 2);
+    }
+
     #[tokio::test]
     async fn an_agent_with_a_blocked_task_is_listed_blocked() {
         let (app, _st, _d) = app();
@@ -6261,6 +6598,8 @@ mod tests {
         ("/tasks/{id}/runs", 404),
         ("/tasks/{id}/artifacts", 404),
         ("/tasks/{id}/artifacts/{*path}", 404),
+        ("/tasks/{id}/files", 404),
+        ("/tasks/{id}/files/{name}", 404),
         ("/live", 404),
         ("/queue", 404),
         ("/timeline", 404),
@@ -6294,6 +6633,7 @@ mod tests {
         "/templates/sources/{id}/file",
         "/agents/{id}/memory/{file}",
         "/tasks/{id}/artifacts/{*path}",
+        "/tasks/{id}/files/{name}",
         "/skills/{name}",
     ];
 
@@ -6544,8 +6884,13 @@ mod tests {
                 .replace("{id}", own)
                 .replace("{rev}", "1")
                 .replace("{file}", "notes.md")
-                .replace("{*path}", "a.txt")
-                .replace("/file", "/file?path=a.md");
+                .replace("{*path}", "a.txt");
+            // The template source's file route takes its path as a query.
+            let path = if path.ends_with("/file") {
+                format!("{path}?path=a.md")
+            } else {
+                path
+            };
             let seeded = if UNSEEDED.contains(route) { 404 } else { 200 };
             assert_eq!(call(&app, "GET", &path, json!(null)).await.0, seeded, "admin, {route}");
             let s = call_as(&app, Some(("stranger", false)), "GET", &path, json!(null))
@@ -7589,15 +7934,20 @@ mod tests {
         let (s, b) = call_auth(&app, &mac, "POST", "/runner/poll", json!({"wait_ms": 2000})).await;
         assert_eq!(s, StatusCode::OK, "{b}");
         assert_eq!(b["jobs"], json!(["r1"]));
+        // The job stays offered until fetched, so these polls answer at once, also while the
+        // briefing is still on its way. Both it and its end must be out before the stop below.
         let mut control = b["control"].as_array().unwrap().clone();
-        if control.is_empty() {
-            control = call_auth(&app, &mac, "POST", "/runner/poll", json!({"wait_ms": 2000}))
-                .await
-                .1["control"]
-                .as_array()
-                .unwrap()
-                .clone();
-        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !control.iter().any(|m| m["eof"] == true) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let b = call_auth(&app, &mac, "POST", "/runner/poll", json!({"wait_ms": 2000}))
+                    .await
+                    .1;
+                control.extend(b["control"].as_array().unwrap().clone());
+            }
+        })
+        .await
+        .expect("the briefing arrives");
         assert_eq!(control[0]["run"], "r1");
         assert_eq!(
             Base64::decode_vec(control[0]["input"].as_str().unwrap()).unwrap(),

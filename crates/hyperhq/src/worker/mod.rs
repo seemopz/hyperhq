@@ -11,6 +11,7 @@ pub mod credentials;
 pub mod departments;
 pub mod documents;
 pub mod domain;
+pub mod files;
 pub mod gates;
 pub mod grants;
 pub mod hosts;
