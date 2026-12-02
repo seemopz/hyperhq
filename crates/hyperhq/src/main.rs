@@ -88,6 +88,9 @@ enum AdminCmd {
     },
     /// Give a user a new username; their sessions stay.
     UserRename { old: String, new: String },
+    /// Set a local user's password and end their sessions. The password is read from the first line
+    /// of stdin.
+    PasswordSet { username: String },
     /// Add the company this instance runs (one per instance).
     CompanyAdd { slug: String },
     /// Make a person a member of a company (run as the company's user, hq-<slug>).
@@ -279,6 +282,16 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Admin {
             cmd: AdminCmd::UserRename { old, new },
         } => hyperhq::front::rename_user(&cfg, &old, &new),
+        Cmd::Admin {
+            cmd: AdminCmd::PasswordSet { username },
+        } => {
+            hyperhq::front::reset_password(&cfg, &username, &stdin_line()?)?;
+            println!(
+                "password of {} set; their sessions ended",
+                username.trim().to_lowercase()
+            );
+            Ok(())
+        }
         Cmd::Admin {
             cmd:
                 AdminCmd::MemberAdd {

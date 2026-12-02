@@ -1158,6 +1158,7 @@ The front joins a new worker group only on restart.
 | `company-add <slug>` | Insert into `companies`; refused when the instance already runs a company. | `hyperhq` |
 | `user-add <username> --email … --name … [--instance-admin]` | Password from stdin's first line (≥ 12 chars); prints the new id. | `hyperhq` |
 | `user-rename <old> <new>` | Change a username (directory accounts refused). | `hyperhq` |
+| `password-set <username>` | New local password from stdin's first line (≥ 12 chars); ends all sessions, removes the Telegram link, clears the login throttle (directory accounts refused). | `hyperhq` |
 | `member-add <company> <user-id> --name … --role member\|admin` | Upsert into the company's `members` (`src/setup.rs`); used by `hyperhq setup`, which runs it as `hq-<slug>` (that user cannot read `instance.db`, so the slug is passed). | `hq-<slug>` |
 | `secret-set <company> <name>` | Value from stdin's first line, encrypted with the company's `secret.key`. | `hq-<slug>` |
 | `credential-add <company> --kind subscription\|api_key` | Value from stdin's first line, appended to the company's Claude credentials (`credentials::add`); used by `hyperhq setup`. | `hq-<slug>` |
