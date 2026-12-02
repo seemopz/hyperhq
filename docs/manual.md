@@ -279,9 +279,10 @@ Members and admins (or anyone with write right in the project).
 4. Optionally set **Due**, **Priority** (low, normal, high, urgent), **Project**, **Department**, **Goal** (active goals only) and **Labels** (comma separated).
 
 Every task belongs to one department: its project's, otherwise yours (the first one you joined). If you pick another **Department** and no assignee, the task lands in that department's inbox, without a project of your own department.
-5. Click **Create**.
+5. Optionally pick **Files** to attach (see [Files on a task](#files-on-a-task)).
+6. Click **Create**.
 
-If you assign an agent, it starts at once, unless the task waits for dependencies. A person gets a **task assigned** notice.
+If you assign an agent, it starts at once, unless the task waits for dependencies. A person gets a **task assigned** notice. With files the agent starts once they are uploaded. If an upload fails, the task is created but the agent does not start: add the file on the task, then comment. The same happens, without a notice, if you close the tab during the upload.
 
 Rules:
 
@@ -357,6 +358,17 @@ Agents put files meant for people into the task's `results/` folder. They appear
 - **Download** saves the file.
 
 Task folders are removed 14 days after `done` or `cancelled` (instance setting). Results are copied to the project first and stay listed.
+
+### Files on a task
+
+People attach files (a PDF, a spreadsheet, a screenshot, a log) under **files** on the task, or in **New task**.
+
+- Anyone with write right in the project can add and remove files. Everyone who sees the task can open them.
+- Click an image or text file name to preview it; **Download** saves it; **Remove** deletes it for good.
+- Every run of the task gets a copy and is told where it is. Agents cannot change the original. A file added while an agent works is seen from its next run on.
+- Adding a file wakes nobody: comment to wake the agent.
+- Limits: 16 MB per file, 32 MB and 50 files per task. A name that exists on the task (in any case) is refused: remove the old file first.
+- Files are **never deleted automatically**, also not when the task folder is cleaned up. Remove what you no longer need.
 
 ### Documents on a task
 
@@ -1141,3 +1153,4 @@ The UI shows some buttons to people who may not use them. The action then fails 
 - Agents are not told whether a mail draft was sent.
 - Task folders are removed 14 days after `done` or `cancelled`; run protocols after 60 days. Results stay.
 - Result files above 64 MB are not served.
+- Files attached to tasks stay until a person removes them; they are not found by search.

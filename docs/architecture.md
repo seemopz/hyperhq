@@ -146,13 +146,14 @@ data_dir/                                  0751 hyperhq            ── front
         ├── run-secrets/<run-id>/          0700  private dir of a running run (removed at its end)
         │     token, mcp.json, prompt.md, settings.json, briefing.md,
         │     secrets/<NAME>, claude-config/, home/, skills/.claude/skills/<name>/
+        ├── attachments/<task-id>/         files people attached; originals, never mounted, never cleaned
         ├── tasks/<task-id>/               one folder per task (rw in the task's runs)
         │     results/                     deliverables, copied out before cleanup
         │     repo/                        the task's own git clone (repository projects)
         │     project -> <folder>          symlink (folder projects)
         │     .claude/                     masked by an empty read-only tmpfs in runs
         ├── repos/<project-id>.git         bare clone per repository project (read-only in runs)
-        ├── staging/<task-id>/             a task clone while the worker builds it (never mounted)
+        ├── staging/                       task clones and uploads while the worker builds them (never mounted)
         ├── projects/<project-id>/results/<task-id>/   results kept after cleanup ("_none" without project)
         ├── chats/<chat-id>/               working folder of a live chat
         ├── agents/<agent-id>/memory/      Claude Code auto-memory of one agent (rw in its runs)
@@ -329,6 +330,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/worker/documents.rs` | Documents with revisions (optimistic `base_revision`), passage comments, attachments, search. |
 | `src/worker/search.rs` | Company-wide full-text search: the user's words as a quoted prefix query, hits per kind with snippets, each hit filtered through `visible` before it counts; result names into the index. |
 | `src/worker/artifacts.rs` | Result files: list, open without following links (`O_NOFOLLOW` per component), content types. |
+| `src/worker/files.rs` | Files people attach to a task: names and limits, add (temp file, then rename), remove, copy into a run. Routes `/tasks/{id}/files`. |
 
 ### Other crates and tests
 
@@ -602,6 +604,9 @@ name); with the fallback key the subscription stays first.
    - Every git call goes through `workspace::git` (line 19): hooks off, fsmonitor off, `ext::`
      transport off, `gc.auto=0` (task clones borrow objects), no prompts, 10 min timeout; in a
      `*.git` directory it sets `GIT_DIR`/`GIT_COMMON_DIR` and removes a planted `commondir`.
+   - **Attached files** (`files::copy_into`, both local and runner runs): the task's files are
+     copied to `run-secrets/<run>/attachments/` and the prompt names them. The private folder is
+     already mounted and already travels in a runner's job, so neither sandbox nor runner differ.
 3. **Briefing** (`src/run/briefing.rs:51`): mission/goal chain ("why"), the task, the last 10
    comments (4 KiB each), capped at 32 KiB, plus a trigger note for reviews. It is piped to stdin,
    never put in the environment.
@@ -646,7 +651,7 @@ name); with the fallback key the subscription stays first.
 | `repos/<project>.git` | read-only | Objects of the task clone (`project_ro_paths`) |
 | `tasks/<task>` | read-write | The task folder |
 | `agents/<agent>/memory` | read-write | The agent's memory |
-| `run-secrets/<run>` | read-write | Prompt, settings, token, secrets, CLI config/home |
+| `run-secrets/<run>` | read-write | Prompt, settings, token, secrets, copies of the task's attached files, CLI config/home |
 | project folder (folder projects) | read-write | `project_paths`, refused if inside or above `data_dir` |
 | `<slug>.mcp.sock` | bind | The only HyperHQ socket visible |
 | `.claude/` in the task folder and work dir | empty tmpfs, remounted read-only | No planted settings/hooks load |
@@ -762,7 +767,7 @@ refuses while stopping, for a paused agent or an exhausted agent/company budget,
 
 | Boundary | Enforced by |
 |---|---|
-| A | Session cookie (`HttpOnly`, `SameSite=Lax`, `Secure`), `csrf_ok`, login throttle, argon2 (`src/auth.rs`, `src/front.rs`). |
+| A | Session cookie (`HttpOnly`, `SameSite=Lax`, `Secure`), `csrf_ok` (writes are `application/json`, or `application/octet-stream` for `PUT` uploads; both need a CORS preflight cross-site, which is never granted; `Origin` must match `Host`), login throttle, argon2 (`src/auth.rs`, `src/front.rs`). |
 | B | Workers accept a person's identity only with the front's secret, whose sha256 they learn from `front.sock` (`WorkerState::is_front_secret`, `src/worker/api.rs:50`). Needed because agent processes share the worker's OS user. Service keys are checked against `service_keys` and limited to `KEY_ROUTES`. |
 | C | Run tokens valid only while the run is `running`; tools act as the agent and `may_write` (`src/worker/mcp.rs:195`) limits writes to the run's task, its sub-tasks and tasks the agent created; mentioned runs may only read and comment in that thread. Reads (`get_task`, `get_comments`, `read_knowledge`, `list_inbox`, `get_approval`) are not limited to the agent's own task: they go through `authz::visible` as the agent (§7.6), which is open in v1. |
 | D | bubblewrap plan (§6.4), `.claude/` masks, secrets only in the run's private dir, hardened git, `O_NOFOLLOW` for result files and memory files, symlink-safe cleanup. |
@@ -772,7 +777,7 @@ refuses while stopping, for a paused agent or an exhausted agent/company budget,
 
 | Can | Cannot |
 |---|---|
-| Its task folder, its clone, the project's bare repo (read), a folder project's folder | Other tasks' folders, `company.db`, `secret.key`, snapshots, other runs' private dirs |
+| Its task folder, its clone, the project's bare repo (read), a folder project's folder | Other tasks' folders, the originals of attached files, `company.db`, `secret.key`, snapshots, other runs' private dirs |
 | Its agent's memory dir | Other agents' memory |
 | Its run's private dir (token, its own secret files) | `<slug>.sock` (people API), `front.sock`, `instance.db`, `front.secret` |
 | `<slug>.mcp.sock` with its run token | Worker-only secrets (`MAIL_SMTP_URL`, `MAIL_FROM`, `NEXTCLOUD_MIRROR_PASSWORD`, Claude credentials by name, gate tokens) |
