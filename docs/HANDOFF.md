@@ -9,7 +9,7 @@ State on 2026-12-02.
 **Upgrade notes**
 
 - Existing agents are `auto`. A block by auto mode now files a card, blocks the task and ends the run; before, the agent got the reason and went on.
-- Migration 038 (after main's 037). Approvals of Bash and file tools filed before the upgrade no longer match, so the same call raises one new card.
+- Migration 039 (after main's 037 and 038). Approvals of Bash and file tools filed before the upgrade no longer match, so the same call raises one new card.
 
 **Live check on the Linux test VM** (ask the owner before deploying)
 

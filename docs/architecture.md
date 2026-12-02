@@ -629,7 +629,7 @@ name); with the fallback key the subscription stays first.
    - in the sandbox a fresh `CLAUDE_CONFIG_DIR` and `HOME` inside the private dir;
    - the agent's `skills:` copied to `skills/.claude/skills/<name>/` (passed with `--add-dir`);
    - `settings.json`: permission rules from AGENT.md flags (`agents::permission_rules`,
-     `src/worker/agents.rs:517`) and `autoMemoryDirectory = agents/<id>/memory`. Task runs that are
+     `src/worker/agents.rs:541`) and `autoMemoryDirectory = agents/<id>/memory`. Task runs that are
      not mention, review or triage runs also get hooks (`approvals::add_hooks`, `mcp_tool` on the `hyperhq` server):
      `PermissionDenied` in `auto`, `PreToolUse` when the agent has a decision on the task that
      still applies.
@@ -829,7 +829,7 @@ masks `.claude/` there either, so a hook in a repository's settings could allow 
 | **Plans** | With `plan_approval` (default on), `create_subtask` refuses and managers must use `propose_plan`, decided by a person. The same holds for any agent whose sub-task names another `department`: handing work over needs a plan step. |
 | **Department inbox** | The MCP tools `list_inbox` and `triage` work only for the agent in `departments.lead_agent_id`, and `triage` only on tasks of that department with `triage = 1`, assigning to agents, members and projects of that department. |
 
-Soft rules (CLI permission rules from AGENT.md flags, `src/worker/agents.rs:517`): `may_push`,
+Soft rules (CLI permission rules from AGENT.md flags, `src/worker/agents.rs:541`): `may_push`,
 `may_push_protected`, `may_delete_data`, `may_restart_servers`, `may_send_mail` become
 `deny`/`ask` entries in the run's `settings.json`; `bypass` drops the `ask` entries and keeps
 `deny`. They depend on the CLI honouring them. The same file allows `mcp__hyperhq__*`, so auto
