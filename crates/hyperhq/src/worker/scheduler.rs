@@ -1349,7 +1349,7 @@ impl Scheduler {
         prompt.push_str(&setup.prompt_note);
         if remote.is_some() {
             prompt.push_str(briefing::MAC_NOTE);
-            if !super::mcp::mentioned(&run.trigger) {
+            if !super::mcp::mentioned(&run.trigger) && !matches!(run.trigger.as_str(), "review" | "triage") {
                 prompt.push_str(briefing::SUDO_NOTE);
             }
         }
