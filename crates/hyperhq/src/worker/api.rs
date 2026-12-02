@@ -314,6 +314,10 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         )
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/{id}", get(get_project).patch(update_project))
+        .route(
+            "/projects/{id}/archive",
+            post(archive_project).delete(unarchive_project),
+        )
         .route("/projects/{id}/rights", get(list_project_rights))
         .route(
             "/projects/{id}/rights/{user_id}",
@@ -988,6 +992,35 @@ async fn update_project(
     .await
 }
 
+/// Why new work is refused for an archived project.
+const ARCHIVED: &str = "the project is archived";
+
+async fn archive_project(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    set_project_archived(st, actor, id, true).await
+}
+
+async fn unarchive_project(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    set_project_archived(st, actor, id, false).await
+}
+
+async fn set_project_archived(st: Arc<WorkerState>, actor: Actor, id: String, archived: bool) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let p = domain::get_project(c, &id)?.ok_or_else(|| ApiError::NotFound(format!("project {id}")))?;
+        let tx = c.transaction()?;
+        domain::set_archived(&tx, &id, archived)?;
+        let action = if archived {
+            "project.archive"
+        } else {
+            "project.unarchive"
+        };
+        audit::record(&tx, actor.who(), action, &id, &json!({"name": p.name}))?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RightBody {
@@ -1596,6 +1629,15 @@ pub(crate) async fn create_task_as(st: &WorkerState, actor: Actor, mut n: NewTas
         for d in &n.depends_on {
             task_or_404(c, d).map_err(|_| bad(format!("unknown dependency {d}")))?;
         }
+        // Sub-tasks of the project's own tasks stay possible, so running work can finish.
+        if let Some(p) = &n.project_id
+            && domain::is_archived(c, p)?
+        {
+            let parent = n.parent_task_id.as_deref().and_then(|t| store::get_task(c, t).transpose()).transpose()?;
+            if parent.is_none_or(|t| t.project_id.as_deref() != Some(p)) {
+                return Err(bad(ARCHIVED));
+            }
+        }
         let tx = c.transaction()?;
         let mut t = store::insert_task(&tx, &n)?;
         tx.execute(
@@ -2065,6 +2107,12 @@ pub(crate) async fn update_task_as(
         if let Some(p) = u.project_id.as_deref().filter(|p| !p.is_empty()) {
             // Moving a task into a project needs write access there too.
             check(c, &actor, Permission::WriteTasks, Some(p))?;
+        }
+        if let Some(p) = u.project_id.as_deref().filter(|p| !p.is_empty())
+            && before.project_id.as_deref() != Some(p)
+            && domain::is_archived(c, p)?
+        {
+            return Err(bad(ARCHIVED));
         }
         // A person assignee is checked against the project the task ends up in, also when it moves.
         let project = match u.project_id.as_deref() {
@@ -4911,6 +4959,11 @@ async fn fire_and_wake(
         if how == "webhook" && wait_ms > 0 {
             let secs = (wait_ms as u64).div_ceil(1000);
             return Err(ApiError::TooManyRequests("fired less than a minute ago".into(), secs));
+        }
+        if let Some(p) = &r.project_id
+            && domain::is_archived(c, p)?
+        {
+            return Err(bad(ARCHIVED));
         }
         let tx = c.transaction()?;
         let f = routines::fire(&tx, &r, how)?;
@@ -10570,5 +10623,85 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(triggers, ["triage"]);
+    }
+
+    #[tokio::test]
+    async fn an_archived_project_takes_nothing_new() {
+        let (app, _st, _d) = app();
+        member(&app, "m", "member").await;
+        let m = Some(("m", false));
+        let (_, p) = call(&app, "POST", "/projects", json!({"name": "infra"})).await;
+        let pid = p["id"].as_str().unwrap().to_owned();
+        let (s, _) = call(
+            &app,
+            "PUT",
+            &format!("/projects/{pid}/rights/m"),
+            json!({"right": "manage"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let (_, t) = call(&app, "POST", "/tasks", json!({"title": "old", "project_id": pid})).await;
+        let (_, loose) = call(&app, "POST", "/tasks", json!({"title": "loose"})).await;
+        let routine = json!({"name": "r", "task_title": "x", "project_id": pid, "enabled": true});
+        let (s, r) = call(&app, "POST", "/routines", routine).await;
+        assert_eq!((s, r["enabled"].clone()), (StatusCode::CREATED, json!(true)), "{r}");
+        let rid = r["id"].as_str().unwrap().to_owned();
+        let archive = format!("/projects/{pid}/archive");
+
+        for method in ["POST", "DELETE"] {
+            assert_eq!(
+                call_as(&app, m, method, &archive, json!(null)).await.0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            call(&app, "POST", "/projects/nope/archive", json!(null)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(&app, "POST", &archive, json!(null)).await.0,
+            StatusCode::NO_CONTENT
+        );
+
+        let (_, all) = call(&app, "GET", "/projects", json!(null)).await;
+        assert!(all[0]["archived_ms"].is_i64(), "{all}");
+        let new = json!({"title": "new", "project_id": pid});
+        assert_eq!(
+            call(&app, "POST", "/tasks", new.clone()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let uri = format!("/tasks/{}", loose["id"].as_str().unwrap());
+        assert_eq!(
+            call(&app, "PATCH", &uri, json!({"project_id": pid})).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        // Running work can still be finished: sub-tasks of its own tasks.
+        let (s, sub) = call(
+            &app,
+            "POST",
+            "/tasks",
+            json!({"title": "sub", "parent_task_id": t["id"]}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{sub}");
+        let second = json!({"name": "r2", "task_title": "x", "project_id": pid});
+        assert_eq!(call(&app, "POST", "/routines", second).await.0, StatusCode::BAD_REQUEST);
+        let (_, list) = call(&app, "GET", "/routines", json!(null)).await;
+        assert_eq!(list[0]["enabled"], false, "{list}");
+        let uri = format!("/routines/{rid}");
+        assert_eq!(
+            call(&app, "PATCH", &uri, json!({"enabled": true})).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let (s, e) = call(&app, "POST", &format!("{uri}/fire"), json!(null)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+
+        assert_eq!(
+            call(&app, "DELETE", &archive, json!(null)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(call(&app, "POST", "/tasks", new).await.0, StatusCode::CREATED);
+        let (_, list) = call(&app, "GET", "/routines", json!(null)).await;
+        assert_eq!(list[0]["enabled"], false, "unarchiving leaves routines paused");
     }
 }

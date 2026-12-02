@@ -312,6 +312,7 @@ mod tests {
             connectors: Vec::new(),
             created_ms: 0,
             department_id: "general".into(),
+            archived_ms: None,
         }
     }
 

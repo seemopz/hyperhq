@@ -104,6 +104,22 @@ pub fn save(c: &Connection, id: Option<&str>, f: &RoutineFields) -> anyhow::Resu
     if let Some(p) = f.project_id.as_deref().filter(|p| !p.is_empty()) {
         anyhow::ensure!(domain::get_project(c, p)?.is_some(), "unknown project");
     }
+    // An archived project takes no routine, and the ones it has stay off.
+    let before = id
+        .map(|id| get(c, id))
+        .transpose()?
+        .flatten()
+        .and_then(|r| r.project_id);
+    let target = f
+        .project_id
+        .clone()
+        .or_else(|| before.clone())
+        .filter(|p| !p.is_empty());
+    if let Some(p) = target
+        && (before.as_deref() != Some(p.as_str()) || f.enabled == Some(true))
+    {
+        anyhow::ensure!(!domain::is_archived(c, &p)?, "the project is archived");
+    }
     let id = match id {
         Some(id) => {
             anyhow::ensure!(get(c, id)?.is_some(), "no routine {id}");

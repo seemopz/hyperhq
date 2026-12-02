@@ -513,6 +513,20 @@ pub fn folders(c: &Connection) -> anyhow::Result<Vec<(Option<String>, String)>> 
     .collect::<Result<_, _>>()?)
 }
 
+type Mirrored = (Vec<(String, BoardMap)>, Vec<(Option<String>, String)>);
+
+/// What a pass syncs: the mappings of projects that are not archived (those keep theirs).
+fn mirrored(c: &Connection) -> anyhow::Result<Mirrored> {
+    let (mut boards, mut folders) = (boards(c)?, folders(c)?);
+    let archived: Vec<String> = c
+        .prepare("SELECT id FROM projects WHERE archived_ms IS NOT NULL")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    boards.retain(|(p, _)| !archived.contains(p));
+    folders.retain(|(p, _)| p.as_ref().is_none_or(|p| !archived.contains(p)));
+    Ok((boards, folders))
+}
+
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -869,7 +883,8 @@ pub async fn sync(st: &WorkerState) -> anyhow::Result<Option<usize>> {
                 .and_then(|v| v.read(c, PASSWORD_SECRET, super::audit::Who::SYSTEM).transpose())
                 .transpose()?
                 .with_context(|| format!("set the company secret {PASSWORD_SECRET}"))?;
-            Ok(Some((cfg, pw, boards(c)?, folders(c)?)))
+            let (boards, folders) = mirrored(c)?;
+            Ok(Some((cfg, pw, boards, folders)))
         })
         .await?;
     let Some((cfg, password, boards, folders)) = setup else {
@@ -1091,5 +1106,29 @@ pub(crate) mod tests {
         assert_eq!(status_for(&map, 30).as_deref(), Some("done"));
         assert_eq!(status_for(&map, 99), None);
         assert_eq!(deck_title(&"x".repeat(300)).len(), 255);
+    }
+
+    #[test]
+    fn archived_projects_are_not_mirrored() {
+        use super::super::domain;
+        let c = crate::db::open_memory(crate::db::COMPANY_MIGRATIONS).unwrap();
+        let f = domain::ProjectFields {
+            name: Some("infra".into()),
+            ..Default::default()
+        };
+        let p = domain::insert_project(&c, &f).unwrap().id;
+        let map = BoardMap {
+            board_id: 1,
+            stacks: [("open".to_owned(), 10)].into_iter().collect(),
+        };
+        set_board(&c, &p, Some(&map)).unwrap();
+        set_folder(&c, Some(&p), Some("Docs/infra")).unwrap();
+        set_folder(&c, None, Some("Docs/company")).unwrap();
+        let (b, d) = mirrored(&c).unwrap();
+        assert_eq!((b.len(), d.len()), (1, 2));
+        domain::set_archived(&c, &p, true).unwrap();
+        let (b, d) = mirrored(&c).unwrap();
+        assert_eq!((b.len(), d.len()), (0, 1), "only the company folder is left");
+        assert_eq!(boards(&c).unwrap().len(), 1, "the mapping itself is kept");
     }
 }
