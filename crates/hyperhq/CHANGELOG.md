@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.5.0](https://github.com/seemopz/hyperhq/compare/v0.4.0...v0.5.0) (2026-12-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* **secrets:** grant a secret to everyone, a department or an agent ([#136](https://github.com/seemopz/hyperhq/issues/136))
+
+### Features
+
+* **admin:** add password-set to reset a local password from the server ([#137](https://github.com/seemopz/hyperhq/issues/137)) ([f2f151f](https://github.com/seemopz/hyperhq/commit/f2f151f042bb438fc939ce17b75ba401d47b0dd2))
+* **mac:** hyperhq mac sets up and looks after the runner VM ([#142](https://github.com/seemopz/hyperhq/issues/142)) ([639dd48](https://github.com/seemopz/hyperhq/commit/639dd487291c0a8b093237d8d731058e9f73382d))
+* **mcp:** let agents search earlier work ([#143](https://github.com/seemopz/hyperhq/issues/143)) ([981c322](https://github.com/seemopz/hyperhq/commit/981c322f89bb57288d81ea5978de64eef2091e9e))
+* **permissions:** per-agent permission mode and cards for auto mode blocks ([#144](https://github.com/seemopz/hyperhq/issues/144)) ([6841344](https://github.com/seemopz/hyperhq/commit/68413444598b10f40587ab05c72513dd46ea8fd7))
+* **projects:** archive and delete projects ([#141](https://github.com/seemopz/hyperhq/issues/141)) ([bd42d2b](https://github.com/seemopz/hyperhq/commit/bd42d2b6bed48e7c207b6c192f6c05cd6624e7bb))
+* **routines:** optionally pass the webhook body to the task ([#135](https://github.com/seemopz/hyperhq/issues/135)) ([7e56de9](https://github.com/seemopz/hyperhq/commit/7e56de97011d6f37ce78c67836a46d2dff071f9f))
+* **runner:** hyperhq ui to read, click and type on a Mac runner ([#138](https://github.com/seemopz/hyperhq/issues/138)) ([058632e](https://github.com/seemopz/hyperhq/commit/058632e6699dda1734f0e8f8a4b081bbf2a2c24e))
+* **secrets:** grant a secret to everyone, a department or an agent ([#136](https://github.com/seemopz/hyperhq/issues/136)) ([f0da260](https://github.com/seemopz/hyperhq/commit/f0da260078bbe797374a74f40610d73bd2362789))
+* **tasks:** attach files to a task ([#140](https://github.com/seemopz/hyperhq/issues/140)) ([5fb8684](https://github.com/seemopz/hyperhq/commit/5fb8684325c1b9ec4e8a2b9297771b5d84a87e5b))
+* **tasks:** reopen a done task on a comment and let mentioned agents take over ([#131](https://github.com/seemopz/hyperhq/issues/131)) ([5cabd59](https://github.com/seemopz/hyperhq/commit/5cabd59389e61f0258a82b61f59c0a533162ca67))
+
+
+### Bug Fixes
+
+* **chat:** finish starting a chat when its request is dropped ([#127](https://github.com/seemopz/hyperhq/issues/127)) ([e2a60e1](https://github.com/seemopz/hyperhq/commit/e2a60e130bedf9dc5f00c570d9b975c216491ec7))
+* **hosts:** quote a ' in the ssh config path for git and rsync ([#130](https://github.com/seemopz/hyperhq/issues/130)) ([f5d2cc5](https://github.com/seemopz/hyperhq/commit/f5d2cc599b1db0b6d2e5f5d3cefaad7a5236cccc))
+* **mcp:** load HyperHQ's tools upfront ([#134](https://github.com/seemopz/hyperhq/issues/134)) ([81362b3](https://github.com/seemopz/hyperhq/commit/81362b3de78cc1f734007219e0802bac335fce2f))
+* **runner:** close the three S5 open points ([#139](https://github.com/seemopz/hyperhq/issues/139)) ([3f74bbf](https://github.com/seemopz/hyperhq/commit/3f74bbf9fbbd4f7b6d98bc1649b6ae9bcca226e4))
+* **sudo:** refuse request_sudo in review and triage runs ([#146](https://github.com/seemopz/hyperhq/issues/146)) ([b2bc2cf](https://github.com/seemopz/hyperhq/commit/b2bc2cf24efcfada25aabfbb54965fa65773bf84))
+
 ## [0.4.0](https://github.com/seemopz/hyperhq/compare/v0.3.0...v0.4.0) (2026-12-01)
 
 
