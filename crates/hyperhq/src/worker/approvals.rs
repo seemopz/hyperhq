@@ -845,7 +845,38 @@ mod tests {
             ask(&fx, &fx.token, "Bash", json!({"command": format!("rm -r {status}")})).await;
             assert_eq!(task_status(&fx).await, status, "after a prompt");
         }
-        assert_eq!(approvals(&fx).await.len(), 4);
+        let list = approvals(&fx).await;
+        assert_eq!(list.len(), 4);
+        // A yes on such a card queues a wake that the scheduler refuses: nothing runs.
+        let id = list[0]["id"].as_str().unwrap();
+        let uri = format!("/approvals/{id}/decide");
+        let (s, _) = human(&fx, "POST", &uri, json!({"allow": true})).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        // The tick leaves a queued run alone while the agent still runs on the task.
+        fx.st
+            .sched
+            .db()
+            .call(|c| Ok(c.execute("UPDATE runs SET status='finished' WHERE status='running'", [])?))
+            .await
+            .unwrap();
+        fx.st.sched.tick().await.unwrap();
+        assert_eq!(task_status(&fx).await, "cancelled");
+        let task = fx.task.clone();
+        let (why, started): (Option<String>, bool) = fx
+            .st
+            .sched
+            .db()
+            .call(move |c| {
+                Ok(c.query_row(
+                    "SELECT outcome_detail, pid IS NOT NULL FROM runs WHERE task_id=?1 AND trigger='approval'",
+                    [task],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(why.as_deref(), Some("task is done or cancelled"));
+        assert!(!started, "the CLI never started");
     }
 
     #[tokio::test]
