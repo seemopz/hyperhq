@@ -9355,6 +9355,7 @@ mod tests {
             ("read_knowledge", json!({"id": id})),
             ("read_knowledge", json!({"query": "SECRET-IDEA"})),
             ("read_knowledge", json!({})),
+            ("search", json!({"query": "SECRET-IDEA"})),
             ("list_inbox", json!({})),
             ("get_approval", json!({"request_id": id})),
             ("get_note", json!({"id": id})),
