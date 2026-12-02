@@ -39,7 +39,8 @@ The folder itself is the list. Who added or removed a file is in the audit log
 | `PUT /tasks/{id}/files/{name}` | writes tasks in the project | raw bytes, `application/octet-stream` |
 | `DELETE /tasks/{id}/files/{name}` | writes tasks in the project | removes the file |
 
-Uploads are written to a temporary file and renamed, so a broken upload leaves nothing behind.
+An upload is written to a temporary file in `companies/<slug>/staging/` and renamed into the task's
+folder, so a broken or crashed upload is never listed or copied into a run.
 
 **Security change (boundary A).** The front refuses cookie writes that are not JSON. It will also
 accept `application/octet-stream` on `PUT`. A cross-site page cannot send that without a CORS
@@ -47,8 +48,10 @@ preflight, which the server never grants, and the origin check stays.
 
 ### Limits and names
 
-- 16 MiB per file (what the front lets through), 48 MiB and 50 files per task. The total is bounded
-  because a runner gets all files inside one job response.
+- 16 MiB per file (what the front lets through), 32 MiB and 50 files per task. The total is bounded
+  because a runner gets all files inside one job response (about 43 MiB as base64): the runner gives
+  that fetch 60 s including the download (about 6 Mbit/s needed) and retries a failed one, and the
+  server keeps the job in memory while the run is live.
 - A name is one plain component: no `/` or `\`, no leading `.`, no control characters, at most
   200 bytes.
 - A name that exists is refused (409), also when only upper/lower case differs (macOS runners
@@ -57,7 +60,8 @@ preflight, which the server never grants, and the origin check stays.
 ### What agents see
 
 At the start of each task run the files are copied into the run's private folder,
-`attachments/`, and the prompt names that folder and the files. The copies disappear with the run.
+`attachments/`, and the prompt names that folder and the files. The copies disappear with the run,
+so the prompt also says the folder is new in each run (a resumed session remembers the old path).
 
 - Local sandbox: the private folder is already mounted. No sandbox change.
 - Runner: the private folder already travels with the job. No runner change, old runners work.
@@ -77,6 +81,9 @@ A task with an agent assignee starts at once, so the files must be there first:
 
 Without files the form behaves as today. If an upload fails, the task is not started: the page
 opens it and says which file is missing; add it there, then comment to start the agent.
+
+**Known limit:** if the tab closes between steps 1 and 3, the task stays assigned with no run and
+no notice. A comment starts the agent.
 
 ### Web
 
@@ -104,5 +111,5 @@ reuses the rows of the results pane. The size limit is checked in the browser to
 
 Module placement, wording of errors and the prompt note, and the tests: names, limits, rights,
 CSRF rule, the copy into local and runner runs, cleanup leaving files alone, deferred start.
-Docs: `docs/manual.md` (Board and tasks), `docs/architecture.md` (folders, security model),
+Docs (the manual also says files are never deleted automatically): `docs/manual.md` (Board and tasks), `docs/architecture.md` (folders, security model),
 `TODO.md` ("File upload on tasks" under "From the Paperclip comparison").
