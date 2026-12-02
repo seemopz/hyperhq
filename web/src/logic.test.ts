@@ -212,7 +212,7 @@ suite("inbox entries", () => {
   const none = { items: [], approvals: [], plans: [], mails: [], gates: [], proposals: [], names: new Map([["a1", "nova"]]) };
   it("turns each source into an entry with its verbs", async () => {
     const [a] = toEntries({ ...none, approvals: [{ id: "a1", task_id: "t", agent: "coder", tool_name: "Bash", input: { command: "ls" }, status: "pending", created_ms: 1 }] }, call);
-    expect(a).toMatchObject({ id: "approval:a1", from: "coder", code: "ls", yes: "Allow", no: "Deny", reason: true });
+    expect(a).toMatchObject({ id: "approval:a1", from: "coder", code: "$ ls", yes: "Allow", no: "Deny", reason: true });
     await a.decide!(false, "no");
     expect(calls.pop()).toEqual(["POST", "/approvals/a1/decide", { allow: false, reason: "no" }]);
   });
@@ -220,8 +220,8 @@ suite("inbox entries", () => {
     const ask = (sudo: unknown) => ({ id: "a1", task_id: "t", agent: "ios", tool_name: "request_sudo", input: { command: "id", reason: "r", run_as: "root" }, status: "pending", created_ms: 1, sudo }) as never;
     const sudo = { runner: "mac", run_as: "root", reason: "to test the package", decidable: true };
     const [mine, theirs, plain] = toEntries({ ...none, approvals: [ask(sudo), ask({ ...sudo, run_as: "admin", decidable: false }), ask(null)] }, call);
-    expect(mine).toMatchObject({ title: "ios wants to run a command as root on mac", body: "to test the package", code: "id", yes: "Allow", no: "Deny", note: "Files this command uses can change until it runs.", personal: true });
-    expect(theirs).toMatchObject({ title: "ios wants to run a command as admin on mac", code: "id", note: "Only a company admin can decide this." });
+    expect(mine).toMatchObject({ title: "ios wants to run a command as root on mac", body: "to test the package", code: "$ id", yes: "Allow", no: "Deny", note: "Files this command uses can change until it runs.", personal: true });
+    expect(theirs).toMatchObject({ title: "ios wants to run a command as admin on mac", code: "$ id", note: "Only a company admin can decide this." });
     expect([theirs.yes, theirs.no, theirs.decide, theirs.personal]).toEqual([undefined, undefined, undefined, undefined]);
     // An admin of another department still sees the one they can decide.
     const tasks = new Map([["t", { department_id: "b" }]]) as never;

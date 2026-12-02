@@ -58,8 +58,13 @@ export function approvalCode(tool: string, input: Record<string, unknown>): stri
   if (tool === "Bash" && typeof command === "string") {
     // The description only talks about the command; anything else changes how it runs.
     const rest = Object.entries(input).filter(([k]) => k !== "command" && k !== "description");
-    return rest.length ? `${command}\n${JSON.stringify(Object.fromEntries(rest))}` : command;
+    return `$ ${command}` + (rest.length ? `\n${JSON.stringify(Object.fromEntries(rest))}` : "");
   }
+  // The stored input runs whole: a key not shown below, or a line break in the path (which could
+  // fake the -/+ lines), shows all of it instead.
+  const keys: Record<string, string[]> = { Edit: ["file_path", "old_string", "new_string", "replace_all"], Write: ["file_path", "content"] };
+  const known = keys[tool];
+  if (!known || /[\r\n]/.test(String(path)) || Object.keys(input).some((k) => !known.includes(k))) return JSON.stringify(input);
   if (tool === "Edit" && typeof path === "string" && typeof from === "string" && typeof to === "string") {
     const mark = (sign: string, text: string) => text.split("\n").map((l) => `${sign} ${l}`);
     return [path, ...(replace_all ? ["(every occurrence)"] : []), ...mark("-", from), ...mark("+", to)].join("\n");
@@ -80,7 +85,7 @@ export function toEntries(s: Sources, call: Call): Entry[] {
       id: `approval:${a.id}`, kind: "approval", label: "Approval", from: a.agent, ms: a.created_ms, task: a.task_id,
       title: a.sudo ? `${a.agent} wants to run a command as ${a.sudo.run_as} on ${a.sudo.runner}` : `${a.agent} wants to use ${a.tool_name}`,
       // A sudo request is not a tool call of the CLI: its input carries the command that runs.
-      code: a.sudo && typeof a.input.command === "string" ? a.input.command : approvalCode(a.tool_name, a.input),
+      code: a.sudo && typeof a.input.command === "string" ? `$ ${a.input.command}` : approvalCode(a.tool_name, a.input),
       ...(a.blocked_by && { body: `Blocked by auto mode: ${a.blocked_by}` }),
       ...(a.sudo && { body: a.sudo.reason, note: a.sudo.decidable ? "Files this command uses can change until it runs." : "Only a company admin can decide this." }),
       ...(a.sudo?.decidable !== false && {
@@ -406,7 +411,7 @@ function Detail(
         </a>
       )}
       {e.body && <p className="prose pre">{e.body}</p>}
-      {e.code && <pre className="code">$ {e.code}</pre>}
+      {e.code && <pre className="code">{e.code}</pre>}
       {e.steps && (
         <ol className="steps">
           {e.steps.map((s, i) => (
