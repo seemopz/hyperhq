@@ -7831,15 +7831,20 @@ mod tests {
         let (s, b) = call_auth(&app, &mac, "POST", "/runner/poll", json!({"wait_ms": 2000})).await;
         assert_eq!(s, StatusCode::OK, "{b}");
         assert_eq!(b["jobs"], json!(["r1"]));
+        // The job stays offered until fetched, so these polls answer at once, also while the
+        // briefing is still on its way. Both it and its end must be out before the stop below.
         let mut control = b["control"].as_array().unwrap().clone();
-        if control.is_empty() {
-            control = call_auth(&app, &mac, "POST", "/runner/poll", json!({"wait_ms": 2000}))
-                .await
-                .1["control"]
-                .as_array()
-                .unwrap()
-                .clone();
-        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !control.iter().any(|m| m["eof"] == true) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let b = call_auth(&app, &mac, "POST", "/runner/poll", json!({"wait_ms": 2000}))
+                    .await
+                    .1;
+                control.extend(b["control"].as_array().unwrap().clone());
+            }
+        })
+        .await
+        .expect("the briefing arrives");
         assert_eq!(control[0]["run"], "r1");
         assert_eq!(
             Base64::decode_vec(control[0]["input"].as_str().unwrap()).unwrap(),

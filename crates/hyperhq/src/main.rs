@@ -1,3 +1,5 @@
+use std::ffi::OsString;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -49,6 +51,12 @@ enum Cmd {
         /// Tests only: the root helper runs commands as the current user; needs --home.
         #[arg(long, requires_all = ["root", "home"])]
         unprivileged: bool,
+    },
+    /// Read, click and type in the apps of a macOS runner: `hyperhq ui` alone prints the commands.
+    #[command(disable_help_flag = true)]
+    Ui {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
     },
     /// First-run wizard on a fresh host (as root): company, account, admin, agent token, first agent.
     Setup,
@@ -163,6 +171,12 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let cli = Cli::parse();
+    // The Accessibility calls need `unsafe`, so a Swift helper does them (mac/ui).
+    if let Cmd::Ui { args } = &cli.cmd {
+        let helper = std::env::current_exe()?.with_file_name("hyperhq-ui");
+        let error = std::process::Command::new(&helper).args(args).exec();
+        anyhow::bail!("{}: {error} (only a macOS runner has it)", helper.display());
+    }
     // The bridge runs inside agent runs and needs no config file.
     if let Cmd::McpStdio {
         socket,
@@ -211,7 +225,7 @@ async fn main() -> anyhow::Result<()> {
             hyperhq::front::serve(Arc::new(hyperhq::front::FrontState::new(cfg, db)?), shutdown_signal()).await
         }
         Cmd::Worker { company } => hyperhq::worker::run(cfg, company, shutdown_signal()).await,
-        Cmd::McpStdio { .. } | Cmd::Runner { .. } => unreachable!("handled above"),
+        Cmd::McpStdio { .. } | Cmd::Runner { .. } | Cmd::Ui { .. } => unreachable!("handled above"),
         Cmd::Setup => hyperhq::setup::run(&cfg, &cli.config).await,
         Cmd::Admin {
             cmd: AdminCmd::CliInstall { version },

@@ -4669,8 +4669,14 @@ mod tests {
             !prompt.contains("click or type through"),
             "System Events fails in the sandbox: {prompt}"
         );
-        for limit in ["cannot click or type", "brew install", "npm install -g --prefix"] {
-            assert!(prompt.contains(limit), "{limit}: {prompt}");
+        for said in [
+            "/usr/local/hyperhq/bin/hyperhq ui",
+            "ui tree <app>",
+            "cannot click or type inside the iOS Simulator",
+            "brew install",
+            "npm install -g --prefix",
+        ] {
+            assert!(prompt.contains(said), "{said}: {prompt}");
         }
         let env = |k: &str| {
             job["env"]
