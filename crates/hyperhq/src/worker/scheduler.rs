@@ -3530,22 +3530,27 @@ mod tests {
     /// Prepares one run's private files (not `in_task`: a chat) and returns the prompt note.
     async fn setup_note(f: &Fixture, agent: &str, run: &str, in_task: bool) -> String {
         let t = if in_task { Some(task(&f.s, agent).await) } else { None };
-        let (a, r) = (agent.to_owned(), run.to_owned());
+        let (a, r, tid) = (agent.to_owned(), run.to_owned(), t.clone());
         f.s.db
             .call(move |c| {
                 c.execute(
                     "INSERT INTO runs(id, agent_id, task_id, kind, trigger, status, not_before_ms, created_ms, department_id)
                      VALUES(?1, ?2, ?3, IIF(?3 IS NULL, 'chat', 'task'), 'x', 'running', 0, 0, 'general')",
-                    rusqlite::params![r, a, t],
+                    rusqlite::params![r, a, tid],
                 )?;
                 Ok(())
             })
             .await
             .unwrap();
         let setup =
-            f.s.process_setup(run, agent, &super::super::place::Place::local())
-                .await
-                .unwrap();
+            f.s.process_setup(
+                run,
+                agent,
+                &super::super::place::Place::local(),
+                t.as_deref().map(|t| (t, false)),
+            )
+            .await
+            .unwrap();
         f.s.drop_private(run).await;
         setup.prompt_note
     }
