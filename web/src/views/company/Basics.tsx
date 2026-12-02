@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { co, type Department, type Goal, type Project } from "../../api";
 import { useHotkeys } from "../../hotkeys";
 import { Button, Empty, ErrorLine, Field, Modal, useAction, useDraft, useShell } from "../common";
-import { descendants, GOAL_STATES, goalTree, type CompanySettings, type Member } from "./model";
+import { activeProjects, descendants, GOAL_STATES, goalTree, type CompanySettings, type Member } from "./model";
 import { Grants } from "./Grants";
 import { FormActions, SectionPane, useCursor } from "./parts";
 
@@ -114,11 +114,14 @@ export function Projects(
   { projects: Project[]; members: Member[]; settings: CompanySettings | null; error: string | null; done: () => unknown },
 ) {
   const admin = useShell().role === "admin";
-  const cursor = useCursor(projects.map((p) => p.id), "project");
+  const [archived, setArchived] = useState(false);
+  const shown = archived ? projects : activeProjects(projects);
+  const hidden = projects.length - activeProjects(projects).length;
+  const cursor = useCursor(shown.map((p) => p.id), "project");
   const [edit, setEdit] = useState<Project | null>(null);
   const [own, setOwn] = useState<Project | null>(null);
   const [creating, setCreating] = useState(false);
-  const cur = projects.find((p) => p.id === cursor.cur) ?? null;
+  const cur = shown.find((p) => p.id === cursor.cur) ?? null;
   const overrides = (id: string) => settings?.projects.filter((o) => o.project_id === id) ?? [];
   useHotkeys([
     { key: "j/k", text: "select", status: true, run: (k) => cursor.move(k === "j" ? 1 : -1) },
@@ -129,19 +132,21 @@ export function Projects(
     ] : []),
   ]);
   return (
-    <SectionPane title={`projects ${projects.length}`} className="flush">
+    <SectionPane title={`projects ${shown.length}`} className="flush">
       <div className="tools">
         {admin ? <Button variant="primary" onClick={() => setCreating(true)}>[n] New project</Button> : <span className="muted">Only company admins change projects.</span>}
+        {hidden > 0 && <label className="inline"><input type="checkbox" checked={archived} onChange={(e) => setArchived(e.target.checked)} /> Show archived ({hidden})</label>}
         <span className="fhint">{admin ? "j/k select · e edit · s settings" : "j/k select"}</span>
       </div>
       <ErrorLine error={error} />
       {projects.length === 0 && <Empty title="No projects yet." hint={admin ? "Press n to add one." : undefined} />}
-      {projects.map((p) => {
+      {shown.map((p) => {
         const n = overrides(p.id).length;
         return (
           <div key={p.id} className="co-line co-row stack gap2" {...cursor.row(p.id)}>
             <div className="row wrap">
               <span className="vio">{p.name}</span>
+              {p.archived_ms != null && <span className="chip">archived</span>}
               <span className="muted fill break">{p.repo_url || p.folder || "no repository or folder"}</span>
               {admin && (
                 <span className="row co-acts">
@@ -261,7 +266,54 @@ function ProjectEdit({ project, members, close, done }: { project: Project; memb
         <h3>Connectors of this project</h3>
         <Grants scope="project" id={project.id} />
       </div>
+      {admin && <RemoveProject project={project} close={close} done={done} />}
     </Modal>
+  );
+}
+
+/// Archive (can be undone) or delete, keeping the contents or not. Both deletes ask for the name.
+function RemoveProject({ project, close, done }: { project: Project; close: () => void; done: () => unknown }) {
+  const [contents, setContents] = useState<"keep" | "delete" | null>(null);
+  const [name, setName] = useState("");
+  const act = useAction();
+  const archived = project.archived_ms != null;
+  const finish = async () => { await done(); close(); };
+  const pick = (c: "keep" | "delete") => { setContents(c); setName(""); };
+  return (
+    <div className="stack gap2 co-rights">
+      <h3>Remove project</h3>
+      <div className="row wrap">
+        <span className="fill muted">{archived ? "Brings the project back. Its routines stay paused." : "Hides the project and pauses its routines. Can be undone."}</span>
+        <Button disabled={act.busy} onClick={() => act.run(() => co(archived ? "DELETE" : "POST", `/projects/${project.id}/archive`), finish)}>
+          {archived ? "Unarchive" : "Archive"}
+        </Button>
+      </div>
+      <div className="row wrap">
+        <span className="fill muted">
+          Tasks and documents stay without a project and may become visible to more people. Routines are paused.
+          {project.repo_url && " Old working copies lose git."}
+        </span>
+        <Button disabled={act.busy} onClick={() => pick("keep")}>Delete, keep contents</Button>
+      </div>
+      <div className="row wrap">
+        <span className="fill muted">Removes its tasks, documents, routines, run protocols, task files and attachments. Cost figures stay. Cannot be undone.</span>
+        <Button variant="danger" disabled={act.busy} onClick={() => pick("delete")}>Delete everything</Button>
+      </div>
+      {contents && (
+        <form className="stack gap2" onSubmit={(e) => { e.preventDefault(); if (name === project.name) act.run(() => co("DELETE", `/projects/${project.id}?contents=${contents}`), finish); }}>
+          <Field label="Type the project name to confirm" hint={contents === "keep" ? "The project goes; its contents stay." : "The project and everything in it goes."}>
+            <input value={name} onChange={(e) => setName(e.target.value)} autoComplete="off" autoFocus />
+          </Field>
+          <div className="row wrap">
+            <Button variant="danger" type="submit" disabled={act.busy || name !== project.name}>
+              {contents === "keep" ? `Delete ${project.name}` : `Delete ${project.name} and everything`}
+            </Button>
+            <Button onClick={() => setContents(null)}>Cancel</Button>
+          </div>
+        </form>
+      )}
+      <ErrorLine error={act.error} />
+    </div>
   );
 }
 

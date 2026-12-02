@@ -4,7 +4,7 @@ import { useHotkeys } from "../../hotkeys";
 import { usePoll } from "../../poll";
 import { href } from "../../router";
 import { Button, Empty, ErrorLine, Field, Modal, useAction, useToast } from "../common";
-import { settle, type Gate, type Secret } from "./model";
+import { activeProjects, settle, type Gate, type Secret } from "./model";
 import { FormActions, NotAllowed, SectionPane } from "./parts";
 
 /// "✓ token from secret x" or a link to the secrets page when it is not set; nothing while the secrets are unknown.
@@ -182,7 +182,7 @@ function LinkBoard({ projects, close, done }: { projects: Project[]; close: () =
         <Field label="Project">
           <select value={f.project} onChange={(e) => setF({ ...f, project: e.target.value })} required autoFocus>
             <option value="">pick a project…</option>
-            {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            {activeProjects(projects).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
         </Field>
         <Field label="Deck board id" hint="The number in the board's Deck URL.">
@@ -215,7 +215,7 @@ function LinkFolder({ projects, close, done }: { projects: Project[]; close: () 
         <Field label="Documents of">
           <select value={project} onChange={(e) => setProject(e.target.value)} autoFocus>
             <option value="">the company</option>
-            {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            {activeProjects(projects).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
         </Field>
         <Field label="Nextcloud folder"><input value={path} onChange={(e) => setPath(e.target.value)} placeholder="e.g. HyperHQ/Docs" required autoComplete="off" /></Field>

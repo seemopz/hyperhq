@@ -22,6 +22,7 @@ pub mod nextcloud;
 pub mod notes;
 pub mod notify;
 pub mod place;
+pub mod project_removal;
 pub mod ratelimit;
 pub mod remote;
 pub mod routines;

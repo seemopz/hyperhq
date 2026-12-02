@@ -21,6 +21,7 @@ use super::audit;
 use super::authz::{self, Actor, ActorKind, Object, Permission, ProjectRight, Role, visible};
 use super::departments::{self, DepartmentFields};
 use super::domain::{self, GoalFields, ProjectFields};
+use super::project_removal::{self, Contents, Refused};
 use super::runners;
 use super::scheduler::Scheduler;
 use super::store::{self, AgentConfig, NewTask, PRIORITIES};
@@ -317,7 +318,14 @@ pub fn router(state: Arc<WorkerState>) -> Router {
             put(put_grant).delete(delete_grant),
         )
         .route("/projects", get(list_projects).post(create_project))
-        .route("/projects/{id}", get(get_project).patch(update_project))
+        .route(
+            "/projects/{id}",
+            get(get_project).patch(update_project).delete(delete_project),
+        )
+        .route(
+            "/projects/{id}/archive",
+            post(archive_project).delete(unarchive_project),
+        )
         .route("/projects/{id}/rights", get(list_project_rights))
         .route(
             "/projects/{id}/rights/{user_id}",
@@ -999,6 +1007,65 @@ async fn update_project(
         Ok(Json(p))
     })
     .await
+}
+
+/// Why new work is refused for an archived project.
+const ARCHIVED: &str = "the project is archived";
+
+async fn archive_project(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    set_project_archived(st, actor, id, true).await
+}
+
+async fn unarchive_project(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    set_project_archived(st, actor, id, false).await
+}
+
+async fn set_project_archived(st: Arc<WorkerState>, actor: Actor, id: String, archived: bool) -> ApiResult<StatusCode> {
+    db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        let p = domain::get_project(c, &id)?.ok_or_else(|| ApiError::NotFound(format!("project {id}")))?;
+        let tx = c.transaction()?;
+        domain::set_archived(&tx, &id, archived)?;
+        let action = if archived {
+            "project.archive"
+        } else {
+            "project.unarchive"
+        };
+        audit::record(&tx, actor.who(), action, &id, &json!({"name": p.name}))?;
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveQuery {
+    contents: Contents,
+}
+
+async fn delete_project(
+    State(st): S,
+    actor: Actor,
+    Path(id): Path<String>,
+    Query(q): Query<RemoveQuery>,
+) -> ApiResult<StatusCode> {
+    let layout = st.sched.layout();
+    let pid = id.clone();
+    let left = db(&st, move |c| {
+        check(c, &actor, Permission::ManageCompany, None)?;
+        project_removal::remove(c, &pid, q.contents, actor.who()).map_err(|e| match e {
+            Refused::NotFound => ApiError::NotFound(format!("project {pid}")),
+            Refused::Busy(why) => ApiError::Conflict(why),
+            Refused::Other(e) => e.into(),
+        })
+    })
+    .await?;
+    project_removal::clean_files(&layout, &id, q.contents, &left).await;
+    for w in &left.wakes {
+        st.sched.enqueue(&w.agent_id, &w.task_id, w.trigger).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -1699,6 +1766,15 @@ async fn insert_task_as(
         for d in &n.depends_on {
             task_or_404(c, d).map_err(|_| bad(format!("unknown dependency {d}")))?;
         }
+        // Sub-tasks of the project's own tasks stay possible, so running work can finish.
+        if let Some(p) = &n.project_id
+            && domain::is_archived(c, p)?
+        {
+            let parent = n.parent_task_id.as_deref().and_then(|t| store::get_task(c, t).transpose()).transpose()?;
+            if parent.is_none_or(|t| t.project_id.as_deref() != Some(p)) {
+                return Err(bad(ARCHIVED));
+            }
+        }
         let tx = c.transaction()?;
         let mut t = store::insert_task(&tx, &n)?;
         tx.execute(
@@ -2167,6 +2243,12 @@ pub(crate) async fn update_task_as(
         if let Some(p) = u.project_id.as_deref().filter(|p| !p.is_empty()) {
             // Moving a task into a project needs write access there too.
             check(c, &actor, Permission::WriteTasks, Some(p))?;
+        }
+        if let Some(p) = u.project_id.as_deref().filter(|p| !p.is_empty())
+            && before.project_id.as_deref() != Some(p)
+            && domain::is_archived(c, p)?
+        {
+            return Err(bad(ARCHIVED));
         }
         // A person assignee is checked against the project the task ends up in, also when it moves.
         let project = match u.project_id.as_deref() {
@@ -5140,6 +5222,11 @@ async fn fire_and_wake(
         if how == "webhook" && wait_ms > 0 {
             let secs = (wait_ms as u64).div_ceil(1000);
             return Err(ApiError::TooManyRequests("fired less than a minute ago".into(), secs));
+        }
+        if let Some(p) = &r.project_id
+            && domain::is_archived(c, p)?
+        {
+            return Err(bad(ARCHIVED));
         }
         let tx = c.transaction()?;
         let f = routines::fire(&tx, &r, how, data.as_deref())?;
@@ -11260,5 +11347,248 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(triggers, ["triage"]);
+    }
+
+    #[tokio::test]
+    async fn an_archived_project_takes_nothing_new() {
+        let (app, _st, _d) = app();
+        member(&app, "m", "member").await;
+        let m = Some(("m", false));
+        let (_, p) = call(&app, "POST", "/projects", json!({"name": "infra"})).await;
+        let pid = p["id"].as_str().unwrap().to_owned();
+        let (s, _) = call(
+            &app,
+            "PUT",
+            &format!("/projects/{pid}/rights/m"),
+            json!({"right": "manage"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let (_, t) = call(&app, "POST", "/tasks", json!({"title": "old", "project_id": pid})).await;
+        let (_, loose) = call(&app, "POST", "/tasks", json!({"title": "loose"})).await;
+        let routine = json!({"name": "r", "task_title": "x", "project_id": pid, "enabled": true});
+        let (s, r) = call(&app, "POST", "/routines", routine).await;
+        assert_eq!((s, r["enabled"].clone()), (StatusCode::CREATED, json!(true)), "{r}");
+        let rid = r["id"].as_str().unwrap().to_owned();
+        let archive = format!("/projects/{pid}/archive");
+
+        for method in ["POST", "DELETE"] {
+            assert_eq!(
+                call_as(&app, m, method, &archive, json!(null)).await.0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            call(&app, "POST", "/projects/nope/archive", json!(null)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(&app, "POST", &archive, json!(null)).await.0,
+            StatusCode::NO_CONTENT
+        );
+
+        let (_, all) = call(&app, "GET", "/projects", json!(null)).await;
+        assert!(all[0]["archived_ms"].is_i64(), "{all}");
+        let new = json!({"title": "new", "project_id": pid});
+        assert_eq!(
+            call(&app, "POST", "/tasks", new.clone()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let uri = format!("/tasks/{}", loose["id"].as_str().unwrap());
+        assert_eq!(
+            call(&app, "PATCH", &uri, json!({"project_id": pid})).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        // Running work can still be finished: sub-tasks of its own tasks.
+        let (s, sub) = call(
+            &app,
+            "POST",
+            "/tasks",
+            json!({"title": "sub", "parent_task_id": t["id"]}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{sub}");
+        let second = json!({"name": "r2", "task_title": "x", "project_id": pid});
+        assert_eq!(call(&app, "POST", "/routines", second).await.0, StatusCode::BAD_REQUEST);
+        let (_, list) = call(&app, "GET", "/routines", json!(null)).await;
+        assert_eq!(list[0]["enabled"], false, "{list}");
+        let uri = format!("/routines/{rid}");
+        assert_eq!(
+            call(&app, "PATCH", &uri, json!({"enabled": true})).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let (s, e) = call(&app, "POST", &format!("{uri}/fire"), json!(null)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+
+        assert_eq!(
+            call(&app, "DELETE", &archive, json!(null)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(call(&app, "POST", "/tasks", new).await.0, StatusCode::CREATED);
+        let (_, list) = call(&app, "GET", "/routines", json!(null)).await;
+        assert_eq!(list[0]["enabled"], false, "unarchiving leaves routines paused");
+    }
+
+    #[tokio::test]
+    async fn only_a_company_admin_removes_a_project() {
+        let (app, st, _d) = app();
+        member(&app, "m", "member").await;
+        let (_, p) = call(&app, "POST", "/projects", json!({"name": "infra"})).await;
+        let pid = p["id"].as_str().unwrap().to_owned();
+        call(
+            &app,
+            "PUT",
+            &format!("/projects/{pid}/rights/m"),
+            json!({"right": "manage"}),
+        )
+        .await;
+        let (_, t) = call(&app, "POST", "/tasks", json!({"title": "t", "project_id": pid})).await;
+        let tid = t["id"].as_str().unwrap().to_owned();
+        // A result kept from a cleaned task folder.
+        let layout = st.sched.layout();
+        let kept = layout.project_results(&pid).join(&tid);
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("out.md"), "done").unwrap();
+        let uri = format!("/projects/{pid}?contents=keep");
+
+        let m = Some(("m", false));
+        assert_eq!(
+            call_as(&app, m, "DELETE", &uri, json!(null)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let bare = format!("/projects/{pid}");
+        assert_eq!(
+            call(&app, "DELETE", &bare, json!(null)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let unknown = "/projects/nope?contents=keep";
+        assert_eq!(
+            call(&app, "DELETE", unknown, json!(null)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(call(&app, "DELETE", &uri, json!(null)).await.0, StatusCode::NO_CONTENT);
+
+        assert_eq!(call(&app, "GET", &bare, json!(null)).await.0, StatusCode::NOT_FOUND);
+        let (_, after) = call(&app, "GET", &format!("/tasks/{tid}"), json!(null)).await;
+        assert!(after["task"]["project_id"].is_null(), "{after}");
+        assert!(layout.project_results("_none").join(&tid).join("out.md").is_file());
+    }
+
+    #[tokio::test]
+    async fn deleting_everything_removes_the_task_files_and_nothing_outside() {
+        let (app, st, _d) = app();
+        // Temporary directories share a parent with the test's data, so use the repository.
+        let outside = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        std::fs::write(outside.path().join("keep.txt"), "mine").unwrap();
+        let body = json!({"name": "infra", "folder": outside.path().to_str().unwrap()});
+        let (s, p) = call(&app, "POST", "/projects", body).await;
+        assert_eq!(s, StatusCode::CREATED, "{p}");
+        let pid = p["id"].as_str().unwrap().to_owned();
+        let (_, t) = call(&app, "POST", "/tasks", json!({"title": "t", "project_id": pid})).await;
+        let tid = t["id"].as_str().unwrap().to_owned();
+        let layout = st.sched.layout();
+        let dirs = [
+            layout.task_dir(&tid),
+            layout.company_dir.join("staging").join(&tid),
+            layout.project_results(&pid).join(&tid),
+            layout.company_dir.join("repos").join(format!("{pid}.git")),
+            // Files people attached to the task.
+            crate::worker::files::dir(&layout, &tid),
+        ];
+        for d in &dirs {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("f"), "x").unwrap();
+        }
+        // The task folder links the project folder, as a run leaves it.
+        std::os::unix::fs::symlink(outside.path(), dirs[0].join("project")).unwrap();
+        // Its own clone borrows the repository's objects; that must not keep the repository.
+        borrow_objects(&layout, &tid, &pid);
+
+        let uri = format!("/projects/{pid}?contents=delete");
+        assert_eq!(call(&app, "DELETE", &uri, json!(null)).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(
+            call(&app, "GET", &format!("/tasks/{tid}"), json!(null)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        for d in &dirs {
+            assert!(!d.exists(), "{}", d.display());
+        }
+        assert!(!layout.company_dir.join("projects").join(&pid).exists());
+        assert!(outside.path().join("keep.txt").is_file());
+    }
+
+    /// A task's clone as `Layout::prepare` leaves it: its objects come from the project's bare clone.
+    fn borrow_objects(layout: &crate::worker::workspace::Layout, task: &str, project: &str) {
+        let info = layout.task_dir(task).join("repo/.git/objects/info");
+        std::fs::create_dir_all(&info).unwrap();
+        let objects = layout.company_dir.join("repos").join(format!("{project}.git/objects"));
+        std::fs::write(info.join("alternates"), format!("{}\n", objects.display())).unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_everything_spares_what_a_task_moved_elsewhere_still_needs() {
+        let (app, st, _d) = app();
+        let (_, p) = call(&app, "POST", "/projects", json!({"name": "infra"})).await;
+        let pid = p["id"].as_str().unwrap().to_owned();
+        let (_, t) = call(&app, "POST", "/tasks", json!({"title": "stays", "project_id": pid})).await;
+        let stays = t["id"].as_str().unwrap().to_owned();
+        // Worked on in the project, then moved out: its results and its clone stayed behind.
+        let (_, t) = call(&app, "POST", "/tasks", json!({"title": "moved"})).await;
+        let moved = t["id"].as_str().unwrap().to_owned();
+        let layout = st.sched.layout();
+        for task in [&stays, &moved] {
+            let results = layout.project_results(&pid).join(task);
+            std::fs::create_dir_all(&results).unwrap();
+            std::fs::write(results.join("out.md"), "done").unwrap();
+        }
+        let bare = layout.company_dir.join("repos").join(format!("{pid}.git"));
+        std::fs::create_dir_all(bare.join("objects")).unwrap();
+        borrow_objects(&layout, &moved, &pid);
+
+        let uri = format!("/projects/{pid}?contents=delete");
+        assert_eq!(call(&app, "DELETE", &uri, json!(null)).await.0, StatusCode::NO_CONTENT);
+
+        assert!(
+            layout.project_results(&pid).join(&moved).join("out.md").is_file(),
+            "results"
+        );
+        assert!(!layout.project_results(&pid).join(&stays).exists());
+        assert!(bare.join("objects").is_dir(), "repository");
+    }
+
+    #[tokio::test]
+    async fn deleting_everything_queues_the_parent_that_was_waiting() {
+        let (app, st, _d) = app();
+        let a = agent_id(&app, "a").await;
+        let (_, p) = call(&app, "POST", "/projects", json!({"name": "infra"})).await;
+        let pid = p["id"].as_str().unwrap().to_owned();
+        let (_, parent) = call(
+            &app,
+            "POST",
+            "/tasks",
+            json!({"title": "parent", "assignee_agent_id": a}),
+        )
+        .await;
+        let child = json!({"title": "child", "parent_task_id": parent["id"], "project_id": pid});
+        let (s, c) = call(&app, "POST", "/tasks", child).await;
+        assert_eq!(s, StatusCode::CREATED, "{c}");
+        // The parent's first run is over; it waits for its sub-task.
+        st.sched
+            .db()
+            .call(|c| Ok(c.execute("UPDATE runs SET status='finished'", [])?))
+            .await
+            .unwrap();
+        let uri = format!("/projects/{pid}?contents=delete");
+        assert_eq!(call(&app, "DELETE", &uri, json!(null)).await.0, StatusCode::NO_CONTENT);
+        let triggers: Vec<String> = st
+            .sched
+            .db()
+            .call(|c| {
+                let mut q = c.prepare("SELECT trigger FROM runs WHERE status='queued'")?;
+                Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(triggers, ["children_done"]);
     }
 }

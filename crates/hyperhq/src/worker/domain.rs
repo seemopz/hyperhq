@@ -16,6 +16,8 @@ pub struct Project {
     pub connectors: Vec<String>,
     pub created_ms: i64,
     pub department_id: String,
+    /// Set: hidden, and it takes no new tasks or routines.
+    pub archived_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -40,6 +42,7 @@ fn project_row(r: &rusqlite::Row) -> rusqlite::Result<Project> {
         created_ms: r.get(5)?,
         connectors: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
         department_id: r.get(7)?,
+        archived_ms: r.get(8)?,
     })
 }
 
@@ -126,7 +129,7 @@ pub fn update_project(c: &Connection, id: &str, f: &ProjectFields) -> anyhow::Re
 
 pub fn get_project(c: &Connection, id: &str) -> anyhow::Result<Option<Project>> {
     Ok(c.query_row(
-        "SELECT id,name,description,repo_url,folder,created_ms,connectors,department_id FROM projects WHERE id=?1",
+        "SELECT id,name,description,repo_url,folder,created_ms,connectors,department_id,archived_ms FROM projects WHERE id=?1",
         [id],
         project_row,
     )
@@ -135,9 +138,25 @@ pub fn get_project(c: &Connection, id: &str) -> anyhow::Result<Option<Project>> 
 
 pub fn list_projects(c: &Connection) -> anyhow::Result<Vec<Project>> {
     let mut st = c.prepare(
-        "SELECT id,name,description,repo_url,folder,created_ms,connectors,department_id FROM projects ORDER BY name",
+        "SELECT id,name,description,repo_url,folder,created_ms,connectors,department_id,archived_ms FROM projects ORDER BY name",
     )?;
     Ok(st.query_map([], project_row)?.collect::<Result<_, _>>()?)
+}
+
+pub fn is_archived(c: &Connection, id: &str) -> anyhow::Result<bool> {
+    Ok(get_project(c, id)?.is_some_and(|p| p.archived_ms.is_some()))
+}
+
+/// Archiving also pauses the project's routines; unarchiving leaves them paused.
+pub fn set_archived(c: &Connection, id: &str, archived: bool) -> anyhow::Result<()> {
+    c.execute(
+        "UPDATE projects SET archived_ms=CASE WHEN ?2 THEN COALESCE(archived_ms, ?3) END WHERE id=?1",
+        params![id, archived, now_ms()],
+    )?;
+    if archived {
+        c.execute("UPDATE routines SET enabled=0 WHERE project_id=?1", [id])?;
+    }
+    Ok(())
 }
 
 pub fn set_mission(c: &Connection, text: &str) -> anyhow::Result<()> {

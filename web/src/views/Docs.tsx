@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { annotate, ApiError, co, type Agent, type Doc, type DocComment, type DocRevision, type DocSummary, type Member, type Project } from "../api";
+import { activeProjects } from "./company/model";
 import { useHotkeys } from "../hotkeys";
 import { Markdown } from "../markdown";
 import { href } from "../router";
@@ -157,7 +158,7 @@ function NewDoc({ projects, project, suggest, close }: { projects: Project[]; pr
         <label>Belongs to
           <select value={owner} onChange={(e) => setOwner(e.target.value)}>
             <option value="">the company</option>
-            {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            {activeProjects(projects, project).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
         </label>
         <ErrorLine error={act.error} />

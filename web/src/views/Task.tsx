@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { apiText, co, type Agent, type Comment, type Department, type DocSummary, type Goal, type InboxItem, type Member, type Project, type Run, type Task } from "../api";
+import { activeProjects } from "./company/model";
 import { label } from "../board";
 import { describe, type Line } from "../events";
 import { useHotkeys } from "../hotkeys";
@@ -328,7 +329,7 @@ export function TaskView({ id }: { id: string }) {
             <Leader label="project">
               <select aria-label="Project" value={task.project_id ?? ""} onChange={(e) => update({ project_id: e.target.value })}>
                 <option value="">none</option>
-                {data.projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                {activeProjects(data.projects, task.project_id).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
               </select>
             </Leader>
             <Leader label="goal">
