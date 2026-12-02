@@ -1,6 +1,6 @@
 # Files on tasks (design)
 
-2026-12-02. Status: waiting for approval.
+2026-12-02. Status: approved.
 
 ## Intent
 
