@@ -3194,6 +3194,11 @@ pub(crate) mod tests {
 
         let (_, v) = call(&fx, &fx.token, "search", json!({"query": "!!!"})).await;
         assert_eq!(v["isError"], false, "{v}");
+        let hits: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(
+            hits,
+            json!({"tasks": [], "comments": [], "documents": [], "results": []})
+        );
         let (_, v) = call(&fx, &fx.token, "search", json!({"query": "  "})).await;
         assert_eq!(v["isError"], true);
         assert!(text(&v).contains("`query` is required"), "{v}");
@@ -3285,6 +3290,25 @@ pub(crate) mod tests {
         let (_, v) = call(&fx, &token, "search", json!({"query": "main"})).await;
         assert_eq!(v["isError"], false, "{v}");
         assert!(text(&v).contains(&fx.task), "a chat has no own task to skip: {v}");
+        // The company's switch is the chat's own: off there hides every page, whatever a project says.
+        let (_, ops) = human(&fx, "POST", "/projects", json!({"name": "ops"})).await;
+        let on = json!({"value": "on", "project_id": ops["id"]});
+        human(&fx, "PUT", "/settings/documents", on).await;
+        human(
+            &fx,
+            "POST",
+            "/documents",
+            json!({"title": "Ops handbook", "project_id": ops["id"]}),
+        )
+        .await;
+        let documents = async || {
+            let (_, v) = call(&fx, &token, "search", json!({"query": "handbook"})).await;
+            let hits: Value = serde_json::from_str(&text(&v)).unwrap();
+            hits["documents"].as_array().unwrap().len()
+        };
+        assert_eq!(documents().await, 1);
+        human(&fx, "PUT", "/settings/documents", json!({"value": "off"})).await;
+        assert_eq!(documents().await, 0);
         let (_, v) = call(
             &fx,
             &token,
