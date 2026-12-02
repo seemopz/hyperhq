@@ -534,12 +534,14 @@ pub fn grants_beyond(editor: &Front, current: Option<&Front>, new: &Front) -> bo
 }
 
 /// Claude Code permission rules for a run (spec §7). Without the matching right, pushing and merging
-/// are denied outright; the dangerous actions ask a person (through the permission-prompt tool).
+/// are denied outright; the dangerous actions ask a person (through the permission-prompt tool),
+/// except in bypass mode, which asks nothing and keeps only the denials.
 /// shortcut: rules match command prefixes, so a script can get around them; the hard locks for the
 /// top risks live in credentials (M8), as the spec says.
-pub fn permission_rules(perms: &BTreeMap<String, bool>) -> serde_json::Value {
+pub fn permission_rules(perms: &BTreeMap<String, bool>, mode: PermissionMode) -> serde_json::Value {
     let may = |k: &str| perms.get(k).copied().unwrap_or(false);
-    let mut deny: Vec<&str> = vec![];
+    // Only hooks call these two: denied, the model cannot see them despite the `allow` below.
+    let mut deny: Vec<&str> = vec!["mcp__hyperhq__pre_tool_use", "mcp__hyperhq__permission_denied"];
     let mut ask: Vec<&str> = vec![];
     if !may("may_push") {
         deny.push("Bash(git push *)");
@@ -566,6 +568,9 @@ pub fn permission_rules(perms: &BTreeMap<String, bool>) -> serde_json::Value {
     }
     if !may("may_send_mail") {
         ask.extend(["Bash(sendmail *)", "Bash(mail *)", "Bash(mutt *)"]);
+    }
+    if mode == PermissionMode::Bypass {
+        ask.clear();
     }
     // HyperHQ's own tools are never left to auto mode's classifier, which once refused set_status.
     serde_json::json!({ "permissions": { "allow": ["mcp__hyperhq__*"], "deny": deny, "ask": ask } })
@@ -674,7 +679,7 @@ You are Heimdall, the server operator… (job description = prompt)
 
     #[test]
     fn permission_rules_follow_rights() {
-        let none = permission_rules(&BTreeMap::new());
+        let none = permission_rules(&BTreeMap::new(), PermissionMode::Auto);
         assert_eq!(none["permissions"]["allow"], serde_json::json!(["mcp__hyperhq__*"]));
         let deny = none["permissions"]["deny"].as_array().unwrap();
         assert!(deny.contains(&serde_json::json!("Bash(git push *)")));
@@ -685,10 +690,10 @@ You are Heimdall, the server operator… (job description = prompt)
                 .unwrap()
                 .contains(&serde_json::json!("Bash(rm -rf *)"))
         );
-        let pusher = permission_rules(&BTreeMap::from([
-            ("may_push".to_owned(), true),
-            ("may_delete_data".to_owned(), true),
-        ]));
+        let pusher = permission_rules(
+            &BTreeMap::from([("may_push".to_owned(), true), ("may_delete_data".to_owned(), true)]),
+            PermissionMode::Auto,
+        );
         assert!(
             !pusher["permissions"]["deny"]
                 .as_array()
@@ -701,6 +706,25 @@ You are Heimdall, the server operator… (job description = prompt)
             "force push still asks"
         );
         assert!(!ask.contains(&serde_json::json!("Bash(rm -rf *)")));
+    }
+
+    #[test]
+    fn rules_per_mode() {
+        let none = BTreeMap::new();
+        let bypass = permission_rules(&none, PermissionMode::Bypass);
+        assert_eq!(bypass["permissions"]["ask"], serde_json::json!([]));
+        let deny = bypass["permissions"]["deny"].as_array().unwrap();
+        for rule in [
+            "Bash(git push *)",
+            "Bash(git merge *)",
+            "mcp__hyperhq__pre_tool_use",
+            "mcp__hyperhq__permission_denied",
+        ] {
+            assert!(deny.iter().any(|d| d == rule), "{rule}");
+        }
+        let auto = permission_rules(&none, PermissionMode::Auto);
+        assert_eq!(auto, permission_rules(&none, PermissionMode::Manual));
+        assert!(!auto["permissions"]["ask"].as_array().unwrap().is_empty());
     }
 
     #[test]

@@ -436,7 +436,7 @@ impl Scheduler {
                 }
                 None => super::place::Place::local(),
             };
-            let setup = self.process_setup(&run_id, &agent.id, &place).await?;
+            let setup = self.process_setup(&run_id, &agent.id, &place, None).await?;
             let prompt_file = setup.private.join("prompt.md");
             let mac = if remote.is_some() {
                 crate::run::briefing::MAC_NOTE
@@ -490,6 +490,7 @@ impl Scheduler {
                 self.sandbox_plan(&setup, &dir, &dir, Vec::new())
             },
             skills_dir: setup.skills_dir.clone(),
+            permission_mode: setup.permission_mode,
         };
         self.mount_programs(&mut spec, &programs);
         let max_run = (agent.config.limits.max_run_min > 0).then(|| self.cfg.minute * agent.config.limits.max_run_min);

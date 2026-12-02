@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use crate::worker::store::PermissionMode;
+
 pub mod claude;
 
 /// Everything an adapter needs to start one run.
@@ -29,6 +31,8 @@ pub struct RunSpec {
     pub sandbox: Option<crate::run::sandbox::SandboxPlan>,
     /// A directory with `.claude/skills/` holding the agent's skills (`--add-dir`).
     pub skills_dir: Option<PathBuf>,
+    /// `--permission-mode`, already capped for this kind of run (`Scheduler::process_setup`).
+    pub permission_mode: PermissionMode,
 }
 
 pub trait RuntimeAdapter: Send + Sync {

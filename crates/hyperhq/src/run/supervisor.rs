@@ -426,6 +426,7 @@ pub(crate) mod tests {
             skills_dir: None,
             chat: false,
             resume: None,
+            permission_mode: Default::default(),
         }
     }
 
