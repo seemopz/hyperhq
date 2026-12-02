@@ -531,7 +531,7 @@ impl Scheduler {
             })
             .await?;
         let mut servers = rendered.servers;
-        let bridge = if place.is_runner() {
+        let mut bridge = if place.is_runner() {
             serde_json::json!({
                 "type": "stdio",
                 "command": super::place::RUNNER_EXE,
@@ -545,6 +545,8 @@ impl Scheduler {
                 "args": ["mcp-stdio", "--socket", mcp.socket, "--token-file", token_file],
             })
         };
+        // Otherwise the CLI defers MCP tools: the agent would see only their names until it searches.
+        bridge["alwaysLoad"] = true.into();
         servers.insert("hyperhq".into(), bridge);
         let config = serde_json::json!({ "mcpServers": servers });
         write_private(&config_file, config.to_string().as_bytes()).await?;
@@ -4456,6 +4458,7 @@ mod tests {
         let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file.unwrap()).unwrap()).unwrap();
         let hq = &cfg["mcpServers"]["hyperhq"];
         assert_eq!(hq["command"], crate::worker::place::RUNNER_EXE);
+        assert_eq!(hq["alwaysLoad"], true);
         assert_eq!(
             hq["args"],
             serde_json::json!([
@@ -4487,6 +4490,11 @@ mod tests {
         let (file, _) = f.s.write_mcp_config(&setup, &r, &a, Some(&t), &local).await.unwrap();
         let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file.unwrap()).unwrap()).unwrap();
         assert_eq!(cfg["mcpServers"]["hyperhq"]["command"], exe.display().to_string());
+        assert_eq!(cfg["mcpServers"]["hyperhq"]["alwaysLoad"], true);
+        assert!(
+            cfg["mcpServers"]["gh"].get("alwaysLoad").is_none(),
+            "connectors stay deferred"
+        );
         assert!(cfg["mcpServers"]["gh"].is_object());
         f.s.drop_private(&r).await;
     }
