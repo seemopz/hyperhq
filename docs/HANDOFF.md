@@ -4,7 +4,7 @@ State on 2026-11-22, after a round of parallel sessions that cleared most open p
 
 ## Where things are
 
-- **Test VM**: Debian 13, company `home`, agents `atlas` (manager) and `scout`, plus test objects named `R3 …` to `R6 …`. The URL and the admin login are in the gitignored `.secrets` in the main checkout (`HYPERHQ_URL`, `HYPERHQ_ADMIN_*`). The last recorded deploy is `main` as of 2026-11-17 (up to #83); #84–#110 are not known to be on it.
+- **Test VM**: Debian 13, company `home`, agents `atlas` (manager) and `scout`, plus test objects named `R3 …` to `R6 …`. The URL and the admin login are in the gitignored `.secrets` in the main checkout (`HYPERHQ_URL`, `HYPERHQ_ADMIN_*`). Deployed on 2026-12-02: `main` at `e2a60e1` (0.4.0 plus #127), built on the VM from a bundle in `~/src/hyperhq-check` (branch `deploy-main`); company DB at migration 036. Snapshot before the update: `/var/lib/hyperhq/admin-snapshots/before-update-20261202T053952Z`.
 - **External monitor**: Uptime Kuma on another host watches `/health` and alarmed on `systemctl stop hyperhq-front` (2026-11-20); setup in `ops/README.md` → "External health monitor".
 - **Mac runner VM**: on the owner's Mac, the Tart VM `hq-ios` (stopped) and the macOS 27 Xcode image stay for the runner from the spec below.
 - **Live-test log**: `docs/livetest-2026-11-16.md`, untracked on purpose because it names the real host and test repo.
@@ -24,7 +24,6 @@ State on 2026-11-22, after a round of parallel sessions that cleared most open p
 - **Rotate secrets** once the work round is over: the API key, the subscription token, the Telegram bot token and the admin password appeared in plain text in an earlier session transcript.
 - **Release**: release-please has PR #107 (0.4.0) open; merging it cuts the release. 1.0 still needs a license and the test company's week.
 - **Remote hosts on a real Mac** (#98): `ops/mac-host-setup.sh`, Simulator over SSH, Screen Sharing; never run against a real Mac so far.
-- **Deploy** the current `main` to the test VM (steps below) when you want the new features there.
 
 ## VM changes outside the repo
 
