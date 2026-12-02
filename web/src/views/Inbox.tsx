@@ -62,8 +62,7 @@ export function approvalCode(tool: string, input: Record<string, unknown>): stri
   }
   // The stored input runs whole: a key not shown below, or a line break in the path (which could
   // fake the -/+ lines), shows all of it instead.
-  const keys: Record<string, string[]> = { Edit: ["file_path", "old_string", "new_string", "replace_all"], Write: ["file_path", "content"] };
-  const known = keys[tool];
+  const known = tool === "Edit" ? ["file_path", "old_string", "new_string", "replace_all"] : tool === "Write" ? ["file_path", "content"] : null;
   if (!known || /[\r\n]/.test(String(path)) || Object.keys(input).some((k) => !known.includes(k))) return JSON.stringify(input);
   if (tool === "Edit" && typeof path === "string" && typeof from === "string" && typeof to === "string") {
     const mark = (sign: string, text: string) => text.split("\n").map((l) => `${sign} ${l}`);

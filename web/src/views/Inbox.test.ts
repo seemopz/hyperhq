@@ -23,6 +23,9 @@ describe("approvalCode", () => {
     const extra = { file_path: "/w/a", old_string: "x", new_string: "y", mode: "0777" };
     expect(approvalCode("Edit", extra)).toBe(JSON.stringify(extra));
     expect(approvalCode("Write", { file_path: "/w/a", content: "hi", x: 1 })).toBe('{"file_path":"/w/a","content":"hi","x":1}');
+    // The tool name comes from the agent: an object's own keys only.
+    expect(approvalCode("constructor", { a: 1 })).toBe('{"a":1}');
+    expect(approvalCode("__proto__", { a: 1 })).toBe('{"a":1}');
   });
 
   it("shows what else a Bash call sets", () => {
