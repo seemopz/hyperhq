@@ -746,7 +746,7 @@ Under **Remove project** at the bottom of the edit popup, company admins have th
 |---|---|
 | **Archive** | The project is hidden from lists and pickers and takes no new tasks or routines; its routines are paused. Tasks already in it carry on and may still get sub-tasks. **Show archived** lists it again; **Unarchive** brings it back (routines stay paused). Its name stays taken. |
 | **Delete, keep contents** | The project, its rights, settings, grants, budget and mirror links go. Tasks, documents and routines stay without a project, so more people may see them; routines are paused. A document whose title already exists company-wide gets the project name appended. For a repository project, old working copies of kept tasks lose git. |
-| **Delete everything** | Also removes its tasks, comments, documents, routines, run protocols, inbox entries and task files. Token and cost figures stay. |
+| **Delete everything** | Also removes its tasks, comments, documents, routines, run protocols, inbox entries and task files. Token and cost figures stay. A task elsewhere that depended on an unfinished one is blocked and shows up in the inbox; a parent task elsewhere that has no open sub-task left is woken. |
 
 Both deletes ask you to type the project name. They are refused while a run of the project is queued or running, or while one of its tasks waits for an approval gate or still holds its credential. The git repository, the server folder, whatever is already in Nextcloud and the audit log are never touched.
 

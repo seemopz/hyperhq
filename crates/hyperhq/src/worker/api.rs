@@ -1043,12 +1043,15 @@ async fn delete_project(
         check(c, &actor, Permission::ManageCompany, None)?;
         project_removal::remove(c, &pid, q.contents, actor.who()).map_err(|e| match e {
             Refused::NotFound => ApiError::NotFound(format!("project {pid}")),
-            Refused::Busy(why) => ApiError::Conflict(why.into()),
+            Refused::Busy(why) => ApiError::Conflict(why),
             Refused::Other(e) => e.into(),
         })
     })
     .await?;
     project_removal::clean_files(&layout, &id, q.contents, &left).await;
+    for w in &left.wakes {
+        st.sched.enqueue(&w.agent_id, &w.task_id, w.trigger).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -10817,5 +10820,41 @@ mod tests {
             assert!(!d.exists(), "{}", d.display());
         }
         assert!(outside.path().join("keep.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn deleting_everything_queues_the_parent_that_was_waiting() {
+        let (app, st, _d) = app();
+        let a = agent_id(&app, "a").await;
+        let (_, p) = call(&app, "POST", "/projects", json!({"name": "infra"})).await;
+        let pid = p["id"].as_str().unwrap().to_owned();
+        let (_, parent) = call(
+            &app,
+            "POST",
+            "/tasks",
+            json!({"title": "parent", "assignee_agent_id": a}),
+        )
+        .await;
+        let child = json!({"title": "child", "parent_task_id": parent["id"], "project_id": pid});
+        let (s, c) = call(&app, "POST", "/tasks", child).await;
+        assert_eq!(s, StatusCode::CREATED, "{c}");
+        // The parent's first run is over; it waits for its sub-task.
+        st.sched
+            .db()
+            .call(|c| Ok(c.execute("UPDATE runs SET status='finished'", [])?))
+            .await
+            .unwrap();
+        let uri = format!("/projects/{pid}?contents=delete");
+        assert_eq!(call(&app, "DELETE", &uri, json!(null)).await.0, StatusCode::NO_CONTENT);
+        let triggers: Vec<String> = st
+            .sched
+            .db()
+            .call(|c| {
+                let mut q = c.prepare("SELECT trigger FROM runs WHERE status='queued'")?;
+                Ok(q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(triggers, ["children_done"]);
     }
 }

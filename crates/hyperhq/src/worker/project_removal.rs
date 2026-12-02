@@ -6,8 +6,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::audit::{self, Who};
+use super::domain::{self, Wake};
+use super::nextcloud;
 use super::workspace::Layout;
-use super::{domain, nextcloud};
 use crate::db::now_ms;
 
 /// What happens to the project's tasks, documents and routines.
@@ -21,7 +22,7 @@ pub enum Contents {
 #[derive(Debug)]
 pub enum Refused {
     NotFound,
-    Busy(&'static str),
+    Busy(String),
     Other(anyhow::Error),
 }
 
@@ -41,6 +42,8 @@ impl From<anyhow::Error> for Refused {
 #[derive(Debug, Default)]
 pub struct Leftovers {
     pub task_ids: Vec<String>,
+    /// Parents elsewhere that no longer wait for any sub-task.
+    pub wakes: Vec<Wake>,
 }
 
 const TASKS: &str = "(SELECT id FROM tasks WHERE project_id=?1)";
@@ -50,21 +53,22 @@ const TASKS: &str = "(SELECT id FROM tasks WHERE project_id=?1)";
 pub fn remove(c: &mut Connection, id: &str, contents: Contents, who: Who) -> Result<Leftovers, Refused> {
     let tx = c.transaction()?;
     let project = domain::get_project(&tx, id)?.ok_or(Refused::NotFound)?;
-    let busy = |sql: &str| -> rusqlite::Result<bool> { tx.query_row(sql, [id], |r| r.get(0)) };
-    if busy(&format!(
-        "SELECT EXISTS(SELECT 1 FROM runs WHERE status IN ('queued','running') AND task_id IN {TASKS})"
-    ))? {
-        return Err(Refused::Busy(
-            "a run of this project is queued or running: stop it first",
-        ));
+    let first_task = |from: &str| -> rusqlite::Result<Option<String>> {
+        let sql = format!("SELECT t.title FROM {from} AND t.project_id=?1 LIMIT 1");
+        tx.query_row(&sql, [id], |r| r.get(0)).optional()
+    };
+    if let Some(title) = first_task("runs r JOIN tasks t ON t.id=r.task_id WHERE r.status IN ('queued','running')")? {
+        return Err(Refused::Busy(format!(
+            "a run of task \"{title}\" is queued or running: stop it, or wait until it has run (a paused agent or a used-up budget holds a queued run back)"
+        )));
     }
     // Dropping the row would strand the credential in the secret store.
-    if busy(&format!(
-        "SELECT EXISTS(SELECT 1 FROM gate_requests WHERE (state='pending' OR credential_kind IS NOT NULL) AND task_id IN {TASKS})"
-    ))? {
-        return Err(Refused::Busy(
-            "a task of this project waits for an approval gate or still holds its credential",
-        ));
+    if let Some(title) = first_task(
+        "gate_requests g JOIN tasks t ON t.id=g.task_id WHERE (g.state='pending' OR g.credential_kind IS NOT NULL)",
+    )? {
+        return Err(Refused::Busy(format!(
+            "task \"{title}\" waits for an approval gate or still holds its credential"
+        )));
     }
     // The mappings go first, so no mirror pass reads a removal as something to repeat in Nextcloud.
     nextcloud::set_board(&tx, id, None)?;
@@ -74,7 +78,7 @@ pub fn remove(c: &mut Connection, id: &str, contents: Contents, who: Who) -> Res
             keep_contents(&tx, id, &project.name)?;
             Leftovers::default()
         }
-        Contents::Delete => delete_contents(&tx, id)?,
+        Contents::Delete => delete_contents(&tx, id, who)?,
     };
     for sql in [
         "DELETE FROM project_rights WHERE project_id=?1",
@@ -100,11 +104,21 @@ pub fn remove(c: &mut Connection, id: &str, contents: Contents, who: Who) -> Res
 
 /// Everything of the project goes; what other tasks had linked to it is cut loose. Children first:
 /// most references do not cascade.
-fn delete_contents(c: &Connection, id: &str) -> Result<Leftovers, Refused> {
-    let task_ids = c
-        .prepare("SELECT id FROM tasks WHERE project_id=?1")?
-        .query_map([id], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
+fn delete_contents(c: &Connection, id: &str, who: Who) -> Result<Leftovers, Refused> {
+    let ids = |sql: &str| -> rusqlite::Result<Vec<String>> { c.prepare(sql)?.query_map([id], |r| r.get(0))?.collect() };
+    let task_ids = ids("SELECT id FROM tasks WHERE project_id=?1")?;
+    let parents = ids("SELECT DISTINCT p.id FROM tasks t JOIN tasks p ON p.id=t.parent_task_id
+         WHERE t.project_id=?1 AND t.status NOT IN ('done','cancelled') AND p.project_id IS NOT ?1")?;
+    // For whoever waits on it elsewhere, an unfinished task that goes is as good as cancelled.
+    for task in ids("SELECT id FROM tasks WHERE project_id=?1 AND status NOT IN ('done','cancelled')")? {
+        for blocked in domain::block_dependents_of_cancelled(c, who, &task)? {
+            c.execute(
+                "UPDATE inbox SET message='A task this one depends on was deleted with its project. Decide whether to carry on or cancel this task.'
+                 WHERE kind='dependency_cancelled' AND task_id=?1 AND resolved_ms IS NULL",
+                [blocked],
+            )?;
+        }
+    }
     let runs = format!("(SELECT id FROM runs WHERE task_id IN {TASKS})");
     let docs = "(SELECT id FROM documents WHERE project_id=?1)";
     for sql in [
@@ -138,7 +152,26 @@ fn delete_contents(c: &Connection, id: &str) -> Result<Leftovers, Refused> {
     ] {
         c.execute(&sql, [id])?;
     }
-    Ok(Leftovers { task_ids })
+    let mut wakes = Vec::new();
+    for parent in parents {
+        let agent: Option<String> = c
+            .query_row(
+                "SELECT p.assignee_agent_id FROM tasks p WHERE p.id=?1 AND p.status NOT IN ('done','cancelled')
+                   AND p.assignee_agent_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM tasks s
+                       WHERE s.parent_task_id=p.id AND s.status NOT IN ('done','cancelled'))",
+                [&parent],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(agent_id) = agent {
+            wakes.push(Wake {
+                agent_id,
+                task_id: parent,
+                trigger: "children_done",
+            });
+        }
+    }
+    Ok(Leftovers { task_ids, wakes })
 }
 
 /// The disk half, after the commit. A failure is logged, never an error: the rows are gone.
@@ -360,7 +393,6 @@ mod tests {
         for table in [
             "comments",
             "run_events",
-            "inbox",
             "notifications",
             "approvals",
             "plans",
@@ -379,6 +411,9 @@ mod tests {
             assert_eq!(count(&c, table, "1"), 0, "{table}");
         }
         assert_eq!(count(&c, "tasks", "1"), 1, "only the other project's task is left");
+        assert_eq!(count(&c, "tasks", "id='o' AND status='blocked'"), 1);
+        assert_eq!(count(&c, "inbox", "1"), 1);
+        assert_eq!(count(&c, "inbox", "task_id='o' AND message LIKE '%was deleted%'"), 1);
         assert_eq!(
             count(&c, "tasks", "id='o' AND parent_task_id IS NULL AND routine_id IS NULL"),
             1
@@ -399,6 +434,25 @@ mod tests {
     }
 
     #[test]
+    fn deleting_everything_wakes_a_parent_outside_the_project() {
+        for (child, woken) in [("open", 1), ("done", 0)] {
+            let mut c = seeded();
+            c.execute_batch(&format!(
+                "INSERT INTO tasks(id,title,description,status,assignee_agent_id,created_ms,updated_ms,department_id) VALUES('par','parent','','in_progress','a',0,0,'general');
+                 INSERT INTO tasks(id,title,description,status,created_ms,updated_ms,department_id,project_id,parent_task_id) VALUES('t3','child','','{child}',0,0,'general','p','par');"
+            ))
+            .unwrap();
+            let wakes = remove(&mut c, "p", Contents::Delete, ADMIN).unwrap().wakes;
+            assert_eq!(wakes.len(), woken, "child {child}");
+            assert!(
+                wakes
+                    .iter()
+                    .all(|w| w.agent_id == "a" && w.task_id == "par" && w.trigger == "children_done")
+            );
+        }
+    }
+
+    #[test]
     fn a_busy_project_is_not_removed() {
         for busy in [
             "UPDATE runs SET status='queued'",
@@ -410,7 +464,10 @@ mod tests {
             c.execute(busy, []).unwrap();
             for contents in [Contents::Keep, Contents::Delete] {
                 let e = remove(&mut c, "p", contents, ADMIN).err();
-                assert!(matches!(e, Some(Refused::Busy(_))), "{busy}: {e:?}");
+                let Some(Refused::Busy(why)) = e else {
+                    panic!("{busy}: {e:?}");
+                };
+                assert!(why.contains("\"Zebra plan\""), "names the task: {why}");
             }
             assert_eq!(count(&c, "projects", "id='p'"), 1);
             assert_eq!(count(&c, "tasks", "project_id='p'"), 1);
