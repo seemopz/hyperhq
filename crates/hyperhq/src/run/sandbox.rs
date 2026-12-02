@@ -627,8 +627,9 @@ mod tests {
             }
             assert!(!sent, "SIG{signal} reached a process outside the sandbox");
         }
+        // TERM comes last: it ends even a stopped process at once, and a later signal could miss it.
         let own =
-            sh("/bin/sleep 30 & kill -STOP $! && kill -TERM $! && kill -CONT $! && wait $!; test $? = 143".into());
+            sh("/bin/sleep 30 & kill -STOP $! && kill -CONT $! && kill -TERM $! && wait $!; test $? = 143".into());
         assert!(
             own.status.success(),
             "a run signals its own processes: {}",
