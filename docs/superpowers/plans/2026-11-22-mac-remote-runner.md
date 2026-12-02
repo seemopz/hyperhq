@@ -915,7 +915,9 @@ output and how to address elements. Test typing on the VM. Then update `MAC_NOTE
 **Done (2026-12-02):** `2026-12-02-mac-runner-ui-design.md`; results in
 `docs/spikes/mac-runner-vm.md`. Not covered: the apps inside the iOS Simulator (accepted by the owner).
 
-## S6: Mac client (`feat/mac-client`) – outline
+## S6: Mac client (`feat/mac-client`) – detailed
+
+### Carried over from earlier slices
 
 From S5b: setup and `upgrade` install `hyperhq-ui` next to the runner (root-owned); without it
 `hyperhq ui` fails.
@@ -952,10 +954,132 @@ From the spike:
 - **Shell commands:** the client uses absolute paths and no login shell in the VM. The login PATH
   lists `~/Library/pnpm`, which runs can write, before the system folders.
 
-- `crates/hyperhq/src/mac/` (`#[cfg(target_os = "macos")]` for the commands, pure helpers testable everywhere): `setup` steps 1–9 of the spec, printed before they run and idempotent; `open`, `start`, `stop`, `pause`, `status`, `reset`, `upgrade`, `remove`, `sudo on|off`, `password`.
-- Pinned Tart and Softnet releases with sha256; LaunchAgent plist for `tart run --no-graphics --suspendable --net-softnet-allow …`; keychain via `security`.
-- Tests: fake `tart`, `ssh`, `security`, `sudo` scripts on `PATH` that log their argv (like `fake_ssh`); assert the command sequence of `setup` on a fresh state and on a re-run (skips done steps), `reset` asks before deleting folders with unpushed work, `remove --all`.
-- `hq-ios`: spikes 4, 6 (optional), 7, 8, 9, 10; then the end-to-end check with a real `run_on` agent.
+### Open decisions (owner, before the tasks they block)
+
+- **D1 SIP** (Task 6.3): require it, or only show it in `status`.
+- **D2 Guest updates** (Task 6.3): setup switches the VM's automatic macOS updates off, or leaves them.
+- **D3 `sudo on|off`** (Task 6.5): the client has no admin credential (service keys may only write
+  tasks, the runner token must not change settings). Where is the switch?
+- **D4 Tart** (Task 6.2): own pinned copy in `~/Applications` (spec), or the owner's Homebrew one.
+
+### Rules for this slice
+
+- **Tests never reach a real tool.** `tests/mac.rs` runs the built binary with `PATH` set to a folder of
+  fake scripts only and `HOME` set to a temp folder. So the client calls host tools by bare name
+  (`ssh`, `security`, `sudo`, `curl`, `tar`, `launchctl`, `open`, `defaults`, `df`, `sw_vers`,
+  `sysctl`, `ssh-keygen`, `visudo`) and Tart as `~/.local/bin/tart`.
+- **In the VM, absolute system paths only**, no login shell, no Homebrew program run as root.
+- **No secret on a command line on the Mac.** Passwords and tokens go through stdin.
+- The default VM name is `hyperhq`, never `hq-ios`. Client state: `~/.config/hyperhq/mac/<vm>/`
+  (`mac.toml`, `id_ed25519`, `known_hosts`).
+- No new crates.
+
+### Review focus
+
+1. Setup interrupted at any step and run again: it continues, and never loses the VM's password
+   (keychain first, then the VM).
+2. `reset`/`remove` with unpushed work, or with a VM that cannot be asked: nothing is deleted without
+   a typed `yes`; end of input counts as no.
+3. A VM file a run could have planted (repository hooks, `fsmonitor`, links) is not executed or
+   followed by something that runs as root.
+4. A download that is not the pinned bytes is refused and nothing is installed.
+5. `open` without the marker does not open the screen.
+
+### Task 6.1: Host side and pure helpers
+**Files:** new `mac/mod.rs` (clap `Cmd`, `run`), `mac/host.rs` (running tools, prompts, `mac.toml`),
+`mac/render.rs`; `main.rs`, `lib.rs`.
+**Produces:** `pub enum Cmd`, `pub async fn run(cmd: Cmd, vm: &str) -> anyhow::Result<()>` (refuses outside
+macOS); `render::quote(&str) -> String`; `render::launch_agent(vm, tart, softnet: Option<&[String]>,
+window: bool) -> String`; `render::sudoers(user) -> anyhow::Result<String>`;
+`render::runner_toml(server) / root_toml(server, user, allow_http)`;
+`render::image(choice, host_major) -> anyhow::Result<&str>`; `render::size(ncpu, bytes) -> (u32, u32)`;
+`render::slug_server(url, allow_http)`.
+Pins: Tart 2.42.0 and Softnet 0.26.0 (`github.com/openai/…`, sha256 as constants);
+`macos-golden-gate-xcode:27.2`, `macos-tahoe-xcode:26.5`, `…-base` by digest.
+Softnet sudo rule: `<user> ALL=(root) NOPASSWD: /usr/local/libexec/hyperhq/softnet` plus
+`Defaults!…/softnet env_keep += "SENTRY_DSN CIRRUS_SENTRY_TAGS"` (Softnet re-runs itself through
+`sudo -n --preserve-env=…`; no `SETENV`). A user name outside `[A-Za-z0-9._-]` is refused.
+- [ ] Unit tests (all platforms): quoting survives `'`; the plist has `--no-graphics --suspendable`,
+  `--net-softnet-allow <ip>/32,100.100.100.100/32` and Softnet's folder first in `PATH`, and neither
+  with Softnet declined; the sudoers text; sizes (half, at least 4 CPUs / 8 GB); image by host major;
+  `http://` only with `--allow-http`.
+
+### Task 6.2: setup, host steps (spec 1–7a)
+**Files:** `mac/setup.rs`, new `tests/mac.rs`.
+`hyperhq mac setup --server <url> [--image xcode|base] [--cpu n] [--memory gb] [--allow-http]`.
+Steps, each with a probe and printed before it runs: check (arm64, macOS ≥ 26, free disk ≥ 20 GB, plus
+the image size if it is not cached) → Tart (D4) → Softnet (asks; remembers a no) → DHCP lease →
+`tart pull` → `tart clone` and `tart set --cpu --memory --disk-size 140 --display 1280x800
+--display-refit` (a VM that exists is kept and not resized) → LaunchAgent
+`dev.hyperhq.vm.<vm>` (`RunAtLoad`, no `KeepAlive`) → `tart ip <vm> --wait 120`.
+- [ ] Tests: `setup_on_a_fresh_state_runs_the_steps_in_order`, `a_second_setup_skips_what_is_done`,
+  `too_little_disk_stops_before_the_pull`, `a_download_that_is_not_the_pinned_one_is_refused`,
+  `no_password_or_token_is_ever_an_argument`.
+
+### Task 6.3: setup, guest steps (spec 7b) and carry-overs
+**Files:** `mac/guest.rs` (steps as `check`/`apply` shell scripts, marked `# hq:check <step>` /
+`# hq:apply <step>` for the fake `ssh`).
+`ssh -F /dev/null -i <key> -o ForwardAgent=no … admin@<ip>`; root as `sudo -k -S -p ''` with the
+password on stdin (`sudo -n` while the image's rule is still there).
+Order: `key` (through `tart exec`, so the image's default password is never used) → `password`
+(keychain first, then account, auto-login, login keychain, then remove
+`/etc/sudoers.d/admin-nopasswd`) → `sshd` (no password logins) → `guest-agent` (root-owned copy in
+`/usr/local/hyperhq/guest/`, daemon points at it; report other files root runs that `admin` can
+change) → `xcode` (xcode image: licence, first launch, SwiftPM sandbox defaults) → `locale` (time zone,
+keyboard layout of the Mac) → `updates` (D2) → SIP (D1) → `files` (binary, `hyperhq-procs`,
+`hyperhq-ui`, launcher when its version differs, both plists, `/usr/local/hyperhq` root-owned; from
+the folder of the running binary, streamed into a root `tar`, no staging folder `admin` can write).
+`runner.log`: **instead of `newsyslog`** (it cannot make launchd reopen the file) the runner truncates
+it above 10 MB.
+- [ ] Tests: order of the markers, re-run skips, the keychain is written before the password step.
+
+### Task 6.4: pairing, CLI, privacy (spec 8, 9)
+**Files:** `mac/pair.rs`, `mac/privacy.rs`; `worker/api.rs`, `worker/runners.rs`.
+Server: `POST runner/pair` takes `"fresh_vm": bool` (unbind this runner's tasks, one inbox item) and
+answers also `cli_version`; new `GET runner/cli` → `{"version"}` (runner token, read only).
+Client: pairing code from stdin, `runner.toml` (`cleanup = true`), `token`, `root/{root.toml,token}`,
+enable LaunchAgent and root helper. CLI: `@anthropic-ai/claude-code-darwin-arm64` tarball from the npm
+registry, checked against the registry's `dist.integrity`, unpacked by root to
+`/usr/local/hyperhq/cli/<v>/bin/claude` (no `npm` as root).
+Privacy: for screen, then accessibility: `launcher --status` through `open`; if missing, open the pane
+and Finder in the VM, show the screen, poll; then a test screenshot for the window-picker prompt.
+Print the Xcode "External Agent Access: Never" step.
+- [ ] Tests: server (`a_fresh_vm_pairing_unbinds_its_tasks`, `runner_cli_needs_a_runner_token`);
+  client against a fake front: tokens reach the VM only on stdin; a skipped privacy grant is reported.
+- Not built (spec step 9): the runner's self-test that reports "ready". New TODO item.
+
+### Task 6.5: open, start, stop, pause, status, password, sudo
+**Files:** `mac/control.rs`.
+`open [--window]` (marker first; without it, no screen), `start [--window]`, `stop` (shutdown inside,
+wait for `stopped`, disable the LaunchAgent), `pause` (`tart suspend`), `status` (VM, IP, Softnet,
+runner, root helper, current runs, SIP, free disk, last log lines), `password`, `sudo on|off` (D3).
+- [ ] Tests: `open_without_the_marker_opens_nothing`, `stop_shuts_down_from_inside`, status shows a
+  stopped helper and a declined Softnet.
+
+### Task 6.6: reset, upgrade, remove
+**Files:** `mac/control.rs`.
+`reset`: list `pending-upload` folders and repositories with uncommitted or unpushed work (git with
+`core.fsmonitor` and `core.hooksPath` off) → type `yes` → delete the VM → setup again, pairing with
+`fresh_vm`. `upgrade [--image <tag>]`: refused while a run is active; files, CLI, restart, privacy
+check; `--image` is a reset. `remove [--all]`: same question; VM, LaunchAgent, keychain item, client
+state; `--all` also the pulled image, Tart (only the client's own copy), Softnet and its sudo rule.
+- [ ] Tests: `reset_asks_before_deleting_unpushed_work` (no and end of input delete nothing),
+  `reset_asks_when_the_vm_cannot_be_reached`, `remove_all_removes_everything_it_installed`.
+
+### Task 6.7: CI, docs, review
+CI `macos` filter and job: `mac/`, `--lib mac::`, `--test mac`. `docs/architecture.md`, `TODO.md`
+item 7, `ops/README.md` stays with S7. Review, then the list below.
+
+### Task 6.8: On the VM (only with the owner's OK, step by step)
+Only the VM can prove: which user `tart exec` runs as and that the key step works; password, auto-login
+and keychain after a reboot (spike 9); the guest agent from its new place; `launchctl asuser`/`open`
+for `--status` and the privacy flow; the pane URLs; Softnet with the sudo rule and with the Mac's
+Tailscale (spike 8); `tart ip` with Softnet; suspend and sleep with a run going (spike 4); Screen
+Sharing into the headless VM (spike 10); two VMs (spike 7); disk growth of `base` (spike 6,
+optional); shutdown from inside and the marker; log truncation under launchd; whether "External Agent
+Access" can be set without the dialog; the updates and SIP settings; the CLI from the npm package under
+Seatbelt; **the root helper of PR #139** (`helper` and `seq` in its poll, a stop while blocked, never
+run on the VM); then end to end with a real `run_on` agent.
 
 ## S7: Runners page and docs (`feat/runners-page`) – outline
 
