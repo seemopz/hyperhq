@@ -2448,7 +2448,8 @@ pub(crate) mod tests {
         .await;
         assert!(text(&v).contains("Proposed"), "{v}");
         let (_, props) = human(fx, "GET", "/proposals", Value::Null).await;
-        props[0]["id"].as_str().unwrap().to_owned()
+        let pending = props.as_array().unwrap().iter().find(|p| p["status"] == "pending");
+        pending.unwrap()["id"].as_str().unwrap().to_owned()
     }
 
     async fn granted(fx: &Fx) -> Vec<String> {
@@ -2469,12 +2470,30 @@ pub(crate) mod tests {
         let (s, _) = human(&fx, "DELETE", &format!("/grants/agent/{helper}/secret/S"), Value::Null).await;
         assert_eq!(s, StatusCode::NO_CONTENT);
 
-        let (s, b) = human(&fx, "POST", &format!("/proposals/{id}/decide"), json!({"apply": true})).await;
+        // Confirming S is not enough: the proposal itself is out of date.
+        let decide = |id: &str, body: Value| {
+            let (uri, fx) = (format!("/proposals/{id}/decide"), &fx);
+            async move { human(fx, "POST", &uri, body).await }
+        };
+        let confirmed = json!({"apply": true, "grants": ["S"]});
+        let (s, b) = decide(&id, confirmed.clone()).await;
         assert_eq!(s, StatusCode::CONFLICT, "{b}");
         assert!(granted(&fx).await.is_empty(), "S stays revoked");
         // It can still be cleared from the inbox.
-        let (s, b) = human(&fx, "POST", &format!("/proposals/{id}/decide"), json!({"apply": false})).await;
+        let (s, b) = decide(&id, json!({"apply": false})).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+
+        // One filed before proposals recorded a revision does not apply either.
+        let old = propose_for_helper(&fx, "---\nname: helper\nmodel: m\n---\nOld job").await;
+        let row = old.clone();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| Ok(c.execute("UPDATE proposals SET base_rev=NULL WHERE id=?1", [row])?))
+            .await
+            .unwrap();
+        let (s, b) = decide(&old, confirmed).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{b}");
     }
 
     #[tokio::test]
