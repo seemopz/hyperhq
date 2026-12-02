@@ -5332,7 +5332,7 @@ async fn list_approvals(State(st): S, actor: Actor) -> ApiResult<Json<serde_json
         see(&actor, &Object::Company)?;
         let mut q = c.prepare(
             "SELECT a.id, a.task_id, a.agent_id, g.name, a.tool_name, a.input, a.status, a.reason, a.created_ms,
-                    s.runner, s.run_as, s.reason
+                    s.runner, s.run_as, s.reason, a.blocked_by
              FROM approvals a JOIN agents g ON g.id=a.agent_id LEFT JOIN sudo_commands s ON s.id=a.id ORDER BY a.created_ms DESC LIMIT 200",
         )?;
         let decidable = may_decide_sudo(&actor);
@@ -5350,6 +5350,7 @@ async fn list_approvals(State(st): S, actor: Actor) -> ApiResult<Json<serde_json
                     "agent": r.get::<_, String>(3)?, "tool_name": r.get::<_, String>(4)?,
                     "input": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(5)?).unwrap_or_default(),
                     "status": r.get::<_, String>(6)?, "reason": r.get::<_, Option<String>>(7)?, "created_ms": r.get::<_, i64>(8)?,
+                    "blocked_by": r.get::<_, Option<String>>(12)?,
                 }))
             })?
             .collect::<Result<_, _>>()?;

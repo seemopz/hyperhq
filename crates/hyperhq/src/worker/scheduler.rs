@@ -487,6 +487,15 @@ impl Scheduler {
         let memory = self.agent_memory_dir(agent_id);
         tokio::fs::create_dir_all(&memory).await?;
         settings["autoMemoryDirectory"] = serde_json::json!(place.see(&memory));
+        // Chats and mention runs get no hooks: no card and no pass there.
+        if let Some((tid, false)) = task {
+            let (tid, aid) = (tid.to_owned(), agent_id.to_owned());
+            let decided = self
+                .db
+                .call(move |c| super::approvals::has_decisions(c, &tid, &aid))
+                .await?;
+            super::approvals::add_hooks(&mut settings, permission_mode, decided);
+        }
         tokio::fs::write(&settings_file, settings.to_string()).await?;
         Ok(ProcessSetup {
             private,
@@ -4591,6 +4600,45 @@ mod tests {
         assert_eq!(setup.permission_mode, PermissionMode::Bypass);
         assert_eq!(ask_rules(&setup), 0);
         assert!(bypass_notices(&f.s).await.is_empty());
+        f.s.drop_private(&r).await;
+    }
+
+    #[tokio::test]
+    async fn which_hooks_a_run_gets() {
+        let f = fixture(Limits::default());
+        let a = doc_agent(&f.s, "---\nname: auto\nmodel: fake:success\n---\np").await;
+        let t = task(&f.s, &a).await;
+        let r = f.s.enqueue(&a, &t, "assignment").await.unwrap().unwrap();
+        let local = crate::worker::place::Place::local();
+        let hooks = |setup: &ProcessSetup| {
+            let s: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&setup.settings_file).unwrap()).unwrap();
+            s.get("hooks")
+                .map(|h| h.as_object().unwrap().keys().cloned().collect::<Vec<_>>())
+        };
+        let setup = f.s.process_setup(&r, &a, &local, Some((&t, false))).await.unwrap();
+        assert_eq!(hooks(&setup), Some(vec!["PermissionDenied".to_owned()]));
+        let (tid, aid) = (t.clone(), a.clone());
+        f.s.db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO approvals(id, task_id, agent_id, key, tool_name, input, status, created_ms, decided_ms)
+                     VALUES('ap', ?1, ?2, 'k', 'Bash', '{}', 'allowed', 0, ?3)",
+                    rusqlite::params![tid, aid, now_ms()],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let wake = f.s.process_setup(&r, &a, &local, Some((&t, false))).await.unwrap();
+        assert_eq!(
+            hooks(&wake),
+            Some(vec!["PermissionDenied".to_owned(), "PreToolUse".to_owned()])
+        );
+        for other in [None, Some((t.as_str(), true))] {
+            let setup = f.s.process_setup(&r, &a, &local, other).await.unwrap();
+            assert_eq!(hooks(&setup), None, "{other:?}");
+        }
         f.s.drop_private(&r).await;
     }
 

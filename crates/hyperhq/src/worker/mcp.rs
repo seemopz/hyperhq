@@ -144,6 +144,10 @@ pub fn tools() -> Vec<Value> {
                "inputSchema": schema(json!({"agent": {"type": "string", "description": "Agent name (an existing one, or a new one for a new agent)"}, "agent_md": {"type": "string"}, "reason": {"type": "string"}}), &["agent", "agent_md", "reason"])}),
         json!({"name": "approve", "description": "Permission prompts of the claude CLI (internal; not for agents).",
                "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"}, "input": {"type": "object"}}, "additionalProperties": true}}),
+        json!({"name": "pre_tool_use", "description": "Hands a person's decision back to the claude CLI (internal; not for agents).",
+               "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"}, "tool_input": {"type": "string"}}, "additionalProperties": true}}),
+        json!({"name": "permission_denied", "description": "Turns a block by auto mode into a card for a person (internal; not for agents).",
+               "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"}, "tool_input": {"type": "string"}, "reason": {"type": "string"}}, "additionalProperties": true}}),
         json!({"name": "report", "description": "Set the short report posted to the task thread when this run ends (instead of your last message).",
                "inputSchema": schema(json!({"text": {"type": "string"}}), &["text"])}),
         json!({"name": "propose_plan", "description": "Managers in projects with plan approval, and anyone handing work to another department: propose all sub-tasks of this task at once. A person approves or rejects the plan; this run ends and you are woken with the decision. On approval the sub-tasks are created and assigned.",
@@ -312,6 +316,10 @@ fn linked_tasks(c: &Connection, filter: &str, task: &str) -> anyhow::Result<Vec<
 }
 
 async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value) -> ApiResult<Value> {
+    // The hooks answer for the CLI, not the agent: in a chat they pass nothing and file nothing.
+    if caller.chat && matches!(name, "pre_tool_use" | "permission_denied") {
+        return Ok(json!({}));
+    }
     if caller.chat && !CHAT_TOOLS.contains(&name) {
         return Err(ApiError::BadRequest(
             "Not available in a chat. If this needs doing, suggest that the person turns the chat into a task.".into(),
@@ -714,6 +722,8 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             ask_human(st, caller, question, choices).await
         }
         "approve" => super::approvals::approve(st, caller, args).await,
+        "pre_tool_use" => super::approvals::pre_tool_use(st, caller, args).await,
+        "permission_denied" => super::approvals::permission_denied(st, caller, args).await,
         "propose_plan" => propose_plan(st, caller, args).await,
         "request_approval" => request_approval(st, caller, args).await,
         "get_approval" => {
@@ -2600,7 +2610,7 @@ pub(crate) mod tests {
     }
 
     /// A second run of `helper`, started by an @mention on the lead's task.
-    async fn mention_run(fx: &Fx) -> String {
+    pub(crate) async fn mention_run(fx: &Fx) -> String {
         let (token, hash) = crate::auth::new_token();
         let t = fx.task.clone();
         fx.st
@@ -3250,6 +3260,12 @@ pub(crate) mod tests {
         )
         .await;
         assert!(text(&v).contains("deny"), "{v}");
+        // The hooks never answer in a chat: no card, no pass.
+        for hook in ["pre_tool_use", "permission_denied"] {
+            let args = json!({"tool_name": "Bash", "tool_input": "{\"command\":\"ls\"}", "reason": "[Block]"});
+            let (_, v) = call(&fx, &token, hook, args).await;
+            assert_eq!((text(&v).as_str(), &v["isError"]), ("{}", &json!(false)), "{hook}: {v}");
+        }
     }
 
     async fn agent_named(fx: &Fx, name: &str) -> String {

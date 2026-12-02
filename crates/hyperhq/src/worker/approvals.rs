@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::api::{ApiResult, WorkerState, db};
 use super::mcp::{RunCaller, ask_human, cli_choices};
-use super::store;
+use super::store::{self, PermissionMode};
 use crate::db::{new_id, now_ms};
 use crate::run::outcome::StopReason;
 
@@ -269,10 +269,119 @@ pub async fn approve(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiRe
     }
 }
 
+/// Denials of auto mode that carry no verdict: they file no card.
+const NO_VERDICT: [&str; 2] = ["Auto mode could not evaluate this action", "Classifier unavailable"];
+/// How long `permission_denied` holds its answer, so the run is stopped while the CLI still waits
+/// for the hook instead of telling the agent to try other tools.
+const HOLD: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(50)
+} else {
+    std::time::Duration::from_secs(5)
+};
+
+/// The hook's call: tool name and input. The CLI sends `tool_input` as a JSON string.
+fn hook_call(args: &Value) -> Option<(String, Value)> {
+    let tool = args.get("tool_name")?.as_str()?.to_owned();
+    let input = match args.get("tool_input")? {
+        Value::String(s) => serde_json::from_str(s).ok()?,
+        v => v.clone(),
+    };
+    Some((tool, input))
+}
+
+/// `PreToolUse`: {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":…}},
+/// or "deny" with "permissionDecisionReason" for a denied call, or {}.
+pub async fn pre_tool_use(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult<Value> {
+    let Some((tool, input)) = hook_call(&args).filter(|_| !caller.chat && !caller.mentioned) else {
+        return Ok(json!({}));
+    };
+    let c2 = caller.clone();
+    let pass = db(st, move |c| Ok(take(c, &c2, &tool, &input)?)).await?;
+    let out = match pass {
+        // Only the stored input runs: exactly what the person saw.
+        Some(Pass::Allow(stored)) => {
+            json!({"hookEventName": "PreToolUse", "permissionDecision": "allow", "updatedInput": stored})
+        }
+        Some(Pass::Deny(reason)) => json!({"hookEventName": "PreToolUse", "permissionDecision": "deny",
+            "permissionDecisionReason": format!("A person denied this. {}", reason.unwrap_or_default()).trim()}),
+        None => return Ok(json!({})),
+    };
+    Ok(json!({ "hookSpecificOutput": out }))
+}
+
+/// `PermissionDenied`: files a card, blocks the task, stops the run. Answers {}.
+pub async fn permission_denied(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult<Value> {
+    let reason = args.get("reason").and_then(Value::as_str).unwrap_or("").to_owned();
+    let call = hook_call(&args).filter(|_| {
+        !caller.chat && !caller.mentioned && !reason.is_empty() && !NO_VERDICT.iter().any(|p| reason.starts_with(p))
+    });
+    let Some((tool, input)) = call else {
+        return Ok(json!({}));
+    };
+    let c2 = caller.clone();
+    let filed = db(st, move |c| {
+        // A decided call is left alone: this hook hands nothing to the CLI, so delivering here
+        // would use up a one-time allowance without running it.
+        if find(c, &c2, &tool, &input)?.is_some_and(|r| r.status != "pending") {
+            return Ok(false);
+        }
+        file(c, &c2, &tool, &input, Some(&reason))?;
+        store::set_task_status(c, c2.actor().who(), &c2.task_id, "blocked")?;
+        Ok(true)
+    })
+    .await?;
+    if filed {
+        let (sched, run) = (st.sched.clone(), caller.run_id.clone());
+        tokio::spawn(async move { sched.stop_run(&run, StopReason::WaitingHuman).await });
+        tokio::time::sleep(HOLD).await;
+    }
+    Ok(json!({}))
+}
+
+/// Adds the hooks a task run needs: `PermissionDenied` turns an auto mode block into a card,
+/// `PreToolUse` hands out decisions that still apply.
+pub fn add_hooks(settings: &mut Value, mode: PermissionMode, has_decisions: bool) {
+    let hook = |tool: &str, input: Value| json!([{"matcher": "*", "hooks": [{"type": "mcp_tool", "server": "hyperhq", "tool": tool, "input": input}]}]);
+    let mut hooks = serde_json::Map::new();
+    if has_decisions {
+        hooks.insert(
+            "PreToolUse".into(),
+            hook(
+                "pre_tool_use",
+                json!({"tool_name": "${tool_name}", "tool_input": "${tool_input}"}),
+            ),
+        );
+    }
+    if mode == PermissionMode::Auto {
+        hooks.insert(
+            "PermissionDenied".into(),
+            hook(
+                "permission_denied",
+                json!({"tool_name": "${tool_name}", "tool_input": "${tool_input}", "reason": "${reason}"}),
+            ),
+        );
+    }
+    if !hooks.is_empty() {
+        settings["hooks"] = Value::Object(hooks);
+    }
+}
+
+/// Whether this agent has a decision on this task that `pre_tool_use` could still hand out.
+pub fn has_decisions(c: &Connection, task_id: &str, agent_id: &str) -> anyhow::Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM approvals WHERE task_id=?1 AND agent_id=?2 AND status<>'pending'
+           AND id NOT IN (SELECT id FROM sudo_commands)
+           AND (status='denied' OR decided_ms>?3)
+           AND (used_ms IS NULL OR tool_name NOT IN ('Edit', 'Write', 'NotebookEdit')))",
+        params![task_id, agent_id, now_ms() - APPROVAL_TTL_MS],
+        |r| r.get(0),
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worker::mcp::tests::{Fx, call, fx_with, human, text};
+    use crate::worker::mcp::tests::{Fx, call, fx_with, human, mention_run, task_status, text};
     use axum::http::StatusCode;
     use rusqlite::params;
     use std::time::Duration;
@@ -299,8 +408,12 @@ mod tests {
         p[0]["id"].as_str().unwrap().to_owned()
     }
 
-    /// Finishes the run, decides `id` and starts the woken run; returns its token.
     async fn decide(fx: &Fx, id: &str, allow: bool) -> String {
+        decide_with(fx, id, allow, "no").await
+    }
+
+    /// Finishes the run, decides `id` and starts the woken run; returns its token.
+    async fn decide_with(fx: &Fx, id: &str, allow: bool, reason: &str) -> String {
         let task = fx.task.clone();
         fx.st
             .sched
@@ -317,7 +430,7 @@ mod tests {
             fx,
             "POST",
             &format!("/approvals/{id}/decide"),
-            json!({"allow": allow, "reason": "no"}),
+            json!({"allow": allow, "reason": reason}),
         )
         .await;
         assert_eq!(s, StatusCode::NO_CONTENT);
@@ -453,5 +566,197 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(note, "");
+    }
+
+    /// The woken run took the task up again.
+    async fn working(fx: &Fx) {
+        let task = fx.task.clone();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| Ok(c.execute("UPDATE tasks SET status='in_progress' WHERE id=?1", [task])?))
+            .await
+            .unwrap();
+    }
+
+    /// A hook's answer, parsed.
+    async fn hook(fx: &Fx, token: &str, name: &str, args: Value) -> Value {
+        let (_, v) = call(fx, token, name, args).await;
+        assert_eq!(v["isError"], false, "{v}");
+        serde_json::from_str(&text(&v)).unwrap()
+    }
+
+    /// The CLI's `PermissionDenied` for a Bash command.
+    async fn blocked(fx: &Fx, token: &str, command: &str, reason: &str) -> Value {
+        let input = json!({"command": command, "description": "run it"}).to_string();
+        hook(
+            fx,
+            token,
+            "permission_denied",
+            json!({"tool_name": "Bash", "tool_input": input, "reason": reason}),
+        )
+        .await
+    }
+
+    /// The CLI's `PreToolUse`; `tool_input` arrives as a JSON string.
+    async fn before(fx: &Fx, token: &str, tool: &str, input: Value) -> Value {
+        hook(
+            fx,
+            token,
+            "pre_tool_use",
+            json!({"tool_name": tool, "tool_input": input.to_string()}),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_block_files_a_card_and_stops_the_run() {
+        let fx = fx().await;
+        let mut stopped = fx.st.sched.watch_stop(&fx.run).await;
+        let a = blocked(&fx, &fx.token, "./deploy.sh", "[Production Deploy]").await;
+        assert_eq!(a, json!({}));
+        assert_eq!(task_status(&fx).await, "blocked");
+        let list = approvals(&fx).await;
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0]["blocked_by"], "[Production Deploy]");
+        assert_eq!(list[0]["input"]["command"], "./deploy.sh");
+        let end = tokio::time::timeout(Duration::from_secs(5), stopped.wait_for(Option::is_some)).await;
+        assert_eq!(*end.unwrap().unwrap(), Some(StopReason::WaitingHuman));
+    }
+
+    #[tokio::test]
+    async fn no_card_without_a_verdict() {
+        let fx = fx().await;
+        for reason in [
+            "Auto mode could not evaluate this action and blocked it for safety.",
+            "Classifier unavailable; try again.",
+        ] {
+            assert_eq!(blocked(&fx, &fx.token, "./deploy.sh", reason).await, json!({}));
+        }
+        assert!(approvals(&fx).await.is_empty());
+        assert_ne!(task_status(&fx).await, "blocked");
+    }
+
+    #[tokio::test]
+    async fn no_card_in_mention_runs() {
+        let fx = fx().await;
+        let token = mention_run(&fx).await;
+        assert_eq!(
+            blocked(&fx, &token, "./deploy.sh", "[Production Deploy]").await,
+            json!({})
+        );
+        assert!(approvals(&fx).await.is_empty());
+        assert_ne!(task_status(&fx).await, "blocked");
+    }
+
+    #[tokio::test]
+    async fn an_allowance_passes_the_next_run() {
+        let fx = fx().await;
+        blocked(&fx, &fx.token, "./deploy.sh", "[Production Deploy]").await;
+        let token = decide(&fx, &pending(&fx).await, true).await;
+        let a = before(
+            &fx,
+            &token,
+            "Bash",
+            json!({"command": "./deploy.sh", "description": "again"}),
+        )
+        .await;
+        let out = &a["hookSpecificOutput"];
+        assert_eq!(out["hookEventName"], "PreToolUse");
+        assert_eq!(out["permissionDecision"], "allow", "{a}");
+        assert_eq!(
+            out["updatedInput"],
+            json!({"command": "./deploy.sh", "description": "run it"})
+        );
+        let a = before(&fx, &token, "Bash", json!({"command": "ls"})).await;
+        assert_eq!(a, json!({}));
+    }
+
+    #[tokio::test]
+    async fn a_denial_binds() {
+        let fx = fx().await;
+        blocked(&fx, &fx.token, "./deploy.sh", "[Production Deploy]").await;
+        let token = decide_with(&fx, &pending(&fx).await, false, "not today").await;
+        working(&fx).await;
+        let a = before(&fx, &token, "Bash", json!({"command": "./deploy.sh"})).await;
+        let out = &a["hookSpecificOutput"];
+        assert_eq!(out["permissionDecision"], "deny", "{a}");
+        assert!(
+            out["permissionDecisionReason"].as_str().unwrap().contains("not today"),
+            "{a}"
+        );
+        assert_eq!(
+            blocked(&fx, &token, "./deploy.sh", "[Production Deploy]").await,
+            json!({})
+        );
+        assert_eq!(approvals(&fx).await.len(), 1);
+        assert_eq!(task_status(&fx).await, "in_progress", "not blocked again");
+    }
+
+    #[tokio::test]
+    async fn a_reason_without_brackets_is_a_verdict() {
+        let fx = fx().await;
+        let reason = "The server-side auto mode classifier judged this action dangerous (it gave no explanation)";
+        blocked(&fx, &fx.token, "./deploy.sh", reason).await;
+        assert_eq!(approvals(&fx).await[0]["blocked_by"], reason);
+    }
+
+    /// R3: the block hands nothing to the CLI, so it must not use up an approved one-time Write.
+    #[tokio::test]
+    async fn a_block_does_not_use_up_an_allowance() {
+        let fx = fx().await;
+        let input = json!({"file_path": "/w/a", "content": "seen"});
+        ask(&fx, &fx.token, "Write", input.clone()).await;
+        let token = decide(&fx, &pending(&fx).await, true).await;
+        working(&fx).await;
+        let a = hook(
+            &fx,
+            &token,
+            "permission_denied",
+            json!({"tool_name": "Write", "tool_input": input.to_string(), "reason": "[Self-Modification]"}),
+        )
+        .await;
+        assert_eq!(a, json!({}));
+        assert_eq!(approvals(&fx).await.len(), 1);
+        assert_eq!(task_status(&fx).await, "in_progress", "not blocked again");
+        let a = before(&fx, &token, "Write", input.clone()).await;
+        assert_eq!(a["hookSpecificOutput"]["permissionDecision"], "allow", "{a}");
+        assert_eq!(before(&fx, &token, "Write", input).await, json!({}));
+    }
+
+    #[tokio::test]
+    async fn a_pending_card_passes_nothing() {
+        let fx = fx().await;
+        blocked(&fx, &fx.token, "./deploy.sh", "[Production Deploy]").await;
+        let a = before(&fx, &fx.token, "Bash", json!({"command": "./deploy.sh"})).await;
+        assert_eq!(a, json!({}));
+        pending(&fx).await;
+    }
+
+    #[test]
+    fn hooks_by_mode() {
+        let with = |mode, decisions| {
+            let mut s = json!({"permissions": {}});
+            add_hooks(&mut s, mode, decisions);
+            s.get("hooks")
+                .map(|h| h.as_object().unwrap().keys().cloned().collect::<Vec<_>>())
+        };
+        assert_eq!(
+            with(PermissionMode::Auto, false),
+            Some(vec!["PermissionDenied".to_owned()])
+        );
+        assert_eq!(with(PermissionMode::Manual, true), Some(vec!["PreToolUse".to_owned()]));
+        assert_eq!(with(PermissionMode::Bypass, false), None);
+        let mut s = json!({});
+        add_hooks(&mut s, PermissionMode::Auto, true);
+        assert_eq!(
+            s["hooks"]["PreToolUse"][0],
+            json!({"matcher": "*", "hooks": [{"type": "mcp_tool", "server": "hyperhq", "tool": "pre_tool_use",
+                   "input": {"tool_name": "${tool_name}", "tool_input": "${tool_input}"}}]})
+        );
+        assert_eq!(
+            s["hooks"]["PermissionDenied"][0]["hooks"][0]["input"]["reason"],
+            "${reason}"
+        );
     }
 }
