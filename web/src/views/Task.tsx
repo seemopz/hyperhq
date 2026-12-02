@@ -212,8 +212,12 @@ export function TaskView({ id }: { id: string }) {
   const agent = agents.find((a) => a.id === task.assignee_agent_id);
   const assignee = agent ? `@${agent.name}` : task.assignee_user_id ? people.get(task.assignee_user_id) ?? "a person" : null;
   const live = runs.find((r) => r.status === "running");
-  // The server wakes nobody on a comment to a finished task.
   const closed = task.status === "done" || task.status === "cancelled";
+  // A comment reopens a done task that has an agent; a cancelled one wakes nobody.
+  const reopens = task.status === "done" && !!agent;
+  const hint = task.status === "cancelled" ? "This task is cancelled: comments wake nobody. Reopen it to wake its agent."
+    : reopens ? "A comment reopens this task and wakes its agent; @name asks that agent"
+    : task.status === "done" ? "This task is done: only @name wakes an agent" : "Write a comment; @name wakes that agent";
   const liveName = live && `@${names.get(live.agent_id) ?? "agent"}`;
   const list = numbered(runs);
   const liveN = live && list.find((x) => x.run === live)?.n;
@@ -273,8 +277,8 @@ export function TaskView({ id }: { id: string }) {
             <p className="muted">Or answer in your own words below.</p>
           </div>
         )}
-        <Composer value={comment} onChange={setComment} to={closed ? null : agent && `@${agent.name}`}
-          placeholder={closed ? `This task is ${task.status}: comments wake nobody. Reopen it to wake its agent.` : "Write a comment; @name wakes that agent"}
+        <Composer value={comment} onChange={setComment} to={closed && !reopens ? null : agent && `@${agent.name}`}
+          placeholder={hint}
           send={(body) => call("POST", `/tasks/${id}/comments`, { body })} onSent={reload} />
       </Pane>
       <div className="col side taskside" role="region" aria-label="Task details">

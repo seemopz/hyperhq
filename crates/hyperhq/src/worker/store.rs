@@ -690,6 +690,15 @@ pub fn enqueue_run(
                 params![agent_id, task_id, trigger, not_before_ms],
             )?;
         }
+        // The agent now owns the task: a waiting answer-only run becomes a working run.
+        if matches!(trigger, "assignment" | "reopened") {
+            c.execute(
+                "UPDATE runs SET trigger=?3, not_before_ms=MIN(not_before_ms, ?4)
+                 WHERE agent_id=?1 AND task_id=?2 AND status='queued'
+                   AND trigger IN ('mention', 'agent_mention', 'mention_retry')",
+                params![agent_id, task_id, trigger, not_before_ms],
+            )?;
+        }
         return Ok(None);
     }
     let id = new_id();
@@ -1100,6 +1109,20 @@ mod tests {
         assert!(enqueue_run(&c, &a.id, &t.id, "approval", 1, now).unwrap().is_none());
         let r = get_run(&c, &id).unwrap().unwrap();
         assert_eq!((r.trigger.as_str(), r.not_before_ms), ("approval", now));
+    }
+
+    #[test]
+    fn owning_the_task_lifts_a_waiting_mention_run() {
+        let (c, a, t) = setup();
+        let id = enqueue_run(&c, &a.id, &t.id, "mention", 1, 0).unwrap().unwrap();
+        for waiting in ["mention", "agent_mention", "mention_retry"] {
+            for owning in ["assignment", "reopened"] {
+                c.execute("UPDATE runs SET trigger=?2 WHERE id=?1", params![id, waiting])
+                    .unwrap();
+                assert!(enqueue_run(&c, &a.id, &t.id, owning, 1, 0).unwrap().is_none());
+                assert_eq!(get_run(&c, &id).unwrap().unwrap().trigger, owning, "{waiting}");
+            }
+        }
     }
 
     #[test]

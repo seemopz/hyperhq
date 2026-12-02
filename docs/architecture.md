@@ -511,7 +511,8 @@ recommended one, else it is the first. Otherwise only its text is asked.
   queued for the same agent and task; a queued run is upgraded to `review`/`approval`/`triage` when
   such a wake arrives, because those allow more.
 - `not_runnable` (`src/worker/scheduler.rs:1170`) is checked when the run starts: done/cancelled
-  tasks run only for `review`; a non-assignee runs only for mention/review/triage triggers; a blocked
+  tasks run only for `review` (done ones also for a person's `mention`, whose agent may then
+  `take_over`); a non-assignee runs only for mention/review/triage triggers; a blocked
   task runs only for `HUMAN_WAKES` (assignment, comment, mention, reopened, approval); open
   dependencies allow only comment/mention/triage. A skipped run is finished as `stopped` with the reason.
 - `requeue_trigger` (line 1194) keeps mention runs as `mention_retry`, reviews as `review` and triage as `triage`.
