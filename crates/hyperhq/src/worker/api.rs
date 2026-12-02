@@ -11152,6 +11152,8 @@ mod tests {
             layout.company_dir.join("staging").join(&tid),
             layout.project_results(&pid),
             layout.company_dir.join("repos").join(format!("{pid}.git")),
+            // Files people attached to the task.
+            crate::worker::files::dir(&layout, &tid),
         ];
         for d in &dirs {
             std::fs::create_dir_all(d).unwrap();

@@ -19,6 +19,13 @@
 
 ## New
 
+- [ ] **Project removal, left open** (design `docs/superpowers/specs/2026-12-02-project-archive-delete-design.md`):
+  - A queued run that cannot start (paused agent, used-up budget) blocks deleting; deciding whether delete should drop queued runs.
+  - Writes landing right after a delete (mail send, task folder cleanup, Deck pass) can fail or leave rows or folders behind.
+  - "Keep contents" also refuses on gate credentials and bumps `updated_ms` of every task.
+  - The department page still lists archived projects.
+  - Tasks moved between projects can leave result folders behind or hide them.
+  - Not tried in a running app yet.
 1. [x] **Decide: subscription or API key for agent runs.** Decided 2026-11-12: company and department level only, no per-person credentials. A company keeps an ordered list of API keys and subscription tokens (drag to reorder); runs move to the next one when a credential's credit is used up or it is rate-limited; a department may have its own list (Admin → Claude access, `worker/credentials.rs`). Source: https://code.claude.com/docs/en/legal-and-compliance
 2. [ ] **Terminal look for the web UI** (branch `feat/tty-design`). Shared parts and app frame done (panes, hotkey registry, status line, ? help, popups, New task, one route per company section). Inbox ported (list + detail, `toEntries` model, a/x with undo). Board ported (card cursor h/j/k/l, H/L or drag to move with undo, filter on /, phone column strip). Task, Chat, Agents, Docs, Costs, Notifications, Company (split into `web/src/views/company/`) and the terminal login ported too; each view keeps its styles in `web/src/views/<View>.css`. Walked on 2026-11-12 (every route and popup at 1280 and 375px: scripted overflow check plus screenshots); live status, tokens and cost per run, inbox sender and `set_title` are in.
    Still open:

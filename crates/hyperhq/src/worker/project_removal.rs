@@ -7,8 +7,8 @@ use serde_json::json;
 
 use super::audit::{self, Who};
 use super::domain::{self, Wake};
-use super::nextcloud;
 use super::workspace::Layout;
+use super::{files, nextcloud};
 use crate::db::now_ms;
 
 /// What happens to the project's tasks, documents and routines.
@@ -200,6 +200,7 @@ pub async fn clean_files(layout: &Layout, id: &str, contents: Contents, left: &L
     ];
     for t in &left.task_ids {
         gone.push(layout.task_dir(t));
+        gone.push(files::dir(layout, t));
         gone.push(layout.company_dir.join("staging").join(t));
         gone.push(layout.project_results("_none").join(t));
     }
