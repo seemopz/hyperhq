@@ -1220,16 +1220,19 @@ mod tests {
         assert!(matches!(got, Step::Unanswered));
         // The run is still `running` in the database while its stop is under way.
         let (b, _) = tokio::join!(ask(&fx, &fx.token, "Bash", json!({"command": "rm -rf b"})), async {
-            let id = loop {
+            let mut id = None;
+            for _ in 0..500 {
                 let list = approvals(&fx).await;
                 let b = list
                     .iter()
                     .find(|x| x["status"] == "pending" && x["input"]["command"] == "rm -rf b");
                 if let Some(x) = b {
-                    break x["id"].as_str().unwrap().to_owned();
+                    id = Some(x["id"].as_str().unwrap().to_owned());
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
-            };
+            }
+            let id = id.expect("the card for rm -rf b");
             allow(&fx, &id).await;
         });
         assert_eq!(b["behavior"], "deny", "{b}");
