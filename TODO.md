@@ -59,6 +59,8 @@
      - New work can overlap with an approved command for a short time (limits in the plan, Task 5.7). With `max_runs` above 1, a cleanup lock of its own would keep the second look from being skipped.
    - [ ] S5b click command for agents · S6 `hyperhq mac` · S7 runners page and docs
 
+- [ ] **Stale agent proposals** (found 2026-12-02): approving applies the stored `AGENT.md`, so a right, or a secret on the list, that an admin removed after the proposal was made comes back (a secret is then granted again). The Telegram "harmless" flag is computed when the proposal is created. Recompute both at decision time, or reject proposals whose target changed.
+
 ## From the Paperclip comparison (2026-11-17)
 
 - [x] **Company-wide full-text search** over tasks, comments, documents and results (SQLite FTS5), reachable from the nav search (`f`, ⌘K), which today matches sections, agents and task titles only. ~1–2 days.
