@@ -101,6 +101,16 @@ pub fn copy_into(layout: &Layout, task_id: &str, to: &Path) -> std::io::Result<V
     Ok(names)
 }
 
+/// What the prompt says about the copies in `dir`, as the run sees it.
+pub fn prompt_note(dir: &Path, names: &[String]) -> String {
+    let list: String = names.iter().map(|n| format!("\n- {n}")).collect();
+    format!(
+        "\n\nPeople attached files to this task. Copies are in {} (this run's folder: the path differs \
+         in every run, and changes there are lost):{list}",
+        dir.display()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
