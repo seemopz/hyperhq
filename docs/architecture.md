@@ -620,7 +620,8 @@ name); with the fallback key the subscription stays first.
    `agent_language`) + where results go + the git branch note. Passed with
    `--append-system-prompt-file`.
 6. **MCP config** `mcp.json` (`write_mcp_config`, line 367): the `hyperhq` server
-   (`<exe> mcp-stdio --socket <slug>.mcp.sock --token-file <private>/token`) plus the agent's
+   (`<exe> mcp-stdio --socket <slug>.mcp.sock --token-file <private>/token`; `alwaysLoad`,
+   so its tool descriptions are in context from the start) plus the agent's
    connectors that the run's department or the task's project was granted, and the project's
    connectors (personal agents get only their own; `connectors::for_run`), with `secret:NAME`
    and `Bearer secret:NAME` values resolved: a granted connector carries its secrets, they need no grant of their own.
