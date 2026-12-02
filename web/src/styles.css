@@ -81,7 +81,8 @@ label > input, label > select, label > textarea { color: var(--fg); }
 .pane > legend > h1 { font-size: 14px; font-weight: 600; color: var(--fg); }
 .pane > legend > .legend-r { margin-left: auto; color: var(--fg3); font-size: 12px; }
 .pane > legend > .legend-r a { color: var(--vio); text-decoration: none; }
-.pane:focus-within:not(:has(.pane:focus-within)) { border-color: var(--vio-line); }
+.pane:focus-within:not(:has(.pane:focus-within)) { border-color: var(--vio); }
+.pane:focus-within:not(:has(.pane:focus-within)) > legend { background: var(--vio-bg); }
 .pane:focus { outline: none; }
 /* A pane inside a pane is a quiet box: no fill, a soft frame. */
 .pane .pane { background: none; border-color: var(--line-soft); }

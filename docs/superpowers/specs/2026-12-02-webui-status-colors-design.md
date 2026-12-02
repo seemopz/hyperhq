@@ -16,8 +16,10 @@ background 1.06:1, border on background 1.35:1), and status is shown by a small 
 - One variable per status (`--st-*`), `cancelled` is grey. Sky stays "live"; `--st-prog` is its softer shade.
 - Board: each column and its cards carry the status colour.
 - Dashboard: each tile has a fixed colour, whatever its count. The number says whether something is pending.
-- Pane headers get a raised background and a violet marker; the current nav entry is filled violet.
+- Pane headers get a raised background and a violet marker; the current nav entry is filled violet,
+  the focused pane gets a violet border and a tinted header.
 
 **Not in scope:** light theme, fonts, layout, views' own markup beyond the board and the dashboard tiles.
 
-**Done:** `pnpm test`, `pnpm typecheck` and `cargo test --workspace` pass; views checked at desktop and phone width.
+**Done:** `pnpm test`, `pnpm typecheck` and `cargo test --workspace` pass; checked by eye: board, dashboard, agents,
+costs, settings, a task and the new-task dialog at desktop width; board, dashboard and the menu drawer at phone width.
