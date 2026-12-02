@@ -334,8 +334,10 @@ change does: stream it (`tar | ssh 'sudo tar -x'`); a `--dir` share breaks Xcode
   sets `ZDOTDIR=/var/empty`, so zsh reads no startup file of `admin`: both would run before the
   client's commands, which carry `admin`'s password. (A locked `~/.zshenv` is not enough: zsh
   prefers a compiled `.zshenv.zwc` beside it.)
-- The VM runs with `--no-clipboard`: a run could read what the owner copies on the Mac. The owner
-  cannot paste into the VM's screen.
+- The VM runs with `--no-clipboard`: a run could read what the owner copies on the Mac. This closes
+  Tart's clipboard channel (the guest agent's) and overrides the reason "Vanilla has no shared
+  clipboard" below: the owner cannot paste through it. Whether Screen Sharing shares a clipboard of
+  its own while `open` is in use is not verified.
 - Text from the VM loses its control characters before it reaches the owner's terminal.
 - `runner.log` is truncated by the runner above 10 MB. `newsyslog` renames the file, which launchd
   keeps writing to.

@@ -125,7 +125,7 @@ pub fn password(host: &Host) -> anyhow::Result<()> {
 /// commands in a repository's config, so git runs under a Seatbelt profile that lets it start
 /// nothing, write nothing and reach no network.
 const UNSAVED: &str = r#"# hq:unsaved
-git=$(/usr/bin/xcode-select -p)/usr/bin/git
+git=$(/bin/realpath "$(/usr/bin/xcode-select -p)/usr/bin/git")
 [ -x "$git" ] || exit 1
 for t in /Users/admin/hyperhq/tasks/*; do
     [ -d "$t/repo/.git" ] && [ ! -L "$t/repo" ] || continue
@@ -306,7 +306,8 @@ echo b > f
 cd $R/tasks/filter/repo
 echo '* filter=x' > .git/info/attributes
 "$git" config filter.x.clean "touch $R/ran; cat"
-echo changed > f
+# Same size: git must run the filter to see whether the file changed.
+echo c > f
 "#;
         let sh = |script: &str| {
             Command::new("/bin/sh")

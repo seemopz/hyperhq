@@ -1001,7 +1001,8 @@ Pins: Tart 2.42.0 and Softnet 0.26.0 (`github.com/openai/…`, sha256 as constan
 Softnet sudo rule: `<user> ALL=(root) NOPASSWD: /usr/local/libexec/hyperhq/softnet` plus
 `Defaults!…/softnet env_keep += "SENTRY_DSN CIRRUS_SENTRY_TAGS"` (Softnet re-runs itself through
 `sudo -n --preserve-env=…`; no `SETENV`). A user name outside `[A-Za-z0-9._-]` is refused.
-- [ ] Unit tests (all platforms): quoting survives `'`; the plist has `--no-graphics --suspendable`,
+- [ ] Unit tests (all platforms): quoting survives `'`; the plist has `--no-graphics --suspendable
+  --no-clipboard`,
   `--net-softnet-allow <ip>/32,100.100.100.100/32` and Softnet's folder first in `PATH`, and neither
   with Softnet declined; the sudoers text; sizes (half, at least 4 CPUs / 8 GB); image by host major;
   `http://` only with `--allow-http`.
@@ -1027,8 +1028,8 @@ Order: `key` (through `tart exec`, so the image's default password is never used
 (keychain first, then account, auto-login, login keychain, then remove
 `/etc/sudoers.d/admin-nopasswd`) → `sshd` (no password logins, `ZDOTDIR=/var/empty`) → `guest-agent` (root-owned copy in
 `/usr/local/hyperhq/guest/`, daemon points at it; report other files root runs that `admin` can
-change) → `xcode` (xcode image: licence, first launch, SwiftPM sandbox defaults) → `locale` (time zone,
-keyboard layout of the Mac) → `updates` (off) → SIP (reported only) → `files` (binary, `hyperhq-procs`,
+change) → `xcode` (xcode image: licence, first launch) → `xcode-sandboxes` (SwiftPM sandbox defaults)
+→ `locale` (time zone, keyboard layout of the Mac; a root marker records what was applied) → `updates` (off) → SIP (reported only) → `stop-services` (before new files, also on a fresh VM) → `files` (binary, `hyperhq-procs`,
 `hyperhq-ui`, launcher when its version differs, both plists, `/usr/local/hyperhq` root-owned; from
 the folder of the running binary, streamed into a root `tar`, no staging folder `admin` can write).
 `runner.log`: **instead of `newsyslog`** (it cannot make launchd reopen the file) the runner truncates
@@ -1084,7 +1085,8 @@ optional); shutdown from inside and the marker; log truncation under launchd; wh
 Access" can be set without the dialog; `dscl` password change and the SecureToken; who owns
 Xcode.app (root must not run what `admin` can change); `SetEnv ZDOTDIR` under the image's sshd; the
 sandboxed git of `reset` on real task folders; the layout of the Tart and Softnet downloads (never
-downloaded here); the updates and SIP settings; the CLI from the npm package under
+downloaded here); whether `--no-clipboard` stops sharing with the guest agent, works with
+`--suspendable`, and what Screen Sharing's clipboard does; the updates and SIP settings; the CLI from the npm package under
 Seatbelt; **the root helper of PR #139** (`helper` and `seq` in its poll, a stop while blocked, never
 run on the VM); then end to end with a real `run_on` agent.
 
