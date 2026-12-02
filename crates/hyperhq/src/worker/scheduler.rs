@@ -1,6 +1,6 @@
 //! The company's run queue. All queued work lives in the database, so a restart loses nothing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -124,6 +124,9 @@ pub struct Scheduler {
     pub(super) runners: super::remote::Board,
     /// Fired when a sudo request was decided or its command finished: waiting calls look again.
     pub(super) sudo_wake: Notify,
+    /// Runs whose stop was requested, from the request until the run is gone from `running`: a
+    /// waiting permission prompt treats them as ended (`approvals::step`, `approvals::waiting`).
+    stopping: std::sync::Mutex<HashSet<String>>,
 }
 
 impl Scheduler {
@@ -142,6 +145,7 @@ impl Scheduler {
             hosts: super::hosts::Board::default(),
             runners: super::remote::Board::default(),
             sudo_wake: Notify::new(),
+            stopping: Default::default(),
             hosts_changed: Notify::new(),
         })
     }
@@ -1166,6 +1170,7 @@ impl Scheduler {
                 }
             }
             this.running.lock().await.remove(&id);
+            this.stopping.lock().unwrap().remove(&id);
             // Every way a task run ends passes here, also those before its private dir exists.
             this.hosts.release(&id);
             this.runners.forget(&id);
@@ -1540,6 +1545,7 @@ impl Scheduler {
                         self.note_progress(&run.id, line, ev);
                         let _ = ev_tx.send((seq, now_ms(), String::from_utf8_lossy(line).into_owned()));
                     },
+                    |_| self.mark_stopping(&run.id),
                 )
                 .await
             }
@@ -1890,7 +1896,10 @@ impl Scheduler {
         for id in &runs {
             let stop = running
                 .get(id)
-                .map(|r| r.stop.send(Some(StopReason::HostLost)).is_ok())
+                .map(|r| {
+                    self.mark_stopping(id);
+                    r.stop.send(Some(StopReason::HostLost)).is_ok()
+                })
                 .or_else(|| {
                     chats
                         .values()
@@ -1904,17 +1913,30 @@ impl Scheduler {
 
     pub async fn stop_run(&self, run_id: &str, why: StopReason) -> bool {
         match self.running.lock().await.get(run_id) {
-            Some(r) => r.stop.send(Some(why)).is_ok(),
+            Some(r) => {
+                self.mark_stopping(run_id);
+                r.stop.send(Some(why)).is_ok()
+            }
             None => false,
         }
+    }
+
+    /// Before a run is signalled to stop: from now on it counts as ended for permission prompts.
+    pub(super) fn mark_stopping(&self, run_id: &str) {
+        self.stopping.lock().unwrap().insert(run_id.to_owned());
+    }
+
+    pub(super) fn is_stopping(&self, run_id: &str) -> bool {
+        self.stopping.lock().unwrap().contains(run_id)
     }
 
     /// Stops the running runs of a task, except those `keep(agent_id, trigger)` keeps.
     pub async fn stop_task_runs(&self, task_id: &str, keep: impl Fn(&str, &str) -> bool) -> usize {
         let map = self.running.lock().await;
         let mut n = 0;
-        for r in map.values() {
+        for (id, r) in map.iter() {
             if r.task_id.as_deref() == Some(task_id) && !keep(&r.agent_id, &r.trigger) {
+                self.mark_stopping(id);
                 let _ = r.stop.send(Some(StopReason::User));
                 n += 1;
             }
@@ -1933,10 +1955,16 @@ impl Scheduler {
 
     /// Stops a run shortly after the current tool call has answered, so the CLI receives the reply.
     pub fn stop_run_soon(self: &Arc<Self>, run_id: String, why: StopReason) {
+        // Ending from now on, not only once the signal goes out.
+        self.mark_stopping(&run_id);
         let this = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
             this.stop_run(&run_id, why).await;
+            // Not a run here (or already gone): nothing would ever drop the mark.
+            if !this.running.lock().await.contains_key(&run_id) {
+                this.stopping.lock().unwrap().remove(&run_id);
+            }
         });
     }
 
@@ -1992,7 +2020,8 @@ impl Scheduler {
         self.runners.shutdown();
         let handles: Vec<JoinHandle<()>> = {
             let mut map = self.running.lock().await;
-            for r in map.values() {
+            for (id, r) in map.iter() {
+                self.mark_stopping(id);
                 let _ = r.stop.send(Some(StopReason::Shutdown));
             }
             map.drain().map(|(_, r)| r.handle).collect()

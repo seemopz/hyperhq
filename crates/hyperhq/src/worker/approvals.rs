@@ -308,7 +308,8 @@ enum Step {
 
 /// Moves a waiting request on as far as it goes now. One transaction, so a decision is either
 /// this call's answer or (via `park` or `decide_approval`) a wake, never both or neither.
-fn step(c: &mut Connection, caller: &RunCaller, id: &str, late: bool) -> anyhow::Result<Step> {
+/// `stopping`: a stop of the run was requested; it counts as ended.
+fn step(c: &mut Connection, caller: &RunCaller, id: &str, late: bool, stopping: bool) -> anyhow::Result<Step> {
     let tx = c.transaction()?;
     let row = tx
         .query_row(
@@ -325,19 +326,18 @@ fn step(c: &mut Connection, caller: &RunCaller, id: &str, late: bool) -> anyhow:
             },
         )
         .optional()?;
-    let alive: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1 AND status='running')",
-        [&caller.run_id],
-        |r| r.get(0),
-    )?;
+    let alive = !stopping
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1 AND status='running')",
+            [&caller.run_id],
+            |r| r.get::<_, bool>(0),
+        )?;
     let out = match row {
         Some((status, reason, input, tool, waiting)) if waiting.as_deref() == Some(caller.run_id.as_str()) => {
             if !alive {
                 park(&tx, caller)?;
                 Step::Parked
             } else if status != "pending" {
-                // shortcut: a run being stopped still counts as alive, so a decision then goes to
-                // its dying CLI and no wake follows; mark ending runs in the DB if that matters.
                 tx.execute("UPDATE approvals SET waiting_run=NULL WHERE id=?1", [id])?;
                 let row = Row {
                     id: id.to_owned(),
@@ -398,8 +398,12 @@ async fn wait(sched: Arc<Scheduler>, caller: RunCaller, id: String, limit: Durat
         tokio::pin!(woken);
         woken.as_mut().enable();
         let late = tokio::time::Instant::now() >= deadline;
-        let (me, aid) = (caller.clone(), id.clone());
-        let now = sched.db().call(move |c| step(c, &me, &aid, late)).await?;
+        let (me, aid, s) = (caller.clone(), id.clone(), sched.clone());
+        // The flag is read inside the transaction, in the same order as `decide_approval` reads it.
+        let now = sched
+            .db()
+            .call(move |c| step(c, &me, &aid, late, s.is_stopping(&me.run_id)))
+            .await?;
         match now {
             Step::Wait => {}
             Step::Unanswered => {
@@ -422,13 +426,17 @@ async fn wait(sched: Arc<Scheduler>, caller: RunCaller, id: String, limit: Durat
 }
 
 /// Whether a call of a running run waits for the decision on `id` (which then needs no wake).
-pub fn waiting(c: &Connection, id: &str) -> anyhow::Result<bool> {
-    Ok(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM approvals a JOIN runs r ON r.id=a.waiting_run
-                       WHERE a.id=?1 AND r.status='running')",
-        [id],
-        |r| r.get(0),
-    )?)
+/// A run whose stop was requested no longer counts.
+pub fn waiting(c: &Connection, id: &str, sched: &Scheduler) -> anyhow::Result<bool> {
+    let run: Option<String> = c
+        .query_row(
+            "SELECT a.waiting_run FROM approvals a JOIN runs r ON r.id=a.waiting_run
+             WHERE a.id=?1 AND r.status='running'",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(run.is_some_and(|r| !sched.is_stopping(&r)))
 }
 
 /// Denials of auto mode that carry no verdict: they file no card.
@@ -1069,6 +1077,37 @@ mod tests {
         assert_eq!(used, None);
     }
 
+    /// Review focus 1, in the serial order of `mcp-stdio`: prompt B reaches a run that prompt A's
+    /// park is already stopping; a yes on B must wake the agent, not answer the dying CLI.
+    #[tokio::test]
+    async fn a_yes_on_a_stopping_run_wakes_the_agent() {
+        let fx = fx().await;
+        manual(&fx).await;
+        let _stopped = fx.st.sched.watch_stop(&fx.run).await;
+        let me = caller(&fx).await;
+        let a = waiting_card(&fx, &me, "rm -rf a").await;
+        let got = wait(fx.st.sched.clone(), me, a, Duration::ZERO).await.unwrap();
+        assert!(matches!(got, Step::Unanswered));
+        // The run is still `running` in the database while its stop is under way.
+        let (b, _) = tokio::join!(ask(&fx, &fx.token, "Bash", json!({"command": "rm -rf b"})), async {
+            let id = loop {
+                let list = approvals(&fx).await;
+                let b = list
+                    .iter()
+                    .find(|x| x["status"] == "pending" && x["input"]["command"] == "rm -rf b");
+                if let Some(x) = b {
+                    break x["id"].as_str().unwrap().to_owned();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            allow(&fx, &id).await;
+        });
+        assert_eq!(b["behavior"], "deny", "{b}");
+        assert_eq!(queued_triggers(&fx).await, ["approval"]);
+        let used: Option<i64> = one(&fx, "SELECT used_ms FROM approvals WHERE input LIKE '%rm -rf b%'").await;
+        assert_eq!(used, None);
+    }
+
     /// Review focus 2.
     #[tokio::test]
     async fn parallel_prompts_park_together() {
@@ -1088,7 +1127,9 @@ mod tests {
         let end = tokio::time::timeout(Duration::from_secs(5), stopped.wait_for(Option::is_some)).await;
         assert_eq!(*end.unwrap().unwrap(), Some(StopReason::WaitingHuman));
         // Only the call that times out stops the run; the other one is parked with it at once
-        // instead of waiting out its own 30 s.
+        // instead of waiting out its own 30 s. A new fixture: the run above is stopping now.
+        let fx = fx_with(Duration::from_secs(30)).await;
+        manual(&fx).await;
         let me = caller(&fx).await;
         let (x, y) = (
             waiting_card(&fx, &me, "rm -rf c").await,

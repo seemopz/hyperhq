@@ -553,6 +553,8 @@ impl Scheduler {
                                     .await;
                             });
                         },
+                        // A chat's permission prompts never wait (`approve`).
+                        |_| {},
                     )
                     .await
                 }

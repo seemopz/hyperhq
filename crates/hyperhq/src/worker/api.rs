@@ -5381,6 +5381,7 @@ async fn decide_approval(
     Path(id): Path<String>,
     Json(d): Json<Decision>,
 ) -> ApiResult<StatusCode> {
+    let sched = st.sched.clone();
     let wake = db(&st, move |c| {
         let row: Option<(String, String, String)> = c
             .query_row(
@@ -5404,7 +5405,7 @@ async fn decide_approval(
         }
         // A waiting call answers with the decision; otherwise the wake below hands it over, and a
         // call of an ended run must not see it any more.
-        let answered = super::approvals::waiting(&tx, &id)?;
+        let answered = super::approvals::waiting(&tx, &id, &sched)?;
         let verdict = if d.allow { "allowed" } else { "denied" };
         tx.execute(
             "UPDATE approvals SET status=?2, reason=?3, decided_by=?4, decided_ms=?5,
@@ -8064,6 +8065,7 @@ mod tests {
             None,
             |_| {},
             move |_, line, _| seen.lock().unwrap().push(String::from_utf8_lossy(line).into_owned()),
+            |_| {},
         ));
         let (s, b) = call_auth(&app, &mac, "POST", "/runner/poll", json!({"wait_ms": 2000})).await;
         assert_eq!(s, StatusCode::OK, "{b}");
