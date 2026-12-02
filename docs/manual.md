@@ -486,7 +486,7 @@ Unknown fields are refused.
 
 ### Rights (`may_*`)
 
-Without a right, the action is either refused outright or needs a person's approval in the inbox. In `permission_mode: bypass` the refusals stay and the approvals are dropped: what "needs approval" below, and a force push with `may_push`, runs unasked. In `permission_mode: manual`, "Allowed" only means the right adds no rule: every command that is not read-only still needs a yes.
+Without a right, the action is either refused outright or needs a person's approval in the inbox. Both only match how a command starts, so a script or another spelling gets around them (see [Known shortcuts](#known-shortcuts-in-the-code)). In `permission_mode: bypass` the refusals stay and the approvals are dropped: what "needs approval" below, and a force push with `may_push`, runs unasked. In `permission_mode: manual`, "Allowed" only means the right adds no rule: every command that is not read-only still needs a yes.
 
 | Right | Without it | With it |
 |---|---|---|
@@ -612,9 +612,9 @@ Each agent has a `permission_mode`. Its [rights](#rights-may_) apply on top. An 
 |---|---|---|
 | `manual` | Reading files, read-only commands such as `ls` or `cat` (the CLI's own list), and HyperHQ's tools. | Everything else the CLI asks about: file edits, other commands, web fetches, connector tools. |
 | `auto` (default) | Whatever Claude's auto mode lets through. | An action the rights mark "needs approval", and a block by auto mode's classifier. |
-| `bypass` | Everything, without questions or classifier. The `may_push` and `may_merge` refusals stay. | Normally none. Plans, mail drafts, gate requests, `request_sudo` and agent questions work as before. |
+| `bypass` | Everything, without questions or classifier. A command that starts with `git push` (without `may_push`), `git merge` or `gh pr merge` (without `may_merge`) is still refused; a script or another spelling of it runs unasked. | Normally none. Plans, mail drafts, gate requests, `request_sudo` and agent questions work as before. |
 
-**A block ends the run (`auto`).** The first blocked action files a card, sets the task to `blocked` and stops the run, so the agent does not look for a way around it. After your decision the agent is woken. If the classifier gave no verdict (it was unavailable), there is no card. If HyperHQ cannot read the blocked call, the card shows the raw data and a yes on it lets nothing run.
+**A block ends the run (`auto`).** The first blocked action files a card, sets the task to `blocked` and stops the run, so the agent does not look for a way around it. After your decision the agent is woken. A task that is already `done` or `cancelled` stays so (also for a `manual` agent or a rule that needs approval): its card is for your information, and a decision wakes nobody. If the classifier gave no verdict (it was unavailable), there is no card. If HyperHQ cannot read the blocked call, the card shows the raw data and a yes on it lets nothing run.
 
 **`manual` waits.** The run waits 4 minutes for your decision. In time, the same run goes on. After that the task is `blocked`, the run ends and a later decision wakes the agent. While it waits, the run's other HyperHQ tool calls wait too.
 
@@ -1205,7 +1205,7 @@ The UI shows some buttons to people who may not use them. The action then fails 
 
 | Where | Limit |
 |---|---|
-| Agent rights | The `may_*` rules match command prefixes. A script can get around them. The real locks for the top risks are in the credentials: no merge token without `may_merge`, no mail without a person. |
+| Agent rights | The `may_*` rules match command prefixes. A script can get around them. The real locks for the top risks are in the credentials: no merge token without `may_merge`, no mail without a person. Pushing has no such lock: `may_push` is only the command rule. |
 | Plan approval | Sub-tasks of an approved plan are created one by one. If one fails midway, the earlier ones stay, and a note goes into the thread. |
 | Result previews | Markdown previews have no tables, nested lists or images. |
 | Result listing | If an agent swaps a folder for a link while the list is built, the list may show names from elsewhere. File contents are never read through links. |
