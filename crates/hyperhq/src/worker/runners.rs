@@ -239,8 +239,12 @@ pub fn pair(
 
 /// The runner's VM is new: its tasks start again from origin, wherever they run next.
 pub fn unbind_tasks(c: &Connection, name: &str) -> anyhow::Result<()> {
+    // Only unfinished tasks are told: a binding outlives its task.
     let tasks: Vec<String> = c
-        .prepare("SELECT task_id FROM task_runners WHERE runner=?1")?
+        .prepare(
+            "SELECT r.task_id FROM task_runners r JOIN tasks t ON t.id=r.task_id
+             WHERE r.runner=?1 AND t.status NOT IN ('done', 'cancelled')",
+        )?
         .query_map([name], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     for task in &tasks {

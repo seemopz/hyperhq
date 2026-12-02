@@ -8016,8 +8016,21 @@ mod tests {
             assert_eq!(s, StatusCode::OK, "{b}");
             b["token"].as_str().unwrap().to_owned()
         };
+        // A task that was bound once and is finished has nothing to lose.
+        let done = call(&app, "POST", "/tasks", json!({"title": "old"})).await.1["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        st.sched
+            .db()
+            .call(move |c| {
+                c.execute("UPDATE tasks SET status='done' WHERE id=?1", [&done])?;
+                Ok(c.execute("INSERT INTO task_runners(task_id, runner) VALUES(?1, 'mac')", [&done])?)
+            })
+            .await
+            .unwrap();
         pair(false).await;
-        assert_eq!(count("SELECT COUNT(*) FROM task_runners").await, 1);
+        assert_eq!(count("SELECT COUNT(*) FROM task_runners").await, 2);
         let token = pair(true).await;
         assert_eq!(count("SELECT COUNT(*) FROM task_runners").await, 0);
         assert_eq!(count("SELECT COUNT(*) FROM inbox WHERE kind='runner_reset'").await, 1);
