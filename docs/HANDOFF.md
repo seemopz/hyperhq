@@ -1,30 +1,34 @@
 # Handoff
 
-State on 2026-11-22, after a round of parallel sessions that cleared most open points (#100–#110).
+State on 2026-12-02.
 
 ## Where things are
 
-- **Test VM**: Debian 13, company `home`, agents `atlas` (manager) and `scout`, plus test objects named `R3 …` to `R6 …`. The URL and the admin login are in the gitignored `.secrets` in the main checkout (`HYPERHQ_URL`, `HYPERHQ_ADMIN_*`). The last recorded deploy is `main` as of 2026-11-17 (up to #83); #84–#110 are not known to be on it.
+- **Release**: 0.4.0 is out (2026-12-01, Linux and macOS assets). release-please has PR #128 (0.4.1) open.
+- **Test VM**: Debian 13, company `home`, deployed on 2026-12-02 with `main` at `e2a60e1` (#127; it reports 0.4.0). Agents `atlas`, `scout`, `r3-ops-lead` and `r3-ops-worker`, plus test tasks named `R… …`. No remote host and no runner is set up there. The URL and the admin login are in the gitignored `.secrets` in the main checkout (`HYPERHQ_URL`, `HYPERHQ_ADMIN_*`).
 - **External monitor**: Uptime Kuma on another host watches `/health` and alarmed on `systemctl stop hyperhq-front` (2026-11-20); setup in `ops/README.md` → "External health monitor".
-- **Mac runner VM**: on the owner's Mac, the Tart VM `hq-ios` (stopped) and the macOS 27 Xcode image stay for the runner from the spec below.
+- **Mac runner VM**: on the owner's Mac, the Tart VM `hq-ios` (stopped) and the macOS 27 Xcode image.
 - **Live-test log**: `docs/livetest-2026-11-16.md`, untracked on purpose because it names the real host and test repo.
 
-## Merged on 2026-11-20 to 2026-11-22
+## Merged from 2026-11-29 to 2026-12-02
 
-- **Telegram**: slice 1 leftovers (#101); approvals, plans and mail drafts decided with inline buttons (#102, migration 032).
-- **Remote hosts**: "waiting for host" as the dashboard's queue reason, a task bound to one host per label (`task_hosts`, migration 031), the 2026-11-19 review minors (#105).
-- **Live-test points**: the `github` preset sends `default,actions` without `delete_repository` (#103); a refused credential is tried again every 30 minutes (#104).
-- **Web**: Hypi follows other tabs and moves above a toast (#108); open questions on the task creator's timeline lane (#109); people's initials in a colour of their name (#110).
-- **Run logs** keep 1 s polling; SSE streaming was dropped from the open points (#100).
-- **Mac remote runner spec** (#106, `docs/superpowers/specs/2026-11-20-mac-remote-runner-design.md`): a Tart macOS VM on the owner's Mac, a runner inside it that dials out to HyperHQ, one Seatbelt sandbox per run. Not implemented yet (TODO item 7). The PR also bumped `url` to 2.5.9 for a security advisory.
-- **Checks**: the real-CLI smoke test passed with claude 2.1.312 (#71 confirmed); `/health` snapshot ages were fine after 5 days.
+- **Mac remote runner** (TODO item 7), slices S1 to S5: remote runs and pairing (#113, #115, #116), the `hyperhq runner` program (#117), Seatbelt per run (#118), fixes from the VM spike, launcher, cleanup and macOS release (#121, #122), sudo approvals with a root helper (#124). Design and plan: `docs/superpowers/specs/2026-11-20-mac-remote-runner-design.md`, `docs/superpowers/plans/2026-11-22-mac-remote-runner.md`; VM results in `docs/spikes/mac-runner-vm.md`. Open: S5 leftovers, S5b (click command), S6 (`hyperhq mac`), S7 (runners page and docs).
+- **Telegram**: gate, agent-change and delivery-review buttons, answering without a reply, chat with an agent (#114, #119, #120); the poll offset is persisted (#123).
+- **Web and notifications**: blocked agents on avatars (#123), decision cards for `ask_human` (#125), sub-task notices through the coordinator (#126).
+- **Chat**: a chat start whose request is dropped now finishes (#127).
+
+## Remote hosts on the test VM (checked 2026-12-02, `e2a60e1`)
+
+- Run as `hq-home` in a transient unit with the worker unit's hardening: the probe's `ssh -F` read its config, matched the pinned host key and offered its key. So did `ssh -F` inside bubblewrap, and `git` through `GIT_SSH_COMMAND` reached the same point.
+- The target was the VM's own sshd and the key was authorized nowhere, so each ended in `Permission denied (publickey)`. A successful login, and a probe or run started by HyperHQ itself, are still untested.
+- The check used a hand-built `ssh` config and `bwrap` call modelled on `hosts::write_ssh_dir` and `sandbox::bwrap_args`, not HyperHQ's code.
+- `rsync` is not installed on the VM, so agents cannot use it there (now listed in `ops/README.md`).
 
 ## Waiting for you
 
 - **Rotate secrets** once the work round is over: the API key, the subscription token, the Telegram bot token and the admin password appeared in plain text in an earlier session transcript.
-- **Release**: release-please has PR #107 (0.4.0) open; merging it cuts the release. 1.0 still needs a license and the test company's week.
+- **Release**: merging #128 cuts 0.4.1. 1.0 still needs a license and the test company's week.
 - **Remote hosts on a real Mac** (#98): `ops/mac-host-setup.sh`, Simulator over SSH, Screen Sharing; never run against a real Mac so far.
-- **Deploy** the current `main` to the test VM (steps below) when you want the new features there.
 
 ## VM changes outside the repo
 
