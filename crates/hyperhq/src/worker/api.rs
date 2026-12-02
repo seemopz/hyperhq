@@ -1970,6 +1970,9 @@ pub(crate) struct TaskUpdate {
     /// Set by `handover_as` only: the department whose inbox the task moves to.
     #[serde(skip)]
     pub handover: Option<String>,
+    /// Set by the `take_over` tool only: fails unless the task is still `done`, so one agent wins.
+    #[serde(skip)]
+    pub take_over: bool,
 }
 
 pub(crate) const STATUSES: &[&str] = &["open", "in_progress", "in_review", "done", "blocked", "cancelled"];
@@ -2062,6 +2065,9 @@ pub(crate) async fn update_task_as(
     let (before, after, wakes, waiting) = db(st, move |c| {
         let before = task_or_404(c, &id)?;
         check(c, &actor, Permission::WriteTasks, before.project_id.as_deref())?;
+        if u.take_over && before.status != "done" {
+            return Err(ApiError::Conflict("Someone else already reopened this task.".into()));
+        }
         if let Some(p) = u.project_id.as_deref().filter(|p| !p.is_empty()) {
             // Moving a task into a project needs write access there too.
             check(c, &actor, Permission::WriteTasks, Some(p))?;
@@ -2316,8 +2322,8 @@ async fn comment_via(
         return Err(bad("body is required"));
     }
     let mentioner = actor.clone();
-    let (task, comment, asker, answered) = db(st, move |c| {
-        let task = task_or_404(c, &id)?;
+    let (task, comment, asker, answered, mentioned) = db(st, move |c| {
+        let mut task = task_or_404(c, &id)?;
         check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
         // The author is whoever is calling; clients cannot claim to be someone else.
         let (kind, author) = match actor.kind {
@@ -2355,39 +2361,42 @@ async fn comment_via(
                 super::notify::reset_repeats(&tx, "question", &id)?;
             }
         }
+        // @mentions name the agents on this task that the comment is meant for.
+        let mut mentioned = Vec::new();
+        for n in domain::mentions(&body) {
+            // Someone else's personal agent cannot be pulled in by naming it.
+            if let Some(agent) = tx
+                .query_row("SELECT id FROM agents WHERE name=?1", [&n], |r| r.get::<_, String>(0))
+                .optional()?
+                && may_use_agent(&tx, &mentioner, &agent).is_ok()
+            {
+                mentioned.push(agent);
+            }
+        }
+        // A person's follow-up reopens finished work, if its agent is who they are talking to.
+        if actor.kind == ActorKind::Human
+            && task.status == "done"
+            && asker.is_none()
+            && let Some(a) = task.assignee_agent_id.as_deref()
+            && (answered || mentioned.is_empty() || mentioned.iter().any(|m| m == a))
+        {
+            store::set_task_status(&tx, actor.who(), &id, "open")?;
+            task.status = "open".into();
+        }
         tx.commit()?;
-        Ok((task, comment, asker, answered))
+        Ok((task, comment, asker, answered, mentioned))
     })
     .await?;
-    if matches!(task.status.as_str(), "done" | "cancelled") {
+    // A finished task stays finished for everyone but a person naming an agent (`done` only).
+    let finished = matches!(task.status.as_str(), "done" | "cancelled");
+    if task.status == "cancelled" || (finished && comment.author_kind != "human") {
         return Ok((comment, answered));
     }
     let asker = asker.filter(|(a, _)| task.assignee_agent_id.as_deref() != Some(a.as_str()));
-    if let Some((a, trigger)) = &asker {
+    if let Some((a, trigger)) = asker.as_ref().filter(|_| !finished) {
         st.sched.enqueue(a, &task.id, trigger).await?;
     }
     let wrote = |agent: &str| comment.author_kind == "agent" && comment.author_id.as_deref() == Some(agent);
-    // @mentions name the agents on this task that the comment is meant for.
-    let names = domain::mentions(&comment.body);
-    let mentioned = if names.is_empty() {
-        Vec::new()
-    } else {
-        db(st, move |c| {
-            let mut ids = Vec::new();
-            for n in names {
-                // Someone else's personal agent cannot be pulled in by naming it.
-                if let Some(id) = c
-                    .query_row("SELECT id FROM agents WHERE name=?1", [&n], |r| r.get::<_, String>(0))
-                    .optional()?
-                    && may_use_agent(c, &mentioner, &id).is_ok()
-                {
-                    ids.push(id);
-                }
-            }
-            Ok(ids)
-        })
-        .await?
-    };
     // A person who answered no question and named only other agents is not talking to the
     // assignee; the mentioned agent's reply wakes it instead. Nor is one answering the reviewer,
     // which sends the task back with `open` if it needs more work.
@@ -2401,7 +2410,7 @@ async fn comment_via(
     if let Some(a) = task
         .assignee_agent_id
         .as_deref()
-        .filter(|a| !wrote(a) && !addressed_others(a))
+        .filter(|a| !finished && !wrote(a) && !addressed_others(a))
     {
         // An agent's comment is not a person's answer: it must not wake a task waiting for one.
         let trigger = if comment.author_kind == "human" {
@@ -8553,6 +8562,49 @@ mod tests {
             })
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_persons_comment_reopens_a_done_task() {
+        let (app, st, _d) = app();
+        let a = agent_id(&app, "a").await;
+        agent_id(&app, "b").await;
+        for (assignee, end, body, status, runs) in [
+            (Some(&a), "done", "one more thing", "open", vec!["comment"]),
+            (Some(&a), "done", "@a one more thing", "open", vec!["comment"]),
+            (Some(&a), "done", "@b what was this?", "done", vec!["mention"]),
+            (None, "done", "thanks", "done", vec![]),
+            (Some(&a), "cancelled", "@b hello", "cancelled", vec![]),
+        ] {
+            let (_, t) = call(
+                &app,
+                "POST",
+                "/tasks",
+                json!({"title":"t","assignee_agent_id": assignee}),
+            )
+            .await;
+            let id = t["id"].as_str().unwrap().to_owned();
+            call(&app, "PATCH", &format!("/tasks/{id}"), json!({"status": end})).await;
+            st.sched
+                .db()
+                .call(|c| Ok(c.execute("UPDATE runs SET status='finished'", [])?))
+                .await
+                .unwrap();
+            let (s, _) = call(&app, "POST", &format!("/tasks/{id}/comments"), json!({"body": body})).await;
+            assert_eq!(s, StatusCode::CREATED);
+            let i = id.clone();
+            let now = st
+                .sched
+                .db()
+                .call(move |c| Ok(store::get_task(c, &i)?.unwrap().status))
+                .await
+                .unwrap();
+            assert_eq!(
+                (now.as_str(), queued_for(&st, &id).await),
+                (status, runs.iter().map(|r| r.to_string()).collect()),
+                "{body}"
+            );
+        }
     }
 
     #[tokio::test]

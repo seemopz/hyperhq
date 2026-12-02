@@ -30,6 +30,8 @@ pub struct RunCaller {
     pub task_id: String,
     /// A run started by an @mention works on someone else's task: it may read and comment only.
     pub mentioned: bool,
+    /// A person's mention on a finished task: this run may make the task its own (`take_over`).
+    pub takes_over: bool,
     /// A run woken to review the task (review gate or after completion): it may move the task on.
     pub reviewing: bool,
     /// A department lead woken to give an inbox task to someone: it must not close the task itself.
@@ -82,7 +84,9 @@ impl FromRequestParts<Arc<WorkerState>> for RunCaller {
         let via_front = st.is_front_secret(parts.headers.get("x-hyperhq-front").and_then(|v| v.to_str().ok()));
         let caller = db(st, move |c| {
             Ok(c.query_row(
-                "SELECT r.id, r.agent_id, a.name, r.task_id, r.trigger, r.kind, r.runner FROM runs r JOIN agents a ON a.id=r.agent_id
+                "SELECT r.id, r.agent_id, a.name, r.task_id, r.trigger, r.kind, r.runner,
+                   r.trigger IN ('mention', 'mention_retry') AND t.status IS 'done'
+                 FROM runs r JOIN agents a ON a.id=r.agent_id LEFT JOIN tasks t ON t.id=r.task_id
                  WHERE r.token_hash=?1 AND r.status='running' AND (r.task_id IS NOT NULL OR r.kind='chat')
                    AND (?2 = 0 OR r.runner IS NOT NULL)",
                 params![hash, via_front],
@@ -97,6 +101,7 @@ impl FromRequestParts<Arc<WorkerState>> for RunCaller {
                         triaging: r.get::<_, String>(4)? == "triage",
                         chat: r.get::<_, String>(5)? == "chat",
                         runner: r.get(6)?,
+                        takes_over: r.get(7)?,
                     })
                 },
             )
@@ -122,6 +127,8 @@ pub fn tools() -> Vec<Value> {
                "inputSchema": schema(json!({"body": {"type": "string"}, "task_id": task_id}), &["body"])}),
         json!({"name": "set_status", "description": "Set a task's status: in_progress, in_review, done or blocked.",
                "inputSchema": schema(json!({"status": {"type": "string", "enum": ["in_progress", "in_review", "done", "blocked"]}, "task_id": task_id}), &["status"])}),
+        json!({"name": "take_over", "description": "Make this finished task yours and reopen it. Only when the person who mentioned you asks for further work you should do; to answer a question, just reply. You get a new run with working rights; end this one after the call.",
+               "inputSchema": schema(json!({}), &[])}),
         json!({"name": "set_title", "description": "Give a task a short title that says what it is about (one line, at most 120 characters).",
                "inputSchema": schema(json!({"title": {"type": "string"}, "task_id": task_id}), &["title"])}),
         json!({"name": "create_subtask", "description": "Delegate: create a sub-task of this run's task, optionally assigned to another agent by name. You are woken when all sub-tasks are finished.",
@@ -170,6 +177,7 @@ pub fn tools() -> Vec<Value> {
 pub async fn list_tools(caller: RunCaller) -> Json<Value> {
     let offered = |name: &str| match name {
         "request_sudo" => caller.sudo_runner().is_some(),
+        "take_over" => caller.takes_over,
         n => !caller.chat || CHAT_TOOLS.contains(&n),
     };
     Json(json!(
@@ -519,6 +527,23 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                 return Ok(json!({ "status": t.status, "note": note }));
             }
             Ok(json!({ "status": t.status }))
+        }
+        "take_over" => {
+            if !caller.takes_over {
+                return Err(ApiError::BadRequest(
+                    "take_over is only for a person's mention on a finished task.".into(),
+                ));
+            }
+            let u = TaskUpdate {
+                assignee_agent_id: Some(caller.agent_id.clone()),
+                status: Some("open".into()),
+                take_over: true,
+                ..Default::default()
+            };
+            api::update_task_as(st, caller.actor(), caller.task_id.clone(), u).await?;
+            Ok(json!(
+                "The task is yours and open again; a new run starts for it. End this run now."
+            ))
         }
         "set_title" => {
             let title = required(&args, "title")?.trim().to_owned();
@@ -2543,6 +2568,70 @@ pub(crate) mod tests {
             "blocked",
             "a mentioned agent never blocks someone else's task"
         );
+    }
+
+    async fn offered(fx: &Fx, token: &str, tool: &str) -> bool {
+        let req = Request::builder()
+            .uri("/mcp/tools")
+            .header("authorization", format!("Run {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let list: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+        list.iter().any(|t| t["name"] == tool)
+    }
+
+    #[tokio::test]
+    async fn a_mentioned_agent_may_take_over_a_done_task() {
+        let fx = fx().await;
+        assert!(
+            !offered(&fx, &fx.token, "take_over").await,
+            "not for the assignee's run"
+        );
+        let (_, v) = call(&fx, &fx.token, "take_over", json!({})).await;
+        assert_eq!(v["isError"], true, "{v}");
+        let token = mention_run(&fx).await;
+        assert!(
+            !offered(&fx, &token, "take_over").await,
+            "not while the task is unfinished"
+        );
+        let (_, v) = call(&fx, &token, "take_over", json!({})).await;
+        assert_eq!(v["isError"], true, "{v}");
+
+        fx.st
+            .sched
+            .db()
+            .call(|c| Ok(c.execute("UPDATE tasks SET status='done'", [])?))
+            .await
+            .unwrap();
+        // An agent's comment on a done task changes and wakes nothing (no agent loops).
+        let (_, v) = call(&fx, &fx.token, "comment", json!({"body": "@helper over to you"})).await;
+        assert_eq!(v["isError"], false, "{v}");
+        assert_eq!(task_status(&fx).await, "done");
+        assert!(queued_triggers(&fx).await.is_empty());
+        assert!(offered(&fx, &token, "take_over").await);
+        let (_, v) = call(&fx, &token, "take_over", json!({})).await;
+        assert_eq!(v["isError"], false, "{v}");
+        assert_eq!(task_status(&fx).await, "open");
+        assert_eq!(queued_triggers(&fx).await, ["assignment"]);
+        let t = fx.task.clone();
+        let assignee: String = fx
+            .st
+            .sched
+            .db()
+            .call(move |c| {
+                Ok(c.query_row(
+                    "SELECT a.name FROM tasks t JOIN agents a ON a.id=t.assignee_agent_id WHERE t.id=?1",
+                    [t],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(assignee, "helper");
+        let (_, v) = call(&fx, &token, "take_over", json!({})).await;
+        assert_eq!(v["isError"], true, "the task is not done any more: {v}");
     }
 
     #[tokio::test]

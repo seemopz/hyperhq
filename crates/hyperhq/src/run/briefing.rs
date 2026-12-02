@@ -68,6 +68,11 @@ pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
              set the status to done with the set_status tool when you are finished; while an approved plan's \
              sub-tasks are open, end the run without a status instead.\n",
         ),
+        ("mention" | "mention_retry", "done") => Some(
+            "# Your part\n\nA person mentioned you on a finished task. Read the latest comment. If it only needs \
+             an answer, reply and leave the task as it is. If it asks you to do more work on this task, call \
+             take_over, then end this run without doing the work here.\n",
+        ),
         // A mentioned agent only answers; it cannot set the status.
         ("mention" | "agent_mention" | "mention_retry", _) => None,
         ("comment" | "agent_comment", _) => Some(
@@ -232,6 +237,14 @@ mod tests {
             resume.contains("set_status"),
             "a resumed run still finishes the task: {resume}"
         );
+    }
+
+    #[test]
+    fn a_mention_on_a_done_task_offers_the_takeover() {
+        assert!(trigger_note("mention", "done").unwrap().contains("take_over"));
+        assert!(trigger_note("mention_retry", "done").unwrap().contains("take_over"));
+        assert_eq!(trigger_note("mention", "open"), None);
+        assert_eq!(trigger_note("agent_mention", "done"), None);
     }
 
     #[test]

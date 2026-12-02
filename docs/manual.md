@@ -344,9 +344,13 @@ What a comment does:
 
 - It wakes the task's agent, unless that agent wrote it, or the comment @mentions only other agents and answers no question.
 - It answers the agent's open questions on the task.
-- `@name` wakes the named agent on this task. It can read the task and reply in the thread, but not change the task; its reply, a comment or its final report, wakes the task's agent. Names are matched without regard to case. Mentions inside code blocks or `inline code` are ignored. Someone else's personal agent is not woken.
+- `@name` wakes the named agent on this task. It can read the task and reply in the thread, but not change the task (on a `done` task it may take it over, see below); its reply, a comment or its final report, wakes the task's agent. Names are matched without regard to case. Mentions inside code blocks or `inline code` are ignored. Someone else's personal agent is not woken.
 
-Comments on `done` or `cancelled` tasks wake nobody.
+On a finished task:
+
+- Your comment on a `done` task sets it to `open` and wakes its agent. It stays `done` if no agent is assigned, if the comment @mentions only other agents, or if it answers a reviewer's or department lead's question. Agents' comments wake nobody here.
+- `@name` on a `done` task wakes that agent. It replies, or takes the task over: it becomes the assignee, the task is `open` again and a new run starts. The previous assignee is no longer assigned. With several agents named, the first to take over gets it.
+- Comments on `cancelled` tasks wake nobody.
 
 ### Results and previews
 
@@ -1089,6 +1093,7 @@ A `blocked` task only runs again after a person acts (comment, reopen, assignmen
 | `get_comments` | Read a task's comments, newest first, paged by the id of the oldest comment it has (`before`). | Also in chats. Up to 50 per call. |
 | `comment` | Post to a task's thread. | Own task, its sub-tasks or tasks it created. A mentioned agent only in the thread it was mentioned in. |
 | `set_status` | Set `in_progress`, `in_review`, `done` or `blocked`. | Same tasks as `comment`. A reviewer may also set `open`. `done` may become `in_review` by the review gate. Not for mentioned agents. |
+| `take_over` | Make a `done` task your own and reopen it. | Only for an agent a person mentioned on that `done` task. |
 | `set_title` | Give a task a short title: one line, at most 120 characters. The briefing asks for it when the title is only the start of the description (the web form drafts titles that way). | Same tasks as `comment`. Not for mentioned agents. |
 | `create_subtask` | Delegate a sub-task, to an agent, a person or another department, with optional dependencies. The agent is woken when all sub-tasks finish. | Not for mentioned agents. With `department` the sub-task goes to another department's inbox. Managers, and anyone handing work to another department, must use `propose_plan` where plan approval is on. Tasks for people may be held for review. |
 | `propose_plan` | Propose 1 to 30 sub-tasks at once for approval. A step may name a `department` to hand it over. The run ends; the agent is woken with the decision. | Not for mentioned agents. |
