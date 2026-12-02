@@ -4600,7 +4600,11 @@ mod tests {
             !prompt.contains("click or type through"),
             "System Events fails in the sandbox: {prompt}"
         );
-        for limit in ["cannot click or type", "brew install", "npm install -g --prefix"] {
+        assert!(
+            prompt.contains("/usr/local/hyperhq/bin/hyperhq ui tree"),
+            "how to click and type: {prompt}"
+        );
+        for limit in ["brew install", "npm install -g --prefix"] {
             assert!(prompt.contains(limit), "{limit}: {prompt}");
         }
         let env = |k: &str| {

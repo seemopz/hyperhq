@@ -1,6 +1,6 @@
 # `hyperhq ui`: read, click and type on a macOS runner (slice S5b)
 
-Status: **proposed, waiting for the owner's OK.** Short design for slice S5b of
+Status: **approved by the owner (2026-12-02).** Short design for slice S5b of
 `2026-11-20-mac-remote-runner-design.md`.
 
 ## Why
@@ -67,7 +67,7 @@ Limit: two elements with the same role and labels that swap places keep their re
 
 How to reach the Accessibility API:
 
-1. **Swift helper (chosen by us, pending OK).** Same pattern as `hyperhq-procs`. Costs one more
+1. **Swift helper (chosen).** Same pattern as `hyperhq-procs`. Costs one more
    binary in the package.
 2. A Rust crate with bindings. One binary, but a new dependency that does the `unsafe` calls.
 3. `osascript -l JavaScript` with the Objective-C bridge. No build step, but the C calls with out
@@ -75,7 +75,7 @@ How to reach the Accessibility API:
 
 How to address elements:
 
-1. **Path plus label digits (chosen by us, pending OK).** One short string, stateless, fails when the
+1. **Path plus label digits (chosen).** One short string, stateless, fails when the
    interface changed.
 2. Selectors (`--role Button --title Increment --nth 2`). Survives layout changes, but elements
    without a title need counting, and the command line grows.

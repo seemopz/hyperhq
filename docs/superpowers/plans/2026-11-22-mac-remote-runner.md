@@ -907,6 +907,9 @@ output and how to address elements. Test typing on the VM. Then update `MAC_NOTE
 
 ## S6: Mac client (`feat/mac-client`) – outline
 
+From S5b: setup and `upgrade` install `hyperhq-ui` next to the runner (root-owned); without it
+`hyperhq ui` fails.
+
 From S5: setup installs `dev.hyperhq.root-helper.plist` in `/Library/LaunchDaemons` and
 `/usr/local/hyperhq/root/{root.toml,token}` (root-owned, folder `0700`, files `0600`, without
 `allow_http`). The token is `root_token` from the pairing answer. `status` shows whether the helper

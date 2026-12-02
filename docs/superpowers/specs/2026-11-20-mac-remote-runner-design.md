@@ -330,6 +330,7 @@ change does: stream it (`tar | ssh 'sudo tar -x'`); a `--dir` share breaks Xcode
                                       /Applications, which admin can write)
 /usr/local/hyperhq/bin/hyperhq        runner binary (root-owned)
 /usr/local/hyperhq/bin/hyperhq-procs  lists processes for the cleanup (root-owned)
+/usr/local/hyperhq/bin/hyperhq-ui     what `hyperhq ui` runs to click and type (root-owned)
 /usr/local/hyperhq/in-use             the owner's marker (root-owned)
 /usr/local/hyperhq/cli/<version>/     pinned claude CLI versions (root-owned)
 /usr/local/hyperhq/root/              root.toml and the root token (root-owned, 0700/0600)
@@ -363,9 +364,8 @@ stopped itself. The hardened runtime and a `__RESTRICT` section keep libraries n
 section does. If the launcher goes away, the runner stops.
 
 **Clicking and typing.** System Events (`osascript`) refuses every sandboxed caller we tried
-(error -10004, even under `(allow default)`). The Accessibility API works there. A `hyperhq`
-command will use it to read, click and type (its own slice, S5b, before S6). Until then agents are
-told that they cannot click or type.
+(error -10004, even under `(allow default)`). The Accessibility API works there, and `hyperhq ui`
+uses it to read, click and type (slice S5b, `2026-12-02-mac-runner-ui-design.md`).
 
 **The guest agent runs as root from Homebrew.** The image's `tart-guest-daemon` LaunchDaemon runs
 `/opt/homebrew/bin/tart-guest-agent` as root, but `admin` owns that file. A process of `admin`
@@ -520,7 +520,7 @@ refused, of the signals only SIGKILL reaches processes outside.
   `process_setup` and `write_mcp_config` take a `Place` (`Local` or `Runner { home }`) and render
   every path the run sees for that place; `stdio` connectors are dropped with a
   `connector_missing` inbox item; the briefing gets the Xcode note and "you have a screen: use
-  `open` and `screencapture` to test GUI apps", that clicking and typing do not work yet, and
+  `open` and `screencapture` to test GUI apps", how to click and type with `hyperhq ui`, and
   that `brew install` and a plain `npm install -g` fail.
 - **Supervise**: `supervise` runs over a `RunProcess` that is either a local child or a remote run
   fed by the events route; stop actions become control messages. Watchdog, rate limits, events
