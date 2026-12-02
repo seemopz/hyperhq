@@ -61,6 +61,8 @@ input:disabled, select:disabled, textarea:disabled { opacity: .55; cursor: not-a
 label, .field { display: flex; flex-direction: column; gap: 4px; color: var(--fg3); min-width: 0; }
 label.inline { flex-direction: row; align-items: center; gap: 8px; color: var(--fg); }
 label > input, label > select, label > textarea { color: var(--fg); }
+/* A label used as a list row must not keep the column direction above. */
+label.row { flex-direction: row; }
 /* Buttons speak mono: they are commands. Primary is the one filled violet button of a place. */
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--raised); padding: 4px 14px; font-family: var(--mono); font-size: 13px; white-space: nowrap; text-decoration: none; }
 .btn:not(:disabled):hover { border-color: var(--line2); }
