@@ -872,7 +872,8 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                 }
                 let live = req.expires_ms.is_some_and(|e| e > crate::db::now_ms());
                 // A session hands out an ssh line; its credential is no file of its own.
-                let on_server = c2.runner.is_none().then_some(private.as_path());
+                // The same runs as `server_session` (the target is checked by `session_ssh`).
+                let on_server = (c2.runner.is_none() && c2.may_use_servers()).then_some(private.as_path());
                 if let Some(s) = super::hypergate::session_answer(c, vault.as_deref(), &req, on_server, c2.actor().who()) {
                     out["session"] = s;
                 } else if req.state == "approved" && live

@@ -114,7 +114,7 @@ An approved `session` carries no `result` but a `credential` (as in version 1) o
 {"name": "web01", "user": "hg-s-0a1b2c3d", "host": "192.0.2.7", "port": 22, "host_key": "ssh-ed25519 AAAA…"}
 ```
 
-HyperHQ takes these values only in this shape: `name` a server label (a-z, 0-9, `-`), `user` `hg-s-` and 8 lowercase hex digits, `host` of `A-Z a-z 0-9 . : -` not starting with `-`, `port` 1–65535, `host_key` `ssh-ed25519 <base64>` on one line. Anything else writes nothing and the agent is told the answer cannot be used.
+HyperHQ does not use `name`: the ssh alias is the `target` it asked for. HyperHQ keeps the credential until `expires_ms`, but at most 130 minutes after it sees the approval. It takes the other values only in this shape: `user` `hg-s-` and 8 lowercase hex digits, `host` of `A-Z a-z 0-9 . : -` not starting with `-`, `port` 1–65535, `host_key` `ssh-ed25519 <base64>` on one line. Anything else writes nothing and the agent is told the answer cannot be used.
 
 ### What HyperHQ does with it
 

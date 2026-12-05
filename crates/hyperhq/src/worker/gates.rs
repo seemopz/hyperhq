@@ -347,6 +347,11 @@ pub fn apply(
         return Ok(None);
     }
     let cred = s.credential.as_ref().filter(|_| s.state == "approved");
+    // A session lasts at most 120 minutes: its key is not kept longer, whatever the gate says.
+    let expires = cred.map(|x| match x.kind.as_str() {
+        super::hypergate::SESSION => x.expires_ms.min(now_ms() + super::hypergate::SESSION_MAX_MS),
+        _ => x.expires_ms,
+    });
     if let (Some(cr), Some(v)) = (cred, vault) {
         v.put(c, &credential_secret(&req.id), &cr.value, Who::SYSTEM)?;
     }
@@ -358,7 +363,7 @@ pub fn apply(
             s.state,
             s.reason,
             cred.map(|x| &x.kind),
-            cred.map(|x| x.expires_ms),
+            expires,
             now_ms(),
             s.result.as_ref().map(serde_json::to_string).transpose()?
         ],

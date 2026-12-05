@@ -1227,14 +1227,24 @@ name `hypergate` (§8.4). HyperHQ cannot approve its requests, and the inbox off
   `gate-key:` secrets are worker-only, cannot be set or deleted through the Secrets API, and
   cannot be a gate's `token_secret`. The key goes with the credential (housekeeping at
   `expires_ms`, the session's end), and at once when the request ends without one (denied,
-  expired, refused). On approval the call, or `get_approval` after parking, checks the
-  credential's fields strictly (see the interface), then writes `config`, `known_hosts` (the
-  pinned host key) and `key-<name>` (0600) into `<run private dir>/hg-<row id>/` and answers
-  `session: {ssh, expires_ms, note}`; strange values write nothing and answer `session: {error}`.
-  The run can write its private dir, so the files are made in a sibling no run sees and renamed
-  into place (a planted link is replaced, never followed). `get_approval` on a runner's run gets
-  `session: {error}`. The run's private dir goes when the run ends. The target
-  ends the session at its deadline by itself; HyperHQ does not revoke.
+  expired, refused). The stored `expires_ms` of a session credential is at most 130 minutes after
+  the approval is seen (`hypergate::SESSION_MAX_MS`), whatever the gate says. On approval the
+  call, or `get_approval` after parking, checks the credential's fields strictly (see the
+  interface). It writes `config`, `known_hosts` (the pinned host key) and `key-<target>` (0600)
+  into `<run private dir>/hg-<row id>/` and answers `session: {ssh, expires_ms, note}`. The ssh
+  alias is the requested target (from `body`), never the gate's `name`, and never starts with
+  `-`. Strange values write nothing and answer `session: {error}`.
+- **Who gets the files**: only the runs `server_session` accepts (on the server, on their own
+  task) and only while the target is still in the agent's `servers`. A mention, review or triage
+  run, a runner's run, or a run after the server was taken away gets `session: {error}` from
+  `get_approval`. The run's private dir is made when the run starts and dropped when it ends; it is
+  never made again here, so an ended run does not get a key. The run can write its private dir,
+  so the files are made in a sibling no run sees. Whatever the run put at `hg-<row id>` is removed
+  first (a link, not its target), and the rename fails rather than write through anything planted
+  since. The target ends the session at its deadline by itself; HyperHQ does not revoke.
+- **Known limit**: closing or cancelling the task does not remove a session's key or credential;
+  they stay in the vault until the stored `expires_ms` (at most 130 minutes). They are worker-only
+  and handed out only as above.
 - **`request_approval`** never offers or reaches the gate `hypergate`, so `servers:` cannot be
   bypassed, and with one other gate that gate still needs no name.
 - **Storage**: `041_gate_hold.sql` adds `held_until_ms`, `result` (JSON), `body` and `key` to
