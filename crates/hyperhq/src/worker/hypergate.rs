@@ -133,6 +133,8 @@ enum Step {
 
 impl Sent {
     async fn run(self, body: Value, limit: Duration) -> ApiResult<Value> {
+        // From before the submit: the whole call stays within `mcp-stdio`'s 300 s.
+        let deadline = tokio::time::Instant::now() + limit;
         let submitted = gates::submit_body(&self.gate, &self.token, &body)
             .await
             .map_err(|e| format!("{e:#}"));
@@ -158,7 +160,6 @@ impl Sent {
             .await?;
         let gate_id =
             submitted.map_err(|e| ApiError::BadRequest(format!("HyperGate did not take the request: {e}")))?;
-        let deadline = tokio::time::Instant::now() + limit;
         loop {
             // Not known or not reachable counts as not final yet; the poll loop handles it later.
             let s = gates::state(&self.gate, &self.token, &gate_id).await.ok().flatten();
@@ -177,11 +178,12 @@ impl Sent {
                 Step::Parked => {
                     self.sched
                         .stop_run_soon(self.caller.run_id.clone(), StopReason::WaitingHuman);
-                    return Ok(json!(format!(
+                    let message = format!(
                         "No decision yet on {}. Stop now: this run ends and you are woken with the decision; read the \
                          result with get_approval. Do not send the request again.",
                         self.action
-                    )));
+                    );
+                    return Ok(json!({"request_id": self.id, "message": message}));
                 }
             }
             let next = deadline.min(tokio::time::Instant::now() + Duration::from_secs(1));
@@ -346,7 +348,7 @@ mod tests {
             .unwrap();
     }
 
-    async fn tool_names(fx: &Fx, token: &str) -> Vec<String> {
+    async fn tools(fx: &Fx, token: &str) -> Vec<Value> {
         let req = Request::builder()
             .uri("/mcp/tools")
             .header("authorization", format!("Run {token}"))
@@ -354,8 +356,12 @@ mod tests {
             .unwrap();
         let resp = fx.app.clone().oneshot(req).await.unwrap();
         let v: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        v.as_array()
-            .unwrap()
+        v.as_array().unwrap().clone()
+    }
+
+    async fn tool_names(fx: &Fx, token: &str) -> Vec<String> {
+        tools(fx, token)
+            .await
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_owned())
             .collect()
@@ -391,6 +397,13 @@ mod tests {
         give_servers(&fx, "lead", &["web01"]).await;
         let names = tool_names(&fx, &fx.token).await;
         assert!(names.contains(&"server_read".to_owned()) && names.contains(&"server_run".to_owned()));
+        for t in tools(&fx, &fx.token).await.iter().filter(|t| t["name"] == "server_run") {
+            assert_eq!(
+                t["inputSchema"]["properties"]["target"]["enum"],
+                json!(["web01"]),
+                "{t}"
+            );
+        }
         let (_, v) = call(&fx, &fx.token, "server_read", json!({"target": "db01", "name": "disk"})).await;
         assert_eq!(v["isError"], true, "another target: {v}");
 
@@ -498,7 +511,8 @@ mod tests {
         )
         .await;
         assert_eq!(v["isError"], false, "{v}");
-        assert!(text(&v).contains("No decision yet"), "{v}");
+        let parked: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert!(parked["message"].as_str().unwrap().contains("No decision yet"), "{v}");
         assert_eq!(task_status(&fx).await, "blocked");
         assert_eq!(
             notified_refs(&fx, "gate").await,
@@ -533,7 +547,13 @@ mod tests {
             .await,
             0
         );
-        let (_, v) = call(&fx, &fx.token, "get_approval", json!({})).await;
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "get_approval",
+            json!({"request_id": parked["request_id"]}),
+        )
+        .await;
         let out: Value = serde_json::from_str(&text(&v)).unwrap();
         assert_eq!(out["state"], "approved", "{out}");
         assert_eq!(out["result"]["output"], "restarted", "{out}");

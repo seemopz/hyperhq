@@ -1192,6 +1192,7 @@ name `hypergate` (§8.4). HyperHQ cannot approve its requests, and the inbox off
 - **Tools**: `server_read(target, name, args?)` (fixed reads, free) and `server_run(target,
   command | script | routine, reason)`. Exactly one of `command`, `script` or `routine` is given,
   and `reason` is required except with `routine`. A routine is free, so no free text goes with it.
+  The tool list names the agent's servers as the `target` enum.
 - **The call** inserts a `gate_requests` row (`action` `<kind> on <target>`, `detail` the command,
   `script, <n> bytes` or the read, cut to 4000 bytes) with `held_until_ms` = now + 4 minutes + 10 s,
   then submits and polls the gate every second in a task of its own, so a dropped connection
@@ -1200,7 +1201,7 @@ name `hypergate` (§8.4). HyperHQ cannot approve its requests, and the inbox off
     `truncated`). The row is deleted and `gate.final` is audited.
   - If the run ends during the wait, the hold is cleared and the poll loop takes the request over.
   - If nobody decides within the wait, the hold is cleared, the task is blocked, a `gate` inbox item
-    without a ref is filed and the run ends (`WaitingHuman`). The final state then wakes the agent
+    without a ref is filed, the call returns the `request_id` and the run ends (`WaitingHuman`). The final state then wakes the agent
     (trigger `approval`), and `get_approval` returns `result`.
   - Both transitions only act on a row that is still `pending`, so the call and the poll loop
     never apply one final state twice.

@@ -219,12 +219,18 @@ pub async fn list_tools(caller: RunCaller) -> Json<Value> {
         "take_over" => caller.takes_over,
         n => !caller.chat || CHAT_TOOLS.contains(&n),
     };
-    Json(json!(
-        tools()
-            .into_iter()
-            .filter(|t| t["name"].as_str().is_some_and(offered))
-            .collect::<Vec<_>>()
-    ))
+    let mut list: Vec<Value> = tools()
+        .into_iter()
+        .filter(|t| t["name"].as_str().is_some_and(offered))
+        .collect();
+    // The agent learns its servers here: its frontmatter is not in its prompt.
+    for t in list
+        .iter_mut()
+        .filter(|t| t["name"].as_str().is_some_and(|n| n.starts_with("server_")))
+    {
+        t["inputSchema"]["properties"]["target"]["enum"] = json!(caller.servers);
+    }
+    Json(json!(list))
 }
 
 #[derive(Deserialize)]
