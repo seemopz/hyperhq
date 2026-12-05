@@ -48,6 +48,14 @@ pub struct Credential {
     pub expires_ms: i64,
 }
 
+/// What a command or read printed (interface v2); `exit_code` is null when it is unknown.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GateResult {
+    pub exit_code: Option<i32>,
+    pub output: String,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct State {
     pub state: String,
@@ -57,9 +65,11 @@ pub struct State {
     pub decidable_elsewhere: bool,
     #[serde(default)]
     pub credential: Option<Credential>,
+    #[serde(default)]
+    pub result: Option<GateResult>,
 }
 
-const FINAL: &[&str] = &["approved", "denied", "expired"];
+pub const FINAL: &[&str] = &["approved", "denied", "expired"];
 
 pub fn validate(g: &Gate) -> anyhow::Result<()> {
     ensure!(
@@ -150,9 +160,13 @@ pub fn get_request(c: &Connection, id: &str) -> anyhow::Result<Option<Request>> 
 }
 
 pub fn requests(c: &Connection, pending_only: bool) -> anyhow::Result<Vec<Request>> {
-    // Pending ones are all polled; the list for people shows the latest 200.
+    // Pending ones are all polled, except those a call still waits for (`hypergate`); the list for
+    // people shows the latest 200.
     let sql = if pending_only {
-        format!("SELECT {COLUMNS} FROM gate_requests WHERE state='pending' ORDER BY created_ms")
+        format!(
+            "SELECT {COLUMNS} FROM gate_requests WHERE state='pending' AND held_until_ms<={} ORDER BY created_ms",
+            now_ms()
+        )
     } else {
         format!("SELECT {COLUMNS} FROM gate_requests ORDER BY state='pending' DESC, created_ms DESC LIMIT 200")
     };
@@ -195,13 +209,19 @@ pub struct Submission<'a> {
 }
 
 pub async fn submit(g: &Gate, token: &str, s: &Submission<'_>) -> anyhow::Result<String> {
+    let body = json!({
+        "request_id": s.request_id, "company": s.company, "agent": s.agent,
+        "task": {"id": s.task_id, "title": s.task_title}, "action": s.action, "detail": s.detail,
+    });
+    submit_body(g, token, &body).await
+}
+
+/// Submits any request body (v1 or v2); returns the gate's id.
+pub async fn submit_body(g: &Gate, token: &str, body: &serde_json::Value) -> anyhow::Result<String> {
     let r = http()
         .post(format!("{}/v1/requests", g.url))
         .bearer_auth(token)
-        .json(&json!({
-            "request_id": s.request_id, "company": s.company, "agent": s.agent,
-            "task": {"id": s.task_id, "title": s.task_title}, "action": s.action, "detail": s.detail,
-        }))
+        .json(body)
         .send()
         .await
         .with_context(|| format!("gate {} unreachable", g.name))?;
@@ -296,7 +316,7 @@ pub fn apply(
         v.put(c, &credential_secret(&req.id), &cr.value, Who::SYSTEM)?;
     }
     let n = c.execute(
-        "UPDATE gate_requests SET state=?2, reason=?3, credential_kind=?4, expires_ms=?5, decided_ms=?6
+        "UPDATE gate_requests SET state=?2, reason=?3, credential_kind=?4, expires_ms=?5, decided_ms=?6, result=?7
          WHERE id=?1 AND state='pending'",
         params![
             req.id,
@@ -304,7 +324,8 @@ pub fn apply(
             s.reason,
             cred.map(|x| &x.kind),
             cred.map(|x| x.expires_ms),
-            now_ms()
+            now_ms(),
+            s.result.as_ref().map(serde_json::to_string).transpose()?
         ],
     )?;
     if n == 0 {
@@ -335,6 +356,7 @@ async fn expire(sched: &Arc<Scheduler>, req: Request, why: &str) -> anyhow::Resu
         reason: Some(why.into()),
         decidable_elsewhere: false,
         credential: None,
+        result: None,
     };
     let wake = sched
         .db()
@@ -505,6 +527,7 @@ pub(crate) mod tests {
                 value: "short-lived".into(),
                 expires_ms: 1_000,
             }),
+            result: None,
         };
         assert!(apply(&c, Some(&vault), &req, &approved).unwrap().is_some());
         let secret = credential_secret(&sent);

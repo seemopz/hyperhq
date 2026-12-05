@@ -61,6 +61,12 @@ impl RunCaller {
         self.runner.as_deref().filter(|_| own_task)
     }
 
+    /// Whether this run gets `server_read` and `server_run`: the agent has `servers`, and the run
+    /// works on its own task (a later decision must be able to wake it).
+    pub(super) fn servers_usable(&self) -> bool {
+        !self.servers.is_empty() && !self.chat && !self.not_assignee()
+    }
+
     /// A run on a task that is not its agent's (mention, review, triage): a person's decision
     /// would wake a run `not_runnable` drops, so it gets no card and no pass and asks in a comment.
     pub(super) fn not_assignee(&self) -> bool {
@@ -186,6 +192,15 @@ pub fn tools() -> Vec<Value> {
         json!({"name": "request_sudo", "description": "Run one command as root on this Mac (Homebrew as its own user). An admin sees the exact command and decides; the call waits for that and for the command, and returns its output. If nobody decides in time, this run ends and you are woken with the decision; then make exactly the same call again. Each yes is for one run of the command, in your working directory, for at most 10 minutes. It does not see your environment. Put anything longer than one line into a script in your task folder.",
                "inputSchema": schema(json!({"command": {"type": "string", "description": "One line of plain ASCII, run with /bin/sh. A line starting with brew runs as admin, anything else as root, so do not write sudo."},
                    "reason": {"type": "string", "description": "Why it is needed, for the person deciding (one short line)"}}), &["command", "reason"])}),
+        json!({"name": "server_read", "description": "Read from one of your servers: unit-status, unit-logs, failed-units, journal-errors, disk, memory, ports, upgradable, routines (the commands you may run for free). Free.",
+               "inputSchema": schema(json!({"target": {"type": "string", "description": "One of your servers"}, "name": {"type": "string", "description": "Which read"},
+                   "args": {"type": "object", "additionalProperties": {"type": "string"}, "description": "unit (one of the server's units) for unit-status and unit-logs; since (15m, 1h or 24h) for unit-logs and journal-errors"}}), &["target", "name"])}),
+        json!({"name": "server_run", "description": "Change something on one of your servers. `routine` runs a listed command for free. Otherwise the owner sees the exact `command` or `script` and decides. Use a script for planned changes of more than one step.",
+               "inputSchema": schema(json!({"target": {"type": "string", "description": "One of your servers"},
+                   "command": {"type": "string", "description": "One command line, run as root"},
+                   "script": {"type": "string", "description": "A bash script, run as root (at most 64 KiB of printable ASCII, tabs and newlines; no secrets)"},
+                   "routine": {"type": "string", "description": "The name of a routine command (see the read `routines`)"},
+                   "reason": {"type": "string", "description": "Why, for the owner (required with command or script)"}}), &["target"])}),
         json!({"name": "list_inbox", "description": "Department leads: the tasks waiting in your department's inbox for someone to assign them.",
                "inputSchema": schema(json!({}), &[])}),
         json!({"name": "triage", "description": "Department leads: give a task from your department's inbox to an agent or a person of your department, optionally in one of its projects.",
@@ -200,6 +215,7 @@ pub fn tools() -> Vec<Value> {
 pub async fn list_tools(caller: RunCaller) -> Json<Value> {
     let offered = |name: &str| match name {
         "request_sudo" => caller.sudo_runner().is_some(),
+        "server_read" | "server_run" => caller.servers_usable(),
         "take_over" => caller.takes_over,
         n => !caller.chat || CHAT_TOOLS.contains(&n),
     };
@@ -787,6 +803,14 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
         "permission_denied" => super::approvals::permission_denied(st, caller, args).await,
         "propose_plan" => propose_plan(st, caller, args).await,
         "request_approval" => request_approval(st, caller, args).await,
+        "server_read" => {
+            let fields = super::hypergate::read_fields(&args)?;
+            super::hypergate::request(st, caller, required(&args, "target")?, fields).await
+        }
+        "server_run" => {
+            let fields = super::hypergate::run_fields(&args)?;
+            super::hypergate::request(st, caller, required(&args, "target")?, fields).await
+        }
         "get_approval" => {
             let c2 = caller.clone();
             let vault = st.sched.vault().cloned();
@@ -811,6 +835,12 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                 .filter(|r| r.agent_id == c2.agent_id && r.task_id == c2.task_id)
                 .ok_or_else(|| ApiError::NotFound("no such approval request of yours on this task".into()))?;
                 let mut out = json!({"request_id": req.id, "action": req.action, "state": req.state, "reason": req.reason});
+                // HyperGate's output stays out of `Request`, so the list for people does not carry it.
+                let result: Option<String> =
+                    c.query_row("SELECT result FROM gate_requests WHERE id=?1", [&req.id], |r| r.get(0))?;
+                if let Some(r) = result {
+                    out["result"] = serde_json::from_str(&r).map_err(anyhow::Error::from)?;
+                }
                 let live = req.expires_ms.is_some_and(|e| e > crate::db::now_ms());
                 if req.state == "approved" && live
                     && let Some(v) = vault.as_deref()
@@ -2233,7 +2263,7 @@ pub(crate) mod tests {
     }
 
     /// An admin to notify, so shared items queue notifications.
-    async fn add_admin(fx: &Fx) {
+    pub(crate) async fn add_admin(fx: &Fx) {
         fx.st
             .sched
             .db()
@@ -2248,7 +2278,7 @@ pub(crate) mod tests {
     }
 
     /// What the notifications of `kind` name (Telegram's buttons decide that item), sorted.
-    async fn notified_refs(fx: &Fx, kind: &'static str) -> Vec<Option<String>> {
+    pub(crate) async fn notified_refs(fx: &Fx, kind: &'static str) -> Vec<Option<String>> {
         fx.st
             .sched
             .db()
