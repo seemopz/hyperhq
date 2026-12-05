@@ -59,6 +59,12 @@ impl RunCaller {
         self.runner.as_deref().filter(|_| own_task)
     }
 
+    /// Whether this run may get `server_read` and `server_run` (if its agent has `servers`): it
+    /// works on its own task, so a later decision can wake it.
+    pub(super) fn may_use_servers(&self) -> bool {
+        !self.chat && !self.not_assignee()
+    }
+
     /// A run on a task that is not its agent's (mention, review, triage): a person's decision
     /// would wake a run `not_runnable` drops, so it gets no card and no pass and asks in a comment.
     pub(super) fn not_assignee(&self) -> bool {
@@ -91,29 +97,31 @@ impl FromRequestParts<Arc<WorkerState>> for RunCaller {
         // leaked from a run on the server is worth nothing beyond the server.
         let via_front = st.is_front_secret(parts.headers.get("x-hyperhq-front").and_then(|v| v.to_str().ok()));
         let caller = db(st, move |c| {
-            Ok(c.query_row(
-                "SELECT r.id, r.agent_id, a.name, r.task_id, r.trigger, r.kind, r.runner,
+            let caller = c
+                .query_row(
+                    "SELECT r.id, r.agent_id, a.name, r.task_id, r.trigger, r.kind, r.runner,
                    r.trigger IN ('mention', 'mention_retry') AND t.status IS 'done'
                  FROM runs r JOIN agents a ON a.id=r.agent_id LEFT JOIN tasks t ON t.id=r.task_id
                  WHERE r.token_hash=?1 AND r.status='running' AND (r.task_id IS NOT NULL OR r.kind='chat')
                    AND (?2 = 0 OR r.runner IS NOT NULL)",
-                params![hash, via_front],
-                |r| {
-                    Ok(RunCaller {
-                        run_id: r.get(0)?,
-                        agent_id: r.get(1)?,
-                        agent_name: r.get(2)?,
-                        task_id: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                        mentioned: mentioned(&r.get::<_, String>(4)?),
-                        reviewing: r.get::<_, String>(4)? == "review",
-                        triaging: r.get::<_, String>(4)? == "triage",
-                        chat: r.get::<_, String>(5)? == "chat",
-                        runner: r.get(6)?,
-                        takes_over: r.get(7)?,
-                    })
-                },
-            )
-            .optional()?)
+                    params![hash, via_front],
+                    |r| {
+                        Ok(RunCaller {
+                            run_id: r.get(0)?,
+                            agent_id: r.get(1)?,
+                            agent_name: r.get(2)?,
+                            task_id: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                            mentioned: mentioned(&r.get::<_, String>(4)?),
+                            reviewing: r.get::<_, String>(4)? == "review",
+                            triaging: r.get::<_, String>(4)? == "triage",
+                            chat: r.get::<_, String>(5)? == "chat",
+                            runner: r.get(6)?,
+                            takes_over: r.get(7)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(caller)
         })
         .await?;
         caller.ok_or(ApiError::Unauthorized)
@@ -177,6 +185,15 @@ pub fn tools() -> Vec<Value> {
         json!({"name": "request_sudo", "description": "Run one command as root on this Mac (Homebrew as its own user). An admin sees the exact command and decides; the call waits for that and for the command, and returns its output. If nobody decides in time, this run ends and you are woken with the decision; then make exactly the same call again. Each yes is for one run of the command, in your working directory, for at most 10 minutes. It does not see your environment. Put anything longer than one line into a script in your task folder.",
                "inputSchema": schema(json!({"command": {"type": "string", "description": "One line of plain ASCII, run with /bin/sh. A line starting with brew runs as admin, anything else as root, so do not write sudo."},
                    "reason": {"type": "string", "description": "Why it is needed, for the person deciding (one short line)"}}), &["command", "reason"])}),
+        json!({"name": "server_read", "description": "Read from one of your servers: unit-status, unit-logs, failed-units, journal-errors, disk, memory, ports, upgradable, routines (the commands you may run for free). Free.",
+               "inputSchema": schema(json!({"target": {"type": "string", "description": "One of your servers"}, "name": {"type": "string", "description": "Which read"},
+                   "args": {"type": "object", "additionalProperties": {"type": "string"}, "description": "unit (one of the server's units) for unit-status and unit-logs; since (15m, 1h or 24h) for unit-logs and journal-errors"}}), &["target", "name"])}),
+        json!({"name": "server_run", "description": "Change something on one of your servers. `routine` runs a listed command for free. Otherwise the owner sees the exact `command` or `script` and decides. Use a script for planned changes of more than one step.",
+               "inputSchema": schema(json!({"target": {"type": "string", "description": "One of your servers"},
+                   "command": {"type": "string", "description": "One command line, run as root"},
+                   "script": {"type": "string", "description": "A bash script, run as root (at most 64 KiB of printable ASCII, tabs and newlines; no secrets)"},
+                   "routine": {"type": "string", "description": "The name of a routine command (see the read `routines`)"},
+                   "reason": {"type": "string", "description": "Why, for the owner (required with command or script)"}}), &["target"])}),
         json!({"name": "list_inbox", "description": "Department leads: the tasks waiting in your department's inbox for someone to assign them.",
                "inputSchema": schema(json!({}), &[])}),
         json!({"name": "triage", "description": "Department leads: give a task from your department's inbox to an agent or a person of your department, optionally in one of its projects.",
@@ -188,18 +205,31 @@ pub fn tools() -> Vec<Value> {
     ]
 }
 
-pub async fn list_tools(caller: RunCaller) -> Json<Value> {
+pub async fn list_tools(State(st): State<Arc<WorkerState>>, caller: RunCaller) -> ApiResult<Json<Value>> {
+    let servers = if caller.may_use_servers() {
+        let agent = caller.agent_id.clone();
+        db(&st, move |c| Ok(super::hypergate::servers(c, &agent)?)).await?
+    } else {
+        vec![]
+    };
     let offered = |name: &str| match name {
         "request_sudo" => caller.sudo_runner().is_some(),
+        "server_read" | "server_run" => !servers.is_empty(),
         "take_over" => caller.takes_over,
         n => !caller.chat || CHAT_TOOLS.contains(&n),
     };
-    Json(json!(
-        tools()
-            .into_iter()
-            .filter(|t| t["name"].as_str().is_some_and(offered))
-            .collect::<Vec<_>>()
-    ))
+    let mut list: Vec<Value> = tools()
+        .into_iter()
+        .filter(|t| t["name"].as_str().is_some_and(offered))
+        .collect();
+    // The agent learns its servers here: its frontmatter is not in its prompt.
+    for t in list
+        .iter_mut()
+        .filter(|t| t["name"].as_str().is_some_and(|n| n.starts_with("server_")))
+    {
+        t["inputSchema"]["properties"]["target"]["enum"] = json!(servers);
+    }
+    Ok(Json(json!(list)))
 }
 
 #[derive(Deserialize)]
@@ -226,7 +256,7 @@ pub async fn call_tool(State(st): State<Arc<WorkerState>>, caller: RunCaller, Js
     // A result that `mcp-stdio` confirms once the CLI has it (see `sudo`).
     let mut ack = Value::Null;
     let res = match (b.name.as_str(), res) {
-        ("request_sudo", Ok(Value::Object(mut v))) => {
+        ("request_sudo" | "server_read" | "server_run" | "get_approval", Ok(Value::Object(mut v))) => {
             ack = v.remove("ack").unwrap_or_default();
             Ok(v.remove("text").unwrap_or_default())
         }
@@ -264,7 +294,16 @@ pub async fn confirm_result(
     caller: RunCaller,
     Json(b): Json<AckBody>,
 ) -> ApiResult<axum::http::StatusCode> {
-    db(&st, move |c| Ok(super::sudo::confirm(c, &caller, &b.id)?)).await?;
+    db(&st, move |c| {
+        super::sudo::confirm(c, &caller, &b.id)?;
+        Ok(super::hypergate::delivered(
+            c,
+            &caller.agent_id,
+            &caller.task_id,
+            &b.id,
+        )?)
+    })
+    .await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -778,6 +817,14 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
         "permission_denied" => super::approvals::permission_denied(st, caller, args).await,
         "propose_plan" => propose_plan(st, caller, args).await,
         "request_approval" => request_approval(st, caller, args).await,
+        "server_read" => {
+            let fields = super::hypergate::read_fields(&args)?;
+            super::hypergate::request(st, caller, required(&args, "target")?, fields).await
+        }
+        "server_run" => {
+            let fields = super::hypergate::run_fields(&args)?;
+            super::hypergate::request(st, caller, required(&args, "target")?, fields).await
+        }
         "get_approval" => {
             let c2 = caller.clone();
             let vault = st.sched.vault().cloned();
@@ -802,6 +849,15 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                 .filter(|r| r.agent_id == c2.agent_id && r.task_id == c2.task_id)
                 .ok_or_else(|| ApiError::NotFound("no such approval request of yours on this task".into()))?;
                 let mut out = json!({"request_id": req.id, "action": req.action, "state": req.state, "reason": req.reason});
+                // HyperGate's output stays out of `Request`, so the list for people does not carry it.
+                let result: Option<String> =
+                    c.query_row("SELECT result FROM gate_requests WHERE id=?1", [&req.id], |r| r.get(0))?;
+                // Cleared (`hypergate::delivered`) once `mcp-stdio` confirms the CLI has it.
+                let mut ack = Value::Null;
+                if let Some(r) = result {
+                    out["result"] = serde_json::from_str(&r).map_err(anyhow::Error::from)?;
+                    ack = json!(req.id);
+                }
                 let live = req.expires_ms.is_some_and(|e| e > crate::db::now_ms());
                 if req.state == "approved" && live
                     && let Some(v) = vault.as_deref()
@@ -828,7 +884,7 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                     out["credential"] = json!({"kind": req.credential_kind, "file": file, "expires_ms": req.expires_ms,
                                                "note": "Read it from the file when you need it; never print it."});
                 }
-                Ok(out)
+                Ok(json!({"text": out, "ack": ack}))
             })
             .await
         }
@@ -1030,7 +1086,11 @@ async fn request_approval(st: &WorkerState, caller: &RunCaller, args: Value) -> 
     let (c2, vault) = (caller.clone(), st.sched.vault().cloned());
     let (a2, d2) = (action.clone(), detail.clone());
     let (gate, token, id, title) = db(st, move |c| {
-        let gates = super::gates::list(c)?;
+        // HyperGate is reached only through `server_read` and `server_run`, which check `servers`.
+        let gates: Vec<_> = super::gates::list(c)?
+            .into_iter()
+            .filter(|g| g.name != super::hypergate::GATE)
+            .collect();
         let gate = match wanted {
             Some(n) => gates.into_iter().find(|g| g.name == n),
             None if gates.len() == 1 => gates.into_iter().next(),
@@ -2224,7 +2284,7 @@ pub(crate) mod tests {
     }
 
     /// An admin to notify, so shared items queue notifications.
-    async fn add_admin(fx: &Fx) {
+    pub(crate) async fn add_admin(fx: &Fx) {
         fx.st
             .sched
             .db()
@@ -2239,7 +2299,7 @@ pub(crate) mod tests {
     }
 
     /// What the notifications of `kind` name (Telegram's buttons decide that item), sorted.
-    async fn notified_refs(fx: &Fx, kind: &'static str) -> Vec<Option<String>> {
+    pub(crate) async fn notified_refs(fx: &Fx, kind: &'static str) -> Vec<Option<String>> {
         fx.st
             .sched
             .db()

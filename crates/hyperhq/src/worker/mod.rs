@@ -16,6 +16,7 @@ pub mod files;
 pub mod gates;
 pub mod grants;
 pub mod hosts;
+pub mod hypergate;
 pub mod mail;
 pub mod mcp;
 pub mod nextcloud;

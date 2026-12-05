@@ -5,7 +5,7 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -48,6 +48,14 @@ pub struct Credential {
     pub expires_ms: i64,
 }
 
+/// What a command or read printed (interface v2); `exit_code` is null when it is unknown.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GateResult {
+    pub exit_code: Option<i32>,
+    pub output: String,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct State {
     pub state: String,
@@ -57,9 +65,11 @@ pub struct State {
     pub decidable_elsewhere: bool,
     #[serde(default)]
     pub credential: Option<Credential>,
+    #[serde(default)]
+    pub result: Option<GateResult>,
 }
 
-const FINAL: &[&str] = &["approved", "denied", "expired"];
+pub const FINAL: &[&str] = &["approved", "denied", "expired"];
 
 pub fn validate(g: &Gate) -> anyhow::Result<()> {
     ensure!(
@@ -150,9 +160,13 @@ pub fn get_request(c: &Connection, id: &str) -> anyhow::Result<Option<Request>> 
 }
 
 pub fn requests(c: &Connection, pending_only: bool) -> anyhow::Result<Vec<Request>> {
-    // Pending ones are all polled; the list for people shows the latest 200.
+    // Pending ones are all polled, except those a call still waits for (`hypergate`); the list for
+    // people shows the latest 200.
     let sql = if pending_only {
-        format!("SELECT {COLUMNS} FROM gate_requests WHERE state='pending' ORDER BY created_ms")
+        format!(
+            "SELECT {COLUMNS} FROM gate_requests WHERE state='pending' AND held_until_ms<={} ORDER BY created_ms",
+            now_ms()
+        )
     } else {
         format!("SELECT {COLUMNS} FROM gate_requests ORDER BY state='pending' DESC, created_ms DESC LIMIT 200")
     };
@@ -195,24 +209,58 @@ pub struct Submission<'a> {
 }
 
 pub async fn submit(g: &Gate, token: &str, s: &Submission<'_>) -> anyhow::Result<String> {
+    let body = json!({
+        "request_id": s.request_id, "company": s.company, "agent": s.agent,
+        "task": {"id": s.task_id, "title": s.task_title}, "action": s.action, "detail": s.detail,
+    });
+    submit_body(g, token, &body).await?.map_err(anyhow::Error::msg)
+}
+
+/// Submits any request body (v1 or v2): `Ok(Ok(gate_id))` when taken, `Ok(Err(error))` when the
+/// gate answered anything else (a stopped HyperGate answers 503: sending it again later would run
+/// it after the owner resumes). `Err`: no answer, so it is not known whether the gate has it.
+pub async fn submit_body(g: &Gate, token: &str, body: &serde_json::Value) -> anyhow::Result<Result<String, String>> {
     let r = http()
         .post(format!("{}/v1/requests", g.url))
         .bearer_auth(token)
-        .json(&json!({
-            "request_id": s.request_id, "company": s.company, "agent": s.agent,
-            "task": {"id": s.task_id, "title": s.task_title}, "action": s.action, "detail": s.detail,
-        }))
+        .json(body)
         .send()
         .await
         .with_context(|| format!("gate {} unreachable", g.name))?;
-    if r.status() != reqwest::StatusCode::CREATED {
-        bail!("{}", error_of(r).await);
+    if !r.status().is_success() {
+        return Ok(Err(error_of(r).await));
     }
     let v: serde_json::Value = r.json().await?;
-    v["gate_id"]
+    Ok(Ok(v["gate_id"]
         .as_str()
         .map(str::to_owned)
-        .context("the gate sent no gate_id")
+        .context("the gate sent no gate_id")?))
+}
+
+/// The gate took request `id`, perhaps on a later try: its id is kept and the request audited once.
+pub fn taken(c: &Connection, id: &str, gate_id: &str, who: Who) -> anyhow::Result<()> {
+    let n = c.execute(
+        "UPDATE gate_requests SET gate_id=?2 WHERE id=?1 AND gate_id=''",
+        params![id, gate_id],
+    )?;
+    if n > 0 {
+        let (gate, action): (String, String) =
+            c.query_row("SELECT gate, action FROM gate_requests WHERE id=?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        super::audit::record(c, who, "gate.request", id, &json!({"gate": gate, "action": action}))?;
+    }
+    Ok(())
+}
+
+/// Resolves the task's gate inbox item once none of its requests is pending.
+pub fn settle_inbox(c: &Connection, task_id: &str) -> anyhow::Result<()> {
+    c.execute(
+        "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='gate' AND resolved_ms IS NULL
+           AND NOT EXISTS(SELECT 1 FROM gate_requests WHERE task_id=?1 AND state='pending')",
+        params![task_id, now_ms()],
+    )?;
+    Ok(())
 }
 
 /// The request's state; `None` if the gate does not know it (404).
@@ -296,7 +344,7 @@ pub fn apply(
         v.put(c, &credential_secret(&req.id), &cr.value, Who::SYSTEM)?;
     }
     let n = c.execute(
-        "UPDATE gate_requests SET state=?2, reason=?3, credential_kind=?4, expires_ms=?5, decided_ms=?6
+        "UPDATE gate_requests SET state=?2, reason=?3, credential_kind=?4, expires_ms=?5, decided_ms=?6, result=?7
          WHERE id=?1 AND state='pending'",
         params![
             req.id,
@@ -304,7 +352,8 @@ pub fn apply(
             s.reason,
             cred.map(|x| &x.kind),
             cred.map(|x| x.expires_ms),
-            now_ms()
+            now_ms(),
+            s.result.as_ref().map(serde_json::to_string).transpose()?
         ],
     )?;
     if n == 0 {
@@ -315,11 +364,7 @@ pub fn apply(
         None => format!("Gate {}: {} {}", req.gate, req.action, s.state),
     };
     store::insert_comment(c, &req.task_id, "system", None, &note)?;
-    c.execute(
-        "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='gate' AND resolved_ms IS NULL
-           AND NOT EXISTS(SELECT 1 FROM gate_requests WHERE task_id=?1 AND state='pending')",
-        params![req.task_id, now_ms()],
-    )?;
+    settle_inbox(c, &req.task_id)?;
     super::audit::record(c, Who::SYSTEM, "gate.final", &req.id, &json!({"state": s.state}))?;
     Ok(Some((req.agent_id.clone(), req.task_id.clone())))
 }
@@ -335,6 +380,7 @@ async fn expire(sched: &Arc<Scheduler>, req: Request, why: &str) -> anyhow::Resu
         reason: Some(why.into()),
         decidable_elsewhere: false,
         credential: None,
+        result: None,
     };
     let wake = sched
         .db()
@@ -355,6 +401,9 @@ async fn expire(sched: &Arc<Scheduler>, req: Request, why: &str) -> anyhow::Resu
 pub async fn refresh(sched: &Arc<Scheduler>, req: Request) -> anyhow::Result<()> {
     if now_ms() - req.created_ms > MAX_PENDING_MS {
         return expire(sched, req, "no decision within 7 days").await;
+    }
+    if req.gate_id.is_empty() {
+        return resubmit(sched, req).await;
     }
     let vault = sched.vault().cloned();
     let (v2, gname) = (vault.clone(), req.gate.clone());
@@ -387,13 +436,48 @@ pub async fn refresh(sched: &Arc<Scheduler>, req: Request) -> anyhow::Result<()>
     Ok(())
 }
 
-/// Requests that never reached their gate (the worker stopped in between), and credentials past
-/// their expiry, are removed.
-fn housekeeping(c: &Connection, vault: Option<&Vault>, now: i64) -> anyhow::Result<()> {
+/// A request with a stored body that the gate may not have (HyperGate): sent again with the same
+/// id, which the gate takes once. A v1 request has no body; `request_approval` is still sending it.
+async fn resubmit(sched: &Arc<Scheduler>, req: Request) -> anyhow::Result<()> {
+    let (vault, gname, id) = (sched.vault().cloned(), req.gate.clone(), req.id.clone());
+    let found = sched
+        .db()
+        .call(move |c| {
+            let body: Option<String> = c
+                .query_row("SELECT body FROM gate_requests WHERE id=?1", [&id], |r| r.get(0))
+                .optional()?
+                .flatten();
+            let Some(body) = body else { return Ok(None) };
+            let gate = get(c, &gname)?;
+            let token = gate.as_ref().map(|g| token(c, vault.as_deref(), g)).transpose()?;
+            Ok(Some((body, gate.zip(token))))
+        })
+        .await?;
+    let Some((body, gate)) = found else { return Ok(()) };
+    let Some((gate, token)) = gate else {
+        return expire(sched, req, "the gate was removed").await;
+    };
+    match submit_body(&gate, &token, &serde_json::from_str(&body)?).await? {
+        Ok(gate_id) => sched.db().call(move |c| taken(c, &req.id, &gate_id, Who::SYSTEM)).await,
+        Err(refusal) => expire(sched, req, &format!("the gate refused it: {refusal}")).await,
+    }
+}
+
+/// Requests that never reached their gate (the worker stopped in between) and cannot be sent
+/// again, and credentials past their expiry, are removed. A HyperGate request whose waiting call
+/// is gone (its hold ran out) is parked.
+pub(super) fn housekeeping(c: &Connection, vault: Option<&Vault>, now: i64) -> anyhow::Result<()> {
     c.execute(
-        "DELETE FROM gate_requests WHERE gate_id='' AND state='pending' AND created_ms<?1",
+        "DELETE FROM gate_requests WHERE gate_id='' AND state='pending' AND body IS NULL AND created_ms<?1",
         [now - 5 * 60_000],
     )?;
+    let stale: Vec<String> = c
+        .prepare("SELECT id FROM gate_requests WHERE state='pending' AND held_until_ms BETWEEN 1 AND ?1")?
+        .query_map([now], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for id in stale {
+        super::hypergate::park(c, &id, None, Who::SYSTEM)?;
+    }
     let expired: Vec<String> = c
         .prepare("SELECT id FROM gate_requests WHERE credential_kind IS NOT NULL AND expires_ms<?1")?
         .query_map([now], |r| r.get(0))?
@@ -418,7 +502,7 @@ pub async fn poll_loop(sched: Arc<Scheduler>) {
             .call(move |c| housekeeping(c, vault.as_deref(), now_ms()))
             .await;
         let pending = sched.db().call(|c| requests(c, true)).await.unwrap_or_default();
-        for req in pending.into_iter().filter(|r| !r.gate_id.is_empty()) {
+        for req in pending {
             if let Err(e) = refresh(&sched, req).await
                 && last_log.is_none_or(|t| t.elapsed() > Duration::from_secs(600))
             {
@@ -505,6 +589,7 @@ pub(crate) mod tests {
                 value: "short-lived".into(),
                 expires_ms: 1_000,
             }),
+            result: None,
         };
         assert!(apply(&c, Some(&vault), &req, &approved).unwrap().is_some());
         let secret = credential_secret(&sent);

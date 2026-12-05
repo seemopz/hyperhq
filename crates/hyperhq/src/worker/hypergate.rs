@@ -1,0 +1,1003 @@
+//! HyperGate (§8.11): `server_read` and `server_run` go to the gate named `hypergate` over
+//! version 2 of `docs/approval-gate-interface.md`. The call waits like `request_sudo`; without a
+//! final state in time the task is parked in the gate machinery (`gates::poll_loop`).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+
+use super::api::{ApiError, ApiResult, WorkerState, db, task_or_404};
+use super::audit::Who;
+use super::gates::{self, Gate};
+use super::mcp::RunCaller;
+use super::scheduler::Scheduler;
+use super::store;
+use crate::db::now_ms;
+use crate::run::outcome::StopReason;
+
+pub const GATE: &str = "hypergate";
+/// The local copy of what runs (`gate_requests.detail`); the gate always gets all of it.
+const DETAIL_MAX: usize = 4000;
+/// How long a decided answer the agent never got is handed out again to the same call; later the
+/// call is a new request.
+const REUSE_MS: i64 = 15 * 60_000;
+/// How long past the wait a call holds its request from the poll loop: longer than the last
+/// submit or state call (15 s client timeout) that starts before the deadline.
+const HOLD_EXTRA: Duration = Duration::from_secs(30);
+
+/// The v2 fields of `server_read`.
+pub fn read_fields(args: &Value) -> ApiResult<Value> {
+    let name = text(args, "name").ok_or_else(|| ApiError::BadRequest("`name` is required".into()))?;
+    let mut fields = json!({"kind": "read", "name": name});
+    match args.get("args") {
+        None | Some(Value::Null) => {}
+        Some(a) if a.as_object().is_some_and(|o| o.values().all(Value::is_string)) => fields["args"] = a.clone(),
+        Some(_) => return Err(ApiError::BadRequest("`args` maps names to text values".into())),
+    }
+    Ok(fields)
+}
+
+/// The v2 fields of `server_run`: exactly one of `command`, `script` or `routine`. A routine is
+/// free, so it takes no free text: its `reason` is not sent.
+pub fn run_fields(args: &Value) -> ApiResult<Value> {
+    let reason = || text(args, "reason").ok_or_else(|| ApiError::BadRequest("`reason` is required".into()));
+    match (text(args, "command"), text(args, "script"), text(args, "routine")) {
+        (None, None, Some(r)) => Ok(json!({"kind": "routine", "name": r})),
+        (Some(c), None, None) => Ok(json!({"kind": "command", "command": c, "reason": reason()?})),
+        (None, Some(s), None) => Ok(json!({"kind": "command", "script": s, "reason": reason()?})),
+        _ => Err(ApiError::BadRequest(
+            "Give exactly one of `command`, `script` or `routine`.".into(),
+        )),
+    }
+}
+
+fn text(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+}
+
+/// `action` and `detail` of the local row: `<kind> on <target>` and what runs.
+fn describe(target: &str, f: &Value) -> (String, String) {
+    let kind = f["kind"].as_str().unwrap_or_default();
+    let name = f["name"].as_str().unwrap_or_default();
+    let detail = match (kind, f["command"].as_str(), f["script"].as_str()) {
+        (_, Some(c), _) => c.to_owned(),
+        (_, _, Some(s)) => format!("script, {} bytes", s.len()),
+        ("read", ..) if f.get("args").is_some() => format!("{name} {}", f["args"]),
+        _ => name.to_owned(),
+    };
+    let mut end = detail.len().min(DETAIL_MAX);
+    while !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    (format!("{kind} on {target}"), detail[..end].to_owned())
+}
+
+/// The agent's `servers`, read only where they matter.
+pub fn servers(c: &Connection, agent_id: &str) -> anyhow::Result<Vec<String>> {
+    Ok(super::agents::doc_of(c, agent_id)?
+        .map(|d| d.front.servers)
+        .unwrap_or_default())
+}
+
+/// What a call finds for its request.
+enum Found {
+    /// Decided, and the agent does not have it yet: handed out again, nothing is sent.
+    Decided(String, Value),
+    /// Sent or to be sent: `gate_id` is `None` until the gate has taken it.
+    Waiting {
+        id: String,
+        body: Value,
+        gate_id: Option<String>,
+    },
+}
+
+/// Submits `fields` for `target` and waits for the outcome, like `request_sudo`. The same call
+/// again, until its answer is delivered (`delivered`), picks up the same request: a request id
+/// reaches the gate once, and what it asks for runs at most once.
+pub async fn request(st: &WorkerState, caller: &RunCaller, target: String, fields: Value) -> ApiResult<Value> {
+    if !caller.may_use_servers() {
+        return Err(ApiError::Forbidden);
+    }
+    let (action, detail) = describe(&target, &fields);
+    // serde_json sorts keys: equal calls give equal keys.
+    let key = json!({"target": target, "fields": fields}).to_string();
+    let held = now_ms() + (st.sudo_wait + HOLD_EXTRA).as_millis() as i64;
+    let (c2, vault, company, a2) = (
+        caller.clone(),
+        st.sched.vault().cloned(),
+        st.company.clone(),
+        action.clone(),
+    );
+    let (gate, token, found) = db(st, move |c| {
+        if !servers(c, &c2.agent_id)?.contains(&target) {
+            return Err(ApiError::Forbidden);
+        }
+        let gate = gates::get(c, GATE)?
+            .ok_or_else(|| ApiError::BadRequest(format!("no approval gate named {GATE} is set up")))?;
+        let token = gates::token(c, vault.as_deref(), &gate).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+        let tx = c.transaction()?;
+        let mut old: Option<(String, String, String, String, Option<i64>)> = tx
+            .query_row(
+                "SELECT id, state, gate_id, body, decided_ms FROM gate_requests
+                 WHERE gate=?1 AND agent_id=?2 AND task_id=?3 AND key=?4 ORDER BY created_ms DESC LIMIT 1",
+                params![GATE, c2.agent_id, c2.task_id, key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        // An old answer is stale: the same call runs again.
+        if let Some((id, .., Some(decided))) = &old
+            && *decided < now_ms() - REUSE_MS
+        {
+            tx.execute("UPDATE gate_requests SET key=NULL WHERE id=?1", [id])?;
+            old = None;
+        }
+        let found = match old {
+            Some((id, state, ..)) if state != "pending" => {
+                let v = answer(&tx, &id)?;
+                Found::Decided(id, v)
+            }
+            Some((id, _, gate_id, body, _)) => {
+                tx.execute(
+                    "UPDATE gate_requests SET held_until_ms=?2 WHERE id=?1",
+                    params![id, held],
+                )?;
+                Found::Waiting {
+                    id,
+                    body: serde_json::from_str(&body).map_err(anyhow::Error::from)?,
+                    gate_id: Some(gate_id).filter(|g| !g.is_empty()),
+                }
+            }
+            None => {
+                let title = task_or_404(&tx, &c2.task_id)?.title;
+                let id = gates::insert(&tx, GATE, &c2.task_id, &c2.agent_id, &a2, &detail)
+                    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+                let mut body = fields;
+                body["request_id"] = json!(id);
+                body["target"] = json!(target);
+                body["company"] = json!(company);
+                body["agent"] = json!(c2.agent_name);
+                body["task"] = json!({"id": c2.task_id, "title": title});
+                tx.execute(
+                    "UPDATE gate_requests SET held_until_ms=?2, key=?3, body=?4 WHERE id=?1",
+                    params![id, held, key, body.to_string()],
+                )?;
+                Found::Waiting {
+                    id,
+                    body,
+                    gate_id: None,
+                }
+            }
+        };
+        tx.commit()?;
+        Ok((gate, token, found))
+    })
+    .await?;
+    let (id, body, gate_id) = match found {
+        Found::Decided(id, v) => return Ok(json!({"text": v, "ack": id})),
+        Found::Waiting { id, body, gate_id } => (id, body, gate_id),
+    };
+    // A task of its own: a dropped connection must not leave the request half sent or half parked.
+    let job = Sent {
+        sched: st.sched.clone(),
+        caller: caller.clone(),
+        gate,
+        token,
+        id,
+        body,
+        gate_id,
+        action,
+    };
+    tokio::spawn(job.run(st.sudo_wait)).await.map_err(anyhow::Error::from)?
+}
+
+/// The answer to a decided request, as the tool returns it.
+fn answer(c: &Connection, id: &str) -> anyhow::Result<Value> {
+    let (state, reason, result): (String, Option<String>, Option<String>) = c.query_row(
+        "SELECT state, reason, result FROM gate_requests WHERE id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let r: Option<gates::GateResult> = result.as_deref().map(serde_json::from_str).transpose()?;
+    let r = r.as_ref();
+    Ok(json!({
+        "state": state, "reason": reason,
+        "exit_code": r.and_then(|r| r.exit_code), "output": r.map(|r| r.output.as_str()),
+        "truncated": r.is_some_and(|r| r.truncated),
+    }))
+}
+
+/// The agent has the answer to `id` (`mcp-stdio` confirmed it, or `get_approval` showed it): the
+/// output is dropped, and the same call is a new request from now on.
+pub fn delivered(c: &Connection, agent_id: &str, task_id: &str, id: &str) -> anyhow::Result<()> {
+    c.execute(
+        "UPDATE gate_requests SET key=NULL, result=NULL
+         WHERE id=?1 AND agent_id=?2 AND task_id=?3 AND gate=?4 AND state<>'pending'",
+        params![id, agent_id, task_id, GATE],
+    )?;
+    Ok(())
+}
+
+/// No call waits for `id` any more: the task is blocked until the gate decides (whose final state
+/// then wakes the agent), and the inbox says where to decide. Only a pending request.
+pub fn park(c: &Connection, id: &str, run: Option<&str>, who: Who) -> anyhow::Result<()> {
+    let n = c.execute(
+        "UPDATE gate_requests SET held_until_ms=0 WHERE id=?1 AND state='pending'",
+        [id],
+    )?;
+    if n == 0 {
+        return Ok(());
+    }
+    let (task, agent, action, closed): (String, String, String, bool) = c.query_row(
+        "SELECT g.task_id, a.name, g.action, t.status IN ('done', 'cancelled')
+         FROM gate_requests g JOIN agents a ON a.id=g.agent_id JOIN tasks t ON t.id=g.task_id WHERE g.id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    if !closed {
+        store::set_task_status(c, who, &task, "blocked")?;
+    }
+    store::upsert_inbox_ref(
+        c,
+        "gate",
+        Some(&task),
+        run,
+        None,
+        &format!("{agent} waits for HyperGate: {action}. Decide in HyperGate's Telegram bot."),
+    )
+}
+
+struct Sent {
+    sched: Arc<Scheduler>,
+    caller: RunCaller,
+    gate: Gate,
+    token: String,
+    id: String,
+    body: Value,
+    gate_id: Option<String>,
+    action: String,
+}
+
+enum Step {
+    Wait,
+    Final(Value),
+    Ended,
+    Parked,
+}
+
+impl Sent {
+    async fn run(mut self, limit: Duration) -> ApiResult<Value> {
+        // From before the submit: the whole call stays within `mcp-stdio`'s 300 s.
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let late = tokio::time::Instant::now() >= deadline;
+            let mut seen = None;
+            // Past the deadline nothing is asked: the hold covers the wait and one last call only.
+            if !late {
+                match &self.gate_id {
+                    None => match gates::submit_body(&self.gate, &self.token, &self.body).await {
+                        Ok(Ok(gate_id)) => {
+                            let (me, id, g) = (self.caller.clone(), self.id.clone(), gate_id.clone());
+                            self.sched
+                                .db()
+                                .call(move |c| gates::taken(c, &id, &g, me.actor().who()))
+                                .await?;
+                            self.gate_id = Some(gate_id);
+                            continue;
+                        }
+                        Ok(Err(refusal)) => {
+                            let (id, task) = (self.id.clone(), self.caller.task_id.clone());
+                            self.sched
+                                .db()
+                                .call(move |c| {
+                                    c.execute("DELETE FROM gate_requests WHERE id=?1 AND state='pending'", [&id])?;
+                                    gates::settle_inbox(c, &task)
+                                })
+                                .await?;
+                            return Err(ApiError::BadRequest(format!(
+                                "HyperGate refused the request: {refusal}"
+                            )));
+                        }
+                        // No answer: sent again with the same id, which the gate takes once.
+                        Err(_) => {}
+                    },
+                    // Not known or not reachable counts as not final yet.
+                    Some(g) => seen = gates::state(&self.gate, &self.token, g).await.ok().flatten(),
+                }
+            }
+            let stopping = self.sched.is_stopping(&self.caller.run_id);
+            let (me, id) = (self.caller.clone(), self.id.clone());
+            let step = self
+                .sched
+                .db()
+                .call(move |c| step(c, &me, &id, seen, late, stopping))
+                .await?;
+            match step {
+                Step::Wait => {}
+                // Kept until `mcp-stdio` confirms the CLI has it (`delivered`).
+                Step::Final(v) => return Ok(json!({"text": v, "ack": self.id})),
+                Step::Ended => return Err(ApiError::Unauthorized),
+                Step::Parked => {
+                    self.sched
+                        .stop_run_soon(self.caller.run_id.clone(), StopReason::WaitingHuman);
+                    let message = format!(
+                        "No decision yet on {}. Stop now: this run ends and you are woken with the decision; read the \
+                         result with get_approval. Do not send the request again.",
+                        self.action
+                    );
+                    return Ok(json!({"text": {"request_id": self.id, "message": message}}));
+                }
+            }
+            let next = deadline.min(tokio::time::Instant::now() + Duration::from_secs(1));
+            tokio::time::sleep_until(next).await;
+        }
+    }
+}
+
+/// Moves a waiting request on, in one transaction. Both ends act only on a row that is still
+/// pending: the poll loop may apply the same final state once the hold has run out.
+fn step(
+    c: &mut Connection,
+    caller: &RunCaller,
+    id: &str,
+    s: Option<gates::State>,
+    late: bool,
+    stopping: bool,
+) -> anyhow::Result<Step> {
+    let tx = c.transaction()?;
+    let alive = !stopping
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1 AND status='running')",
+            [&caller.run_id],
+            |r| r.get::<_, bool>(0),
+        )?;
+    let out = match s.filter(|s| gates::FINAL.contains(&s.state.as_str())) {
+        _ if !alive => {
+            park(&tx, id, Some(&caller.run_id), caller.actor().who())?;
+            Step::Ended
+        }
+        Some(s) => {
+            // Recorded like the poll loop does (comment, inbox, audit); its wake is not needed:
+            // this call hands the answer over.
+            if let Some(req) = gates::get_request(&tx, id)? {
+                gates::apply(&tx, None, &req, &s)?;
+            }
+            Step::Final(answer(&tx, id)?)
+        }
+        None if late => {
+            park(&tx, id, Some(&caller.run_id), caller.actor().who())?;
+            Step::Parked
+        }
+        None => Step::Wait,
+    };
+    tx.commit()?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::run::outcome::StopReason;
+    use crate::worker::gates;
+    use crate::worker::mcp::tests::{
+        Fx, add_admin, call, fx_with, helper_run, human, notified_refs, queued_triggers, task_status, text,
+    };
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::Path;
+    use axum::http::Request;
+    use axum::routing::{get, post};
+    use http_body_util::BodyExt;
+    use rusqlite::params;
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    /// A v2 gate: records every submit, answers it with the next of `answers` (then `201`), and
+    /// every `GET` with `state`.
+    struct FakeGate {
+        seen: Arc<Mutex<Vec<Value>>>,
+        state: Arc<Mutex<Value>>,
+        answers: Arc<Mutex<Vec<(u16, Value)>>>,
+    }
+
+    async fn fake_gate(state: Value) -> (String, FakeGate) {
+        let g = FakeGate {
+            seen: Arc::default(),
+            state: Arc::new(Mutex::new(state)),
+            answers: Arc::default(),
+        };
+        let (s1, s2, a1) = (g.seen.clone(), g.state.clone(), g.answers.clone());
+        let app = Router::new()
+            .route(
+                "/v1/requests",
+                post(move |axum::Json(b): axum::Json<Value>| {
+                    let (s, a) = (s1.clone(), a1.clone());
+                    async move {
+                        s.lock().unwrap().push(b);
+                        let mut a = a.lock().unwrap();
+                        let (code, body) = if a.is_empty() {
+                            (201, json!({"gate_id": "g1", "state": "pending"}))
+                        } else {
+                            a.remove(0)
+                        };
+                        (axum::http::StatusCode::from_u16(code).unwrap(), axum::Json(body))
+                    }
+                }),
+            )
+            .route(
+                "/v1/requests/{id}",
+                get(move |Path(_id): Path<String>| {
+                    let s = s2.clone();
+                    async move { axum::Json(s.lock().unwrap().clone()) }
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await });
+        (url, g)
+    }
+
+    const PENDING: &str = r#"{"state": "pending", "decidable_elsewhere": false}"#;
+
+    fn approved(output: &str) -> Value {
+        json!({"state": "approved", "reason": null, "decidable_elsewhere": false,
+               "result": {"exit_code": 0, "output": output, "truncated": false}})
+    }
+
+    /// Registers the gate `hypergate` and gives `lead` the server `web01`.
+    async fn setup(fx: &Fx, state: Value) -> FakeGate {
+        let (url, g) = fake_gate(state).await;
+        add_admin(fx).await;
+        human(fx, "PUT", "/secrets/HYPERGATE_TOKEN", json!({"value": "t0ken"})).await;
+        human(
+            fx,
+            "PUT",
+            "/gates/hypergate",
+            json!({"name": "hypergate", "url": url, "token_secret": "HYPERGATE_TOKEN"}),
+        )
+        .await;
+        g
+    }
+
+    async fn give_servers(fx: &Fx, agent: &'static str, servers: &[&str]) {
+        let servers: Vec<String> = servers.iter().map(|s| s.to_string()).collect();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| {
+                let id: String = c.query_row("SELECT id FROM agents WHERE name=?1", [agent], |r| r.get(0))?;
+                let mut doc = crate::worker::agents::doc_of(c, &id)?.unwrap();
+                doc.front.servers = servers;
+                c.execute(
+                    "UPDATE agents SET front=?2 WHERE id=?1",
+                    params![id, serde_json::to_string(&doc.front)?],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn tools(fx: &Fx, token: &str) -> Vec<Value> {
+        let req = Request::builder()
+            .uri("/mcp/tools")
+            .header("authorization", format!("Run {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        let v: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        v.as_array().unwrap().clone()
+    }
+
+    async fn tool_names(fx: &Fx, token: &str) -> Vec<String> {
+        tools(fx, token)
+            .await
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    async fn one<T: rusqlite::types::FromSql + Send + 'static>(fx: &Fx, sql: &'static str) -> T {
+        fx.st
+            .sched
+            .db()
+            .call(move |c| Ok(c.query_row(sql, [], |r| r.get(0))?))
+            .await
+            .unwrap()
+    }
+
+    fn has_server_tools(names: &[String]) -> bool {
+        names.iter().any(|n| n == "server_read" || n == "server_run")
+    }
+
+    #[tokio::test]
+    async fn server_tools_need_the_server() {
+        let fx = fx_with(Duration::from_secs(30)).await;
+        let seen = setup(&fx, approved("ok")).await.seen;
+        assert!(!has_server_tools(&tool_names(&fx, &fx.token).await));
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "server_read",
+            json!({"target": "web01", "name": "disk"}),
+        )
+        .await;
+        assert_eq!(v["isError"], true, "{v}");
+
+        give_servers(&fx, "lead", &["web01"]).await;
+        let names = tool_names(&fx, &fx.token).await;
+        assert!(names.contains(&"server_read".to_owned()) && names.contains(&"server_run".to_owned()));
+        for t in tools(&fx, &fx.token).await.iter().filter(|t| t["name"] == "server_run") {
+            assert_eq!(
+                t["inputSchema"]["properties"]["target"]["enum"],
+                json!(["web01"]),
+                "{t}"
+            );
+        }
+        let (_, v) = call(&fx, &fx.token, "server_read", json!({"target": "db01", "name": "disk"})).await;
+        assert_eq!(v["isError"], true, "another target: {v}");
+
+        // A reviewer is not the assignee: a later decision could not wake it.
+        give_servers(&fx, "helper", &["web01"]).await;
+        let reviewer = helper_run(&fx, "review").await;
+        assert!(!has_server_tools(&tool_names(&fx, &reviewer).await));
+        let (_, v) = call(
+            &fx,
+            &reviewer,
+            "server_read",
+            json!({"target": "web01", "name": "disk"}),
+        )
+        .await;
+        assert_eq!(v["isError"], true, "{v}");
+        assert!(seen.lock().unwrap().is_empty(), "nothing was submitted");
+    }
+
+    #[tokio::test]
+    async fn a_quick_answer_comes_back_in_the_call() {
+        let fx = fx_with(Duration::from_secs(30)).await;
+        let seen = setup(&fx, approved("Filesystem 42%")).await.seen;
+        give_servers(&fx, "lead", &["web01"]).await;
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "server_read",
+            json!({"target": "web01", "name": "unit-logs", "args": {"unit": "nginx", "since": "1h"}}),
+        )
+        .await;
+        assert_eq!(v["isError"], false, "{v}");
+        let out: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(out["state"], "approved");
+        assert_eq!(out["exit_code"], 0);
+        assert_eq!(out["output"], "Filesystem 42%");
+        let body = seen.lock().unwrap()[0].clone();
+        assert_eq!(body["kind"], "read");
+        assert_eq!(body["target"], "web01");
+        assert_eq!(body["name"], "unit-logs");
+        assert_eq!(body["args"]["unit"], "nginx");
+        assert_eq!(body["company"], "lab");
+        assert_eq!(body["agent"], "lead");
+        assert_eq!(body["task"]["id"], fx.task.as_str());
+        assert!(body["request_id"].is_string());
+        for absent in ["command", "script", "reason", "action", "detail"] {
+            assert!(body.get(absent).is_none(), "{absent}: {body}");
+        }
+        assert!(v["_meta"][crate::mcp_stdio::ACK].is_string(), "{v}");
+        assert_eq!(one::<i64>(&fx, "SELECT COUNT(*) FROM inbox WHERE kind='gate'").await, 0);
+        assert_ne!(task_status(&fx).await, "blocked");
+    }
+
+    #[tokio::test]
+    async fn server_run_takes_one_of_command_script_or_routine() {
+        let fx = fx_with(Duration::from_secs(30)).await;
+        let seen = setup(&fx, approved("done")).await.seen;
+        give_servers(&fx, "lead", &["web01"]).await;
+        for bad in [
+            json!({"target": "web01", "reason": "r"}),
+            json!({"target": "web01", "command": "id", "script": "id\n", "reason": "r"}),
+            json!({"target": "web01", "command": "id", "routine": "restart-nginx", "reason": "r"}),
+            json!({"target": "web01", "command": "id"}),
+            json!({"target": "web01", "script": "id\n"}),
+        ] {
+            let (_, v) = call(&fx, &fx.token, "server_run", bad.clone()).await;
+            assert_eq!(v["isError"], true, "{bad}: {v}");
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        for good in [
+            json!({"target": "web01", "routine": "restart-nginx", "reason": "ignored"}),
+            json!({"target": "web01", "command": "systemctl restart nginx", "reason": "stuck"}),
+            json!({"target": "web01", "script": "set -e\napt-get update\n", "reason": "updates"}),
+        ] {
+            let (_, v) = call(&fx, &fx.token, "server_run", good.clone()).await;
+            assert_eq!(v["isError"], false, "{good}: {v}");
+        }
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0]["kind"], "routine");
+        assert_eq!(seen[0]["name"], "restart-nginx");
+        assert!(seen[0].get("reason").is_none(), "a free action takes no free text");
+        assert_eq!(seen[1]["kind"], "command");
+        assert_eq!(seen[1]["command"], "systemctl restart nginx");
+        assert_eq!(seen[1]["reason"], "stuck");
+        assert!(seen[1].get("script").is_none());
+        assert_eq!(seen[2]["kind"], "command");
+        assert_eq!(seen[2]["script"], "set -e\napt-get update\n");
+        assert!(seen[2].get("command").is_none());
+    }
+
+    #[tokio::test]
+    async fn no_decision_parks_the_task() {
+        let fx = fx_with(Duration::from_secs(1)).await;
+        let state = setup(&fx, serde_json::from_str(PENDING).unwrap()).await.state;
+        give_servers(&fx, "lead", &["web01"]).await;
+        let mut stopped = fx.st.sched.watch_stop(&fx.run).await;
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "server_run",
+            json!({"target": "web01", "command": "systemctl restart nginx", "reason": "stuck"}),
+        )
+        .await;
+        assert_eq!(v["isError"], false, "{v}");
+        let parked: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert!(parked["message"].as_str().unwrap().contains("No decision yet"), "{v}");
+        assert_eq!(task_status(&fx).await, "blocked");
+        assert_eq!(
+            notified_refs(&fx, "gate").await,
+            [None],
+            "no buttons: HyperGate decides"
+        );
+        let end = tokio::time::timeout(Duration::from_secs(5), stopped.wait_for(Option::is_some)).await;
+        assert_eq!(*end.unwrap().unwrap(), Some(StopReason::WaitingHuman));
+        assert_eq!(one::<i64>(&fx, "SELECT held_until_ms FROM gate_requests").await, 0);
+        assert_eq!(
+            one::<String>(&fx, "SELECT detail FROM gate_requests").await,
+            "systemctl restart nginx"
+        );
+
+        // The poll loop's turn: the owner said yes in HyperGate's bot.
+        *state.lock().unwrap() = approved("restarted");
+        let req = fx
+            .st
+            .sched
+            .db()
+            .call(|c| gates::requests(c, true))
+            .await
+            .unwrap()
+            .remove(0);
+        gates::refresh(&fx.st.sched, req).await.unwrap();
+        assert!(queued_triggers(&fx).await.contains(&"approval".to_owned()), "woken");
+        assert_eq!(
+            one::<i64>(
+                &fx,
+                "SELECT COUNT(*) FROM inbox WHERE kind='gate' AND resolved_ms IS NULL"
+            )
+            .await,
+            0
+        );
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "get_approval",
+            json!({"request_id": parked["request_id"]}),
+        )
+        .await;
+        let out: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(out["state"], "approved", "{out}");
+        assert_eq!(out["result"]["output"], "restarted", "{out}");
+        assert_eq!(out["result"]["exit_code"], 0);
+        assert!(
+            one::<Option<String>>(&fx, "SELECT result FROM gate_requests")
+                .await
+                .is_some(),
+            "kept until the CLI has it"
+        );
+        ack(&fx, &v).await;
+        assert_eq!(
+            one::<Option<String>>(&fx, "SELECT result FROM gate_requests").await,
+            None,
+            "delivered"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_that_ends_leaves_the_request_to_the_poll_loop() {
+        let fx = fx_with(Duration::from_secs(30)).await;
+        setup(&fx, serde_json::from_str(PENDING).unwrap()).await;
+        give_servers(&fx, "lead", &["web01"]).await;
+        let (app_fx, token) = (&fx, fx.token.clone());
+        let asking = call(
+            app_fx,
+            &token,
+            "server_run",
+            json!({"target": "web01", "command": "id", "reason": "r"}),
+        );
+        let ending = async {
+            // Sent and held: the poll loop leaves it to the waiting call.
+            for _ in 0..50 {
+                if one::<i64>(&fx, "SELECT COUNT(*) FROM gate_requests WHERE gate_id<>''").await == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let pending = fx.st.sched.db().call(|c| gates::requests(c, true)).await.unwrap();
+            assert!(pending.is_empty(), "held rows are not polled");
+            let run = fx.run.clone();
+            fx.st
+                .sched
+                .db()
+                .call(move |c| Ok(c.execute("UPDATE runs SET status='finished' WHERE id=?1", [run])?))
+                .await
+                .unwrap();
+        };
+        let ((_, v), ()) = tokio::join!(asking, ending);
+        assert_eq!(v["isError"], true, "{v}");
+        assert_eq!(one::<i64>(&fx, "SELECT held_until_ms FROM gate_requests").await, 0);
+        let pending = fx.st.sched.db().call(|c| gates::requests(c, true)).await.unwrap();
+        assert_eq!(pending.len(), 1, "the poll loop takes it over");
+        assert_eq!(
+            task_status(&fx).await,
+            "blocked",
+            "parked like a call that waited too long"
+        );
+        assert_eq!(open_gate_items(&fx).await, 1);
+    }
+
+    async fn open_gate_items(fx: &Fx) -> i64 {
+        one(
+            fx,
+            "SELECT COUNT(*) FROM inbox WHERE kind='gate' AND resolved_ms IS NULL",
+        )
+        .await
+    }
+
+    /// `mcp-stdio` confirms that the CLI has the result.
+    async fn ack(fx: &Fx, v: &Value) {
+        let id = v["_meta"][crate::mcp_stdio::ACK].as_str().unwrap();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp/ack")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Run {}", fx.token))
+            .body(Body::from(json!({"id": id}).to_string()))
+            .unwrap();
+        let s = fx.app.clone().oneshot(req).await.unwrap().status();
+        assert_eq!(s, axum::http::StatusCode::NO_CONTENT);
+    }
+
+    const DISK: &str = r#"{"target": "web01", "name": "disk"}"#;
+
+    #[tokio::test]
+    async fn an_answer_is_kept_until_the_cli_has_it() {
+        let fx = fx_with(Duration::from_secs(30)).await;
+        let seen = setup(&fx, approved("42%")).await.seen;
+        give_servers(&fx, "lead", &["web01"]).await;
+        let args: Value = serde_json::from_str(DISK).unwrap();
+        let (_, first) = call(&fx, &fx.token, "server_read", args.clone()).await;
+        let (_, again) = call(&fx, &fx.token, "server_read", args.clone()).await;
+        assert_eq!(text(&again), text(&first), "{again}");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "a lost answer is handed out, never run again"
+        );
+        ack(&fx, &again).await;
+        assert_eq!(
+            one::<Option<String>>(&fx, "SELECT result FROM gate_requests").await,
+            None
+        );
+        let (_, v) = call(&fx, &fx.token, "server_read", args).await;
+        assert_eq!(v["isError"], false, "{v}");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "once delivered, the same call asks again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_gate_refuses_and_nothing_is_sent_again() {
+        let fx = fx_with(Duration::from_secs(30)).await;
+        let g = setup(&fx, approved("42%")).await;
+        g.answers
+            .lock()
+            .unwrap()
+            .push((503, json!({"error": "HyperGate is stopped"})));
+        give_servers(&fx, "lead", &["web01"]).await;
+        let (_, v) = call(&fx, &fx.token, "server_read", serde_json::from_str(DISK).unwrap()).await;
+        assert_eq!(v["isError"], true, "{v}");
+        assert!(text(&v).contains("HyperGate is stopped"), "{v}");
+        assert_eq!(g.seen.lock().unwrap().len(), 1, "no replay after a resume");
+        assert_eq!(one::<i64>(&fx, "SELECT COUNT(*) FROM gate_requests").await, 0);
+    }
+
+    /// Points the gate `hypergate` at `url`.
+    async fn point_gate(fx: &Fx, url: &str) {
+        let (s, _) = human(
+            fx,
+            "PUT",
+            "/gates/hypergate",
+            json!({"name": "hypergate", "url": url, "token_secret": "HYPERGATE_TOKEN"}),
+        )
+        .await;
+        assert_eq!(s, axum::http::StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn an_old_undelivered_answer_is_not_handed_out_again() {
+        let fx = fx_with(Duration::from_secs(30)).await;
+        let seen = setup(&fx, approved("42%")).await.seen;
+        give_servers(&fx, "lead", &["web01"]).await;
+        let args: Value = serde_json::from_str(DISK).unwrap();
+        call(&fx, &fx.token, "server_read", args.clone()).await;
+        fx.st
+            .sched
+            .db()
+            .call(|c| Ok(c.execute("UPDATE gate_requests SET decided_ms=decided_ms-16*60000", [])?))
+            .await
+            .unwrap();
+        let (_, v) = call(&fx, &fx.token, "server_read", args).await;
+        assert_eq!(v["isError"], false, "{v}");
+        assert_eq!(seen.lock().unwrap().len(), 2, "asked again");
+        assert_eq!(
+            one::<i64>(&fx, "SELECT COUNT(*) FROM gate_requests WHERE key IS NOT NULL").await,
+            1,
+            "only the new request is found by the next call"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_removes_the_request() {
+        let fx = fx_with(Duration::from_secs(30)).await;
+        let g = setup(&fx, approved("42%")).await;
+        g.answers
+            .lock()
+            .unwrap()
+            .push((400, json!({"error": "unit not listed"})));
+        give_servers(&fx, "lead", &["web01"]).await;
+        let (_, v) = call(&fx, &fx.token, "server_read", serde_json::from_str(DISK).unwrap()).await;
+        assert_eq!(v["isError"], true, "{v}");
+        assert!(text(&v).contains("unit not listed"), "{v}");
+        assert_eq!(one::<i64>(&fx, "SELECT COUNT(*) FROM gate_requests").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_request_the_gate_never_got_is_sent_by_the_poll_loop() {
+        let fx = fx_with(Duration::from_secs(1)).await;
+        let g = setup(&fx, serde_json::from_str(PENDING).unwrap()).await;
+        let url: String = one(&fx, "SELECT url FROM gates WHERE name='hypergate'").await;
+        // Nobody listens there: whether the gate got it is unknown.
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        point_gate(&fx, &dead).await;
+        give_servers(&fx, "lead", &["web01"]).await;
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "server_run",
+            json!({"target": "web01", "command": "id", "reason": "r"}),
+        )
+        .await;
+        assert!(text(&v).contains("No decision yet"), "{v}");
+        assert_eq!(task_status(&fx).await, "blocked");
+        fx.st
+            .sched
+            .db()
+            .call(|c| gates::housekeeping(c, None, crate::db::now_ms() + 6 * 60_000))
+            .await
+            .unwrap();
+        assert_eq!(
+            one::<String>(&fx, "SELECT gate_id FROM gate_requests").await,
+            "",
+            "kept: it can still be sent"
+        );
+        point_gate(&fx, &url).await;
+        *g.state.lock().unwrap() = approved("uid=0");
+        for _ in 0..2 {
+            let req = fx
+                .st
+                .sched
+                .db()
+                .call(|c| gates::requests(c, true))
+                .await
+                .unwrap()
+                .remove(0);
+            gates::refresh(&fx.st.sched, req).await.unwrap();
+        }
+        let seen = g.seen.lock().unwrap().clone();
+        assert!(seen.iter().all(|b| b["request_id"] == seen[0]["request_id"]));
+        assert!(queued_triggers(&fx).await.contains(&"approval".to_owned()), "woken");
+    }
+
+    #[tokio::test]
+    async fn a_hold_that_ran_out_is_parked() {
+        // The worker stopped while a call waited.
+        let fx = fx_with(Duration::from_secs(30)).await;
+        let task = fx.task.clone();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| {
+                let agent: String = c.query_row("SELECT id FROM agents WHERE name='lead'", [], |r| r.get(0))?;
+                let id = gates::insert(c, super::GATE, &task, &agent, "command on web01", "id")?;
+                c.execute(
+                    "UPDATE gate_requests SET gate_id='g1', held_until_ms=1 WHERE id=?1",
+                    [id],
+                )?;
+                gates::housekeeping(c, None, crate::db::now_ms())
+            })
+            .await
+            .unwrap();
+        assert_eq!(task_status(&fx).await, "blocked");
+        assert_eq!(open_gate_items(&fx).await, 1);
+        assert_eq!(one::<i64>(&fx, "SELECT held_until_ms FROM gate_requests").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_call_after_parking_waits_for_the_same_request() {
+        let fx = fx_with(Duration::from_secs(1)).await;
+        let g = setup(&fx, serde_json::from_str(PENDING).unwrap()).await;
+        give_servers(&fx, "lead", &["web01"]).await;
+        let args = json!({"target": "web01", "command": "id", "reason": "r"});
+        call(&fx, &fx.token, "server_run", args.clone()).await;
+        assert_eq!(open_gate_items(&fx).await, 1);
+        // A new run of the agent on the task (a person took the block off).
+        let (token, hash) = crate::auth::new_token();
+        let (run, task) = (fx.run.clone(), fx.task.clone());
+        fx.st
+            .sched
+            .db()
+            .call(move |c| {
+                c.execute("UPDATE runs SET status='finished' WHERE id=?1", [run])?;
+                c.execute("UPDATE tasks SET status='in_progress' WHERE id=?1", [&task])?;
+                let lead: String = c.query_row("SELECT id FROM agents WHERE name='lead'", [], |r| r.get(0))?;
+                let run = crate::worker::store::enqueue_run(c, &lead, &task, "comment", 1, 0)?.unwrap();
+                crate::worker::store::mark_running(c, &run)?;
+                Ok(c.execute("UPDATE runs SET token_hash=?2 WHERE id=?1", params![run, hash])?)
+            })
+            .await
+            .unwrap();
+        *g.state.lock().unwrap() = approved("uid=0");
+        let (_, v) = call(&fx, &token, "server_run", args).await;
+        let out: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(out["output"], "uid=0", "{v}");
+        assert_eq!(g.seen.lock().unwrap().len(), 1, "not sent again");
+        assert_eq!(open_gate_items(&fx).await, 0, "the inbox item is settled");
+    }
+
+    #[tokio::test]
+    async fn request_approval_never_reaches_hypergate() {
+        let fx = fx_with(Duration::from_secs(30)).await;
+        let seen = setup(&fx, approved("ok")).await.seen;
+        for args in [
+            json!({"action": "ssh:web01", "detail": "d"}),
+            json!({"action": "ssh:web01", "detail": "d", "gate": "hypergate"}),
+        ] {
+            let (_, v) = call(&fx, &fx.token, "request_approval", args).await;
+            assert!(text(&v).contains("no such approval gate"), "{v}");
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        let (url, _) = gates::tests::fake_gate().await;
+        human(&fx, "PUT", "/secrets/TORWART_TOKEN", json!({"value": "t0ken"})).await;
+        human(
+            &fx,
+            "PUT",
+            "/gates/torwart",
+            json!({"name": "torwart", "url": url, "token_secret": "TORWART_TOKEN"}),
+        )
+        .await;
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "request_approval",
+            json!({"action": "ssh:web01", "detail": "d"}),
+        )
+        .await;
+        assert_eq!(v["isError"], false, "the only other gate needs no name: {v}");
+    }
+}

@@ -321,6 +321,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/worker/skills.rs` | Skill library; copy an agent's skills into the run's private dir. |
 | `src/worker/grants.rs` | Grants of secrets (everyone, department, agent) and connectors (department, project); `for_run` gives what one run may receive. |
 | `src/worker/gates.rs` | External approval gates (`docs/approval-gate-interface.md`): submit, poll, decide, store credentials. |
+| `src/worker/hypergate.rs` | Server access through HyperGate (§8.11): `server_read` and `server_run` over interface v2, the wait and the park. |
 | `src/worker/mail.rs` | Agent mail drafts and sending them after a person decides. |
 | `src/worker/nextcloud.rs` | Deck board ↔ tasks and WebDAV folder ↔ documents mirror. |
 | `src/worker/notify.rs` | Notification outbox: queue with the inbox item, drain to the front, backoff. |
@@ -1175,6 +1176,51 @@ never go through the runner, whose user and token runs may reach.
   is allowed without asking a person (audit entry `sudo.request` with `"auto": true`), and the runner
   takes one run at a time. If others still run there, a person is asked. It adds no sudoers rule.
 - **Audit**: `sudo.request` and `sudo.done` (exit code, signal and note, never the output).
+
+### 8.11 Server access through HyperGate (`src/worker/hypergate.rs`, design in the `hypergate` repository: `docs/superpowers/specs/2026-12-05-server-access-design.md`)
+
+HyperGate is a separate service on its own VM. It holds the SSH keys of the target servers, sends
+each request to the owner in its own Telegram bot, and runs what was allowed. HyperHQ only asks,
+over version 2 of `docs/approval-gate-interface.md`. The gate must be registered under the
+name `hypergate` (§8.4). HyperHQ cannot approve its requests, and the inbox offers no buttons for them.
+
+- **Who may ask**: an agent with `servers: [web01]` in AGENT.md (each a label like `hosts:`,
+  checked by `grants_beyond`: an editor can give only servers it has or the agent already has),
+  in a run on its own task. Chat, mention, review and triage runs get neither tool, because a later
+  decision could not wake them. A target outside `servers` is refused before anything is sent.
+  The gate cannot tell which agent asked, so its own rules are per target.
+- **Tools**: `server_read(target, name, args?)` (fixed reads, free) and `server_run(target,
+  command | script | routine, reason)`. Exactly one of `command`, `script` or `routine` is given,
+  and `reason` is required except with `routine`. A routine is free, so no free text goes with it.
+  The tool list names the agent's servers as the `target` enum.
+- **The call** finds this agent's request on the task with the same target and fields (`key`) that
+  is still pending or whose answer it does not have yet. Otherwise it inserts a `gate_requests` row
+  (`action` `<kind> on <target>`, `detail` the command, `script, <n> bytes` or the read, cut to
+  4000 bytes, `body` the submit body). It holds the row from the poll loop (`held_until_ms` = now +
+  4 minutes + 30 s), and in a task of its own, so a dropped connection neither loses nor half-parks
+  it, submits and then polls the gate every second. After the deadline it asks nothing more.
+  - **Sending**: any answer other than 2xx is a refusal (a stopped HyperGate answers 503): the row
+    is deleted and the agent gets the gate's `error`, so nothing runs later by itself after the
+    owner resumes. Only a timeout or no connection leaves it unknown whether the gate has it: the
+    same body (same `request_id`) is sent again, by the call and later by the poll loop, and the
+    gate takes it once. Housekeeping never deletes a row that has a `body`; it expires after 7 days.
+  - **A final state in time** is recorded like the poll loop does (comment, inbox settled,
+    `gate.final`) without a wake, and is the tool result (`state`, `reason`, `exit_code`,
+    `output`, `truncated`). Like `request_sudo` the answer stays until `mcp-stdio` confirms that the
+    CLI has it (`POST /mcp/ack`). Until then, and for at most 15 minutes after the decision, the
+    same call returns it again and sends nothing. After that, `key` (and on the ack `result`) is
+    cleared and the same call is a new request.
+  - **Parking**: if nobody decides within the wait, the run ends during it, or the hold runs out
+    because the worker stopped (housekeeping), the hold is cleared, the task is blocked and a `gate`
+    inbox item without a ref is filed. A parked call returns the `request_id`, and the run ends
+    (`WaitingHuman`). The final state then wakes the agent (trigger `approval`). `get_approval`
+    returns `result`, which is cleared once `mcp-stdio` acknowledges that answer.
+  - Both transitions only act on a row that is still `pending`, so the call and the poll loop
+    never apply one final state twice.
+- **`request_approval`** never offers or reaches the gate `hypergate`, so `servers:` cannot be
+  bypassed, and with one other gate that gate still needs no name.
+- **Storage**: `041_gate_hold.sql` adds `held_until_ms`, `result` (JSON), `body` and `key` to
+  `gate_requests`. The output is kept out of the `/gate-requests` list and out of the audit log.
 
 ## 9. Operations internals
 

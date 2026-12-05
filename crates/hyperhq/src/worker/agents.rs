@@ -58,6 +58,9 @@ pub struct Front {
     /// Labels of remote hosts the agent works on (`hosts`); it starts only while one is usable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hosts: Vec<String>,
+    /// Servers the agent may read and run commands on through HyperGate (`server_read`, `server_run`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub servers: Vec<String>,
     /// Label of the remote runner the agent's CLI runs on (`runners`); it never runs on the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_on: Option<String>,
@@ -119,6 +122,7 @@ pub fn front_from(name: &str, model: &str, effort: Option<&str>, config: &AgentC
         skills: vec![],
         secrets: vec![],
         hosts: vec![],
+        servers: vec![],
         run_on: None,
         permissions: BTreeMap::new(),
         limits: config.limits.clone(),
@@ -191,6 +195,11 @@ pub fn validate(doc: &AgentDoc) -> Result<(), String> {
     if let Some(h) = f.hosts.iter().find(|h| !super::hosts::valid_label(h)) {
         return Err(format!(
             "hosts: {h:?} is not a host label (a-z, 0-9 and '-', up to 32 characters)"
+        ));
+    }
+    if let Some(s) = f.servers.iter().find(|s| !super::hosts::valid_label(s)) {
+        return Err(format!(
+            "servers: {s:?} is not a server name (a-z, 0-9 and '-', up to 32 characters)"
         ));
     }
     if let Some(r) = &f.run_on {
@@ -480,6 +489,7 @@ pub fn grants_beyond(editor: &Front, current: Option<&Front>, new: &Front) -> bo
     };
     let new_secret = outside(&new.secrets, &editor.secrets, current.map(|c| c.secrets.as_slice()));
     let new_host = outside(&new.hosts, &editor.hosts, current.map(|c| c.hosts.as_slice()));
+    let new_server = outside(&new.servers, &editor.servers, current.map(|c| c.servers.as_slice()));
     let new_runner =
         new.run_on.is_some() && new.run_on != editor.run_on && current.is_none_or(|c| c.run_on != new.run_on);
     let new_connector = outside(
@@ -524,6 +534,7 @@ pub fn grants_beyond(editor: &Front, current: Option<&Front>, new: &Front) -> bo
         || looser_mode
         || new_secret
         || new_host
+        || new_server
         || new_runner
         || new_connector
         || more_budget
@@ -737,6 +748,29 @@ You are Heimdall, the server operator… (job description = prompt)
                 .unwrap_err()
                 .contains("hosts")
         );
+    }
+
+    #[test]
+    fn servers_field_parses_validates_and_is_guarded() {
+        let doc = parse("---\nname: ops\nmodel: m\nservers: [web01]\n---\n").unwrap();
+        assert_eq!(doc.front.servers, vec!["web01".to_string()]);
+        assert!(
+            parse("---\nname: ops\nmodel: m\nservers: [X]\n---\n")
+                .unwrap_err()
+                .contains("servers")
+        );
+        let f = |md: &str| parse(md).unwrap().front;
+        let lead = f("---\nname: lead\nmodel: m\n---\n");
+        let plain = f("---\nname: ops\nmodel: m\n---\n");
+        let on_web = f("---\nname: ops\nmodel: m\nservers: [web01]\n---\n");
+        assert!(
+            grants_beyond(&lead, Some(&plain), &on_web),
+            "an editor without web01 cannot give it"
+        );
+        assert!(grants_beyond(&lead, None, &on_web));
+        assert!(!grants_beyond(&lead, Some(&on_web), &on_web), "keeping it is fine");
+        let web_lead = f("---\nname: lead\nmodel: m\nservers: [web01]\n---\n");
+        assert!(!grants_beyond(&web_lead, Some(&plain), &on_web));
     }
 
     #[test]
