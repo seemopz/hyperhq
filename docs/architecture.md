@@ -1199,20 +1199,22 @@ name `hypergate` (§8.4). HyperHQ cannot approve its requests, and the inbox off
   4000 bytes, `body` the submit body). It holds the row from the poll loop (`held_until_ms` = now +
   4 minutes + 30 s), and in a task of its own, so a dropped connection neither loses nor half-parks
   it, submits and then polls the gate every second. After the deadline it asks nothing more.
-  - **Sending**: only a 4xx answer is a refusal; the row is deleted and the agent gets the gate's
-    `error`. A timeout, a 5xx or no connection leaves it unknown whether the gate has it: the same
-    body (same `request_id`) is sent again, by the call and later by the poll loop, and the gate
-    takes it once. Housekeeping never deletes a row that has a `body`; it expires after 7 days.
+  - **Sending**: any answer other than 2xx is a refusal (a stopped HyperGate answers 503): the row
+    is deleted and the agent gets the gate's `error`, so nothing runs later by itself after the
+    owner resumes. Only a timeout or no connection leaves it unknown whether the gate has it: the
+    same body (same `request_id`) is sent again, by the call and later by the poll loop, and the
+    gate takes it once. Housekeeping never deletes a row that has a `body`; it expires after 7 days.
   - **A final state in time** is recorded like the poll loop does (comment, inbox settled,
     `gate.final`) without a wake, and is the tool result (`state`, `reason`, `exit_code`,
     `output`, `truncated`). Like `request_sudo` the answer stays until `mcp-stdio` confirms that the
-    CLI has it (`POST /mcp/ack`). Until then the same call returns it again and sends nothing. After
-    that, `key` and `result` are cleared and the same call is a new request.
+    CLI has it (`POST /mcp/ack`). Until then, and for at most 15 minutes after the decision, the
+    same call returns it again and sends nothing. After that, `key` (and on the ack `result`) is
+    cleared and the same call is a new request.
   - **Parking**: if nobody decides within the wait, the run ends during it, or the hold runs out
     because the worker stopped (housekeeping), the hold is cleared, the task is blocked and a `gate`
     inbox item without a ref is filed. A parked call returns the `request_id`, and the run ends
     (`WaitingHuman`). The final state then wakes the agent (trigger `approval`). `get_approval`
-    returns `result` once and then clears it.
+    returns `result`, which is cleared once `mcp-stdio` acknowledges that answer.
   - Both transitions only act on a row that is still `pending`, so the call and the poll loop
     never apply one final state twice.
 - **`request_approval`** never offers or reaches the gate `hypergate`, so `servers:` cannot be

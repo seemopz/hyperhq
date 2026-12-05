@@ -20,6 +20,9 @@ use crate::run::outcome::StopReason;
 pub const GATE: &str = "hypergate";
 /// The local copy of what runs (`gate_requests.detail`); the gate always gets all of it.
 const DETAIL_MAX: usize = 4000;
+/// How long a decided answer the agent never got is handed out again to the same call; later the
+/// call is a new request.
+const REUSE_MS: i64 = 15 * 60_000;
 /// How long past the wait a call holds its request from the poll loop: longer than the last
 /// submit or state call (15 s client timeout) that starts before the deadline.
 const HOLD_EXTRA: Duration = Duration::from_secs(30);
@@ -118,20 +121,27 @@ pub async fn request(st: &WorkerState, caller: &RunCaller, target: String, field
             .ok_or_else(|| ApiError::BadRequest(format!("no approval gate named {GATE} is set up")))?;
         let token = gates::token(c, vault.as_deref(), &gate).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
         let tx = c.transaction()?;
-        let old: Option<(String, String, String, String)> = tx
+        let mut old: Option<(String, String, String, String, Option<i64>)> = tx
             .query_row(
-                "SELECT id, state, gate_id, body FROM gate_requests
+                "SELECT id, state, gate_id, body, decided_ms FROM gate_requests
                  WHERE gate=?1 AND agent_id=?2 AND task_id=?3 AND key=?4 ORDER BY created_ms DESC LIMIT 1",
                 params![GATE, c2.agent_id, c2.task_id, key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
+        // An old answer is stale: the same call runs again.
+        if let Some((id, .., Some(decided))) = &old
+            && *decided < now_ms() - REUSE_MS
+        {
+            tx.execute("UPDATE gate_requests SET key=NULL WHERE id=?1", [id])?;
+            old = None;
+        }
         let found = match old {
             Some((id, state, ..)) if state != "pending" => {
                 let v = answer(&tx, &id)?;
                 Found::Decided(id, v)
             }
-            Some((id, _, gate_id, body)) => {
+            Some((id, _, gate_id, body, _)) => {
                 tx.execute(
                     "UPDATE gate_requests SET held_until_ms=?2 WHERE id=?1",
                     params![id, held],
@@ -292,8 +302,7 @@ impl Sent {
                                 "HyperGate refused the request: {refusal}"
                             )));
                         }
-                        // Not reached, or no answer: sent again with the same id, which the gate
-                        // takes once.
+                        // No answer: sent again with the same id, which the gate takes once.
                         Err(_) => {}
                     },
                     // Not known or not reachable counts as not final yet.
@@ -680,6 +689,13 @@ mod tests {
         assert_eq!(out["state"], "approved", "{out}");
         assert_eq!(out["result"]["output"], "restarted", "{out}");
         assert_eq!(out["result"]["exit_code"], 0);
+        assert!(
+            one::<Option<String>>(&fx, "SELECT result FROM gate_requests")
+                .await
+                .is_some(),
+            "kept until the CLI has it"
+        );
+        ack(&fx, &v).await;
         assert_eq!(
             one::<Option<String>>(&fx, "SELECT result FROM gate_requests").await,
             None,
@@ -783,16 +799,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_submit_is_sent_again_with_the_same_id() {
+    async fn a_stopped_gate_refuses_and_nothing_is_sent_again() {
         let fx = fx_with(Duration::from_secs(30)).await;
         let g = setup(&fx, approved("42%")).await;
-        g.answers.lock().unwrap().push((503, json!({"error": "busy"})));
+        g.answers
+            .lock()
+            .unwrap()
+            .push((503, json!({"error": "HyperGate is stopped"})));
         give_servers(&fx, "lead", &["web01"]).await;
         let (_, v) = call(&fx, &fx.token, "server_read", serde_json::from_str(DISK).unwrap()).await;
+        assert_eq!(v["isError"], true, "{v}");
+        assert!(text(&v).contains("HyperGate is stopped"), "{v}");
+        assert_eq!(g.seen.lock().unwrap().len(), 1, "no replay after a resume");
+        assert_eq!(one::<i64>(&fx, "SELECT COUNT(*) FROM gate_requests").await, 0);
+    }
+
+    /// Points the gate `hypergate` at `url`.
+    async fn point_gate(fx: &Fx, url: &str) {
+        let (s, _) = human(
+            fx,
+            "PUT",
+            "/gates/hypergate",
+            json!({"name": "hypergate", "url": url, "token_secret": "HYPERGATE_TOKEN"}),
+        )
+        .await;
+        assert_eq!(s, axum::http::StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn an_old_undelivered_answer_is_not_handed_out_again() {
+        let fx = fx_with(Duration::from_secs(30)).await;
+        let seen = setup(&fx, approved("42%")).await.seen;
+        give_servers(&fx, "lead", &["web01"]).await;
+        let args: Value = serde_json::from_str(DISK).unwrap();
+        call(&fx, &fx.token, "server_read", args.clone()).await;
+        fx.st
+            .sched
+            .db()
+            .call(|c| Ok(c.execute("UPDATE gate_requests SET decided_ms=decided_ms-16*60000", [])?))
+            .await
+            .unwrap();
+        let (_, v) = call(&fx, &fx.token, "server_read", args).await;
         assert_eq!(v["isError"], false, "{v}");
-        let seen = g.seen.lock().unwrap().clone();
-        assert_eq!(seen.len(), 2);
-        assert_eq!(seen[0]["request_id"], seen[1]["request_id"]);
+        assert_eq!(seen.lock().unwrap().len(), 2, "asked again");
+        assert_eq!(
+            one::<i64>(&fx, "SELECT COUNT(*) FROM gate_requests WHERE key IS NOT NULL").await,
+            1,
+            "only the new request is found by the next call"
+        );
     }
 
     #[tokio::test]
@@ -814,7 +868,13 @@ mod tests {
     async fn a_request_the_gate_never_got_is_sent_by_the_poll_loop() {
         let fx = fx_with(Duration::from_secs(1)).await;
         let g = setup(&fx, serde_json::from_str(PENDING).unwrap()).await;
-        *g.answers.lock().unwrap() = vec![(503, json!({"error": "down"})); 20];
+        let url: String = one(&fx, "SELECT url FROM gates WHERE name='hypergate'").await;
+        // Nobody listens there: whether the gate got it is unknown.
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        point_gate(&fx, &dead).await;
         give_servers(&fx, "lead", &["web01"]).await;
         let (_, v) = call(
             &fx,
@@ -836,7 +896,7 @@ mod tests {
             "",
             "kept: it can still be sent"
         );
-        g.answers.lock().unwrap().clear();
+        point_gate(&fx, &url).await;
         *g.state.lock().unwrap() = approved("uid=0");
         for _ in 0..2 {
             let req = fx

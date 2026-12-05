@@ -5,7 +5,7 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -217,7 +217,8 @@ pub async fn submit(g: &Gate, token: &str, s: &Submission<'_>) -> anyhow::Result
 }
 
 /// Submits any request body (v1 or v2): `Ok(Ok(gate_id))` when taken, `Ok(Err(error))` when the
-/// gate refused it (4xx). `Err` means it is not known whether the gate has it.
+/// gate answered anything else (a stopped HyperGate answers 503: sending it again later would run
+/// it after the owner resumes). `Err`: no answer, so it is not known whether the gate has it.
 pub async fn submit_body(g: &Gate, token: &str, body: &serde_json::Value) -> anyhow::Result<Result<String, String>> {
     let r = http()
         .post(format!("{}/v1/requests", g.url))
@@ -226,11 +227,8 @@ pub async fn submit_body(g: &Gate, token: &str, body: &serde_json::Value) -> any
         .send()
         .await
         .with_context(|| format!("gate {} unreachable", g.name))?;
-    if r.status().is_client_error() {
+    if !r.status().is_success() {
         return Ok(Err(error_of(r).await));
-    }
-    if r.status() != reqwest::StatusCode::CREATED {
-        bail!("{}", error_of(r).await);
     }
     let v: serde_json::Value = r.json().await?;
     Ok(Ok(v["gate_id"]

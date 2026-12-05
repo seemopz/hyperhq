@@ -256,7 +256,7 @@ pub async fn call_tool(State(st): State<Arc<WorkerState>>, caller: RunCaller, Js
     // A result that `mcp-stdio` confirms once the CLI has it (see `sudo`).
     let mut ack = Value::Null;
     let res = match (b.name.as_str(), res) {
-        ("request_sudo" | "server_read" | "server_run", Ok(Value::Object(mut v))) => {
+        ("request_sudo" | "server_read" | "server_run" | "get_approval", Ok(Value::Object(mut v))) => {
             ack = v.remove("ack").unwrap_or_default();
             Ok(v.remove("text").unwrap_or_default())
         }
@@ -852,10 +852,12 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                 // HyperGate's output stays out of `Request`, so the list for people does not carry it.
                 let result: Option<String> =
                     c.query_row("SELECT result FROM gate_requests WHERE id=?1", [&req.id], |r| r.get(0))?;
+                // Cleared (`hypergate::delivered`) once `mcp-stdio` confirms the CLI has it.
+                let mut ack = Value::Null;
                 if let Some(r) = result {
                     out["result"] = serde_json::from_str(&r).map_err(anyhow::Error::from)?;
+                    ack = json!(req.id);
                 }
-                super::hypergate::delivered(c, &c2.agent_id, &c2.task_id, &req.id)?;
                 let live = req.expires_ms.is_some_and(|e| e > crate::db::now_ms());
                 if req.state == "approved" && live
                     && let Some(v) = vault.as_deref()
@@ -882,7 +884,7 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                     out["credential"] = json!({"kind": req.credential_kind, "file": file, "expires_ms": req.expires_ms,
                                                "note": "Read it from the file when you need it; never print it."});
                 }
-                Ok(out)
+                Ok(json!({"text": out, "ack": ack}))
             })
             .await
         }
