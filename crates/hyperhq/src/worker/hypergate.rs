@@ -142,25 +142,44 @@ pub fn session_ssh(
         max_runs: 1,
         paused: false,
     };
-    let cfg = hosts::write_ssh_dir(&private.join(format!("hg-{}", req.id)), &[(s.name.clone(), host, key)])?;
-    Ok(format!("{} {}", hosts::ssh_command(&cfg), s.name))
+    // The run can write its private dir and could plant a link at `hg-<id>`: the files are made
+    // in a sibling no run sees and moved in (a rename replaces a link, it never follows one).
+    let dir = private.join(format!("hg-{}", req.id));
+    let stage = private.with_file_name(format!("hg-stage-{}", crate::db::new_id()));
+    let moved = (|| {
+        let cfg = hosts::write_ssh_files(&stage, &dir, &[(s.name.clone(), host, key)])?;
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(private)?;
+        }
+        // An earlier copy (another answer to the same run); does not follow a link either.
+        let _ = std::fs::remove_dir_all(&dir).or_else(|_| std::fs::remove_file(&dir));
+        std::fs::rename(&stage, &dir)?;
+        anyhow::Ok(cfg)
+    })();
+    if moved.is_err() {
+        let _ = std::fs::remove_dir_all(&stage);
+    }
+    Ok(format!("{} {}", hosts::ssh_command(&moved?), s.name))
 }
 
 /// What the agent learns of an approved session (`session` in the answer and in `get_approval`);
 /// `None` for anything else.
+/// `private` is `None` on a runner's run, which cannot use files on the server.
 pub fn session_answer(
     c: &Connection,
     vault: Option<&Vault>,
     req: &gates::Request,
-    private: &Path,
+    private: Option<&Path>,
     who: Who,
 ) -> Option<Value> {
     if req.state != "approved" || req.credential_kind.as_deref() != Some(SESSION) {
         return None;
     }
-    let ssh = vault
-        .context("this worker has no secret store")
-        .and_then(|v| session_ssh(c, v, req, private, who));
+    let ssh = private
+        .context("a session is used from runs on the server, not on a runner")
+        .and_then(|p| Ok((vault.context("this worker has no secret store")?, p)))
+        .and_then(|(v, p)| session_ssh(c, v, req, p, who));
     Some(match ssh {
         Ok(ssh) => json!({
             "ssh": ssh, "expires_ms": req.expires_ms,
@@ -186,7 +205,7 @@ fn describe(target: &str, f: &Value) -> (String, String) {
         (_, Some(c), _) => c.to_owned(),
         (_, _, Some(s)) => format!("script, {} bytes", s.len()),
         ("read", ..) if f.get("args").is_some() => format!("{name} {}", f["args"]),
-        ("session", ..) => format!("{} minutes with full sudo", f["minutes"]),
+        ("session", ..) => format!("{} minutes with full sudo (in effect root)", f["minutes"]),
         _ => name.to_owned(),
     };
     let mut end = detail.len().min(DETAIL_MAX);
@@ -351,7 +370,7 @@ fn answer(c: &Connection, vault: Option<&Vault>, id: &str, private: &Path, who: 
         "truncated": r.is_some_and(|r| r.truncated),
     });
     if let Some(req) = gates::get_request(c, id)?
-        && let Some(s) = session_answer(c, vault, &req, private, who)
+        && let Some(s) = session_answer(c, vault, &req, Some(private), who)
     {
         v["session"] = s;
     }
@@ -1253,6 +1272,12 @@ mod tests {
             .unwrap()
             .remove(0);
         gates::refresh(&fx.st.sched, req).await.unwrap();
+        // The run can write its private dir: a link planted at the ssh dir's name is not followed.
+        let outside = tempfile::tempdir().unwrap();
+        let private = fx.st.sched.run_private_dir(&fx.run);
+        std::fs::create_dir_all(&private).unwrap();
+        let planted = private.join(format!("hg-{}", parked["request_id"].as_str().unwrap()));
+        std::os::unix::fs::symlink(outside.path(), &planted).unwrap();
         let (_, v) = call(
             &fx,
             &fx.token,
@@ -1260,6 +1285,15 @@ mod tests {
             json!({"request_id": parked["request_id"]}),
         )
         .await;
+        assert_eq!(
+            std::fs::read_dir(outside.path()).unwrap().count(),
+            0,
+            "nothing written through the link"
+        );
+        assert!(
+            std::fs::symlink_metadata(&planted).unwrap().is_dir(),
+            "a real dir in its place"
+        );
         assert!(!text(&v).contains("PRIVATE KEY"), "{v}");
         let out: Value = serde_json::from_str(&text(&v)).unwrap();
         assert_eq!(out["state"], "approved", "{out}");

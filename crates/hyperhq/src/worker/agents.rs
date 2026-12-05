@@ -58,7 +58,7 @@ pub struct Front {
     /// Labels of remote hosts the agent works on (`hosts`); it starts only while one is usable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hosts: Vec<String>,
-    /// Servers the agent may read and run commands on through HyperGate (`server_read`, `server_run`).
+    /// Servers the agent may reach through HyperGate (`server_read`, `server_run`, `server_session`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub servers: Vec<String>,
     /// Label of the remote runner the agent's CLI runs on (`runners`); it never runs on the server.

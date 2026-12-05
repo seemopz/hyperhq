@@ -1229,9 +1229,11 @@ name `hypergate` (§8.4). HyperHQ cannot approve its requests, and the inbox off
   `expires_ms`, the session's end), and at once when the request ends without one (denied,
   expired, refused). On approval the call, or `get_approval` after parking, checks the
   credential's fields strictly (see the interface), then writes `config`, `known_hosts` (the
-  pinned host key) and `key-<name>` (0600) into `<run private dir>/hg-<row id>/` with
-  `hosts::write_ssh_dir` and answers `session: {ssh, expires_ms, note}`; strange values write
-  nothing and answer `session: {error}`. The run's private dir goes when the run ends. The target
+  pinned host key) and `key-<name>` (0600) into `<run private dir>/hg-<row id>/` and answers
+  `session: {ssh, expires_ms, note}`; strange values write nothing and answer `session: {error}`.
+  The run can write its private dir, so the files are made in a sibling no run sees and renamed
+  into place (a planted link is replaced, never followed). `get_approval` on a runner's run gets
+  `session: {error}`. The run's private dir goes when the run ends. The target
   ends the session at its deadline by itself; HyperHQ does not revoke.
 - **`request_approval`** never offers or reaches the gate `hypergate`, so `servers:` cannot be
   bypassed, and with one other gate that gate still needs no name.

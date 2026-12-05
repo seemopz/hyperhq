@@ -872,7 +872,8 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                 }
                 let live = req.expires_ms.is_some_and(|e| e > crate::db::now_ms());
                 // A session hands out an ssh line; its credential is no file of its own.
-                if let Some(s) = super::hypergate::session_answer(c, vault.as_deref(), &req, &private, c2.actor().who()) {
+                let on_server = c2.runner.is_none().then_some(private.as_path());
+                if let Some(s) = super::hypergate::session_answer(c, vault.as_deref(), &req, on_server, c2.actor().who()) {
                     out["session"] = s;
                 } else if req.state == "approved" && live
                     && let Some(v) = vault.as_deref()
@@ -1101,7 +1102,7 @@ async fn request_approval(st: &WorkerState, caller: &RunCaller, args: Value) -> 
     let (c2, vault) = (caller.clone(), st.sched.vault().cloned());
     let (a2, d2) = (action.clone(), detail.clone());
     let (gate, token, id, title) = db(st, move |c| {
-        // HyperGate is reached only through `server_read` and `server_run`, which check `servers`.
+        // HyperGate is reached only through the `server_*` tools, which check `servers`.
         let gates: Vec<_> = super::gates::list(c)?
             .into_iter()
             .filter(|g| g.name != super::hypergate::GATE)

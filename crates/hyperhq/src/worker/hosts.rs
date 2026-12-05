@@ -300,11 +300,17 @@ impl Board {
 /// key). Returns the config's path (paths in it quoted: the data dir may contain spaces). The agent calls `ssh -F <config> <alias>`: OpenSSH finds
 /// `~/.ssh` through the passwd home, not `$HOME`.
 pub fn write_ssh_dir(dir: &Path, entries: &[(String, Host, String)]) -> anyhow::Result<PathBuf> {
+    write_ssh_files(dir, dir, entries)
+}
+
+/// `write_ssh_dir`, but the files are written into `at` and name `dir`, where they are moved
+/// to afterwards.
+pub fn write_ssh_files(at: &Path, dir: &Path, entries: &[(String, Host, String)]) -> anyhow::Result<PathBuf> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(at)?;
     let write = |name: &str, text: &str| -> anyhow::Result<PathBuf> {
-        let path = dir.join(name);
+        let path = at.join(name);
         std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -338,7 +344,8 @@ pub fn write_ssh_dir(dir: &Path, entries: &[(String, Host, String)]) -> anyhow::
         ));
     }
     write("known_hosts", &known)?;
-    write("config", &config)
+    write("config", &config)?;
+    Ok(dir.join("config"))
 }
 
 /// `ssh -F <cfg>` as the value of `GIT_SSH_COMMAND` (run by `sh`) and `RSYNC_RSH` (split by rsync,
