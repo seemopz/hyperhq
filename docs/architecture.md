@@ -1193,20 +1193,32 @@ name `hypergate` (§8.4). HyperHQ cannot approve its requests, and the inbox off
   command | script | routine, reason)`. Exactly one of `command`, `script` or `routine` is given,
   and `reason` is required except with `routine`. A routine is free, so no free text goes with it.
   The tool list names the agent's servers as the `target` enum.
-- **The call** inserts a `gate_requests` row (`action` `<kind> on <target>`, `detail` the command,
-  `script, <n> bytes` or the read, cut to 4000 bytes) with `held_until_ms` = now + 4 minutes + 10 s,
-  then submits and polls the gate every second in a task of its own, so a dropped connection
-  neither loses nor half-parks it. `gates::poll_loop` skips held rows.
-  - A final state in time is the tool result (`state`, `reason`, `exit_code`, `output`,
-    `truncated`). The row is deleted and `gate.final` is audited.
-  - If the run ends during the wait, the hold is cleared and the poll loop takes the request over.
-  - If nobody decides within the wait, the hold is cleared, the task is blocked, a `gate` inbox item
-    without a ref is filed, the call returns the `request_id` and the run ends (`WaitingHuman`). The final state then wakes the agent
-    (trigger `approval`), and `get_approval` returns `result`.
+- **The call** finds this agent's request on the task with the same target and fields (`key`) that
+  is still pending or whose answer it does not have yet. Otherwise it inserts a `gate_requests` row
+  (`action` `<kind> on <target>`, `detail` the command, `script, <n> bytes` or the read, cut to
+  4000 bytes, `body` the submit body). It holds the row from the poll loop (`held_until_ms` = now +
+  4 minutes + 30 s), and in a task of its own, so a dropped connection neither loses nor half-parks
+  it, submits and then polls the gate every second. After the deadline it asks nothing more.
+  - **Sending**: only a 4xx answer is a refusal; the row is deleted and the agent gets the gate's
+    `error`. A timeout, a 5xx or no connection leaves it unknown whether the gate has it: the same
+    body (same `request_id`) is sent again, by the call and later by the poll loop, and the gate
+    takes it once. Housekeeping never deletes a row that has a `body`; it expires after 7 days.
+  - **A final state in time** is recorded like the poll loop does (comment, inbox settled,
+    `gate.final`) without a wake, and is the tool result (`state`, `reason`, `exit_code`,
+    `output`, `truncated`). Like `request_sudo` the answer stays until `mcp-stdio` confirms that the
+    CLI has it (`POST /mcp/ack`). Until then the same call returns it again and sends nothing. After
+    that, `key` and `result` are cleared and the same call is a new request.
+  - **Parking**: if nobody decides within the wait, the run ends during it, or the hold runs out
+    because the worker stopped (housekeeping), the hold is cleared, the task is blocked and a `gate`
+    inbox item without a ref is filed. A parked call returns the `request_id`, and the run ends
+    (`WaitingHuman`). The final state then wakes the agent (trigger `approval`). `get_approval`
+    returns `result` once and then clears it.
   - Both transitions only act on a row that is still `pending`, so the call and the poll loop
     never apply one final state twice.
-- **Storage**: `041_gate_hold.sql` adds `held_until_ms` and `result` (JSON) to `gate_requests`.
-  The output is kept out of the `/gate-requests` list and out of the audit log.
+- **`request_approval`** never offers or reaches the gate `hypergate`, so `servers:` cannot be
+  bypassed, and with one other gate that gate still needs no name.
+- **Storage**: `041_gate_hold.sql` adds `held_until_ms`, `result` (JSON), `body` and `key` to
+  `gate_requests`. The output is kept out of the `/gate-requests` list and out of the audit log.
 
 ## 9. Operations internals
 

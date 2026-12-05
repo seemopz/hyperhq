@@ -40,8 +40,6 @@ pub struct RunCaller {
     pub chat: bool,
     /// The remote runner this run is on; `None` on the server.
     pub runner: Option<String>,
-    /// The agent's `servers`: targets of `server_read` and `server_run`.
-    pub servers: Vec<String>,
 }
 
 /// Whether a run with this trigger only answers a mention.
@@ -61,10 +59,10 @@ impl RunCaller {
         self.runner.as_deref().filter(|_| own_task)
     }
 
-    /// Whether this run gets `server_read` and `server_run`: the agent has `servers`, and the run
-    /// works on its own task (a later decision must be able to wake it).
-    pub(super) fn servers_usable(&self) -> bool {
-        !self.servers.is_empty() && !self.chat && !self.not_assignee()
+    /// Whether this run may get `server_read` and `server_run` (if its agent has `servers`): it
+    /// works on its own task, so a later decision can wake it.
+    pub(super) fn may_use_servers(&self) -> bool {
+        !self.chat && !self.not_assignee()
     }
 
     /// A run on a task that is not its agent's (mention, review, triage): a person's decision
@@ -119,16 +117,11 @@ impl FromRequestParts<Arc<WorkerState>> for RunCaller {
                             chat: r.get::<_, String>(5)? == "chat",
                             runner: r.get(6)?,
                             takes_over: r.get(7)?,
-                            servers: vec![],
                         })
                     },
                 )
                 .optional()?;
-            let Some(mut caller) = caller else { return Ok(None) };
-            caller.servers = agents::doc_of(c, &caller.agent_id)?
-                .map(|d| d.front.servers)
-                .unwrap_or_default();
-            Ok(Some(caller))
+            Ok(caller)
         })
         .await?;
         caller.ok_or(ApiError::Unauthorized)
@@ -212,10 +205,16 @@ pub fn tools() -> Vec<Value> {
     ]
 }
 
-pub async fn list_tools(caller: RunCaller) -> Json<Value> {
+pub async fn list_tools(State(st): State<Arc<WorkerState>>, caller: RunCaller) -> ApiResult<Json<Value>> {
+    let servers = if caller.may_use_servers() {
+        let agent = caller.agent_id.clone();
+        db(&st, move |c| Ok(super::hypergate::servers(c, &agent)?)).await?
+    } else {
+        vec![]
+    };
     let offered = |name: &str| match name {
         "request_sudo" => caller.sudo_runner().is_some(),
-        "server_read" | "server_run" => caller.servers_usable(),
+        "server_read" | "server_run" => !servers.is_empty(),
         "take_over" => caller.takes_over,
         n => !caller.chat || CHAT_TOOLS.contains(&n),
     };
@@ -228,9 +227,9 @@ pub async fn list_tools(caller: RunCaller) -> Json<Value> {
         .iter_mut()
         .filter(|t| t["name"].as_str().is_some_and(|n| n.starts_with("server_")))
     {
-        t["inputSchema"]["properties"]["target"]["enum"] = json!(caller.servers);
+        t["inputSchema"]["properties"]["target"]["enum"] = json!(servers);
     }
-    Json(json!(list))
+    Ok(Json(json!(list)))
 }
 
 #[derive(Deserialize)]
@@ -257,7 +256,7 @@ pub async fn call_tool(State(st): State<Arc<WorkerState>>, caller: RunCaller, Js
     // A result that `mcp-stdio` confirms once the CLI has it (see `sudo`).
     let mut ack = Value::Null;
     let res = match (b.name.as_str(), res) {
-        ("request_sudo", Ok(Value::Object(mut v))) => {
+        ("request_sudo" | "server_read" | "server_run", Ok(Value::Object(mut v))) => {
             ack = v.remove("ack").unwrap_or_default();
             Ok(v.remove("text").unwrap_or_default())
         }
@@ -295,7 +294,16 @@ pub async fn confirm_result(
     caller: RunCaller,
     Json(b): Json<AckBody>,
 ) -> ApiResult<axum::http::StatusCode> {
-    db(&st, move |c| Ok(super::sudo::confirm(c, &caller, &b.id)?)).await?;
+    db(&st, move |c| {
+        super::sudo::confirm(c, &caller, &b.id)?;
+        Ok(super::hypergate::delivered(
+            c,
+            &caller.agent_id,
+            &caller.task_id,
+            &b.id,
+        )?)
+    })
+    .await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -847,6 +855,7 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                 if let Some(r) = result {
                     out["result"] = serde_json::from_str(&r).map_err(anyhow::Error::from)?;
                 }
+                super::hypergate::delivered(c, &c2.agent_id, &c2.task_id, &req.id)?;
                 let live = req.expires_ms.is_some_and(|e| e > crate::db::now_ms());
                 if req.state == "approved" && live
                     && let Some(v) = vault.as_deref()
@@ -1075,7 +1084,11 @@ async fn request_approval(st: &WorkerState, caller: &RunCaller, args: Value) -> 
     let (c2, vault) = (caller.clone(), st.sched.vault().cloned());
     let (a2, d2) = (action.clone(), detail.clone());
     let (gate, token, id, title) = db(st, move |c| {
-        let gates = super::gates::list(c)?;
+        // HyperGate is reached only through `server_read` and `server_run`, which check `servers`.
+        let gates: Vec<_> = super::gates::list(c)?
+            .into_iter()
+            .filter(|g| g.name != super::hypergate::GATE)
+            .collect();
         let gate = match wanted {
             Some(n) => gates.into_iter().find(|g| g.name == n),
             None if gates.len() == 1 => gates.into_iter().next(),

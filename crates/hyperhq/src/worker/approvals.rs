@@ -466,7 +466,7 @@ fn park(c: &Connection, caller: &RunCaller) -> anyhow::Result<()> {
 }
 
 /// Blocks the task until a person decides. A closed task stays closed.
-pub(super) fn block(c: &Connection, caller: &RunCaller) -> anyhow::Result<()> {
+fn block(c: &Connection, caller: &RunCaller) -> anyhow::Result<()> {
     let closed: bool = c.query_row(
         "SELECT status IN ('done', 'cancelled') FROM tasks WHERE id=?1",
         [&caller.task_id],
@@ -1362,7 +1362,6 @@ mod tests {
             triaging: false,
             chat: false,
             runner: None,
-            servers: vec![],
         }
     }
 

@@ -112,4 +112,5 @@ A request that is running reads as `pending`. `POST …/decision` answers `409`.
 ### What HyperHQ does with it
 
 - The agent calls `server_read` or `server_run`. The call polls every second for up to 4 minutes, and a final state comes back as the tool result.
+- A submit without an answer (timeout, `5xx`, no connection) is sent again with the same `request_id` until the gate answers; only a `4xx` is a refusal. The gate must therefore take a repeated `request_id` as the same request.
 - Without a final state in time, the task is blocked, the inbox shows an item without buttons and the run ends. The poll loop then wakes the agent with the final state, and `get_approval` returns its `result`.
