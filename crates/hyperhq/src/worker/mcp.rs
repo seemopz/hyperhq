@@ -40,6 +40,8 @@ pub struct RunCaller {
     pub chat: bool,
     /// The remote runner this run is on; `None` on the server.
     pub runner: Option<String>,
+    /// The agent's `servers`: targets of `server_read` and `server_run`.
+    pub servers: Vec<String>,
 }
 
 /// Whether a run with this trigger only answers a mention.
@@ -91,29 +93,36 @@ impl FromRequestParts<Arc<WorkerState>> for RunCaller {
         // leaked from a run on the server is worth nothing beyond the server.
         let via_front = st.is_front_secret(parts.headers.get("x-hyperhq-front").and_then(|v| v.to_str().ok()));
         let caller = db(st, move |c| {
-            Ok(c.query_row(
-                "SELECT r.id, r.agent_id, a.name, r.task_id, r.trigger, r.kind, r.runner,
+            let caller = c
+                .query_row(
+                    "SELECT r.id, r.agent_id, a.name, r.task_id, r.trigger, r.kind, r.runner,
                    r.trigger IN ('mention', 'mention_retry') AND t.status IS 'done'
                  FROM runs r JOIN agents a ON a.id=r.agent_id LEFT JOIN tasks t ON t.id=r.task_id
                  WHERE r.token_hash=?1 AND r.status='running' AND (r.task_id IS NOT NULL OR r.kind='chat')
                    AND (?2 = 0 OR r.runner IS NOT NULL)",
-                params![hash, via_front],
-                |r| {
-                    Ok(RunCaller {
-                        run_id: r.get(0)?,
-                        agent_id: r.get(1)?,
-                        agent_name: r.get(2)?,
-                        task_id: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                        mentioned: mentioned(&r.get::<_, String>(4)?),
-                        reviewing: r.get::<_, String>(4)? == "review",
-                        triaging: r.get::<_, String>(4)? == "triage",
-                        chat: r.get::<_, String>(5)? == "chat",
-                        runner: r.get(6)?,
-                        takes_over: r.get(7)?,
-                    })
-                },
-            )
-            .optional()?)
+                    params![hash, via_front],
+                    |r| {
+                        Ok(RunCaller {
+                            run_id: r.get(0)?,
+                            agent_id: r.get(1)?,
+                            agent_name: r.get(2)?,
+                            task_id: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                            mentioned: mentioned(&r.get::<_, String>(4)?),
+                            reviewing: r.get::<_, String>(4)? == "review",
+                            triaging: r.get::<_, String>(4)? == "triage",
+                            chat: r.get::<_, String>(5)? == "chat",
+                            runner: r.get(6)?,
+                            takes_over: r.get(7)?,
+                            servers: vec![],
+                        })
+                    },
+                )
+                .optional()?;
+            let Some(mut caller) = caller else { return Ok(None) };
+            caller.servers = agents::doc_of(c, &caller.agent_id)?
+                .map(|d| d.front.servers)
+                .unwrap_or_default();
+            Ok(Some(caller))
         })
         .await?;
         caller.ok_or(ApiError::Unauthorized)

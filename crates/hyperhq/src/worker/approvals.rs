@@ -1362,6 +1362,7 @@ mod tests {
             triaging: false,
             chat: false,
             runner: None,
+            servers: vec![],
         }
     }
 
