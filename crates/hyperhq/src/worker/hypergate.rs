@@ -1,23 +1,32 @@
-//! HyperGate (§8.11): `server_read` and `server_run` go to the gate named `hypergate` over
-//! version 2 of `docs/approval-gate-interface.md`. The call waits like `request_sudo`; without a
-//! final state in time the task is parked in the gate machinery (`gates::poll_loop`).
+//! HyperGate (§8.11): `server_read`, `server_run` and `server_session` go to the gate named
+//! `hypergate` over version 2 of `docs/approval-gate-interface.md`. The call waits like
+//! `request_sudo`; without a final state in time the task is parked in the gate machinery
+//! (`gates::poll_loop`). A session's private key stays here (`key_secret`); the agent gets an
+//! `ssh -F` line (`session_ssh`).
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::{Context, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::api::{ApiError, ApiResult, WorkerState, db, task_or_404};
 use super::audit::Who;
 use super::gates::{self, Gate};
+use super::hosts::{self, Host};
 use super::mcp::RunCaller;
 use super::scheduler::Scheduler;
+use super::secrets::Vault;
 use super::store;
 use crate::db::now_ms;
 use crate::run::outcome::StopReason;
 
 pub const GATE: &str = "hypergate";
+/// The credential kind of an approved session.
+pub const SESSION: &str = "ssh-session";
 /// The local copy of what runs (`gate_requests.detail`); the gate always gets all of it.
 const DETAIL_MAX: usize = 4000;
 /// How long a decided answer the agent never got is handed out again to the same call; later the
@@ -53,6 +62,153 @@ pub fn run_fields(args: &Value) -> ApiResult<Value> {
     }
 }
 
+/// The v2 fields of `server_session`; `request` adds the public key.
+pub fn session_fields(args: &Value) -> ApiResult<Value> {
+    let reason = text(args, "reason").ok_or_else(|| ApiError::BadRequest("`reason` is required".into()))?;
+    let minutes = match args.get("minutes") {
+        None | Some(Value::Null) => 30,
+        Some(m) => m
+            .as_u64()
+            .filter(|m| (1..=120).contains(m))
+            .ok_or_else(|| ApiError::BadRequest("`minutes` is a whole number from 1 to 120".into()))?,
+    };
+    Ok(json!({"kind": "session", "minutes": minutes, "reason": reason}))
+}
+
+/// The secret holding the private key of session request `id`: worker-only
+/// (`gates::is_gate_secret`), gone with the credential or at once without one.
+pub fn key_secret(id: &str) -> String {
+    format!("gate-key:{id}")
+}
+
+/// The longest a session's key and credential are kept, whatever the gate says: 120 minutes and
+/// some slack for the gate's clock (`gates::apply`).
+pub const SESSION_MAX_MS: i64 = 130 * 60_000;
+
+/// What HyperGate hands out for an approved session (`credential.value`). Its `name` is not used:
+/// the ssh alias is the target the agent asked for.
+#[derive(Deserialize)]
+struct SessionCredential {
+    user: String,
+    host: String,
+    port: u16,
+    host_key: String,
+}
+
+/// Writes the ssh files of approved session `req` into `<private>/hg-<id>/` and returns the line
+/// the agent runs commands with: `ssh -F '<cfg>' <target>`. Only while the target is still one of
+/// the agent's servers. The gate's values go into an ssh config, so anything but the expected
+/// shapes is refused before a file is written.
+pub fn session_ssh(
+    c: &Connection,
+    vault: &Vault,
+    req: &gates::Request,
+    private: &Path,
+    who: Who,
+) -> anyhow::Result<String> {
+    ensure!(req.expires_ms.is_some_and(|e| e > now_ms()), "the session has ended");
+    let cred = vault
+        .read(c, &gates::credential_secret(&req.id), who)?
+        .context("the session has ended")?;
+    let body: Option<String> = c.query_row("SELECT body FROM gate_requests WHERE id=?1", [&req.id], |r| r.get(0))?;
+    let target = body
+        .as_deref()
+        .and_then(|b| serde_json::from_str::<Value>(b).ok())
+        .and_then(|b| b["target"].as_str().map(str::to_owned))
+        .context("the request names no server")?;
+    // The alias is an argument of `ssh`: never an option.
+    ensure!(
+        hosts::valid_label(&target) && !target.starts_with('-'),
+        "strange server name {target:?}"
+    );
+    ensure!(
+        servers(c, &req.agent_id)?.contains(&target),
+        "{target} is no longer one of your servers"
+    );
+    let s: SessionCredential = serde_json::from_str(&cred).context("HyperGate's session credential is malformed")?;
+    let hex8 = |h: &str| h.len() == 8 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    ensure!(
+        s.user.strip_prefix("hg-s-").is_some_and(hex8),
+        "HyperGate sent a strange user"
+    );
+    ensure!(
+        !s.host.is_empty()
+            && !s.host.starts_with('-')
+            && s.host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-')),
+        "HyperGate sent a strange host"
+    );
+    ensure!(s.port != 0, "HyperGate sent port 0");
+    ensure!(
+        s.host_key.strip_prefix("ssh-ed25519 ").is_some_and(|k| {
+            !k.is_empty()
+                && k.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        }),
+        "HyperGate sent a strange host key"
+    );
+    let key = vault
+        .read(c, &key_secret(&req.id), who)?
+        .context("the session's key is gone")?;
+    let host = Host {
+        name: target.clone(),
+        target: Some(format!("{}@{}", s.user, s.host)),
+        port: s.port,
+        public_key: None,
+        host_keys: vec![s.host_key],
+        labels: vec![],
+        max_runs: 1,
+        paused: false,
+    };
+    // Made when the run starts and dropped when it ends: never made again here, with a key in it.
+    ensure!(private.is_dir(), "this run has ended");
+    // The run can write its private dir and could plant a link at `hg-<id>`. The files are made in
+    // a sibling no run sees; whatever is at `hg-<id>` is removed first (`remove_dir_all` removes a
+    // link, not what it points to), and the rename fails rather than write through anything
+    // planted since (a link or file: ENOTDIR, a filled dir: ENOTEMPTY).
+    let dir = private.join(format!("hg-{}", req.id));
+    let stage = private.with_file_name(format!("hg-stage-{}", crate::db::new_id()));
+    let moved = (|| {
+        let cfg = hosts::write_ssh_files(&stage, &dir, &[(target.clone(), host, key)])?;
+        let _ = std::fs::remove_dir_all(&dir).or_else(|_| std::fs::remove_file(&dir));
+        std::fs::rename(&stage, &dir)?;
+        anyhow::Ok(cfg)
+    })();
+    if moved.is_err() {
+        let _ = std::fs::remove_dir_all(&stage);
+    }
+    Ok(format!("{} {target}", hosts::ssh_command(&moved?)))
+}
+
+/// What the agent learns of an approved session (`session` in the answer and in `get_approval`);
+/// `None` for anything else.
+/// `private` is `None` for a run that may not use a session: on a runner (the files are on the
+/// server) or not on its own task (`RunCaller::may_use_servers`).
+pub fn session_answer(
+    c: &Connection,
+    vault: Option<&Vault>,
+    req: &gates::Request,
+    private: Option<&Path>,
+    who: Who,
+) -> Option<Value> {
+    if req.state != "approved" || req.credential_kind.as_deref() != Some(SESSION) {
+        return None;
+    }
+    let ssh = private
+        .context("only a run on the server that works on its own task can use a session")
+        .and_then(|p| Ok((vault.context("this worker has no secret store")?, p)))
+        .and_then(|(v, p)| session_ssh(c, v, req, p, who));
+    Some(match ssh {
+        Ok(ssh) => json!({
+            "ssh": ssh, "expires_ms": req.expires_ms,
+            "note": format!("A user with full sudo (in effect root) until expires_ms. Run one command per call: {ssh} '<command>' \
+                     (there is no interactive shell; every command is logged). Never print the key files."),
+        }),
+        Err(e) => json!({"error": format!("{e:#}")}),
+    })
+}
+
 fn text(args: &Value, key: &str) -> Option<String> {
     args.get(key)
         .and_then(Value::as_str)
@@ -68,6 +224,7 @@ fn describe(target: &str, f: &Value) -> (String, String) {
         (_, Some(c), _) => c.to_owned(),
         (_, _, Some(s)) => format!("script, {} bytes", s.len()),
         ("read", ..) if f.get("args").is_some() => format!("{name} {}", f["args"]),
+        ("session", ..) => format!("{} minutes with full sudo (in effect root)", f["minutes"]),
         _ => name.to_owned(),
     };
     let mut end = detail.len().min(DETAIL_MAX);
@@ -98,15 +255,29 @@ enum Found {
 
 /// Submits `fields` for `target` and waits for the outcome, like `request_sudo`. The same call
 /// again, until its answer is delivered (`delivered`), picks up the same request: a request id
-/// reaches the gate once, and what it asks for runs at most once.
+/// reaches the gate once, and what it asks for runs at most once. A session gets a fresh key pair
+/// with its request (kept only if the call makes a new one): the gate gets the public half.
 pub async fn request(st: &WorkerState, caller: &RunCaller, target: String, fields: Value) -> ApiResult<Value> {
-    if !caller.may_use_servers() {
+    let session = fields["kind"] == "session";
+    // A runner's run could not use the ssh files, which are on the server (as for `hosts:`).
+    if !caller.may_use_servers() || (session && caller.runner.is_some()) {
         return Err(ApiError::Forbidden);
     }
     let (action, detail) = describe(&target, &fields);
     // serde_json sorts keys: equal calls give equal keys.
     let key = json!({"target": target, "fields": fields}).to_string();
     let held = now_ms() + (st.sudo_wait + HOLD_EXTRA).as_millis() as i64;
+    let pair = if session {
+        let tmp = st.sched.run_private_dir(&format!("keygen-{}", crate::db::new_id()));
+        let (private, public) = hosts::generate_key(Path::new("ssh-keygen"), &tmp, "hyperhq-session")
+            .await
+            .map_err(ApiError::Internal)?;
+        // The gate takes exactly `ssh-ed25519 <key>`, without the comment.
+        Some((private, public.split_whitespace().take(2).collect::<Vec<_>>().join(" ")))
+    } else {
+        None
+    };
+    let private_dir = st.sched.run_private_dir(&caller.run_id);
     let (c2, vault, company, a2) = (
         caller.clone(),
         st.sched.vault().cloned(),
@@ -138,7 +309,7 @@ pub async fn request(st: &WorkerState, caller: &RunCaller, target: String, field
         }
         let found = match old {
             Some((id, state, ..)) if state != "pending" => {
-                let v = answer(&tx, &id)?;
+                let v = answer(&tx, vault.as_deref(), &id, &private_dir, c2.actor().who())?;
                 Found::Decided(id, v)
             }
             Some((id, _, gate_id, body, _)) => {
@@ -162,6 +333,13 @@ pub async fn request(st: &WorkerState, caller: &RunCaller, target: String, field
                 body["company"] = json!(company);
                 body["agent"] = json!(c2.agent_name);
                 body["task"] = json!({"id": c2.task_id, "title": title});
+                if let Some((private, public)) = pair {
+                    let v = vault
+                        .as_deref()
+                        .ok_or_else(|| ApiError::BadRequest("this worker has no secret store".into()))?;
+                    v.put(&tx, &key_secret(&id), &private, Who::SYSTEM)?;
+                    body["public_key"] = json!(public);
+                }
                 tx.execute(
                     "UPDATE gate_requests SET held_until_ms=?2, key=?3, body=?4 WHERE id=?1",
                     params![id, held, key, body.to_string()],
@@ -195,8 +373,9 @@ pub async fn request(st: &WorkerState, caller: &RunCaller, target: String, field
     tokio::spawn(job.run(st.sudo_wait)).await.map_err(anyhow::Error::from)?
 }
 
-/// The answer to a decided request, as the tool returns it.
-fn answer(c: &Connection, id: &str) -> anyhow::Result<Value> {
+/// The answer to a decided request, as the tool returns it; an approved session's ssh files are
+/// written into `private`, the asking run's private dir.
+fn answer(c: &Connection, vault: Option<&Vault>, id: &str, private: &Path, who: Who) -> anyhow::Result<Value> {
     let (state, reason, result): (String, Option<String>, Option<String>) = c.query_row(
         "SELECT state, reason, result FROM gate_requests WHERE id=?1",
         [id],
@@ -204,11 +383,17 @@ fn answer(c: &Connection, id: &str) -> anyhow::Result<Value> {
     )?;
     let r: Option<gates::GateResult> = result.as_deref().map(serde_json::from_str).transpose()?;
     let r = r.as_ref();
-    Ok(json!({
+    let mut v = json!({
         "state": state, "reason": reason,
         "exit_code": r.and_then(|r| r.exit_code), "output": r.map(|r| r.output.as_str()),
         "truncated": r.is_some_and(|r| r.truncated),
-    }))
+    });
+    if let Some(req) = gates::get_request(c, id)?
+        && let Some(s) = session_answer(c, vault, &req, Some(private), who)
+    {
+        v["session"] = s;
+    }
+    Ok(v)
 }
 
 /// The agent has the answer to `id` (`mcp-stdio` confirmed it, or `get_approval` showed it): the
@@ -295,6 +480,7 @@ impl Sent {
                                 .db()
                                 .call(move |c| {
                                     c.execute("DELETE FROM gate_requests WHERE id=?1 AND state='pending'", [&id])?;
+                                    super::secrets::delete(c, &key_secret(&id), Who::SYSTEM)?;
                                     gates::settle_inbox(c, &task)
                                 })
                                 .await?;
@@ -311,10 +497,14 @@ impl Sent {
             }
             let stopping = self.sched.is_stopping(&self.caller.run_id);
             let (me, id) = (self.caller.clone(), self.id.clone());
+            let (vault, private) = (
+                self.sched.vault().cloned(),
+                self.sched.run_private_dir(&self.caller.run_id),
+            );
             let step = self
                 .sched
                 .db()
-                .call(move |c| step(c, &me, &id, seen, late, stopping))
+                .call(move |c| step(c, vault.as_deref(), &private, &me, &id, seen, late, stopping))
                 .await?;
             match step {
                 Step::Wait => {}
@@ -340,8 +530,11 @@ impl Sent {
 
 /// Moves a waiting request on, in one transaction. Both ends act only on a row that is still
 /// pending: the poll loop may apply the same final state once the hold has run out.
+#[allow(clippy::too_many_arguments)]
 fn step(
     c: &mut Connection,
+    vault: Option<&Vault>,
+    private: &Path,
     caller: &RunCaller,
     id: &str,
     s: Option<gates::State>,
@@ -361,12 +554,12 @@ fn step(
             Step::Ended
         }
         Some(s) => {
-            // Recorded like the poll loop does (comment, inbox, audit); its wake is not needed:
-            // this call hands the answer over.
+            // Recorded like the poll loop does (comment, inbox, audit, a credential); its wake is
+            // not needed: this call hands the answer over.
             if let Some(req) = gates::get_request(&tx, id)? {
-                gates::apply(&tx, None, &req, &s)?;
+                gates::apply(&tx, vault, &req, &s)?;
             }
-            Step::Final(answer(&tx, id)?)
+            Step::Final(answer(&tx, vault, id, private, caller.actor().who())?)
         }
         None if late => {
             park(&tx, id, Some(&caller.run_id), caller.actor().who())?;
@@ -451,6 +644,8 @@ mod tests {
 
     /// Registers the gate `hypergate` and gives `lead` the server `web01`.
     async fn setup(fx: &Fx, state: Value) -> FakeGate {
+        // Made by `process_setup` when the run starts.
+        std::fs::create_dir_all(fx.st.sched.run_private_dir(&fx.run)).unwrap();
         let (url, g) = fake_gate(state).await;
         add_admin(fx).await;
         human(fx, "PUT", "/secrets/HYPERGATE_TOKEN", json!({"value": "t0ken"})).await;
@@ -968,6 +1163,464 @@ mod tests {
         assert_eq!(out["output"], "uid=0", "{v}");
         assert_eq!(g.seen.lock().unwrap().len(), 1, "not sent again");
         assert_eq!(open_gate_items(&fx).await, 0, "the inbox item is settled");
+    }
+
+    /// `server_session` makes its key with `ssh-keygen` from `PATH`, as the code runs it. Without
+    /// one the test is skipped, except on CI, where it fails.
+    fn no_keygen() -> bool {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let found = std::env::split_paths(&path).any(|d| d.join("ssh-keygen").is_file());
+        assert!(found || std::env::var_os("CI").is_none(), "no ssh-keygen on PATH");
+        if !found {
+            eprintln!("skipped: no ssh-keygen on PATH");
+        }
+        !found
+    }
+
+    const HOST_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+
+    fn session(cred: Value, expires_ms: i64) -> Value {
+        json!({"state": "approved", "reason": null, "decidable_elsewhere": false,
+               "credential": {"kind": "ssh-session", "value": cred.to_string(), "expires_ms": expires_ms}})
+    }
+
+    fn cred() -> Value {
+        // The gate's `name` is not used: the alias is the requested target.
+        json!({"name": "-oProxyCommand=x", "user": "hg-s-0a1b2c3d", "host": "192.0.2.7", "port": 22, "host_key": HOST_KEY})
+    }
+
+    fn approved_session() -> Value {
+        session(cred(), crate::db::now_ms() + 30 * 60_000)
+    }
+
+    /// The config file of an `ssh -F '<cfg>' web01` line.
+    fn config_of(ssh: &str) -> std::path::PathBuf {
+        let cfg = ssh
+            .strip_prefix("ssh -F '")
+            .and_then(|s| s.strip_suffix("' web01"))
+            .unwrap_or_else(|| panic!("{ssh}"));
+        cfg.into()
+    }
+
+    async fn key_secrets(fx: &Fx) -> i64 {
+        one(fx, "SELECT COUNT(*) FROM secrets WHERE name LIKE 'gate-key:%'").await
+    }
+
+    #[tokio::test]
+    async fn a_session_hands_over_ssh_not_the_key() {
+        if no_keygen() {
+            return;
+        }
+        let fx = fx_with(Duration::from_secs(30)).await;
+        // Whatever the gate says, HyperHQ keeps the key no longer than a session can last.
+        let seen = setup(&fx, session(cred(), crate::db::now_ms() + 10 * 86_400_000))
+            .await
+            .seen;
+        give_servers(&fx, "lead", &["web01"]).await;
+        assert!(tool_names(&fx, &fx.token).await.contains(&"server_session".to_owned()));
+        for bad in [
+            json!({"target": "web01", "minutes": 0, "reason": "r"}),
+            json!({"target": "web01", "minutes": 121, "reason": "r"}),
+            json!({"target": "web01", "minutes": "10", "reason": "r"}),
+            json!({"target": "web01"}),
+        ] {
+            let (_, v) = call(&fx, &fx.token, "server_session", bad.clone()).await;
+            assert_eq!(v["isError"], true, "{bad}: {v}");
+        }
+        assert!(seen.lock().unwrap().is_empty());
+
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "server_session",
+            json!({"target": "web01", "minutes": 10, "reason": "nginx loops"}),
+        )
+        .await;
+        assert_eq!(v["isError"], false, "{v}");
+        let t = text(&v);
+        assert!(!t.contains("PRIVATE KEY"), "{t}");
+        let out: Value = serde_json::from_str(&t).unwrap();
+        assert_eq!(out["state"], "approved", "{out}");
+        assert!(out["session"]["note"].as_str().unwrap().contains("root"), "{out}");
+        let cfg = config_of(out["session"]["ssh"].as_str().unwrap());
+        let config = std::fs::read_to_string(&cfg).unwrap();
+        assert!(config.contains("User hg-s-0a1b2c3d"), "{config}");
+        assert!(config.contains("HostName 192.0.2.7"), "{config}");
+        let dir = cfg.parent().unwrap();
+        assert!(dir.file_name().unwrap().to_str().unwrap().starts_with("hg-"), "{dir:?}");
+        use std::os::unix::fs::PermissionsExt;
+        let key = dir.join("key-web01");
+        assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(std::fs::read_to_string(&key).unwrap().contains("PRIVATE KEY"));
+        assert!(
+            std::fs::read_to_string(dir.join("known_hosts"))
+                .unwrap()
+                .contains(HOST_KEY)
+        );
+
+        let body = seen.lock().unwrap()[0].clone();
+        assert_eq!(body["kind"], "session");
+        assert_eq!(body["minutes"], 10);
+        assert_eq!(body["reason"], "nginx loops");
+        let public = body["public_key"].as_str().unwrap();
+        let b64 = public.strip_prefix("ssh-ed25519 ").unwrap();
+        assert!(
+            b64.len() == 68 && b64.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/'),
+            "only the two fields the gate takes: {public}"
+        );
+        assert!(!body.to_string().contains("PRIVATE KEY"));
+        assert_eq!(key_secrets(&fx).await, 1, "kept with the credential");
+        let expires: i64 = one(&fx, "SELECT expires_ms FROM gate_requests").await;
+        assert!(expires <= crate::db::now_ms() + 130 * 60_000, "capped");
+        assert_eq!(out["session"]["expires_ms"], expires);
+    }
+
+    #[tokio::test]
+    async fn get_approval_after_parking_writes_the_ssh_dir() {
+        if no_keygen() {
+            return;
+        }
+        let fx = fx_with(Duration::from_secs(1)).await;
+        let g = setup(&fx, serde_json::from_str(PENDING).unwrap()).await;
+        give_servers(&fx, "lead", &["web01"]).await;
+        let args = json!({"target": "web01", "reason": "nginx loops"});
+        let (_, v) = call(&fx, &fx.token, "server_session", args.clone()).await;
+        let parked: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert!(parked["message"].as_str().unwrap().contains("No decision yet"), "{v}");
+        assert_eq!(g.seen.lock().unwrap()[0]["minutes"], 30, "the default");
+        // The same call again picks up the same request and its key.
+        call(&fx, &fx.token, "server_session", args).await;
+        assert_eq!(g.seen.lock().unwrap().len(), 1, "not sent again");
+        assert_eq!(key_secrets(&fx).await, 1);
+
+        *g.state.lock().unwrap() = approved_session();
+        let req = fx
+            .st
+            .sched
+            .db()
+            .call(|c| gates::requests(c, true))
+            .await
+            .unwrap()
+            .remove(0);
+        gates::refresh(&fx.st.sched, req).await.unwrap();
+        // The run can write its private dir: a link planted at the ssh dir's name is not followed.
+        let outside = tempfile::tempdir().unwrap();
+        let private = fx.st.sched.run_private_dir(&fx.run);
+        std::fs::create_dir_all(&private).unwrap();
+        let planted = private.join(format!("hg-{}", parked["request_id"].as_str().unwrap()));
+        std::os::unix::fs::symlink(outside.path(), &planted).unwrap();
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "get_approval",
+            json!({"request_id": parked["request_id"]}),
+        )
+        .await;
+        assert_eq!(
+            std::fs::read_dir(outside.path()).unwrap().count(),
+            0,
+            "nothing written through the link"
+        );
+        assert!(
+            std::fs::symlink_metadata(&planted).unwrap().is_dir(),
+            "a real dir in its place"
+        );
+        assert!(!text(&v).contains("PRIVATE KEY"), "{v}");
+        let out: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert_eq!(out["state"], "approved", "{out}");
+        assert!(out.get("credential").is_none(), "no raw credential file: {out}");
+        let cfg = config_of(out["session"]["ssh"].as_str().unwrap());
+        assert!(std::fs::read_to_string(cfg).unwrap().contains("User hg-s-0a1b2c3d"));
+    }
+
+    /// An approved session request for `target` with credential `value`, made ready by hand, and
+    /// what `session_ssh` makes of it in `private`.
+    async fn session_ssh_of(fx: &Fx, value: String, target: &str, private: &std::path::Path) -> anyhow::Result<String> {
+        let (task, vault, private) = (
+            fx.task.clone(),
+            fx.st.sched.vault().cloned().unwrap(),
+            private.to_owned(),
+        );
+        let body = json!({"kind": "session", "target": target}).to_string();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| {
+                let who = crate::worker::audit::Who::SYSTEM;
+                let agent: String = c.query_row("SELECT id FROM agents WHERE name='lead'", [], |r| r.get(0))?;
+                let id = gates::insert(c, super::GATE, &task, &agent, "session on web01", "30 minutes")?;
+                c.execute(
+                    "UPDATE gate_requests SET state='approved', credential_kind='ssh-session', expires_ms=?2, body=?3
+                     WHERE id=?1",
+                    params![id, crate::db::now_ms() + 3_600_000, body],
+                )?;
+                vault.put(c, &gates::credential_secret(&id), &value, who)?;
+                vault.put(c, &super::key_secret(&id), "KEY", who)?;
+                let req = gates::get_request(c, &id)?.unwrap();
+                Ok(super::session_ssh(c, &vault, &req, &private, who))
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn strange_values_write_nothing() {
+        let fx = fx_with(Duration::from_secs(30)).await;
+        // `-v` is no server name an editor can set, but a target must never become an ssh option.
+        give_servers(&fx, "lead", &["web01", "-v"]).await;
+        let private = fx.st.sched.run_private_dir(&fx.run);
+        std::fs::create_dir_all(&private).unwrap();
+        for (field, value) in [
+            ("user", json!("root")),
+            ("user", json!("hg-s-0A1B2C3D")),
+            ("host", json!("a\nProxyCommand x")),
+            ("host", json!("-oProxyCommand=x")),
+            ("host", json!("")),
+            ("port", json!(0)),
+            ("host_key", json!(format!("{HOST_KEY}\n@cert-authority * {HOST_KEY}"))),
+            ("host_key", json!(format!("ssh-rsa {}", &HOST_KEY[12..]))),
+        ] {
+            let mut c = cred();
+            c[field] = value;
+            let r = session_ssh_of(&fx, c.to_string(), "web01", &private).await;
+            assert!(r.is_err(), "{c}");
+        }
+        assert!(session_ssh_of(&fx, cred().to_string(), "-v", &private).await.is_err());
+        assert!(
+            session_ssh_of(&fx, cred().to_string(), "db01", &private).await.is_err(),
+            "not one of the agent's servers"
+        );
+        let stages = |p: &std::path::Path| {
+            std::fs::read_dir(p.parent().unwrap())
+                .unwrap()
+                .filter(|e| {
+                    e.as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("hg-stage-")
+                })
+                .count()
+        };
+        assert_eq!(std::fs::read_dir(&private).unwrap().count(), 0, "nothing written");
+        assert_eq!(stages(&private), 0);
+
+        // A run that has ended: its private dir is not made again with a key in it.
+        let gone = private.with_file_name("ended-run");
+        assert!(session_ssh_of(&fx, cred().to_string(), "web01", &gone).await.is_err());
+        assert!(!gone.exists());
+        assert_eq!(stages(&private), 0);
+
+        // The expected values do write, under the requested target's name.
+        let ssh = session_ssh_of(&fx, cred().to_string(), "web01", &private)
+            .await
+            .unwrap();
+        assert!(config_of(&ssh).exists(), "{ssh}");
+        assert!(config_of(&ssh).with_file_name("key-web01").exists());
+    }
+
+    #[tokio::test]
+    async fn get_approval_hands_a_session_only_to_runs_that_may_ask() {
+        if no_keygen() {
+            return;
+        }
+        let fx = fx_with(Duration::from_secs(1)).await;
+        let g = setup(&fx, serde_json::from_str(PENDING).unwrap()).await;
+        give_servers(&fx, "lead", &["web01"]).await;
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "server_session",
+            json!({"target": "web01", "reason": "r"}),
+        )
+        .await;
+        let parked: Value = serde_json::from_str(&text(&v)).unwrap();
+        let id = parked["request_id"].clone();
+        *g.state.lock().unwrap() = approved_session();
+        let req = fx
+            .st
+            .sched
+            .db()
+            .call(|c| gates::requests(c, true))
+            .await
+            .unwrap()
+            .remove(0);
+        gates::refresh(&fx.st.sched, req).await.unwrap();
+
+        // The server was taken from the agent.
+        give_servers(&fx, "lead", &[]).await;
+        let (_, v) = call(&fx, &fx.token, "get_approval", json!({"request_id": id})).await;
+        let out: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert!(out["session"]["error"].is_string(), "{out}");
+        assert!(out["session"].get("ssh").is_none(), "{out}");
+        let private = fx.st.sched.run_private_dir(&fx.run);
+        assert_eq!(std::fs::read_dir(&private).unwrap().count(), 0, "nothing written");
+
+        // The same run as a mention run (it reads the trigger on every call).
+        give_servers(&fx, "lead", &["web01"]).await;
+        async fn trigger(fx: &Fx, t: &'static str) {
+            let run = fx.run.clone();
+            fx.st
+                .sched
+                .db()
+                .call(move |c| Ok(c.execute("UPDATE runs SET trigger=?2 WHERE id=?1", params![run, t])?))
+                .await
+                .unwrap();
+        }
+        trigger(&fx, "mention").await;
+        let (_, v) = call(&fx, &fx.token, "get_approval", json!({"request_id": id})).await;
+        let out: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert!(out["session"]["error"].is_string(), "{out}");
+        assert_eq!(std::fs::read_dir(&private).unwrap().count(), 0, "nothing written");
+        trigger(&fx, "assignment").await;
+
+        // The asking run itself still gets it.
+        let (_, v) = call(&fx, &fx.token, "get_approval", json!({"request_id": id})).await;
+        let out: Value = serde_json::from_str(&text(&v)).unwrap();
+        assert!(config_of(out["session"]["ssh"].as_str().unwrap()).exists(), "{out}");
+    }
+
+    #[tokio::test]
+    async fn the_key_goes_with_the_request() {
+        if no_keygen() {
+            return;
+        }
+        let fx = fx_with(Duration::from_secs(1)).await;
+        let g = setup(&fx, approved_session()).await;
+        give_servers(&fx, "lead", &["web01"]).await;
+        async fn refresh(fx: &Fx) {
+            let req = fx
+                .st
+                .sched
+                .db()
+                .call(|c| gates::requests(c, true))
+                .await
+                .unwrap()
+                .remove(0);
+            gates::refresh(&fx.st.sched, req).await.unwrap();
+        }
+
+        // Approved: kept until the credential expires, then gone with it.
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "server_session",
+            json!({"target": "web01", "reason": "a"}),
+        )
+        .await;
+        assert_eq!(v["isError"], false, "{v}");
+        assert_eq!(key_secrets(&fx).await, 1);
+        let vault = fx.st.sched.vault().cloned();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| gates::housekeeping(c, vault.as_deref(), crate::db::now_ms() + 31 * 60_000))
+            .await
+            .unwrap();
+        assert_eq!(key_secrets(&fx).await, 0);
+        assert_eq!(
+            one::<i64>(&fx, "SELECT COUNT(*) FROM secrets WHERE name LIKE 'gate:%'").await,
+            0
+        );
+
+        // Refused by the gate.
+        g.answers
+            .lock()
+            .unwrap()
+            .push((400, json!({"error": "sessions are off"})));
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "server_session",
+            json!({"target": "web01", "reason": "b"}),
+        )
+        .await;
+        assert!(text(&v).contains("sessions are off"), "{v}");
+        assert_eq!(key_secrets(&fx).await, 0, "gone with the refused request");
+
+        // Denied after parking.
+        *g.state.lock().unwrap() = serde_json::from_str(PENDING).unwrap();
+        call(
+            &fx,
+            &fx.token,
+            "server_session",
+            json!({"target": "web01", "reason": "c"}),
+        )
+        .await;
+        assert_eq!(key_secrets(&fx).await, 1);
+        *g.state.lock().unwrap() = json!({"state": "denied", "reason": "no"});
+        refresh(&fx).await;
+        assert_eq!(key_secrets(&fx).await, 0, "gone at once on denied");
+
+        // Expired without a decision (this run is stopping by now: the call ends, the request stays).
+        *g.state.lock().unwrap() = serde_json::from_str(PENDING).unwrap();
+        call(
+            &fx,
+            &fx.token,
+            "server_session",
+            json!({"target": "web01", "reason": "d"}),
+        )
+        .await;
+        assert_eq!(key_secrets(&fx).await, 1);
+        *g.state.lock().unwrap() = json!({"state": "expired"});
+        refresh(&fx).await;
+        assert_eq!(key_secrets(&fx).await, 0, "gone at once on expired");
+    }
+
+    #[tokio::test]
+    async fn a_runner_run_gets_no_session() {
+        let fx = fx_with(Duration::from_secs(30)).await;
+        let seen = setup(&fx, approved_session()).await.seen;
+        give_servers(&fx, "lead", &["web01"]).await;
+        let run = fx.run.clone();
+        fx.st
+            .sched
+            .db()
+            .call(move |c| Ok(c.execute("UPDATE runs SET runner='mac' WHERE id=?1", [run])?))
+            .await
+            .unwrap();
+        let names = tool_names(&fx, &fx.token).await;
+        assert!(names.contains(&"server_run".to_owned()), "{names:?}");
+        assert!(!names.contains(&"server_session".to_owned()), "{names:?}");
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "server_session",
+            json!({"target": "web01", "reason": "r"}),
+        )
+        .await;
+        assert_eq!(v["isError"], true, "{v}");
+        assert!(seen.lock().unwrap().is_empty(), "nothing was submitted");
+        assert_eq!(one::<i64>(&fx, "SELECT COUNT(*) FROM gate_requests").await, 0);
+    }
+
+    #[tokio::test]
+    async fn no_agent_and_no_person_reaches_the_key() {
+        let fx = fx_with(Duration::from_secs(30)).await;
+        add_admin(&fx).await;
+        for name in ["gate-key:x", "gate:x"] {
+            let only = fx
+                .st
+                .sched
+                .db()
+                .call(move |c| crate::worker::secrets::worker_only(c, name))
+                .await
+                .unwrap();
+            assert!(only, "{name}");
+            let (s, _) = human(&fx, "PUT", &format!("/secrets/{name}"), json!({"value": "v"})).await;
+            assert_eq!(s, axum::http::StatusCode::BAD_REQUEST, "{name}");
+            let (s, _) = human(&fx, "DELETE", &format!("/secrets/{name}"), Value::Null).await;
+            assert_eq!(s, axum::http::StatusCode::BAD_REQUEST, "{name}");
+            let (s, v) = human(
+                &fx,
+                "PUT",
+                "/gates/evil",
+                json!({"name": "evil", "url": "http://127.0.0.1:1", "token_secret": name}),
+            )
+            .await;
+            assert_eq!(s, axum::http::StatusCode::BAD_REQUEST, "{name} is no gate token");
+            assert!(v.to_string().contains("reserved"), "{v}");
+        }
     }
 
     #[tokio::test]

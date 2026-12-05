@@ -59,8 +59,8 @@ impl RunCaller {
         self.runner.as_deref().filter(|_| own_task)
     }
 
-    /// Whether this run may get `server_read` and `server_run` (if its agent has `servers`): it
-    /// works on its own task, so a later decision can wake it.
+    /// Whether this run may get `server_read`, `server_run` and (not on a runner) `server_session`
+    /// (if its agent has `servers`): it works on its own task, so a later decision can wake it.
     pub(super) fn may_use_servers(&self) -> bool {
         !self.chat && !self.not_assignee()
     }
@@ -194,6 +194,10 @@ pub fn tools() -> Vec<Value> {
                    "script": {"type": "string", "description": "A bash script, run as root (at most 64 KiB of printable ASCII, tabs and newlines; no secrets)"},
                    "routine": {"type": "string", "description": "The name of a routine command (see the read `routines`)"},
                    "reason": {"type": "string", "description": "Why, for the owner (required with command or script)"}}), &["target"])}),
+        json!({"name": "server_session", "description": "A temporary user with full sudo (in effect root) on one of your servers, for debugging when the steps are not known in advance. The owner decides. For planned changes use server_run with a script. Once approved, run each command as ssh -F '<config>' <server> '<command>' (the exact line comes with the answer); there is no interactive shell.",
+               "inputSchema": schema(json!({"target": {"type": "string", "description": "One of your servers"},
+                   "minutes": {"type": "integer", "minimum": 1, "maximum": 120, "description": "How long (default 30)"},
+                   "reason": {"type": "string", "description": "What you will look into and why, for the owner"}}), &["target", "reason"])}),
         json!({"name": "list_inbox", "description": "Department leads: the tasks waiting in your department's inbox for someone to assign them.",
                "inputSchema": schema(json!({}), &[])}),
         json!({"name": "triage", "description": "Department leads: give a task from your department's inbox to an agent or a person of your department, optionally in one of its projects.",
@@ -215,6 +219,7 @@ pub async fn list_tools(State(st): State<Arc<WorkerState>>, caller: RunCaller) -
     let offered = |name: &str| match name {
         "request_sudo" => caller.sudo_runner().is_some(),
         "server_read" | "server_run" => !servers.is_empty(),
+        "server_session" => !servers.is_empty() && caller.runner.is_none(),
         "take_over" => caller.takes_over,
         n => !caller.chat || CHAT_TOOLS.contains(&n),
     };
@@ -256,7 +261,10 @@ pub async fn call_tool(State(st): State<Arc<WorkerState>>, caller: RunCaller, Js
     // A result that `mcp-stdio` confirms once the CLI has it (see `sudo`).
     let mut ack = Value::Null;
     let res = match (b.name.as_str(), res) {
-        ("request_sudo" | "server_read" | "server_run" | "get_approval", Ok(Value::Object(mut v))) => {
+        (
+            "request_sudo" | "server_read" | "server_run" | "server_session" | "get_approval",
+            Ok(Value::Object(mut v)),
+        ) => {
             ack = v.remove("ack").unwrap_or_default();
             Ok(v.remove("text").unwrap_or_default())
         }
@@ -825,6 +833,10 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             let fields = super::hypergate::run_fields(&args)?;
             super::hypergate::request(st, caller, required(&args, "target")?, fields).await
         }
+        "server_session" => {
+            let fields = super::hypergate::session_fields(&args)?;
+            super::hypergate::request(st, caller, required(&args, "target")?, fields).await
+        }
         "get_approval" => {
             let c2 = caller.clone();
             let vault = st.sched.vault().cloned();
@@ -859,7 +871,12 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
                     ack = json!(req.id);
                 }
                 let live = req.expires_ms.is_some_and(|e| e > crate::db::now_ms());
-                if req.state == "approved" && live
+                // A session hands out an ssh line; its credential is no file of its own.
+                // The same runs as `server_session` (the target is checked by `session_ssh`).
+                let on_server = (c2.runner.is_none() && c2.may_use_servers()).then_some(private.as_path());
+                if let Some(s) = super::hypergate::session_answer(c, vault.as_deref(), &req, on_server, c2.actor().who()) {
+                    out["session"] = s;
+                } else if req.state == "approved" && live
                     && let Some(v) = vault.as_deref()
                     && let Some(cred) = v.read(c, &super::gates::credential_secret(&req.id), c2.actor().who())?
                 {
@@ -1086,7 +1103,7 @@ async fn request_approval(st: &WorkerState, caller: &RunCaller, args: Value) -> 
     let (c2, vault) = (caller.clone(), st.sched.vault().cloned());
     let (a2, d2) = (action.clone(), detail.clone());
     let (gate, token, id, title) = db(st, move |c| {
-        // HyperGate is reached only through `server_read` and `server_run`, which check `servers`.
+        // HyperGate is reached only through the `server_*` tools, which check `servers`.
         let gates: Vec<_> = super::gates::list(c)?
             .into_iter()
             .filter(|g| g.name != super::hypergate::GATE)

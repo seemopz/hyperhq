@@ -321,7 +321,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/worker/skills.rs` | Skill library; copy an agent's skills into the run's private dir. |
 | `src/worker/grants.rs` | Grants of secrets (everyone, department, agent) and connectors (department, project); `for_run` gives what one run may receive. |
 | `src/worker/gates.rs` | External approval gates (`docs/approval-gate-interface.md`): submit, poll, decide, store credentials. |
-| `src/worker/hypergate.rs` | Server access through HyperGate (§8.11): `server_read` and `server_run` over interface v2, the wait and the park. |
+| `src/worker/hypergate.rs` | Server access through HyperGate (§8.11): `server_read`, `server_run` and `server_session` over interface v2, the wait and the park. |
 | `src/worker/mail.rs` | Agent mail drafts and sending them after a person decides. |
 | `src/worker/nextcloud.rs` | Deck board ↔ tasks and WebDAV folder ↔ documents mirror. |
 | `src/worker/notify.rs` | Notification outbox: queue with the inbox item, drain to the front, backoff. |
@@ -1186,12 +1186,15 @@ name `hypergate` (§8.4). HyperHQ cannot approve its requests, and the inbox off
 
 - **Who may ask**: an agent with `servers: [web01]` in AGENT.md (each a label like `hosts:`,
   checked by `grants_beyond`: an editor can give only servers it has or the agent already has),
-  in a run on its own task. Chat, mention, review and triage runs get neither tool, because a later
-  decision could not wake them. A target outside `servers` is refused before anything is sent.
+  in a run on its own task. Chat, mention, review and triage runs get none of the tools, because a
+  later decision could not wake them. Runs on a remote runner get no `server_session`: its ssh files
+  are on the server (as for `hosts:`). A target outside `servers` is refused before anything is sent.
   The gate cannot tell which agent asked, so its own rules are per target.
 - **Tools**: `server_read(target, name, args?)` (fixed reads, free) and `server_run(target,
   command | script | routine, reason)`. Exactly one of `command`, `script` or `routine` is given,
   and `reason` is required except with `routine`. A routine is free, so no free text goes with it.
+  `server_session(target, minutes?, reason)` asks for a temporary user with full sudo (in effect
+  root) for 1–120 minutes (default 30), for debugging when the steps are not known in advance.
   The tool list names the agent's servers as the `target` enum.
 - **The call** finds this agent's request on the task with the same target and fields (`key`) that
   is still pending or whose answer it does not have yet. Otherwise it inserts a `gate_requests` row
@@ -1217,6 +1220,31 @@ name `hypergate` (§8.4). HyperHQ cannot approve its requests, and the inbox off
     returns `result`, which is cleared once `mcp-stdio` acknowledges that answer.
   - Both transitions only act on a row that is still `pending`, so the call and the poll loop
     never apply one final state twice.
+- **Sessions**: a call that makes a new request also makes an ed25519 key pair (`ssh-keygen`).
+  Only the public half (`ssh-ed25519 <key>`, without comment) goes into the body; the private half
+  is the vault secret `gate-key:<row id>`. The `key` of the call is computed without the public
+  key, so the same call again finds the same request (the new pair is dropped). `gate:` and
+  `gate-key:` secrets are worker-only, cannot be set or deleted through the Secrets API, and
+  cannot be a gate's `token_secret`. The key goes with the credential (housekeeping at
+  `expires_ms`, the session's end), and at once when the request ends without one (denied,
+  expired, refused). The stored `expires_ms` of a session credential is at most 130 minutes after
+  the approval is seen (`hypergate::SESSION_MAX_MS`), whatever the gate says. On approval the
+  call, or `get_approval` after parking, checks the credential's fields strictly (see the
+  interface). It writes `config`, `known_hosts` (the pinned host key) and `key-<target>` (0600)
+  into `<run private dir>/hg-<row id>/` and answers `session: {ssh, expires_ms, note}`. The ssh
+  alias is the requested target (from `body`), never the gate's `name`, and never starts with
+  `-`. Strange values write nothing and answer `session: {error}`.
+- **Who gets the files**: only the runs `server_session` accepts (on the server, on their own
+  task) and only while the target is still in the agent's `servers`. A mention, review or triage
+  run, a runner's run, or a run after the server was taken away gets `session: {error}` from
+  `get_approval`. The run's private dir is made when the run starts and dropped when it ends; it is
+  never made again here, so an ended run does not get a key. The run can write its private dir,
+  so the files are made in a sibling no run sees. Whatever the run put at `hg-<row id>` is removed
+  first (a link, not its target), and the rename fails rather than write through anything planted
+  since. The target ends the session at its deadline by itself; HyperHQ does not revoke.
+- **Known limit**: closing or cancelling the task does not remove a session's key or credential;
+  they stay in the vault until the stored `expires_ms` (at most 130 minutes). They are worker-only
+  and handed out only as above.
 - **`request_approval`** never offers or reaches the gate `hypergate`, so `servers:` cannot be
   bypassed, and with one other gate that gate still needs no name.
 - **Storage**: `041_gate_hold.sql` adds `held_until_ms`, `result` (JSON), `body` and `key` to

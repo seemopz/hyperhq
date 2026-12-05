@@ -6044,6 +6044,11 @@ async fn put_secret(
             "a runner's password is set when the runner pairs (hyperhq mac setup)",
         ));
     }
+    if gates::is_gate_secret(&name) {
+        return Err(bad(
+            "an approval gate's credentials and keys are kept by HyperHQ itself",
+        ));
+    }
     let v = vault(&st)?;
     db(&st, move |c| {
         check(c, &actor, Permission::ManageCompany, None)?;
@@ -6066,6 +6071,9 @@ async fn delete_secret(State(st): S, actor: Actor, Path(name): Path<String>) -> 
     }
     if runners::is_password_secret(&name) {
         return Err(bad("a runner's password goes with its runner under Company → Runners"));
+    }
+    if gates::is_gate_secret(&name) {
+        return Err(bad("an approval gate's credentials and keys go with their request"));
     }
     db(&st, move |c| {
         check(c, &actor, Permission::ManageCompany, None)?;
