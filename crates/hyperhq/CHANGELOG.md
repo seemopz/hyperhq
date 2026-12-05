@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.0](https://github.com/seemopz/hyperhq/compare/v0.5.0...v0.6.0) (2026-12-05)
+
+
+### Features
+
+* **gates:** server_read and server_run through HyperGate ([#147](https://github.com/seemopz/hyperhq/issues/147)) ([88603f4](https://github.com/seemopz/hyperhq/commit/88603f463e4a21cb03ab440c246f61649f30ea5b))
+* **gates:** server_session through HyperGate ([#149](https://github.com/seemopz/hyperhq/issues/149)) ([310c899](https://github.com/seemopz/hyperhq/commit/310c899deb4f37542ff140e92d88acc4831262d4))
+
 ## [0.5.0](https://github.com/seemopz/hyperhq/compare/v0.4.0...v0.5.0) (2026-12-02)
 
 
