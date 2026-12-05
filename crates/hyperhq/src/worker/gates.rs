@@ -90,7 +90,8 @@ pub fn validate(g: &Gate) -> anyhow::Result<()> {
     ensure!(
         !super::secrets::WORKER_ONLY_SECRETS.contains(&g.token_secret.as_str())
             && !super::hosts::is_key_secret(&g.token_secret)
-            && !super::runners::is_password_secret(&g.token_secret),
+            && !super::runners::is_password_secret(&g.token_secret)
+            && !is_gate_secret(&g.token_secret),
         "that secret is reserved for another purpose"
     );
     Ok(())
@@ -177,6 +178,12 @@ pub fn requests(c: &Connection, pending_only: bool) -> anyhow::Result<Vec<Reques
 /// The secret holding a request's credential.
 pub fn credential_secret(id: &str) -> String {
     format!("gate:{id}")
+}
+
+/// Whether `name` is a request's credential or a HyperGate session's private key
+/// (`hypergate::key_secret`): kept by the worker, never set, removed or read by anyone else.
+pub fn is_gate_secret(name: &str) -> bool {
+    name.starts_with("gate:") || name.starts_with("gate-key:")
 }
 
 fn http() -> &'static reqwest::Client {
@@ -359,6 +366,10 @@ pub fn apply(
     if n == 0 {
         return Ok(None);
     }
+    // A session's private key is of no use without its credential (denied, expired).
+    if cred.is_none() {
+        super::secrets::delete(c, &super::hypergate::key_secret(&req.id), Who::SYSTEM)?;
+    }
     let note = match &s.reason {
         Some(r) => format!("Gate {}: {} {} ({r})", req.gate, req.action, s.state),
         None => format!("Gate {}: {} {}", req.gate, req.action, s.state),
@@ -486,6 +497,7 @@ pub(super) fn housekeeping(c: &Connection, vault: Option<&Vault>, now: i64) -> a
         if vault.is_some() {
             super::secrets::delete(c, &credential_secret(&id), Who::SYSTEM)?;
         }
+        super::secrets::delete(c, &super::hypergate::key_secret(&id), Who::SYSTEM)?;
         c.execute("UPDATE gate_requests SET credential_kind=NULL WHERE id=?1", [&id])?;
     }
     Ok(())

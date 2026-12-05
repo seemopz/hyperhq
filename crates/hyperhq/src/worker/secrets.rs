@@ -172,13 +172,15 @@ pub const WORKER_ONLY_SECRETS: &[&str] = &[
 
 /// Whether no run may receive `name` by listing it: the fixed worker-only secrets, the Claude
 /// credentials (the worker hands a run exactly one, see `credentials`), every gate's token (an
-/// agent holding it could approve its own requests at the gate) and remote hosts' keys.
+/// agent holding it could approve its own requests at the gate), remote hosts' keys and gate
+/// credentials with HyperGate sessions' private keys.
 pub fn worker_only(c: &Connection, name: &str) -> anyhow::Result<bool> {
     // A remote host's private key reaches only runs that picked that host (`hosts`).
     if WORKER_ONLY_SECRETS.contains(&name)
         || super::credentials::is_credential(name)
         || super::hosts::is_key_secret(name)
         || super::runners::is_password_secret(name)
+        || super::gates::is_gate_secret(name)
     {
         return Ok(true);
     }
