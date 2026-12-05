@@ -321,6 +321,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/worker/skills.rs` | Skill library; copy an agent's skills into the run's private dir. |
 | `src/worker/grants.rs` | Grants of secrets (everyone, department, agent) and connectors (department, project); `for_run` gives what one run may receive. |
 | `src/worker/gates.rs` | External approval gates (`docs/approval-gate-interface.md`): submit, poll, decide, store credentials. |
+| `src/worker/hypergate.rs` | Server access through HyperGate (§8.11): `server_read` and `server_run` over interface v2, the wait and the park. |
 | `src/worker/mail.rs` | Agent mail drafts and sending them after a person decides. |
 | `src/worker/nextcloud.rs` | Deck board ↔ tasks and WebDAV folder ↔ documents mirror. |
 | `src/worker/notify.rs` | Notification outbox: queue with the inbox item, drain to the front, backoff. |
@@ -1175,6 +1176,36 @@ never go through the runner, whose user and token runs may reach.
   is allowed without asking a person (audit entry `sudo.request` with `"auto": true`), and the runner
   takes one run at a time. If others still run there, a person is asked. It adds no sudoers rule.
 - **Audit**: `sudo.request` and `sudo.done` (exit code, signal and note, never the output).
+
+### 8.11 Server access through HyperGate (`src/worker/hypergate.rs`, design in the `hypergate` repository: `docs/superpowers/specs/2026-12-05-server-access-design.md`)
+
+HyperGate is a separate service on its own VM. It holds the SSH keys of the target servers, sends
+each request to the owner in its own Telegram bot, and runs what was allowed. HyperHQ only asks,
+over version 2 of `docs/approval-gate-interface.md`. The gate must be registered under the
+name `hypergate` (§8.4). HyperHQ cannot approve its requests, and the inbox offers no buttons for them.
+
+- **Who may ask**: an agent with `servers: [web01]` in AGENT.md (each a label like `hosts:`,
+  checked by `grants_beyond`: an editor can give only servers it has or the agent already has),
+  in a run on its own task. Chat, mention, review and triage runs get neither tool, because a later
+  decision could not wake them. A target outside `servers` is refused before anything is sent.
+  The gate cannot tell which agent asked, so its own rules are per target.
+- **Tools**: `server_read(target, name, args?)` (fixed reads, free) and `server_run(target,
+  command | script | routine, reason)`. Exactly one of `command`, `script` or `routine` is given,
+  and `reason` is required except with `routine`. A routine is free, so no free text goes with it.
+- **The call** inserts a `gate_requests` row (`action` `<kind> on <target>`, `detail` the command,
+  `script, <n> bytes` or the read, cut to 4000 bytes) with `held_until_ms` = now + 4 minutes + 10 s,
+  then submits and polls the gate every second in a task of its own, so a dropped connection
+  neither loses nor half-parks it. `gates::poll_loop` skips held rows.
+  - A final state in time is the tool result (`state`, `reason`, `exit_code`, `output`,
+    `truncated`). The row is deleted and `gate.final` is audited.
+  - If the run ends during the wait, the hold is cleared and the poll loop takes the request over.
+  - If nobody decides within the wait, the hold is cleared, the task is blocked, a `gate` inbox item
+    without a ref is filed and the run ends (`WaitingHuman`). The final state then wakes the agent
+    (trigger `approval`), and `get_approval` returns `result`.
+  - Both transitions only act on a row that is still `pending`, so the call and the poll loop
+    never apply one final state twice.
+- **Storage**: `041_gate_hold.sql` adds `held_until_ms` and `result` (JSON) to `gate_requests`.
+  The output is kept out of the `/gate-requests` list and out of the audit log.
 
 ## 9. Operations internals
 
