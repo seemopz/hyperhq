@@ -56,8 +56,10 @@ jobs:
       # rustup installs the toolchain pinned in rust-toolchain.toml.
       - run: rustup show active-toolchain
       # After the toolchain step: the cache key includes the installed rustc.
+      # shared-key: the package job restores this cache too (its release build is the same).
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: ci
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -82,6 +84,66 @@ jobs:
       - run: "cargo test -p hyperhq --lib -- sandbox:: runner:: mac::"
       # tests/mac.rs runs `hyperhq mac` against fake tart, ssh, security and sudo.
       - run: cargo test -p hyperhq --test runner --test launcher --test ui --test mac
+
+  # A package of every pull request, laid out like the release one, so `hyperhq-update --pr <n>`
+  # can install it on a host to try (ops/README.md, Pull request builds). Built from the merge with
+  # main, like the tests; the version names the pull request and its head commit, and BUILD lists
+  # the migrations the pull request adds, which hyperhq-update refuses unless told otherwise.
+  package:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    env:
+      PR: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      # Depth 2: the merge commit and its first parent, main.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci
+          save-if: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile && pnpm build
+        working-directory: web
+      - name: Build
+        run: |
+          crate=$(cargo pkgid -p hyperhq | sed 's/.*[#@]//')
+          export HYPERHQ_VERSION="$crate+pr$PR.${HEAD_SHA:0:7}"
+          cargo build --release --locked -p hyperhq
+          test "$(target/release/hyperhq --version)" = "hyperhq $HYPERHQ_VERSION"
+      - name: Package
+        run: |
+          name="hyperhq-pr$PR-x86_64-linux"
+          mkdir -p "dist/$name"
+          cp target/release/hyperhq "dist/$name/"
+          cp -R web/dist "dist/$name/web"
+          cp -R ops "dist/$name/ops"
+          added=$(git diff --name-only --diff-filter=A HEAD^1 HEAD -- crates/hyperhq/src/db/migrations \
+            | sed 's|^crates/hyperhq/src/db/migrations/||' | tr '\n' ' ' | sed 's/ $//')
+          printf 'pr=%s\ncommit=%s\nversion=%s\nmigrations=%s\n' \
+            "$PR" "$HEAD_SHA" "$(target/release/hyperhq --version | sed 's/^hyperhq //')" "$added" \
+            > "dist/$name/BUILD"
+          cat "dist/$name/BUILD"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > SHA256SUMS)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hyperhq-pr-${{ github.event.pull_request.number }}
+          path: |
+            dist/hyperhq-pr${{ github.event.pull_request.number }}-x86_64-linux.tar.gz
+            dist/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: error
 
   audit:
     # Known advisories in Rust dependencies; accepted ones are listed in .cargo/audit.toml.
