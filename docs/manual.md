@@ -474,7 +474,7 @@ Report what you changed and why.
 | `ask_human` | no | `block` (default) or `assume` | `block`: a question ends the run, blocks the task and waits for a person. `assume`: the question is recorded as an assumption and the agent goes on, with its recommended option if it gave options. |
 | `permission_mode` | no | `manual`, `auto` (default) or `bypass` | How much the agent does without a person, see [Permission approvals](#permission-approvals). On the agent's page: **Permission mode** under **allowed without asking**. |
 | `budget.monthly_tokens` | no | number, at least 1 | The agent's monthly token budget. To stop an agent, pause it instead. |
-| `session` | no | `fresh` (default) or `resume` | `resume` continues the agent's previous CLI session on this task, and falls back to a fresh run if that fails. |
+| `session` | no | `resume` (default) or `fresh` | `resume` continues the agent's previous CLI session on this task: a follow-up run gets only the comments posted since its last run, not the whole briefing again. If resuming fails, or the AGENT.md changed since, the run starts fresh with the full briefing. `fresh` starts every run anew. A comment while the agent works on the task never starts a second run: it waits, and all comments until the run ends go to one follow-up run. |
 | `avatar` | no | 1 to 64 characters | Seed of the agent's pixel avatar; without it the name is the seed. **↻ reroll** on the agent's page sets a new one. |
 
 Unknown fields are refused.

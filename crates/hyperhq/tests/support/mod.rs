@@ -352,9 +352,19 @@ pub fn fake_records(task_dir: &Path) -> Vec<Value> {
     let Ok(rd) = std::fs::read_dir(task_dir.join(".fake-claude")) else {
         return vec![];
     };
-    rd.filter_map(|e| {
-        let p = e.ok()?.path();
-        (p.extension()? == "json").then(|| serde_json::from_slice(&std::fs::read(p).ok()?).ok())?
-    })
-    .collect()
+    let mut recs: Vec<(std::time::SystemTime, Value)> = rd
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let p = e.path();
+            if p.extension()? != "json" {
+                return None;
+            }
+            Some((
+                e.metadata().ok()?.modified().ok()?,
+                serde_json::from_slice(&std::fs::read(p).ok()?).ok()?,
+            ))
+        })
+        .collect();
+    recs.sort_by_key(|(t, _)| *t);
+    recs.into_iter().map(|(_, v)| v).collect()
 }

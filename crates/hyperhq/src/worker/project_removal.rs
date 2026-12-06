@@ -208,6 +208,7 @@ pub async fn clean_files(layout: &Layout, id: &str, contents: Contents, left: &L
             layout.task_dir(t),
             files::dir(layout, t),
             layout.company_dir.join("staging").join(t),
+            layout.company_dir.join("sessions").join(t),
             layout.project_results(id).join(t),
             layout.project_results("_none").join(t),
         ] {

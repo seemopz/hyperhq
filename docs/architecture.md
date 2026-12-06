@@ -159,6 +159,7 @@ data_dir/                                  0751 hyperhq            ── front
         ├── projects/<project-id>/results/<task-id>/   results kept after cleanup ("_none" without project)
         ├── chats/<chat-id>/               working folder of a live chat
         ├── agents/<agent-id>/memory/      Claude Code auto-memory of one agent (rw in its runs)
+        ├── sessions/<task-id>/<agent-id>/ 0700  CLI transcripts kept between sandboxed runs for resume (never mounted)
         └── templates/<source-id>.git      bare clones of agent template sources
 ```
 
@@ -296,8 +297,8 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `src/run/supervisor.rs` | Spawns the process group, writes the briefing, reads stdout line by line (capped), watchdog, stop escalation, stderr tail. |
 | `src/run/outcome.rs` | `StopReason`, `RunReport`, `Outcome` and `decide()`. |
 | `src/run/retry.rs` | Per-agent retry policy (backoff or fixed attempts). |
-| `src/run/resume.rs` | Optional `session: resume` and its fall-back to a fresh run. |
-| `src/run/briefing.rs` | The capped briefing (why, task, last comments) and trigger notes. |
+| `src/run/resume.rs` | Session resume (the default for task runs, `session: fresh` opts out), keeping transcripts between sandboxed runs, and the fall-back to a fresh run. |
+| `src/run/briefing.rs` | The capped briefing (why, task, last comments), the follow-up prompt of a resumed run (new comments only) and trigger notes. |
 
 ### Worker
 
@@ -515,12 +516,20 @@ recommended one, else it is the first. Otherwise only its text is asked.
   agent_comment, agent_mention,          │                                                     │
   dependency_done, children_done,        └────── requeue: retry / rate_limit_resume / ─────────┘
   review, approval, reopened, routine,           resume_after_shutdown / recovered /
-  triage, …)                                     resume_fallback / mention_retry
+  triage, …)                                     mention_retry; a failed resume: same trigger
 ```
 
-- `store::enqueue_run` (`src/worker/store.rs:461`) inserts a `queued` run unless one is already
+- `store::enqueue_run` (`src/worker/store.rs`) inserts a `queued` run unless one is already
   queued for the same agent and task; a queued run is upgraded to `review`/`approval`/`triage` when
   such a wake arrives, because those allow more.
+- **One run per agent and task** (spec §6.4): `tick` never starts a queued run while the same
+  agent has a running run on the same task, whatever `per_agent` allows. A wake during a run (a
+  comment, an answer, …) therefore waits in the one queued run, which folds every further wake,
+  and starts after the running run has finished. That run resumes the session and is given every
+  comment posted since the session's last run began (§6.3, step 7), so three comments make one
+  follow-up run that sees all three. If the running run closed the task (`done` by the agent
+  itself) while a person's `comment` wake waited, the waiting run opens the task again with a
+  system comment instead of being skipped (`closed_since`); a task a person closed stays closed.
 - `not_runnable` (`src/worker/scheduler.rs:1185`) is checked when the run starts: done/cancelled
   tasks run only for `review` (done ones also for a person's `mention`, whose agent may then
   `take_over`); a non-assignee runs only for mention/review/triage triggers; a blocked
@@ -650,8 +659,20 @@ name); with the fallback key the subscription stays first.
    connectors (personal agents get only their own; `connectors::for_run`), with `secret:NAME`
    and `Bearer secret:NAME` values resolved: a granted connector carries its secrets, they need no grant of their own.
    Missing and ungranted connectors file a `connector_missing` inbox item.
-7. **Resume**: with `session: resume` in AGENT.md, the last successful session of this agent on this
-   task is passed as `--resume` (`src/run/resume.rs:16`).
+7. **Resume** (`src/run/resume.rs`, the default; `session: fresh` in AGENT.md turns it off): the
+   last successful session of this agent on this task is passed as `--resume`, and the briefing is
+   replaced by a follow-up prompt (`briefing::follow_up`): the task status, the trigger and every
+   comment since that session's last run started, without the agent's own, plus the trigger notes.
+   A run starts fresh with the full briefing instead when there is no such session, the agent's
+   AGENT.md got a revision since that run started (as Paperclip does on a changed config), the
+   session already failed to resume once (a `resume_failed` run with that `resumed_from`), the run
+   goes to a remote runner (its transcript would stay on the Mac and is not uploaded yet), or, in
+   the sandbox, the transcript was not kept. In the sandbox the CLI's config dir lives in the run's
+   private dir and goes with it, so after a successful run the worker copies its
+   `claude-config/projects/` (folders and regular files only, `O_NOFOLLOW`, at most 256 MiB, else
+   nothing is kept) to `sessions/<task>/<agent>/`, and copies it into the next run's config dir
+   before the CLI starts. Without the sandbox the CLI keeps its transcripts in its own config dir.
+   Kept sessions are removed with the task folder and when a project's tasks are deleted.
 8. **Command** (`src/adapter/claude.rs:12`):
    `claude -p --output-format stream-json --verbose --model M --effort E --permission-mode P
    --setting-sources project --strict-mcp-config --append-system-prompt-file P [--resume S]
@@ -737,7 +758,7 @@ and ignored.
 | `interrupted` | shutdown stop | requeue now (`resume_after_shutdown`) |
 | `stopped` | stop by a person / reassignment | nothing |
 | `waiting_human` | `ask_human`, `approve`, the `permission_denied` hook, `request_approval`, `propose_plan` ended the run, or a failure after the run asked a person | nothing (the tool already blocked the task and filed the inbox item) |
-| `resume_failed` | a resumed run failed | fresh run queued (`resume_fallback`), not a failure |
+| `resume_failed` | a resumed run failed | fresh run queued at once with the same trigger and the full briefing; not a failure, and that session is not resumed again |
 
 Usage (`tokens`, `cost_usd`, `model`, `session_id`) is recorded for every outcome; tokens are the
 larger of the `result` figure and what was streamed (`RunReport::charged_tokens`). After every run

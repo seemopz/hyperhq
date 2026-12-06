@@ -1154,10 +1154,17 @@ impl Scheduler {
             .await?;
         let mut per_agent: HashMap<String, u32> = HashMap::new();
         let mut per_kind: HashMap<String, u32> = HashMap::new();
+        // One run per agent and task, like one conversation (spec §6.4): a wake that arrives while
+        // the agent works on the task waits in its queued run, which folds every further wake, and
+        // starts once the running one has ended.
+        let mut busy: HashSet<(String, String)> = HashSet::new();
         // An open chat must not block the agent's task work, so only task runs count per agent.
         for r in &running {
             if r.kind != "chat" {
                 *per_agent.entry(r.agent_id.clone()).or_default() += 1;
+            }
+            if let Some(t) = &r.task_id {
+                busy.insert((r.agent_id.clone(), t.clone()));
             }
             *per_kind.entry(r.kind.clone()).or_default() += 1;
         }
@@ -1170,6 +1177,11 @@ impl Scheduler {
             };
             if (run.kind != "chat" && per_agent.get(&run.agent_id).copied().unwrap_or(0) >= self.cfg.limits.per_agent)
                 || per_kind.get(&run.kind).copied().unwrap_or(0) >= pool
+            {
+                continue;
+            }
+            if let Some(t) = &run.task_id
+                && busy.contains(&(run.agent_id.clone(), t.clone()))
             {
                 continue;
             }
@@ -1262,6 +1274,9 @@ impl Scheduler {
             if run.kind != "chat" {
                 *per_agent.entry(run.agent_id.clone()).or_default() += 1;
             }
+            if let Some(t) = &run.task_id {
+                busy.insert((run.agent_id.clone(), t.clone()));
+            }
             *per_kind.entry(run.kind.clone()).or_default() += 1;
             self.start(run).await;
             started += 1;
@@ -1349,19 +1364,33 @@ impl Scheduler {
             .task_id
             .clone()
             .ok_or_else(|| anyhow::anyhow!("task run without task"))?;
-        let (agent_id, tid, trigger, rid) = (
+        let (agent_id, tid, trigger, rid, queued_ms) = (
             run.agent_id.clone(),
             task_id.clone(),
             run.trigger.clone(),
             run.id.clone(),
+            run.created_ms,
         );
         let ready = self
             .db
             .call(move |c| {
                 let agent =
                     store::get_agent(c, &agent_id)?.ok_or_else(|| anyhow::anyhow!("agent {agent_id} missing"))?;
-                let task = store::get_task(c, &tid)?.ok_or_else(|| anyhow::anyhow!("task {tid} missing"))?;
+                let mut task = store::get_task(c, &tid)?.ok_or_else(|| anyhow::anyhow!("task {tid} missing"))?;
                 let tx = c.transaction()?;
+                // A person's comment waited for this agent's running run (one run per agent and
+                // task), and that run closed the task: the comment still gets its answer.
+                if task.status == "done" && trigger == "comment" && closed_since(&tx, &tid, &agent_id, queued_ms)? {
+                    store::set_task_status(&tx, Who::SYSTEM, &tid, "open")?;
+                    store::insert_comment(
+                        &tx,
+                        &tid,
+                        "system",
+                        None,
+                        "Opened again: a comment came in while the agent's run was still going, and that run closed the task.",
+                    )?;
+                    task.status = "open".into();
+                }
                 let waiting = domain::has_open_dependencies(&tx, &tid)?;
                 let answer = answered(&tx, &tid, &agent_id, &rid)?;
                 if let Some(why) = not_runnable(&task, &agent_id, &trigger, waiting, answer) {
@@ -1390,20 +1419,7 @@ impl Scheduler {
                 let comments = store::recent_comments(c, &tid, LAST_COMMENTS + 1)?;
                 let why = domain::why(c, task.goal_id.as_deref())?;
                 // Authors by name: the agent reads who said what, and which comments are its own.
-                let mut names = std::collections::HashMap::new();
-                for cm in &comments {
-                    let Some(id) = cm.author_id.clone() else { continue };
-                    let sql = match cm.author_kind.as_str() {
-                        "agent" => "SELECT '@' || name FROM agents WHERE id=?1",
-                        "human" => "SELECT name FROM members WHERE user_id=?1",
-                        _ => continue,
-                    };
-                    if let Some(n) =
-                        rusqlite::OptionalExtension::optional(c.query_row(sql, [&id], |r| r.get::<_, String>(0)))?
-                    {
-                        names.insert(id, n);
-                    }
-                }
+                let names = author_names(c, &comments)?;
                 let team = if trigger == "triage" {
                     department_note(c, &task.department_id, &agent.id)?
                 } else {
@@ -1493,14 +1509,77 @@ impl Scheduler {
                 None,
             ),
         };
-        let views: Vec<CommentView> = comments
-            .iter()
-            .map(|c| CommentView {
-                author: comment_author(&c.author_kind, c.author_id.as_deref(), &agent.id, &names),
-                body: c.body.clone(),
-                created_ms: c.created_ms,
+        let mention = super::mcp::mentioned(&run.trigger);
+        let setup = self
+            .process_setup(&run.id, &agent.id, &place, Some((&task.id, mention)))
+            .await?;
+        let credential = setup.credential.clone();
+        let private = setup.private.clone();
+        // Resume (spec §6.4): the agent's last session on this task goes on, unless something
+        // above rules it out. On a runner the transcript stays on the Mac and is gone with the
+        // run, so it starts fresh; in the sandbox the worker keeps it between runs.
+        let kept = (self.cfg.sandbox.is_some() && remote.is_none())
+            .then(|| crate::run::resume::store_dir(&self.layout().company_dir, &task.id, &agent.id));
+        let (aid, tid, mode) = (agent.id.clone(), task.id.clone(), setup.session_mode.clone());
+        let mut resume = match remote {
+            Some(_) => None,
+            None => {
+                self.db
+                    .call(move |c| crate::run::resume::session_to_resume(c, mode.as_deref(), &aid, &tid))
+                    .await?
+            }
+        };
+        if let (Some(s), Some(dir)) = (&resume, &kept) {
+            let (dir, id, cfg_dir) = (dir.clone(), s.id.clone(), private.join("claude-config"));
+            let back = tokio::task::spawn_blocking(move || {
+                if !crate::run::resume::stored(&dir, &id) {
+                    return Ok(false);
+                }
+                crate::run::resume::restore(&dir, &cfg_dir).map(|()| true)
             })
-            .collect();
+            .await?;
+            match back {
+                Ok(true) => {}
+                Ok(false) => resume = None,
+                Err(e) => {
+                    tracing::warn!(run = %run.id, "putting the session back failed, starting fresh: {e:#}");
+                    resume = None;
+                }
+            }
+        }
+        // A resumed run reads only what is new since the session's last run: every comment since
+        // then, however many wakes this run folds.
+        let new_comments = match &resume {
+            Some(s) => {
+                let (tid, aid, since, rid, sid) = (
+                    task.id.clone(),
+                    agent.id.clone(),
+                    s.since_ms,
+                    run.id.clone(),
+                    s.id.clone(),
+                );
+                Some(
+                    self.db
+                        .call(move |c| {
+                            c.execute(
+                                "UPDATE runs SET resumed_from=?2 WHERE id=?1",
+                                rusqlite::params![rid, sid],
+                            )?;
+                            let new = store::comments_since(c, &tid, since, &aid, NEW_COMMENTS_MAX)?;
+                            let names = author_names(c, &new)?;
+                            Ok((new, names))
+                        })
+                        .await?,
+                )
+            }
+            None => None,
+        };
+        let view = |c: &store::Comment, names: &HashMap<String, String>| CommentView {
+            author: comment_author(&c.author_kind, c.author_id.as_deref(), &agent.id, names),
+            body: c.body.clone(),
+            created_ms: c.created_ms,
+        };
+        let views: Vec<CommentView> = comments.iter().map(|c| view(c, &names)).collect();
         let tv = TaskView {
             id: task.id.clone(),
             title: task.title.clone(),
@@ -1517,27 +1596,15 @@ impl Scheduler {
             briefing::REPORT_NOTE,
         ]
         .concat();
-        let brief = me.clone() + &briefing::build(&tv, &views, BRIEFING_CAP - me.len() - note.len()) + &note;
-        let mention = super::mcp::mentioned(&run.trigger);
-        let setup = self
-            .process_setup(&run.id, &agent.id, &place, Some((&task.id, mention)))
-            .await?;
-        let credential = setup.credential.clone();
-        let private = setup.private.clone();
+        let brief = match &new_comments {
+            Some((new, names)) => {
+                let new: Vec<CommentView> = new.iter().map(|c| view(c, names)).collect();
+                briefing::follow_up(&task.status, &run.trigger, &new, BRIEFING_CAP - note.len()) + &note
+            }
+            None => me.clone() + &briefing::build(&tv, &views, BRIEFING_CAP - me.len() - note.len()) + &note,
+        };
         // A copy for whoever debugs the run; never in the task folder, where agents plant links.
         write_private(&private.join("briefing.md"), brief.as_bytes()).await?;
-        let (aid, tid, trig, rid) = (agent.id.clone(), task.id.clone(), run.trigger.clone(), run.id.clone());
-        let session_mode = setup.session_mode.clone();
-        let resume = self
-            .db
-            .call(move |c| {
-                let s = crate::run::resume::session_to_resume(c, session_mode.as_deref(), &aid, &tid, &trig)?;
-                if let Some(s) = &s {
-                    c.execute("UPDATE runs SET resumed_from=?2 WHERE id=?1", rusqlite::params![rid, s])?;
-                }
-                Ok(s)
-            })
-            .await?;
         let env = setup.env.clone();
         let mut prompt = agent.prompt.clone();
         prompt.push_str(&setup.prompt_note);
@@ -1594,7 +1661,7 @@ impl Scheduler {
             mcp_config,
             settings_file: Some(setup.settings_file.clone()),
             chat: false,
-            resume,
+            resume: resume.map(|s| s.id),
             skills_dir: setup.skills_dir.clone(),
             permission_mode: setup.permission_mode,
             // A runner sandboxes its runs itself (Seatbelt, slice S4).
@@ -1687,10 +1754,24 @@ impl Scheduler {
         self.drop_progress(&run.id);
         drop(ev_tx);
         let _ = writer.await;
+        let outcome = report.as_ref().ok().map(decide);
+        // The session lives in the run's private config dir: keep it for the next run before
+        // that dir goes. Only a successful run's session is ever resumed.
+        if let (Some(dir), Ok(r), Some(Outcome::Success)) = (&kept, &report, &outcome)
+            && r.result.as_ref().is_some_and(|x| x.session_id.is_some())
+        {
+            let (dir, cfg_dir) = (dir.clone(), private.join("claude-config"));
+            match tokio::task::spawn_blocking(move || crate::run::resume::save(&cfg_dir, &dir)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(run = %run.id, "keeping the session failed; the next run starts fresh: {e:#}")
+                }
+                Err(e) => tracing::warn!(run = %run.id, "keeping the session failed; the next run starts fresh: {e}"),
+            }
+        }
         self.drop_private(&run.id).await;
         let report = report?;
-
-        let outcome = decide(&report);
+        let outcome = outcome.unwrap_or_else(|| decide(&report));
         self.finish(&run, &agent.config.retry, &task_id, outcome, report, credential)
             .await
     }
@@ -1940,7 +2021,7 @@ impl Scheduler {
                     // agent's own and goes through the retry policy.
                     failed
                         if matches!(failed, Outcome::Error { .. } | Outcome::Crashed)
-                            && crate::run::resume::fall_back(&tx, &run.id, &run.agent_id, tid, run.attempt)? =>
+                            && crate::run::resume::fall_back(&tx, &run.id, &run.agent_id, tid, &run.trigger, run.attempt)? =>
                     {
                         let _ = failed;
                     }
@@ -2305,6 +2386,39 @@ fn department_note(c: &rusqlite::Connection, department: &str, lead: &str) -> an
     Ok(out)
 }
 
+/// How many new comments a resumed run is given at most (the newest; the briefing cap cuts further).
+const NEW_COMMENTS_MAX: usize = 200;
+
+/// Comment authors by name: the agent reads who said what, and which comments are its own.
+fn author_names(c: &rusqlite::Connection, comments: &[store::Comment]) -> anyhow::Result<HashMap<String, String>> {
+    let mut names = HashMap::new();
+    for cm in comments {
+        let Some(id) = cm.author_id.clone() else { continue };
+        if names.contains_key(&id) {
+            continue;
+        }
+        let sql = match cm.author_kind.as_str() {
+            "agent" => "SELECT '@' || name FROM agents WHERE id=?1",
+            "human" => "SELECT name FROM members WHERE user_id=?1",
+            _ => continue,
+        };
+        if let Some(n) = rusqlite::OptionalExtension::optional(c.query_row(sql, [&id], |r| r.get::<_, String>(0)))? {
+            names.insert(id, n);
+        }
+    }
+    Ok(names)
+}
+
+/// Whether `agent` itself set the task to done since `since_ms`.
+fn closed_since(c: &rusqlite::Connection, task: &str, agent: &str, since_ms: i64) -> anyhow::Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM audit WHERE action='task.status' AND target=?1 AND actor_kind='agent'
+                AND actor_id=?2 AND ts_ms>=?3 AND json_extract(detail, '$.to')='done')",
+        rusqlite::params![task, agent, since_ms],
+        |r| r.get(0),
+    )?)
+}
+
 /// Why a queued run must not start any more, if it must not.
 fn not_runnable(
     task: &store::Task,
@@ -2639,6 +2753,17 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("runs did not finish");
+    }
+
+    /// Waits until the CLI of the task's first run has started (its start checks are behind it).
+    async fn wait_started(s: &Scheduler, task: &str) {
+        for _ in 0..400 {
+            if runs(s, task).await.first().is_some_and(|r| r.pid.is_some()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the run did not start");
     }
 
     #[tokio::test]
@@ -3256,6 +3381,11 @@ mod tests {
 
     /// The environments the fake CLI saw for a task's runs, oldest first.
     fn recorded_envs(s: &Scheduler, task: &str) -> Vec<serde_json::Value> {
+        recorded(s, task).into_iter().map(|v| v["env"].clone()).collect()
+    }
+
+    /// What the fake CLI recorded for a task's runs (argv, env, stdin), oldest first.
+    fn recorded(s: &Scheduler, task: &str) -> Vec<serde_json::Value> {
         let dir = s.cfg.tasks_dir.join(task).join(".fake-claude");
         let mut recs: Vec<(std::time::SystemTime, serde_json::Value)> = std::fs::read_dir(&dir)
             .unwrap()
@@ -3263,7 +3393,7 @@ mod tests {
             .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
             .map(|e| {
                 let v: serde_json::Value = serde_json::from_slice(&std::fs::read(e.path()).unwrap()).unwrap();
-                (e.metadata().unwrap().modified().unwrap(), v["env"].clone())
+                (e.metadata().unwrap().modified().unwrap(), v)
             })
             .collect();
         recs.sort_by_key(|(t, _)| *t);
@@ -4189,17 +4319,178 @@ mod tests {
         assert!(!f.s.chat_is_live(&chat.id).await);
     }
 
+    /// A person's comment on the task, as the API stores it before the wake.
+    async fn comment(s: &Scheduler, task: &str, body: &str) {
+        let (t, b) = (task.to_owned(), body.to_owned());
+        s.db.call(move |c| store::insert_comment(c, &t, "human", Some("u1"), &b))
+            .await
+            .unwrap();
+    }
+
+    fn argv_has(rec: &serde_json::Value, flag: &str) -> bool {
+        rec["argv"].as_array().unwrap().iter().any(|a| a == flag)
+    }
+
+    #[tokio::test]
+    async fn a_comment_while_the_agent_runs_on_the_task_starts_no_second_run() {
+        // The per-agent limit alone would not stop it.
+        let f = fixture(Limits {
+            per_agent: 4,
+            global_tasks: 4,
+            chat_pool: 2,
+        });
+        let a = agent(&f.s, "a", "fake:tool_call_long", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        comment(&f.s, &t, "one more thing").await;
+        f.s.enqueue(&a, &t, "comment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 0, "the comment waits for the running run");
+        assert_eq!(f.s.running_count().await, 1);
+        // Another task of the same agent is not held up.
+        let t2 = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t2, "assignment").await.unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        wait_idle(&f.s).await;
+        assert_eq!(
+            f.s.tick().await.unwrap(),
+            1,
+            "the waiting wake starts after the run ended"
+        );
+        wait_idle(&f.s).await;
+        let rs = runs(&f.s, &t).await;
+        let seen: Vec<_> = rs.iter().map(|r| (r.trigger.as_str(), r.outcome.as_deref())).collect();
+        assert_eq!(seen, [("assignment", Some("success")), ("comment", Some("success"))]);
+        assert!(
+            rs[1].started_ms.unwrap() >= rs[0].ended_ms.unwrap(),
+            "never at the same time"
+        );
+    }
+
+    #[tokio::test]
+    async fn three_comments_during_a_run_make_one_resumed_run_that_sees_them_all() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:tool_call_long", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        for body in ["first remark", "second remark", "third remark"] {
+            comment(&f.s, &t, body).await;
+            f.s.enqueue(&a, &t, "comment").await.unwrap();
+            f.s.tick().await.unwrap();
+        }
+        wait_idle(&f.s).await;
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        assert_eq!(f.s.tick().await.unwrap(), 0, "nothing left over");
+        let rs = runs(&f.s, &t).await;
+        assert_eq!(rs.len(), 2, "one follow-up run for three comments");
+        let resumed: Option<String> = {
+            let id = rs[1].id.clone();
+            f.s.db
+                .call(move |c| Ok(c.query_row("SELECT resumed_from FROM runs WHERE id=?1", [id], |r| r.get(0))?))
+                .await
+                .unwrap()
+        };
+        assert_eq!(resumed.as_deref(), Some("fake-session"), "resume is the default");
+        let recs = recorded(&f.s, &t);
+        assert_eq!(recs.len(), 2);
+        assert!(!argv_has(&recs[0], "--resume"));
+        assert!(argv_has(&recs[1], "--resume"));
+        let prompt = recs[1]["stdin"].as_str().unwrap();
+        for body in ["first remark", "second remark", "third remark"] {
+            assert!(prompt.contains(body), "{body} missing in {prompt}");
+        }
+        assert!(prompt.contains("3 new comment(s)"), "{prompt}");
+        assert!(
+            !prompt.contains("# Task"),
+            "a follow-up gets no full briefing: {prompt}"
+        );
+        assert!(!prompt.contains("Done."), "its own report is not new to it");
+    }
+
+    #[tokio::test]
+    async fn a_comment_that_waited_reopens_the_task_its_run_closed() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:tool_call_long", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        // Its start checks are done before it closes the task below.
+        wait_started(&f.s, &t).await;
+        comment(&f.s, &t, "also update the docs").await;
+        f.s.enqueue(&a, &t, "comment").await.unwrap();
+        // The running run closes the task (its set_status), not having seen the comment.
+        let (aa, tt) = (a.clone(), t.clone());
+        f.s.db
+            .call(move |c| store::set_task_status(c, Who { kind: "agent", id: &aa }, &tt, "done"))
+            .await
+            .unwrap();
+        wait_idle(&f.s).await;
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let rs = runs(&f.s, &t).await;
+        let seen: Vec<_> = rs.iter().map(|r| (r.trigger.as_str(), r.outcome.as_deref())).collect();
+        assert_eq!(seen, [("assignment", Some("success")), ("comment", Some("success"))]);
+        let recs = recorded(&f.s, &t);
+        assert!(recs[1]["stdin"].as_str().unwrap().contains("also update the docs"));
+        assert!(
+            recs[1]["stdin"].as_str().unwrap().contains("Opened again"),
+            "the thread says why"
+        );
+        // The fake set no status, so the task went to review instead of staying closed.
+        let t2 = t.clone();
+        let status =
+            f.s.db
+                .call(move |c| Ok(store::get_task(c, &t2)?.unwrap().status))
+                .await
+                .unwrap();
+        assert_eq!(status, "in_review");
+        let t2 = t.clone();
+        f.s.db
+            .call(move |c| store::set_task_status(c, Who { kind: "agent", id: "x" }, &t2, "in_progress"))
+            .await
+            .unwrap();
+
+        // A task a person closed stays closed: only the agent's own close reopens.
+        comment(&f.s, &t, "thanks").await;
+        f.s.enqueue(&a, &t, "comment").await.unwrap();
+        let tt = t.clone();
+        f.s.db
+            .call(move |c| {
+                store::set_task_status(
+                    c,
+                    Who {
+                        kind: "human",
+                        id: "u1",
+                    },
+                    &tt,
+                    "done",
+                )
+            })
+            .await
+            .unwrap();
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let rs = runs(&f.s, &t).await;
+        assert_eq!(rs[2].outcome.as_deref(), Some("stopped"));
+    }
+
     #[tokio::test]
     async fn resume_passes_last_session_and_falls_back_on_error() {
         let f = fixture(Limits::default());
-        let md = "---\nname: r\nmodel: fake:resume_breaks\nsession: resume\n---\np";
+        // No `session:` line: resuming is the default.
+        let md = "---\nname: r\nmodel: fake:resume_breaks\n---\np";
         let a =
             f.s.db
                 .call(move |c| {
                     let doc = crate::worker::agents::parse(md).map_err(|e| anyhow::anyhow!(e))?;
-                    Ok(crate::worker::agents::save(c, None, &doc, Who::SYSTEM)
+                    let id = crate::worker::agents::save(c, None, &doc, Who::SYSTEM)
                         .map_err(|e| anyhow::anyhow!("{e:?}"))?
-                        .id)
+                        .id;
+                    // Saved before the runs below, as it would be in real life.
+                    c.execute("UPDATE agent_revisions SET ts_ms=0", [])?;
+                    Ok(id)
                 })
                 .await
                 .unwrap();
@@ -4209,6 +4500,7 @@ mod tests {
         f.s.tick().await.unwrap();
         wait_idle(&f.s).await;
         // Second run resumes it; the fake fails on --resume, so a fresh run follows at once.
+        comment(&f.s, &t, "please go on").await;
         f.s.enqueue(&a, &t, "comment").await.unwrap();
         f.s.tick().await.unwrap();
         wait_idle(&f.s).await;
@@ -4221,8 +4513,17 @@ mod tests {
             [
                 ("assignment", Some("success")),
                 ("comment", Some("resume_failed")),
-                ("resume_fallback", Some("success"))
+                // The same wake again, fresh: a mention or review keeps what it may do.
+                ("comment", Some("success"))
             ]
+        );
+        let recs = recorded(&f.s, &t);
+        assert_eq!(recs.len(), 2, "the failed resume never got as far as recording");
+        assert!(!argv_has(&recs[1], "--resume"));
+        let brief = recs[1]["stdin"].as_str().unwrap();
+        assert!(
+            brief.contains("# Task") && brief.contains("please go on"),
+            "the fresh run gets the full briefing"
         );
         let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
         assert!(

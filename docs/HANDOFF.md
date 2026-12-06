@@ -29,7 +29,6 @@ State on 2026-12-02.
 
 - `src/worker/sudo.rs` still has the "yes while the run is stopping" window that was fixed for approvals: it does not read the scheduler's stopping mark.
 - The `mcp-stdio` bridge forwards one call at a time, so a waiting prompt holds the run's other HyperHQ calls.
-- A resume fallback drops the mention trigger, so a non-assignee's mention with `session: resume` whose resume fails is never answered (older than this branch; found by reading, not reproduced).
 - An admin can still edit a personal agent to `bypass`, or apply a proposal that does; only creating one from a template is refused.
 
 ## Where things are

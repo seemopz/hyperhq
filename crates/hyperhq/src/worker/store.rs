@@ -483,6 +483,36 @@ pub fn recent_comments(c: &Connection, task_id: &str, limit: usize) -> anyhow::R
     Ok(rows)
 }
 
+/// The comments posted on a task since `since_ms`, chronological, without `agent`'s own: what a
+/// resumed session has not seen (spec §6.4). At most the newest `limit`.
+pub fn comments_since(
+    c: &Connection,
+    task_id: &str,
+    since_ms: i64,
+    agent: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<Comment>> {
+    let mut st = c.prepare(
+        "SELECT id,task_id,author_kind,author_id,body,created_ms FROM comments
+         WHERE task_id=?1 AND created_ms>=?2 AND NOT (author_kind='agent' AND author_id IS ?3)
+         ORDER BY created_ms DESC, id DESC LIMIT ?4",
+    )?;
+    let mut rows: Vec<Comment> = st
+        .query_map(params![task_id, since_ms, agent, limit as i64], |r| {
+            Ok(Comment {
+                id: r.get(0)?,
+                task_id: r.get(1)?,
+                author_kind: r.get(2)?,
+                author_id: r.get(3)?,
+                body: r.get(4)?,
+                created_ms: r.get(5)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    rows.reverse();
+    Ok(rows)
+}
+
 const RUN_COLS: &str = "id,agent_id,task_id,kind,trigger,status,attempt,not_before_ms,started_ms,ended_ms,pid,exit_code,\
 signal,outcome,outcome_detail,briefing_bytes,usage,report,created_ms,tokens,cost_usd";
 
