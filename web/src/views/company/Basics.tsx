@@ -323,6 +323,25 @@ const OVERRIDABLE = ["review_before_delivery", "review_after_completion", "plan_
 const VALUES: Record<string, string[]> = { review_gate: ["none", "human"], subtask_notices: ["all", "lead"] };
 const HINTS: Record<string, string> = { subtask_notices: "lead: the coordinating agent looks into failing or unfinished sub-tasks, and people get its summary. Decisions are always sent." };
 
+const GIT_KEYS: [string, string][] = [["git_author_name", "name"], ["git_author_email", "e-mail"]];
+
+/// A text setting of a project: empty follows the company (shown as the placeholder); saved on leaving the field or Enter.
+function TextOverride(
+  { label, value, company, busy, save }:
+  { label: string; value: string; company: string; busy: boolean; save: (v: string) => unknown },
+) {
+  const [text, setText] = useState(value);
+  useEffect(() => setText(value), [value]);
+  const commit = () => { if (text.trim() !== value) save(text.trim()); };
+  return (
+    <Field label={label}>
+      <input value={text} placeholder={`company: ${company}`} disabled={busy} autoComplete="off" spellCheck={false}
+        onChange={(e) => setText(e.target.value)} onBlur={commit}
+        onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commit(); } }} />
+    </Field>
+  );
+}
+
 /// A project may differ from the company in these settings; "company" removes the override. Saves on change.
 function ProjectSettings(
   { project, company, overrides, close, done }:
@@ -338,6 +357,14 @@ function ProjectSettings(
       <div className="stack">
         <p className="muted">Each setting follows the company unless the project sets its own. A change saves at once.</p>
         <ErrorLine error={act.error} />
+        <div className="stack gap2 co-line">
+          <span>git author <span className="hint">Who agents' commits on this project's tasks are by; {"{agent}"} becomes the agent's name. Empty: the company's. Saves when you leave the field.</span></span>
+          <div className="grid2">
+            {GIT_KEYS.map(([key, text]) => (
+              <TextOverride key={key} label={text} value={own.get(key) ?? ""} company={company[key] ?? ""} busy={act.busy} save={(v) => set(key, v)} />
+            ))}
+          </div>
+        </div>
         {OVERRIDABLE.map((key) => (
           <label key={key} className="row wrap co-line">
             <span className="fill">{key.replace(/_/g, " ")}{HINTS[key] && <span className="hint">{HINTS[key]}</span>}</span>
