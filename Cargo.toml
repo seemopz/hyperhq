@@ -11,3 +11,11 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 dbg_macro = "warn"
+
+# Password hashing (Argon2 with its default cost) takes about a second per hash unoptimised, and
+# many tests sign in. Optimising these crates in debug builds and tests cuts the test time a lot.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
