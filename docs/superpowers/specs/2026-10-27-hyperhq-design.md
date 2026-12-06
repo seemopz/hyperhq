@@ -84,7 +84,7 @@ All four were chosen by the owner and must never be traded away:
 |---|---|
 | **Company** | An isolated organisation (e.g. `home`, `vakium`). Own database file, own OS user for runs, own agents, secrets, connectors, budgets and settings (agent language, autonomy defaults, review policy). |
 | **Org chart** | Agents and humans with reporting lines. Configurable depth, default 2–3 levels. Humans appear both as a "board" above everything (approve, prioritise, answer) and as assignable members. |
-| **Agent** | Role + prompt + model + effort + rights + connectors + skills + secrets. Every wake starts a fresh run (see 6.4). |
+| **Agent** | Role + prompt + model + effort + rights + connectors + skills + secrets. A wake on a task continues the agent's session on that task (see 6.4). |
 | **Mission → Goals → Tasks** | One mission per company, goals beneath it, and tasks (with sub-tasks) beneath goals. Agents receive the chain as their "why". |
 | **Project** | A workspace: name, description, default connectors, optional repo or folder. Works without git. |
 | **Task** | The unit of work. It has a status, a thread, attachments and dependencies. |
@@ -228,10 +228,30 @@ You are Heimdall, the server operator… (job description = prompt)
   - On timeout, the run is stopped cleanly and the retry policy applies.
 
 ### 6.4 Sessions
-- **Default:** every wake is a fresh run with a briefing. Robust, and avoids Paperclip's broken resume.
-- **Optional mode per agent:** resume the previous session, and fall back to a fresh run on any resume error.
-  - The owner wants this mode built so that it **can be removed without a trace** if it causes trouble in testing.
-  - Isolate it behind one switch and one code path.
+*Changed 2026-12-06 (task "Tasks wie Sessions, Schritt 1"). Until then: every wake was a fresh run with
+a briefing, resume an optional per-agent mode, chosen because Paperclip's resume was broken.*
+
+A task behaves like one ongoing conversation (as in Claude Desktop), not like a series of unrelated runs.
+
+- **One run per agent and task.** A wake that arrives while the agent works on the task (a comment,
+  an answer, a decision) starts no second run. It waits, and every wake until the running run ends
+  is folded into exactly one follow-up run, which sees all new comments. Two runs on one task used
+  to share the task's clone at the same time and could disturb each other's git work.
+- **Resume is the default for task runs.** The follow-up run continues the agent's last successful
+  session on that task and is given only what is new (the comments since that session's last run),
+  not the full briefing again. `session: fresh` in AGENT.md opts out.
+- **Fresh run when resuming cannot work:** no session yet, the agent's AGENT.md changed since the
+  session began (as Paperclip does on a changed config), the session already failed to resume once,
+  or the run goes to a remote runner. Any resume error falls back at once to a fresh run with the
+  full briefing for the same wake, which does not count as a failure.
+- **Why the change:** with fresh runs an agent forgot everything between wakes: it read code and
+  files again and saw only the last 10 comments, so earlier decisions on long tasks got lost, and
+  the owner wanted tasks to work like sessions. The Paperclip problem was its resume in CLI mode,
+  not resuming as such: Paperclip itself keeps one session per agent and task and resumes by
+  default. Our fallback covers a broken resume. A resumed run reads its earlier history again;
+  soon after the last run that is cheap thanks to the prompt cache, and the CLI compacts a context
+  that gets too long.
+- Chats are unchanged: a live chat keeps one CLI process open.
 
 ### 6.5 Workspaces
 - Every task gets its own folder.
@@ -440,7 +460,7 @@ So "ask a human" must come from explicit `ask` rules for the dangerous patterns,
 | Paperclip problem (owner's wiki) | HyperHQ answer |
 |---|---|
 | `spawn E2BIG`: comment history in one env var, endless retry | Briefing via file/stdin; fetch-on-demand; retry policy with backoff or a cap |
-| Session resume broken in CLI mode | Fresh run by default; resume optional and removable |
+| Session resume broken in CLI mode | Resume per agent and task with a fresh-run fallback on any resume error; `session: fresh` opts out (§6.4) |
 | Clean run gets SIGTERM, exit 143, counted as `adapter_failed` | SIGINT/interrupt first; outcome taken from the `result` event |
 | False `claude_auth_required` from tool output text | No text matching; structured events only |
 | Service stop hits timeout, Postgres `postmaster.pid` left behind | SQLite, no separate DB server |
@@ -485,7 +505,7 @@ None open. The builder check (2026-10-27) raised eight points. The owner answere
 
 ## Appendix A — Decision log (abbreviated)
 
-Q1 purpose: code and general work, equally · Q2 users: whole team · Q3 several projects/companies · Q4 pain points: hangs, complexity, UI/setup · Q5 drop: plugins, evals · Q6 keep: tasks, routines, budgets, goals · Q7 company metaphor · Q8 autonomy per project · Q9 hierarchy configurable, default 2–3 levels · Q10 hiring by proposal + approval · Q11 role + fresh run · Q12 humans as board and as members · Q13 CLI now, SDK-level later · Q14 subscription and API selectable · Q15 model per agent · Q16 Claude-first with adapter interface · Q17 start single-user (later superseded by Q21) · Q18 Mac for dev, `vm-agents` for prod · Q19 git worktree per task, no container · Q20 `vm-agents` is an existing dedicated VM · Q21 login from day one · Q22 agents defined per agent file, capable of everything · Q23 intake via CEO goal and direct tasks · Q24 file or DB (DB chosen) · Q25 Claude Code subagent format + extra fields · Q26 connector library + per-agent selection · Q27 dangerous actions ask; push/merge etc. configurable · Q28 LLDAP · Q29 one instance, safely separated, easy to split · Q30 secrets per run · Q31 Torwart stays external, status shown · Q32 own DB per company · Q33 fixed short status list · Q34 review configurable · Q35 report + protocol, easy to change · Q36 four wake triggers · Q37 1 per agent / 4 global, configurable · Q38 briefing + fetch · Q39 fresh default, resume optional and removable · Q40 retry configurable (backoff or fixed) · Q41/44 hang detection configurable · Q42 several notification channels · Q43 ask-human per agent, default block · Q45 mission → goals → tasks · Q46 project = workspace, repo optional · Q47 folder per task · Q48 sub-tasks + auto-wake parent · Q49 dependencies with auto-start · Q50 plan approval on by default · Q51 cleanup after N days · Q52 schedule + manual + optional webhook · Q53 overlap policy per routine · Q54 tokens + API-equivalent budgets · Q55 pause until reset, optional API fallback · Q56 auto-memory + company knowledge, Mem0 later · Q57 skill library per agent · Q58 self-editing as a per-agent right · Q59 artifacts with passage comments · Q60 live chat with auto-close · Q61 no Paperclip import · Q62 homelab first · Q63 auto-close 10 min · Q64 separate chat pool · Q65 auto mode + rules + ask via HyperHQ · Q66 mobile-friendly web UI · Q67 Rust + React · Q68 React · Q69 live streaming view · Q70 inbox, kanban, cost dashboard · Q71 systemd · Q72 update command with backup + rollback · Q73 snapshots 6 h/7 d + PBS · Q74 CLI version pinned + test run · Q75 secrets in HyperHQ + Vaultwarden connector · Q76 built-in MCP server · Q77 scoped service keys · Q78 GitHub, Nextcloud, E-Mail · Q79 local + remote connectors, admin-only · Q80 append-only audit log · Q81 `/health` only · Q82 roles + project rights · Q83 local users, switchable to LDAP groups · Q84 private for now · Q85 `~/repos/Workbench` + `seemopz/hyperhq` · Q86 milestone "homelab-ready" · Q87 move as soon as it runs · Q88 fake CLI + smoke tests · Q89 self-development configurable · Q90 effort per agent with role defaults · Q91 keep Claude Code default prompt, append · Q92 subagents allowed, count to budget · Q93/94 agent templates from pinned git repos · Q95 agent language per company · Q96 UI English only · Q97 Telegram, Web Push, E-Mail, webhook · Q98 all four anti-goals · Q99 stability > features > speed · Q100 spec as Markdown in the repo.
+Q1 purpose: code and general work, equally · Q2 users: whole team · Q3 several projects/companies · Q4 pain points: hangs, complexity, UI/setup · Q5 drop: plugins, evals · Q6 keep: tasks, routines, budgets, goals · Q7 company metaphor · Q8 autonomy per project · Q9 hierarchy configurable, default 2–3 levels · Q10 hiring by proposal + approval · Q11 role + fresh run · Q12 humans as board and as members · Q13 CLI now, SDK-level later · Q14 subscription and API selectable · Q15 model per agent · Q16 Claude-first with adapter interface · Q17 start single-user (later superseded by Q21) · Q18 Mac for dev, `vm-agents` for prod · Q19 git worktree per task, no container · Q20 `vm-agents` is an existing dedicated VM · Q21 login from day one · Q22 agents defined per agent file, capable of everything · Q23 intake via CEO goal and direct tasks · Q24 file or DB (DB chosen) · Q25 Claude Code subagent format + extra fields · Q26 connector library + per-agent selection · Q27 dangerous actions ask; push/merge etc. configurable · Q28 LLDAP · Q29 one instance, safely separated, easy to split · Q30 secrets per run · Q31 Torwart stays external, status shown · Q32 own DB per company · Q33 fixed short status list · Q34 review configurable · Q35 report + protocol, easy to change · Q36 four wake triggers · Q37 1 per agent / 4 global, configurable · Q38 briefing + fetch · Q39 fresh default, resume optional and removable (changed 2026-12-06: resume default, see 6.4) · Q40 retry configurable (backoff or fixed) · Q41/44 hang detection configurable · Q42 several notification channels · Q43 ask-human per agent, default block · Q45 mission → goals → tasks · Q46 project = workspace, repo optional · Q47 folder per task · Q48 sub-tasks + auto-wake parent · Q49 dependencies with auto-start · Q50 plan approval on by default · Q51 cleanup after N days · Q52 schedule + manual + optional webhook · Q53 overlap policy per routine · Q54 tokens + API-equivalent budgets · Q55 pause until reset, optional API fallback · Q56 auto-memory + company knowledge, Mem0 later · Q57 skill library per agent · Q58 self-editing as a per-agent right · Q59 artifacts with passage comments · Q60 live chat with auto-close · Q61 no Paperclip import · Q62 homelab first · Q63 auto-close 10 min · Q64 separate chat pool · Q65 auto mode + rules + ask via HyperHQ · Q66 mobile-friendly web UI · Q67 Rust + React · Q68 React · Q69 live streaming view · Q70 inbox, kanban, cost dashboard · Q71 systemd · Q72 update command with backup + rollback · Q73 snapshots 6 h/7 d + PBS · Q74 CLI version pinned + test run · Q75 secrets in HyperHQ + Vaultwarden connector · Q76 built-in MCP server · Q77 scoped service keys · Q78 GitHub, Nextcloud, E-Mail · Q79 local + remote connectors, admin-only · Q80 append-only audit log · Q81 `/health` only · Q82 roles + project rights · Q83 local users, switchable to LDAP groups · Q84 private for now · Q85 `~/repos/Workbench` + `seemopz/hyperhq` · Q86 milestone "homelab-ready" · Q87 move as soon as it runs · Q88 fake CLI + smoke tests · Q89 self-development configurable · Q90 effort per agent with role defaults · Q91 keep Claude Code default prompt, append · Q92 subagents allowed, count to budget · Q93/94 agent templates from pinned git repos · Q95 agent language per company · Q96 UI English only · Q97 Telegram, Web Push, E-Mail, webhook · Q98 all four anti-goals · Q99 stability > features > speed · Q100 spec as Markdown in the repo.
 
 **Builder check follow-ups:** A build the whole spec before the homelab moves · B one process per company · C sandbox per run (author's call) · D hard locks in credentials for top risks.
 

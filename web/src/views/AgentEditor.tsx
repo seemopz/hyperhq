@@ -164,7 +164,7 @@ export function AgentEditor(
           <datalist id="agent-models">{models.map((m) => <option key={m} value={m} />)}</datalist>
         </label>
         <Segmented label="Effort" value={f.effort ?? ""} options={[["", "by role"], ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max"]]} onChange={(v) => set({ effort: v || null })} />
-        <Segmented label="Session" value={f.session ?? "fresh"} options={[["fresh", "fresh each run"], ["resume", "resume last"]]} onChange={(v) => set({ session: v === "fresh" ? null : v })} />
+        <Segmented label="Session" value={f.session ?? "resume"} options={[["resume", "resume last"], ["fresh", "fresh each run"]]} onChange={(v) => set({ session: v === "resume" ? null : v })} />
       </Pane>
 
       <Pane name="instructions" title="instructions" className="full">
