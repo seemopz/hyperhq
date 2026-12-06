@@ -520,6 +520,36 @@ impl Scheduler {
                 ));
             }
         }
+        // Who its git commits are by: the run's project decides (settings `git_author_*`); a
+        // chat follows the company. Without it, git in the sandbox knows no one and refuses.
+        let (aid, tid) = (agent_id.to_owned(), task.map(|(t, _)| t.to_owned()));
+        let (git_name, git_email) = self
+            .db
+            .call(move |c| {
+                use rusqlite::OptionalExtension;
+                let agent: String = c.query_row("SELECT name FROM agents WHERE id=?1", [&aid], |r| r.get(0))?;
+                let project = match &tid {
+                    Some(t) => c
+                        .query_row("SELECT project_id FROM tasks WHERE id=?1", [t], |r| {
+                            r.get::<_, Option<String>>(0)
+                        })
+                        .optional()?
+                        .flatten(),
+                    None => None,
+                };
+                super::domain::git_identity(c, project.as_deref(), &agent)
+            })
+            .await?;
+        env.retain(|(k, _)| !k.starts_with("GIT_AUTHOR_") && !k.starts_with("GIT_COMMITTER_"));
+        for k in ["GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"] {
+            env.push((k.into(), git_name.clone()));
+        }
+        for k in ["GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"] {
+            env.push((k.into(), git_email.clone()));
+        }
+        prompt_note.push_str(&format!(
+            "\n\nYour git commits are by {git_name} <{git_email}> (HyperHQ sets this per project)."
+        ));
         // Remote hosts this run picked (`hosts`): an ssh config with their keys in the private dir.
         let picked = self.hosts.picked(run_id);
         if !picked.is_empty() {
@@ -3888,6 +3918,18 @@ mod tests {
         .unwrap()
     }
 
+    async fn chat_steps(s: &Scheduler, chat: &str) -> Vec<(String, String)> {
+        let c = chat.to_owned();
+        s.db.call(move |db| {
+            Ok(crate::worker::chat::steps(db, &c)?
+                .into_iter()
+                .map(|s| (s.kind, s.body))
+                .collect())
+        })
+        .await
+        .unwrap()
+    }
+
     async fn wait_for_reply(s: &Scheduler, chat: &str, n: usize) -> Vec<(String, String)> {
         for _ in 0..200 {
             let m = chat_messages(s, chat).await;
@@ -3907,6 +3949,44 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_chat_shows_the_steps_on_the_way_to_its_answer() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let chat =
+            f.s.db
+                .call(move |c| crate::worker::chat::create(c, &a, "u1"))
+                .await
+                .unwrap();
+        f.s.chat_send(&chat.id, "u1", "/work").await.unwrap();
+        wait_for_reply(&f.s, &chat.id, 1).await;
+        let want = [
+            ("text", "Let me check."),
+            ("tool", "Bash(ls)"),
+            ("text", "You said: /work"),
+        ];
+        let mut got = Vec::new();
+        for _ in 0..100 {
+            got = chat_steps(&f.s, &chat.id).await;
+            if got.len() >= want.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let want: Vec<(String, String)> = want.iter().map(|(k, b)| ((*k).into(), (*b).into())).collect();
+        assert_eq!(got, want);
+        // Steps are not messages: the history and the transcript keep only what was said.
+        let msgs = chat_messages(&f.s, &chat.id).await;
+        assert_eq!(msgs.len(), 2, "{msgs:?}");
+        // They go with the run protocols.
+        f.s.db
+            .call(|c| crate::worker::store::prune_protocols(c, now_ms() + 1, 100))
+            .await
+            .unwrap();
+        assert!(chat_steps(&f.s, &chat.id).await.is_empty());
+        f.s.shutdown(Duration::ZERO).await;
     }
 
     #[tokio::test]
@@ -4705,6 +4785,50 @@ mod tests {
         let settings: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&setup.settings_file).unwrap()).unwrap();
         settings["permissions"]["ask"].as_array().unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn git_commits_are_by_the_identity_of_the_runs_project() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "nova", "fake:success", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        let r = f.s.enqueue(&a, &t, "assignment").await.unwrap().unwrap();
+        let local = crate::worker::place::Place::local();
+        let git = |setup: &ProcessSetup| {
+            let env = |k: &str| setup.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap();
+            let name = env("GIT_AUTHOR_NAME");
+            let email = env("GIT_AUTHOR_EMAIL");
+            assert_eq!(
+                (env("GIT_COMMITTER_NAME"), env("GIT_COMMITTER_EMAIL")),
+                (name.clone(), email.clone())
+            );
+            assert!(
+                setup.prompt_note.contains(&format!("{name} <{email}>")),
+                "{}",
+                setup.prompt_note
+            );
+            (name, email)
+        };
+        let setup = f.s.process_setup(&r, &a, &local, Some((&t, false))).await.unwrap();
+        assert_eq!(git(&setup), ("nova".into(), "nova@hyperhq.invalid".into()));
+        let tid = t.clone();
+        f.s.db
+            .call(move |c| {
+                c.execute_batch(
+                    "INSERT INTO projects(id, name, created_ms, department_id) VALUES('p1', 'App', 1, 'general');
+                     INSERT INTO settings(key, project_id, value) VALUES('git_author_name', 'p1', 'App Bot ({agent})');
+                     INSERT INTO settings(key, project_id, value) VALUES('git_author_email', 'p1', 'bot@app.test');",
+                )?;
+                Ok(c.execute("UPDATE tasks SET project_id='p1' WHERE id=?1", [tid])?)
+            })
+            .await
+            .unwrap();
+        let setup = f.s.process_setup(&r, &a, &local, Some((&t, false))).await.unwrap();
+        assert_eq!(git(&setup), ("App Bot (nova)".into(), "bot@app.test".into()));
+        // A chat has no project: the company's identity.
+        let setup = f.s.process_setup(&r, &a, &local, None).await.unwrap();
+        assert_eq!(git(&setup), ("nova".into(), "nova@hyperhq.invalid".into()));
+        f.s.drop_private(&r).await;
     }
 
     #[tokio::test]

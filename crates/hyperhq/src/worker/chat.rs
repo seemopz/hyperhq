@@ -72,6 +72,19 @@ pub struct Message {
     pub created_ms: i64,
 }
 
+/// A step on the way to an answer (`stream::Step`): `kind` is `text` or `tool`.
+#[derive(Debug, Clone, Serialize)]
+pub struct Step {
+    pub id: String,
+    pub run_id: String,
+    pub kind: String,
+    pub body: String,
+    pub created_ms: i64,
+}
+
+/// Steps shown per chat: the newest ones.
+const STEPS_SHOWN: i64 = 1000;
+
 #[derive(Debug)]
 pub enum ChatError {
     Busy,
@@ -139,6 +152,48 @@ pub fn messages(c: &Connection, chat: &str) -> anyhow::Result<Vec<Message>> {
         })
     })?
     .collect::<Result<_, _>>()?)
+}
+
+/// The chat's newest steps, oldest first.
+pub fn steps(c: &Connection, chat: &str) -> anyhow::Result<Vec<Step>> {
+    let mut q = c.prepare(
+        "SELECT id, run_id, kind, body, created_ms FROM (
+           SELECT * FROM chat_steps WHERE chat_id=?1 ORDER BY created_ms DESC, seq DESC, part DESC LIMIT ?2)
+         ORDER BY created_ms, seq, part",
+    )?;
+    Ok(q.query_map(params![chat, STEPS_SHOWN], |r| {
+        Ok(Step {
+            id: r.get(0)?,
+            run_id: r.get(1)?,
+            kind: r.get(2)?,
+            body: r.get(3)?,
+            created_ms: r.get(4)?,
+        })
+    })?
+    .collect::<Result<_, _>>()?)
+}
+
+/// Stores the steps of one stream line (`seq`) of run `run`, seen at `at`.
+fn add_steps(
+    c: &Connection,
+    chat: &str,
+    run: &str,
+    seq: u64,
+    at: i64,
+    steps: &[crate::stream::Step],
+) -> anyhow::Result<()> {
+    use crate::stream::Step::{Text, Tool};
+    for (part, s) in steps.iter().enumerate() {
+        let (kind, body) = match s {
+            Text(t) => ("text", t),
+            Tool(t) => ("tool", t),
+        };
+        c.execute(
+            "INSERT INTO chat_steps(id, chat_id, run_id, seq, part, kind, body, created_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![new_id(), chat, run, seq as i64, part as i64, kind, body, at],
+        )?;
+    }
+    Ok(())
 }
 
 fn add_message(c: &Connection, chat: &str, role: &str, author: Option<&str>, body: &str) -> anyhow::Result<()> {
@@ -542,10 +597,20 @@ impl Scheduler {
                                 StreamEvent::Result(r) => r.text.clone().filter(|t| !t.trim().is_empty()),
                                 _ => None,
                             };
+                            // What the agent does meanwhile, timed here: the writes below may land
+                            // out of order.
+                            let at = now_ms();
+                            let steps = match ev {
+                                StreamEvent::Assistant { .. } => crate::stream::steps(line.as_bytes()),
+                                _ => Vec::new(),
+                            };
                             tokio::spawn(async move {
                                 let _ = db
                                     .call(move |c| {
-                                        store::insert_event(c, &rid, seq, now_ms(), &line)?;
+                                        store::insert_event(c, &rid, seq, at, &line)?;
+                                        if !steps.is_empty() {
+                                            add_steps(c, &cid, &rid, seq, at, &steps)?;
+                                        }
                                         if let Some(text) = reply {
                                             add_message(c, &cid, "agent", None, &text)?;
                                         }

@@ -235,6 +235,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `budgets` | 008 | Monthly token budgets per project, per department or for the company (agent budgets live in AGENT.md). |
 | `routines` | 009 | Cron/manual/webhook routines: task template, overlap policy, `webhook_hash`, `enabled`, next/last fire; `pass_body` (037). |
 | `chats`, `chat_messages` | 010 | Live chats with an agent and their transcript. |
+| `chat_steps` | 043 | What an agent did on its way to a chat answer: its text between tool calls and its tool calls (`stream::steps`), per run line (`seq`) and block (`part`). Shown in the chat, never part of the history a fresh process gets; pruned with the run protocols. |
 | `settings` | 013 | Company settings; a row with a `project_id` overrides for that project. |
 | `documents`, `document_revisions`, `document_comments`, `task_documents` | 014 | Wiki pages with full revisions, passage comments, task attachments. |
 | `plans` | 015 | A manager agent's proposed sub-tasks awaiting approval. |
@@ -628,7 +629,10 @@ name); with the fallback key the subscription stays first.
      `secrets::materialize`; the agent's `secrets:` list is only checked against them, and a
      mismatch files a `secret_not_granted` inbox item; plus
      exactly one Claude credential chosen by `credentials::choose` (§6.2), stored in
-     `runs.credential`;
+     `runs.credential`; plus the git identity: `GIT_AUTHOR_NAME`/`GIT_COMMITTER_NAME` and
+     `GIT_AUTHOR_EMAIL`/`GIT_COMMITTER_EMAIL` from the settings `git_author_name` and
+     `git_author_email` of the task's project (a chat: the company's), `{agent}` replaced by the
+     agent's name (`domain::git_identity`), also named in the prompt;
    - in the sandbox a fresh `CLAUDE_CONFIG_DIR` and `HOME` inside the private dir;
    - the agent's `skills:` copied to `skills/.claude/skills/<name>/` (passed with `--add-dir`);
    - `settings.json`: permission rules from AGENT.md flags (`agents::permission_rules`,
@@ -759,7 +763,9 @@ A chat is one CLI process with `--input-format stream-json` and stdin kept open,
 set). Its run row is inserted directly as `running` (never queued). `chat_send` (line 201)
 refuses while stopping, for a paused agent or an exhausted agent/company budget, and when
 `chat_pool` slots are taken. The first stdin line carries the last 30 messages as history; each
-`result` event becomes an agent message. The chat closes after `chat_idle_min` quiet minutes
+`result` event becomes an agent message; the text and tool_use blocks of `assistant` events before it
+become `chat_steps`, which `GET /chats/{id}` returns as `steps` (newest 1000) and the UI shows
+between the question and the answer (`web/src/chat.ts`). The chat closes after `chat_idle_min` quiet minutes
 (default 10): stdin closes, SIGINT after up to 30 s. Chat runs have no silence timeout, only
 `max_run_min`. "Turn into task" creates a task from the transcript.
 

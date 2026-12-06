@@ -119,6 +119,12 @@ fn chat(args: &[String]) -> ! {
                          "rateLimitType": "five_hour"}, "session_id": "fake-chat"}).to_string());
             std::process::exit(1);
         }
+        // A message asking for it makes the agent work a step before it answers.
+        if last == "/work" {
+            emit(&json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Let me check."}]}, "session_id": "fake-chat"}).to_string());
+            emit(&json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_w", "name": "Bash", "input": {"command": "ls"}}]}, "session_id": "fake-chat"}).to_string());
+            emit(&json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_w", "content": "a.txt"}]}, "session_id": "fake-chat"}).to_string());
+        }
         let reply = format!("You said: {last}");
         emit(&json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}, "session_id": "fake-chat"}).to_string());
         emit(&json!({"type": "result", "subtype": "success", "is_error": false, "result": reply, "session_id": "fake-chat",

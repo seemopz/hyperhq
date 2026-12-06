@@ -4909,13 +4909,15 @@ async fn list_chats(State(st): S, actor: Actor) -> ApiResult<Json<Vec<chat::Chat
 
 async fn get_chat(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
     let i = id.clone();
-    let (c, msgs) = db(&st, move |c| {
+    let (c, msgs, steps) = db(&st, move |c| {
         let chat = seen_chat(c, &actor, &i)?;
-        Ok((chat, chat::messages(c, &i)?))
+        Ok((chat, chat::messages(c, &i)?, chat::steps(c, &i)?))
     })
     .await?;
     let live = st.sched.chat_is_live(&id).await;
-    Ok(Json(json!({ "chat": c, "messages": msgs, "live": live })))
+    Ok(Json(
+        json!({ "chat": c, "messages": msgs, "steps": steps, "live": live }),
+    ))
 }
 
 #[derive(Deserialize)]

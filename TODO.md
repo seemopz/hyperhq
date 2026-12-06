@@ -92,6 +92,7 @@
 ## Ideas (not decided)
 
 - ~~Live output via SSE instead of 1 s polling~~ Dropped 2026-11-20: the CLI emits whole messages and tool calls seconds apart (no `--include-partial-messages`), so SSE would save under a second against 1 s polling that only runs while a log is open. Worth it only together with token-by-token output.
+- Chat answers word by word (`--include-partial-messages`). Since 2026-12-06 a chat shows the agent's steps (text between tool calls, tool calls) while it works; only the answer itself still arrives whole.
 - Command line (`:assign @nova 42`, `:pause all`)
 - Agent wall: all running agents side by side
 - Run replay with jumps to tool calls

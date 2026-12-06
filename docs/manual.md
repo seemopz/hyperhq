@@ -648,6 +648,8 @@ Members and admins.
 
 **The agent is answering…** shows while you wait. **live** shows while the agent's process is running.
 
+While the agent works, its steps appear between your message and its answer: the text it writes between tool calls and each tool call (for example `▸ Bash(cargo test)`, or `▸ hyperhq · get_task(…)` for a HyperHQ tool). The line reads **@agent is working · 3 steps**. Once the answer is there the steps fold into that line; click it to open them again. Text that the answer repeats is not shown twice. The answer itself still comes whole, not word by word. Steps are kept as long as run protocols (`protocol_keep_days`, 60 days); the messages stay.
+
 What to know:
 
 - A chat ends after the agent's `chat_idle_min` of quiet (default 10 minutes), or when you click **End chat**. Your next message starts a new process that gets the chat history.
@@ -797,7 +799,7 @@ Under **Remove project** at the bottom of the edit popup, company admins have th
 
 Both deletes ask you to type the project name. They are refused while a run of the project is running. A queued run that has not started (for example of a paused agent or under a used-up budget) waits on with its task when you keep the contents, and is dropped when you delete everything. Delete everything is also refused while one of the tasks waits for an approval gate, still holds its credential, or has a mail being sent; keep contents leaves these with their tasks. The git repository, the server folder, whatever is already in Nextcloud and the audit log are never touched.
 
-Click **settings** next to a project to override company settings for it. Pick **company (…)** to follow the company again. A project can override: review before delivery, review after completion, plan approval, review gate (**none** or **human**), documents. Switching the board off is a company setting only.
+Click **settings** next to a project to override company settings for it. Pick **company (…)** to follow the company again. A project can override: review before delivery, review after completion, plan approval, review gate (**none** or **human**), documents, and the git author (**name** and **e-mail**; they save when you leave the field, and an empty field follows the company). Switching the board off is a company setting only.
 
 ### Members
 
@@ -831,6 +833,7 @@ With LDAP, the directory decides membership in the company only when `[[ldap.gro
 | **Personal agents per person** | 2 | Click **Save** after changing. |
 | **Monthly tokens per personal agent** | 2000000 | Click **Save** after changing. |
 | **Language of agents' texts for people** | `en` | A language code like `de`. Agents then write comments, reports and documents for people in that language. Code and commits stay English. |
+| **Commit author name**, **Commit author e-mail** | `{agent}`, `{agent}@hyperhq.invalid` | Who agents' git commits are by (author and committer). `{agent}` becomes the agent's name, so `{agent}@example.org` gives each agent its own address. Projects can set their own (see [Projects](#projects)); a chat follows the company. A GitHub noreply address (`<id>+<login>@users.noreply.github.com`) links the commits to that account. |
 
 ### Departments
 
