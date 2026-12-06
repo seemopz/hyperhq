@@ -375,6 +375,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `views/Notes.tsx` | Private notes: list, note page with editor, sharing and turn into a task. |
 | `views/Notifications.tsx` | The person's profile: notification channels (incl. Web Push via `public/sw.js`), password change. |
 | `views/common.tsx` | `ErrorLine`, `useAction`, `when`, `Badge`. |
+| `public/` | Served as is: `sw.js`, fonts, the logo (`favicon.svg` is the source; `favicon.ico`, `apple-touch-icon.png`, `icon-192.png`/`icon-512.png` are rendered from it) and `manifest.webmanifest` (name and icons only, no `display`, so nothing opens differently). |
 
 ---
 
