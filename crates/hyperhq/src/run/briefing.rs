@@ -279,6 +279,16 @@ pub fn follow_up(status: &str, trigger: &str, comments: &[CommentView], cap: usi
     out
 }
 
+/// A comment handed to a run while it works (steer, spec §6.4), as a user message of its session.
+pub fn steer_message(comment: &CommentView) -> String {
+    let mut out = String::from(
+        "# New comment on this task, posted while you work\n\nRead it now and take it into account in \
+         what you are doing. Your final message is still posted to the thread as your report.\n\n",
+    );
+    push_comments(&mut out, std::slice::from_ref(comment), usize::MAX);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,6 +308,18 @@ mod tests {
             body: body.into(),
             created_ms: i,
         }
+    }
+
+    #[test]
+    fn a_steered_comment_names_its_author_and_keeps_the_report_rule() {
+        let m = steer_message(&c("please also check the logs", 0));
+        assert!(
+            m.contains("### a0 (") && m.contains("please also check the logs"),
+            "{m}"
+        );
+        assert!(m.contains("final message is still posted"), "{m}");
+        let long = steer_message(&c(&"x".repeat(COMMENT_CAP * 3), 0));
+        assert!(long.len() < COMMENT_CAP * 2, "capped like a briefing comment");
     }
 
     #[test]

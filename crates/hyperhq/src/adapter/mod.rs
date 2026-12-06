@@ -25,6 +25,9 @@ pub struct RunSpec {
     pub settings_file: Option<PathBuf>,
     /// Live chat: stdin carries stream-json user messages (`--input-format stream-json`).
     pub chat: bool,
+    /// Task run that takes messages while it works (spec §6.4): stdin carries stream-json user
+    /// messages and the CLI echoes each back (`--replay-user-messages`) as its confirmation.
+    pub steer: bool,
     /// Continue this session instead of starting fresh (`run::resume`).
     pub resume: Option<String>,
     /// Run inside bubblewrap with this plan.
