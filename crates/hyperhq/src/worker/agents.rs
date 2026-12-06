@@ -76,7 +76,7 @@ pub struct Front {
     pub permission_mode: PermissionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<Budget>,
-    /// `fresh` (default) or `resume` (spec §6.4).
+    /// `resume` (default) or `fresh` (spec §6.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     /// Seed of the generated pixel avatar; without one the name is the seed.

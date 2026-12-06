@@ -59,31 +59,41 @@ async fn e2big_failures_are_retried_with_a_cap() {
     assert_eq!(s.api("GET", "/inbox", Value::Null).await[0]["kind"], "run_failed");
 }
 
-/// Session resume was broken in CLI mode: runs start fresh unless an agent opts in.
+/// Session resume was broken in CLI mode. Here a task goes on like a session: the next run on the
+/// same task resumes by default (any resume error falls back to a fresh run), and `session: fresh`
+/// turns it off.
 #[tokio::test]
-async fn session_resume_is_off_by_default() {
+async fn session_resume_is_the_default_and_can_be_turned_off() {
     let s = Stack::start("").await;
-    let a = s.agent("worker", "fake:success", Value::Null).await;
-    let t = s.task(Some(&a)).await;
-    s.wait_run_outcome(&t).await;
-    s.api(
-        "POST",
-        &format!("/tasks/{t}/comments"),
-        json!({"body": "one more thing"}),
-    )
-    .await;
-    let me = &s;
-    let t2 = t.as_str();
-    wait_for("a second finished run", || async move {
-        let runs = me.runs(t2).await;
-        (runs.iter().filter(|r| r["status"] == "finished").count() >= 2).then_some(())
-    })
-    .await;
-    for rec in fake_records(&s.task_dir(&t)) {
-        assert!(
-            !rec["argv"].as_array().unwrap().iter().any(|a| a == "--resume"),
-            "a fresh run with a briefing, never --resume by default"
-        );
+    let resuming = s.agent("worker", "fake:success", Value::Null).await;
+    let md = "---\nname: fresh\nmodel: fake:success\nsession: fresh\n---\nYou are a test agent.";
+    let fresh = s.api("POST", "/agents/import", json!({"agent_md": md})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (agent, resumes) in [(resuming, true), (fresh, false)] {
+        let t = s.task(Some(&agent)).await;
+        s.wait_run_outcome(&t).await;
+        s.api(
+            "POST",
+            &format!("/tasks/{t}/comments"),
+            json!({"body": "one more thing"}),
+        )
+        .await;
+        let me = &s;
+        let t2 = t.as_str();
+        wait_for("a second finished run", || async move {
+            let runs = me.runs(t2).await;
+            (runs.iter().filter(|r| r["status"] == "finished").count() >= 2).then_some(())
+        })
+        .await;
+        let recs = fake_records(&s.task_dir(&t));
+        assert_eq!(recs.len(), 2);
+        let resumed: Vec<bool> = recs
+            .iter()
+            .map(|r| r["argv"].as_array().unwrap().iter().any(|a| a == "--resume"))
+            .collect();
+        assert_eq!(resumed, [false, resumes], "the first run is always fresh");
     }
 }
 

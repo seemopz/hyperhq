@@ -219,26 +219,60 @@ pub fn build(task: &TaskView, comments: &[CommentView], cap: usize) -> String {
     if !comments.is_empty() {
         out.push_str("## Recent comments (newest last)\n\n");
         let recent = &comments[comments.len().saturating_sub(LAST_COMMENTS)..];
-        // Newest comments matter most: fit from the end, then emit in chronological order.
-        let mut room = cap.saturating_sub(out.len() + reserve);
-        let mut kept = Vec::new();
-        for c in recent.iter().rev() {
-            let body = cut_markdown(&c.body, COMMENT_CAP);
-            let when = crate::worker::usage::utc_minute(c.created_ms);
-            let block = format!("### {} ({when})\n\n{}\n\n", c.author, body);
-            if block.len() > room {
-                truncated = true;
-                break;
-            }
-            truncated |= c.body.len() > COMMENT_CAP;
-            room -= block.len();
-            kept.push(block);
-        }
-        for block in kept.iter().rev() {
-            out.push_str(block);
-        }
+        let room = cap.saturating_sub(out.len() + reserve);
+        truncated |= push_comments(&mut out, recent, room);
     }
     if truncated {
+        out.push_str(TRUNCATED);
+        out.push('\n');
+    }
+    out
+}
+
+/// Appends as many of `comments` (chronological) as fit into `room`, newest first, in chronological
+/// order. Returns true if any was left out or cut.
+fn push_comments(out: &mut String, comments: &[CommentView], mut room: usize) -> bool {
+    let mut truncated = false;
+    let mut kept = Vec::new();
+    for c in comments.iter().rev() {
+        let body = cut_markdown(&c.body, COMMENT_CAP);
+        let when = crate::worker::usage::utc_minute(c.created_ms);
+        let block = format!("### {} ({when})\n\n{}\n\n", c.author, body);
+        if block.len() > room {
+            truncated = true;
+            break;
+        }
+        truncated |= c.body.len() > COMMENT_CAP;
+        room -= block.len();
+        kept.push(block);
+    }
+    for block in kept.iter().rev() {
+        out.push_str(block);
+    }
+    truncated
+}
+
+/// The prompt of a run that resumes the agent's session on the task (spec §6.4): the session
+/// already holds the task and everything before, so only what is new since the last run. All new
+/// comments (`comments`, chronological, without the agent's own) that fit, however many wakes
+/// were folded into this run.
+pub fn follow_up(status: &str, trigger: &str, comments: &[CommentView], cap: usize) -> String {
+    let mut out = format!(
+        "# New since your last run on this task\n\nYou continue your session on this task. Task status: {status}. \
+         Woken by: {trigger}.\n\n"
+    );
+    if comments.is_empty() {
+        out.push_str("No new comments in the thread.\n\n");
+        return out;
+    }
+    out.push_str(&format!(
+        "## New comments (newest last)\n\n{} new comment(s) since your last run started. Read all of them, \
+         not only the latest, and act on each.\n\n",
+        comments.len()
+    ));
+    let reserve = TRUNCATED.len() + 2;
+    let room = cap.saturating_sub(out.len() + reserve);
+    if push_comments(&mut out, comments, room) {
         out.push_str(TRUNCATED);
         out.push('\n');
     }
@@ -441,5 +475,20 @@ mod tests {
         let b = build(&t("T", &"ü".repeat(40_000)), &[c(&"€".repeat(5_000), 1)], BRIEFING_CAP);
         assert!(b.len() <= BRIEFING_CAP);
         assert!(std::str::from_utf8(b.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn a_follow_up_shows_every_new_comment_and_no_task_text() {
+        let comments: Vec<_> = (0..12).map(|i| c(&format!("body{i}"), i)).collect();
+        let b = follow_up("in_progress", "comment", &comments, BRIEFING_CAP);
+        assert!(b.contains("12 new comment(s)"), "{b}");
+        assert!(b.contains("body0\n") && b.find("body0").unwrap() < b.find("body11").unwrap());
+        assert!(!b.contains("# Task"), "the session already has the task");
+        assert!(!b.contains(TRUNCATED));
+        let none = follow_up("open", "dependency_done", &[], BRIEFING_CAP);
+        assert!(none.contains("No new comments") && none.contains("Woken by: dependency_done"));
+        let big: Vec<_> = (0..20).map(|i| c(&"x".repeat(4_000), i)).collect();
+        let b = follow_up("open", "comment", &big, BRIEFING_CAP);
+        assert!(b.len() <= BRIEFING_CAP && b.contains(TRUNCATED));
     }
 }

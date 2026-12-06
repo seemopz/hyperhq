@@ -19,6 +19,11 @@
 
 ## New
 
+- [ ] **Tasks as sessions, left open after step 1** (spec §6.4):
+  - Not tried with the real CLI yet: a resumed run in the bwrap sandbox, with the transcript put back into its fresh `claude-config/` (does `--resume` find it, and does the CLI keep the session id?). Run it on the test VM before relying on it.
+  - Runs on a Mac runner always start fresh: the runner would have to upload `claude-config/projects/` with the results and get it back in the next job.
+  - Kept transcripts of a reassigned task stay until the task folder is cleaned up.
+  - Step 2: comments straight into the running run ("steer"), task `01a24c32-f117`.
 - [ ] **Project removal, left open** (design `docs/superpowers/specs/2026-12-02-project-archive-delete-design.md`):
   - A queued run that cannot start (paused agent, used-up budget) blocks deleting; deciding whether delete should drop queued runs.
   - Writes landing right after a delete (mail send, task folder cleanup, Deck pass) can fail or leave rows or folders behind.

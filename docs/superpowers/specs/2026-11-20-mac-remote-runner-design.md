@@ -54,8 +54,8 @@ this up and opens the VM's screen on request.
 - Folder projects (`project.folder`): the folder lives on the server and is shared by all tasks
   of the project. A `run_on` agent's run for such a task fails setup with an inbox item.
   Repository projects and tasks without a project work.
-- Resuming CLI sessions on the runner (`session: resume`): falls back to a fresh run, as in the
-  Linux sandbox.
+- Resuming CLI sessions on the runner: runs on a runner start fresh (the transcript stays on the
+  Mac and goes with the run). Local sandboxed runs keep it since 2026-12-06 (spec §6.4).
 - Code signing for devices and TestFlight (keychain with certificates in the VM). Untested.
 - Apple Shortcuts for start/open. `hyperhq mac open` covers it; a Shortcut that runs it is a
   later nicety (whether `shortcuts sign` works without an Apple ID is untested).

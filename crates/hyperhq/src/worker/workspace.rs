@@ -240,8 +240,14 @@ impl Layout {
     }
 
     /// Copies the task's `results/` into the project's results folder, then removes the task
-    /// folder (and its clone). Results without a project stay under `projects/_none`.
+    /// folder (and its clone) and the sessions kept for it. Results without a project stay under
+    /// `projects/_none`.
     pub async fn clean(&self, task_id: &str, project: Option<&Project>) -> anyhow::Result<()> {
+        // The agents' kept sessions on the task go with it (spec §6.4).
+        let (company, tid) = (self.company_dir.clone(), task_id.to_owned());
+        tokio::task::spawn_blocking(move || crate::run::resume::forget_task(&company, &tid))
+            .await?
+            .context("removing the task's sessions")?;
         let dir = self.task_dir(task_id);
         if !dir.exists() {
             return Ok(());
