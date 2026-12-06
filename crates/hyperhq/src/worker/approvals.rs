@@ -1066,6 +1066,14 @@ mod tests {
             .await
             .unwrap();
         fx.st.sched.tick().await.unwrap();
+        // The tick only spawns the run; the refusal is recorded once it has ended.
+        for _ in 0..400 {
+            if fx.st.sched.running_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(fx.st.sched.running_count().await, 0, "the refused run ended");
         assert_eq!(task_status(&fx).await, "cancelled");
         let task = fx.task.clone();
         let (why, started): (Option<String>, bool) = fx
