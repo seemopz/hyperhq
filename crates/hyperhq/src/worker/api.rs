@@ -1916,9 +1916,17 @@ async fn get_task(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResu
         let documents = seen_documents(&actor, documents::attached(c, &id)?);
         // Whether the reader may change it or add sub-tasks; the UI hides those controls otherwise.
         let may_write = check(c, &actor, Permission::WriteTasks, task.project_id.as_deref()).is_ok();
+        // Comments a running run took while it worked (steer): the thread marks them.
+        let steered: Vec<String> = c
+            .prepare(
+                "SELECT sc.comment_id FROM steered_comments sc JOIN comments cm ON cm.id=sc.comment_id
+                 WHERE cm.task_id=?1",
+            )?
+            .query_map([&id], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
         Ok(Json(
             json!({ "task": task, "comments": comments, "depends_on": deps, "children": children,
-            "documents": documents, "may_write": may_write }),
+            "documents": documents, "may_write": may_write, "steered": steered }),
         ))
     })
     .await
@@ -2476,6 +2484,10 @@ pub(crate) async fn update_task_as(
 #[serde(deny_unknown_fields)]
 struct NewComment {
     body: String,
+    /// Stop the assignee's running run first; the comment then wakes a run of its own (instead of
+    /// going into the running one, spec §6.4).
+    #[serde(default)]
+    interrupt: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -2496,12 +2508,12 @@ async fn create_comment(
     // Only the front (which proved the front secret) may name the channel a person wrote from.
     let via = (actor.kind == ActorKind::Human && headers.get("x-hyperhq-via").is_some_and(|v| v == "telegram"))
         .then_some("telegram");
-    let (comment, answered) = comment_via(&st, actor, id, n.body, via).await?;
+    let (comment, answered) = comment_via(&st, actor, id, n.body, via, n.interrupt).await?;
     Ok((StatusCode::CREATED, Json(Posted { comment, answered })))
 }
 
 pub(crate) async fn comment_as(st: &WorkerState, actor: Actor, id: String, body: String) -> ApiResult<store::Comment> {
-    Ok(comment_via(st, actor, id, body, None).await?.0)
+    Ok(comment_via(st, actor, id, body, None, false).await?.0)
 }
 
 async fn comment_via(
@@ -2510,11 +2522,17 @@ async fn comment_via(
     id: String,
     body: String,
     via: Option<&'static str>,
+    interrupt: bool,
 ) -> ApiResult<(store::Comment, bool)> {
     if body.trim().is_empty() {
         return Err(bad("body is required"));
     }
     let mentioner = actor.clone();
+    // How the agent reading it live is told who wrote it, as in its briefing.
+    let author = match actor.kind {
+        ActorKind::Agent => format!("@{}", actor.name),
+        _ => actor.name.clone(),
+    };
     let (task, comment, asker, answered, mentioned) = db(st, move |c| {
         let mut task = task_or_404(c, &id)?;
         check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
@@ -2525,12 +2543,19 @@ async fn comment_via(
             ActorKind::ServiceKey => ("system", format!("key:{}", actor.id)),
             ActorKind::System => ("system", actor.id.clone()),
         };
+        // Interrupting stops the assignee's run: the same right as its stop button.
+        if interrupt && let Some(a) = task.assignee_agent_id.as_deref() {
+            may_use_agent(c, &actor, a)?;
+        }
         let tx = c.transaction()?;
         let comment = store::insert_comment(&tx, &id, kind, Some(&author), &body)?;
-        let detail = match via {
+        let mut detail = match via {
             Some(v) => json!({"comment": comment.id, "via": v}),
             None => json!({"comment": comment.id}),
         };
+        if interrupt {
+            detail["interrupt"] = true.into();
+        }
         audit::record(&tx, actor.who(), "comment.create", &id, &detail)?;
         // A person's comment answers the agent's open questions on this task.
         let (mut asker, mut answered) = (None, false);
@@ -2611,7 +2636,14 @@ async fn comment_via(
         } else {
             "agent_comment"
         };
-        st.sched.enqueue(a, &task.id, trigger).await?;
+        if interrupt {
+            // The running run stops; the queued run starts once it has ended (one run per agent
+            // and task) and resumes the session with this comment.
+            st.sched.stop_task_runs(&task.id, |agent, _| agent != a).await;
+            st.sched.enqueue(a, &task.id, trigger).await?;
+        } else {
+            st.sched.wake_for_comment(a, trigger, &comment, &author).await?;
+        }
     }
     // @mentions wake the agents they name on this task.
     for a in mentioned {
@@ -2621,7 +2653,7 @@ async fn comment_via(
             } else {
                 "agent_mention"
             };
-            st.sched.enqueue(&a, &task.id, trigger).await?;
+            st.sched.wake_for_comment(&a, trigger, &comment, &author).await?;
         }
     }
     Ok((comment, answered))
@@ -8240,7 +8272,7 @@ mod tests {
             b"brief".to_vec(),
             t,
             stop_rx,
-            None,
+            crate::run::supervisor::Input::None,
             |_| {},
             move |_, line, _| seen.lock().unwrap().push(String::from_utf8_lossy(line).into_owned()),
             |_| {},

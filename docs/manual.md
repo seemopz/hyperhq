@@ -350,6 +350,12 @@ What a comment does:
 - It answers the agent's open questions on the task.
 - `@name` wakes the named agent on this task. It can read the task and reply in the thread, but not change the task (on a `done` task it may take it over, see below); its reply, a comment or its final report, wakes the task's agent. Names are matched without regard to case. Mentions inside code blocks or `inline code` are ignored. Someone else's personal agent is not woken.
 
+While the agent works on the task, the box says **goes to the running run of @agent**:
+
+- **send** hands your comment to the running run, which reads it while it works. Once the agent has it, the comment shows **taken by the running run** and starts no new run. If the run ends before it took the comment, the agent gets it in its next run, as usual.
+- **Interrupt** stops the running run and starts a new one with your comment. The task is not set to `blocked`, unlike **Stop**.
+- A review run, a department lead's triage run and an @mentioned agent's answer-only run take no comments: your comment waits for the next run.
+
 On a finished task:
 
 - Your comment on a `done` task sets it to `open` and wakes its agent. It stays `done` if no agent is assigned, if the comment @mentions only other agents, or if it answers a reviewer's or department lead's question. Agents' comments wake nobody here.
@@ -474,7 +480,7 @@ Report what you changed and why.
 | `ask_human` | no | `block` (default) or `assume` | `block`: a question ends the run, blocks the task and waits for a person. `assume`: the question is recorded as an assumption and the agent goes on, with its recommended option if it gave options. |
 | `permission_mode` | no | `manual`, `auto` (default) or `bypass` | How much the agent does without a person, see [Permission approvals](#permission-approvals). On the agent's page: **Permission mode** under **allowed without asking**. |
 | `budget.monthly_tokens` | no | number, at least 1 | The agent's monthly token budget. To stop an agent, pause it instead. |
-| `session` | no | `resume` (default) or `fresh` | `resume` continues the agent's previous CLI session on this task: a follow-up run gets only the comments posted since its last run, not the whole briefing again. If resuming fails, or the AGENT.md changed since, the run starts fresh with the full briefing. `fresh` starts every run anew. A comment while the agent works on the task never starts a second run: it waits, and all comments until the run ends go to one follow-up run. |
+| `session` | no | `resume` (default) or `fresh` | `resume` continues the agent's previous CLI session on this task: a follow-up run gets only the comments posted since its last run, not the whole briefing again. If resuming fails, or the AGENT.md changed since, the run starts fresh with the full briefing. `fresh` starts every run anew. A comment while the agent works on the task never starts a second run: it goes into the running run (see "Comments and @mentions"), or it waits, and all comments until the run ends go to one follow-up run. |
 | `avatar` | no | 1 to 64 characters | Seed of the agent's pixel avatar; without it the name is the seed. **↻ reroll** on the agent's page sets a new one. |
 
 Unknown fields are refused.
