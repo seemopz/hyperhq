@@ -116,6 +116,35 @@ impl Layout {
         self.company_dir.join("projects").join(project_id).join("results")
     }
 
+    /// Moves a task's kept results (see `clean`) from the results folder of project `from` to that
+    /// of `to` (`None`: no project), where `artifacts::results_dir` and `prepare` look for them.
+    /// What is already there stays unless the moved copy has a file of the same name.
+    /// Callers hold the scheduler's `hold_starts`, so no cleanup copies into the old place meanwhile.
+    pub async fn move_kept_results(&self, task_id: &str, from: Option<&str>, to: Option<&str>) -> anyhow::Result<()> {
+        let src = self.project_results(from.unwrap_or("_none")).join(task_id);
+        let dst = self.project_results(to.unwrap_or("_none")).join(task_id);
+        if src == dst || !tokio::fs::symlink_metadata(&src).await.is_ok_and(|m| m.is_dir()) {
+            return Ok(());
+        }
+        let parent = dst.parent().context("results folder without parent")?;
+        tokio::fs::create_dir_all(parent).await?;
+        match tokio::fs::symlink_metadata(&dst).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => tokio::fs::rename(&src, &dst).await?,
+            _ => {
+                copy_dir(&src, &dst).await?;
+                tokio::fs::remove_dir_all(&src).await?;
+            }
+        }
+        // The old project's folders go once nothing else is in them.
+        if let Some(results) = src.parent() {
+            let _ = tokio::fs::remove_dir(results).await;
+            if let Some(project) = results.parent() {
+                let _ = tokio::fs::remove_dir(project).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Prepares the task folder and returns the directory the agent works in: the task's own clone
     /// for a repository project, else the task folder itself.
     pub async fn prepare(&self, task_id: &str, project: Option<&Project>) -> anyhow::Result<PathBuf> {
@@ -369,6 +398,46 @@ mod tests {
             layout.task_dir("t2").join("repo/README.md").exists(),
             "other worktrees stay"
         );
+    }
+
+    #[tokio::test]
+    async fn kept_results_follow_their_task_to_another_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            company_dir: dir.path().join("co"),
+        };
+        let put = |project: &str, task: &str, file: &str, text: &str| {
+            let d = layout.project_results(project).join(task);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(file), text).unwrap();
+        };
+        put("p1", "t1", "report.md", "old");
+        put("p1", "t2", "other.md", "stays");
+        layout.move_kept_results("t1", Some("p1"), Some("p2")).await.unwrap();
+        let moved = layout.project_results("p2").join("t1/report.md");
+        assert_eq!(std::fs::read_to_string(&moved).unwrap(), "old");
+        assert!(!layout.project_results("p1").join("t1").exists());
+        assert!(
+            layout.project_results("p1").join("t2").exists(),
+            "another task's results stay"
+        );
+
+        // Into a place that already has results: the moved copy wins on a name, the rest stays.
+        put("_none", "t1", "report.md", "older");
+        put("_none", "t1", "notes.md", "kept");
+        layout.move_kept_results("t1", Some("p2"), None).await.unwrap();
+        let none = layout.project_results("_none").join("t1");
+        assert_eq!(std::fs::read_to_string(none.join("report.md")).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(none.join("notes.md")).unwrap(), "kept");
+        assert!(
+            !layout.company_dir.join("projects/p2").exists(),
+            "the emptied project folder goes"
+        );
+
+        // Nothing to move, or no move at all: no error, nothing changes.
+        layout.move_kept_results("t9", Some("p1"), None).await.unwrap();
+        layout.move_kept_results("t1", None, None).await.unwrap();
+        assert!(none.join("notes.md").exists());
     }
 
     #[tokio::test]

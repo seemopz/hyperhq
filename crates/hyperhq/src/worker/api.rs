@@ -1053,8 +1053,13 @@ async fn delete_project(
 ) -> ApiResult<StatusCode> {
     let layout = st.sched.layout();
     let pid = id.clone();
+    // Nothing writes into what goes meanwhile: no mirror pass (cards, pages, mappings), no run
+    // start and no task folder cleanup (results copied into the project's folder).
+    let a = actor.clone();
+    db(&st, move |c| check(c, &a, Permission::ManageCompany, None)).await?;
+    let passes = nextcloud::hold_passes().await;
+    let starts = st.sched.hold_starts().await;
     let left = db(&st, move |c| {
-        check(c, &actor, Permission::ManageCompany, None)?;
         project_removal::remove(c, &pid, q.contents, actor.who()).map_err(|e| match e {
             Refused::NotFound => ApiError::NotFound(format!("project {pid}")),
             Refused::Busy(why) => ApiError::Conflict(why),
@@ -1063,6 +1068,7 @@ async fn delete_project(
     })
     .await?;
     project_removal::clean_files(&layout, &id, q.contents, &left).await;
+    drop((starts, passes));
     for w in &left.wakes {
         st.sched.enqueue(&w.agent_id, &w.task_id, w.trigger).await?;
     }
@@ -2425,6 +2431,14 @@ pub(crate) async fn update_task_as(
         Ok((before, after, wakes, waiting))
     })
     .await?;
+    // Kept results go along, so the task finds them where it lives now.
+    if after.project_id != before.project_id {
+        let _no_cleanup = st.sched.hold_starts().await;
+        let (from, to) = (before.project_id.as_deref(), after.project_id.as_deref());
+        if let Err(e) = st.sched.layout().move_kept_results(&after.id, from, to).await {
+            tracing::warn!(task = %after.id, "moving kept results to the new project: {e:#}");
+        }
+    }
     // Any change of assignee (to an agent, a person or nobody) stops whoever worked on it before,
     // but not the agent that made the change (a lead triaging), nor an answer or a review.
     let reassigned =

@@ -12,7 +12,6 @@ use super::audit::{self, Who};
 use super::domain::{self, Wake};
 use super::workspace::Layout;
 use super::{files, nextcloud};
-use crate::db::now_ms;
 
 /// What happens to the project's tasks, documents and routines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -44,6 +43,7 @@ impl From<anyhow::Error> for Refused {
 /// What the committed removal leaves to do on disk.
 #[derive(Debug, Default)]
 pub struct Leftovers {
+    /// The project's tasks: deleted, or kept without a project.
     pub task_ids: Vec<String>,
     /// Parents elsewhere that no longer wait for any sub-task.
     pub wakes: Vec<Wake>,
@@ -60,27 +60,38 @@ pub fn remove(c: &mut Connection, id: &str, contents: Contents, who: Who) -> Res
         let sql = format!("SELECT t.title FROM {from} AND t.project_id=?1 LIMIT 1");
         tx.query_row(&sql, [id], |r| r.get(0)).optional()
     };
-    if let Some(title) = first_task("runs r JOIN tasks t ON t.id=r.task_id WHERE r.status IN ('queued','running')")? {
+    // A queued run never started and cost nothing: it waits on with a kept task, and goes with a
+    // deleted one (`delete_contents`). The caller holds the scheduler's starts, so none starts now.
+    if let Some(title) = first_task("runs r JOIN tasks t ON t.id=r.task_id WHERE r.status='running'")? {
         return Err(Refused::Busy(format!(
-            "a run of task \"{title}\" is queued or running: stop it, or wait until it has run (a paused agent or a used-up budget holds a queued run back)"
+            "a run of task \"{title}\" is running: stop it, or wait until it has ended"
         )));
     }
-    // Dropping the row would strand the credential in the secret store.
-    if let Some(title) = first_task(
-        "gate_requests g JOIN tasks t ON t.id=g.task_id WHERE (g.state='pending' OR g.credential_kind IS NOT NULL)",
-    )? {
-        return Err(Refused::Busy(format!(
-            "task \"{title}\" waits for an approval gate or still holds its credential"
-        )));
+    // Kept tasks keep their gate requests and mails; deleted ones would lose them mid-way.
+    if contents == Contents::Delete {
+        // Dropping the row would strand the credential in the secret store.
+        if let Some(title) = first_task(
+            "gate_requests g JOIN tasks t ON t.id=g.task_id WHERE (g.state='pending' OR g.credential_kind IS NOT NULL)",
+        )? {
+            return Err(Refused::Busy(format!(
+                "task \"{title}\" waits for an approval gate or still holds its credential"
+            )));
+        }
+        // Its outcome is written to the mail and the task once the server answers.
+        if let Some(title) = first_task("mails m JOIN tasks t ON t.id=m.task_id WHERE m.status='sending'")? {
+            return Err(Refused::Busy(format!(
+                "a mail of task \"{title}\" is being sent: try again in a minute"
+            )));
+        }
     }
     // The mappings go first, so no mirror pass reads a removal as something to repeat in Nextcloud.
     nextcloud::set_board(&tx, id, None)?;
     nextcloud::set_folder(&tx, Some(id), None)?;
     let leftovers = match contents {
-        Contents::Keep => {
-            keep_contents(&tx, id, &project.name)?;
-            Leftovers::default()
-        }
+        Contents::Keep => Leftovers {
+            task_ids: keep_contents(&tx, id, &project.name)?,
+            wakes: Vec::new(),
+        },
         Contents::Delete => delete_contents(&tx, id, who)?,
     };
     for sql in [
@@ -130,6 +141,7 @@ fn delete_contents(c: &Connection, id: &str, who: Who) -> Result<Leftovers, Refu
         format!("DELETE FROM comments WHERE task_id IN {TASKS}"),
         format!("DELETE FROM notifications WHERE task_id IN {TASKS}"),
         format!("DELETE FROM approvals WHERE task_id IN {TASKS}"),
+        format!("DELETE FROM runs WHERE status='queued' AND task_id IN {TASKS}"),
         format!("DELETE FROM plans WHERE task_id IN {TASKS}"),
         format!("DELETE FROM mails WHERE task_id IN {TASKS}"),
         format!("DELETE FROM gate_requests WHERE task_id IN {TASKS}"),
@@ -180,19 +192,12 @@ fn delete_contents(c: &Connection, id: &str, who: Who) -> Result<Leftovers, Refu
 /// The disk half, after the commit. A failure is logged, never an error: the rows are gone.
 pub async fn clean_files(layout: &Layout, id: &str, contents: Contents, left: &Leftovers) {
     if contents == Contents::Keep {
-        // Tasks without a project look for results under `_none`. A repository's bare clone
-        // stays: working copies of kept tasks borrow its objects.
-        let to = layout.project_results("_none");
-        let Ok(mut kept) = tokio::fs::read_dir(layout.project_results(id)).await else {
-            return;
-        };
-        if let Err(e) = tokio::fs::create_dir_all(&to).await {
-            tracing::warn!("keeping results of project {id}: {e}");
-            return;
-        }
-        while let Ok(Some(entry)) = kept.next_entry().await {
-            if let Err(e) = tokio::fs::rename(entry.path(), to.join(entry.file_name())).await {
-                tracing::warn!("keeping results of project {id}: {e}");
+        // Tasks without a project look for results under `_none` (this also removes the
+        // project's folders once empty). A repository's bare clone stays: working copies of kept
+        // tasks borrow its objects.
+        for t in &left.task_ids {
+            if let Err(e) = layout.move_kept_results(t, Some(id), None).await {
+                tracing::warn!("keeping results of project {id}: {e:#}");
             }
         }
         return;
@@ -255,8 +260,12 @@ async fn objects_borrowed(layout: &Layout, project: &str) -> bool {
     }
 }
 
-/// Tasks, documents and routines go on without a project.
-fn keep_contents(c: &Connection, id: &str, name: &str) -> Result<(), Refused> {
+/// Tasks, documents and routines go on without a project. Returns the tasks.
+fn keep_contents(c: &Connection, id: &str, name: &str) -> Result<Vec<String>, Refused> {
+    let tasks = c
+        .prepare("SELECT id FROM tasks WHERE project_id=?1")?
+        .query_map([id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
     let docs: Vec<(String, String)> = c
         .prepare("SELECT id, title FROM documents WHERE project_id=?1")?
         .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -286,15 +295,14 @@ fn keep_contents(c: &Connection, id: &str, name: &str) -> Result<(), Refused> {
             params![doc, free],
         )?;
     }
-    c.execute(
-        "UPDATE tasks SET project_id=NULL, updated_ms=?2 WHERE project_id=?1",
-        params![id, now_ms()],
-    )?;
+    // Not an edit of the task: `updated_ms` stays, or every old task would count as fresh
+    // (dashboard, board order, folder cleanup).
+    c.execute("UPDATE tasks SET project_id=NULL WHERE project_id=?1", [id])?;
     c.execute(
         "UPDATE routines SET project_id=NULL, enabled=0 WHERE project_id=?1",
         [id],
     )?;
-    Ok(())
+    Ok(tasks)
 }
 
 #[cfg(test)]
@@ -493,17 +501,42 @@ mod tests {
         }
     }
 
+    /// A queued run (say of a paused agent) waits on with its kept task, and goes with a deleted one.
+    #[test]
+    fn a_queued_run_does_not_hold_the_project() {
+        let queued = "INSERT INTO runs(id,agent_id,task_id,kind,trigger,status,not_before_ms,created_ms) VALUES('run2','a','t1','task','comment','queued',0,1)";
+        let mut c = seeded();
+        c.execute(queued, []).unwrap();
+        remove(&mut c, "p", Contents::Keep, ADMIN).unwrap();
+        assert_eq!(count(&c, "runs", "id='run2' AND status='queued' AND task_id='t1'"), 1);
+
+        let mut c = seeded();
+        c.execute(queued, []).unwrap();
+        let before = totals(&c);
+        remove(&mut c, "p", Contents::Delete, ADMIN).unwrap();
+        assert_eq!(count(&c, "runs", "id='run2'"), 0);
+        assert_eq!(count(&c, "runs", "id='run1'"), 1, "the finished run stays as a number");
+        assert_eq!((totals(&c).0, totals(&c).1), (before.0, before.1));
+        assert_eq!(count(&c, "pragma_foreign_key_check", "1"), 0);
+    }
+
     #[test]
     fn a_busy_project_is_not_removed() {
-        for busy in [
-            "UPDATE runs SET status='queued'",
-            "UPDATE runs SET status='running'",
-            "UPDATE gate_requests SET state='pending'",
-            "UPDATE gate_requests SET credential_kind='token'",
+        for (busy, modes) in [
+            (
+                "UPDATE runs SET status='running'",
+                &[Contents::Keep, Contents::Delete][..],
+            ),
+            ("UPDATE gate_requests SET state='pending'", &[Contents::Delete][..]),
+            (
+                "UPDATE gate_requests SET credential_kind='token'",
+                &[Contents::Delete][..],
+            ),
+            ("UPDATE mails SET status='sending'", &[Contents::Delete][..]),
         ] {
             let mut c = seeded();
             c.execute(busy, []).unwrap();
-            for contents in [Contents::Keep, Contents::Delete] {
+            for &contents in modes {
                 let e = remove(&mut c, "p", contents, ADMIN).err();
                 let Some(Refused::Busy(why)) = e else {
                     panic!("{busy}: {e:?}");
@@ -513,6 +546,25 @@ mod tests {
             assert_eq!(count(&c, "projects", "id='p'"), 1);
             assert_eq!(count(&c, "tasks", "project_id='p'"), 1);
         }
+    }
+
+    /// Kept tasks keep their gate requests and mails, so these hold back only deleting everything.
+    #[test]
+    fn keeping_contents_does_not_wait_for_gates_or_mails() {
+        let mut c = seeded();
+        c.execute_batch(
+            "UPDATE gate_requests SET state='pending', credential_kind='token'; UPDATE mails SET status='sending';",
+        )
+        .unwrap();
+        let kept = remove(&mut c, "p", Contents::Keep, ADMIN).unwrap().task_ids;
+        assert_eq!(kept, ["t1"]);
+        assert_eq!(count(&c, "gate_requests", "task_id='t1' AND state='pending'"), 1);
+        assert_eq!(count(&c, "mails", "task_id='t1' AND status='sending'"), 1);
+        assert_eq!(
+            count(&c, "tasks", "id='t1' AND updated_ms=0"),
+            1,
+            "not counted as an edit"
+        );
     }
 
     #[test]
