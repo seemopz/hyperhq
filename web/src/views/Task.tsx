@@ -22,6 +22,8 @@ interface TaskDetail {
   children: string[];
   documents: DocSummary[];
   may_write: boolean;
+  /// Comments the agent's running run took while it worked (steer).
+  steered?: string[];
 }
 
 // Where the last hash change came from: esc on a task goes back to the inbox when it was opened there.
@@ -36,9 +38,10 @@ export function backTo(from: string): { href: string; label: string } {
 
 /// One line of a thread (task comments, chat messages); events are system lines between the bubbles.
 /// `steps`: what an agent did on its way to an answer (a chat), shown folded; open while it still `working`.
+/// `note`: a muted line under the bubble (e.g. a comment that went into the running run).
 export interface Msg {
   id: string; who: string; agent: boolean; me: boolean; ms: number; body: string; event?: boolean;
-  steps?: { id: string; kind: "text" | "tool"; body: string }[]; working?: boolean;
+  steps?: { id: string; kind: "text" | "tool"; body: string }[]; working?: boolean; note?: string;
 }
 
 /// A message right after one of the same sender (within 5 min) drops its avatar and name line.
@@ -69,6 +72,12 @@ function Steps({ m }: { m: Msg }) {
 
 /// Runs newest first with their number (#1 is the oldest; the API lists them oldest first).
 export const numbered = (runs: Run[]) => runs.map((run, i) => ({ run, n: i + 1 })).reverse();
+
+/// Whether a comment now goes straight into the assignee's running run (steer, spec §6.4): the
+/// same rule as the worker's, which never hands a comment to a review, triage or answer-only run.
+export const steersInto = (live: Run | undefined, assignee: string | null | undefined) =>
+  !!live && !!assignee && live.agent_id === assignee
+  && !["review", "triage", "mention", "agent_mention", "mention_retry"].includes(live.trigger);
 
 const failed = (r: Run) => r.status === "finished" && r.outcome !== "success";
 const runState = (r: Run) => (r.status === "finished" ? (r.outcome ?? "finished") : r.status).replace(/_/g, " ");
@@ -117,6 +126,7 @@ export function Thread({ msgs, typing, empty }: { msgs: Msg[]; typing?: string |
           <div className="msg-body">
             <span className={m.cont ? "sr" : "muted"}><span className={m.me ? "vio" : undefined}>{m.who}</span> · {when(m.ms)}</span>
             <div className="bubble"><Markdown text={m.body} breaks /></div>
+            {m.note && <span className="muted tk-sm">{m.note}</span>}
           </div>
         </div>
       ))}
@@ -127,22 +137,28 @@ export function Thread({ msgs, typing, empty }: { msgs: Msg[]; typing?: string |
 
 /// Message box: Enter sends on a keyboard (Shift+Enter new line), on touch screens Return stays a new line.
 export function Composer(
-  { value, onChange, send, onSent, placeholder, to }:
-  { value: string; onChange: (v: string) => void; send: (body: string) => Promise<unknown>; onSent?: () => unknown; placeholder: string; to?: string | null },
+  { value, onChange, send, onSent, placeholder, to, interrupt }:
+  {
+    value: string; onChange: (v: string) => void; send: (body: string) => Promise<unknown>; onSent?: () => unknown; placeholder: string; to?: string | null;
+    /// The assignee is working: a comment goes into its running run, or, through this, stops that run first.
+    interrupt?: (body: string) => Promise<unknown>;
+  },
 ) {
   const act = useAction();
-  const submit = (e?: FormEvent) => {
+  const submit = (e?: FormEvent, how = send) => {
     e?.preventDefault();
     const body = value.trim();
     if (!body || act.busy) return;
-    act.run(() => send(body), () => {
+    act.run(() => how(body), () => {
       onChange("");
       return onSent?.();
     });
   };
   return (
     <form className="tk-composer" onSubmit={submit}>
-      {to && <p className="muted">to <span className="vio">{to}</span> (assignee) · @name also wakes another agent</p>}
+      {to && (interrupt
+        ? <p className="sky">goes to the running run of <span className="vio">{to}</span> · Interrupt stops it and starts over with your comment</p>
+        : <p className="muted">to <span className="vio">{to}</span> (assignee) · @name also wakes another agent</p>)}
       <label className="tk-input"><span className="vio" aria-hidden="true">›</span>
         <textarea data-composer rows={2} aria-label="Message" placeholder={placeholder} value={value} onChange={(e) => onChange(e.target.value)}
           onKeyDown={(e) => {
@@ -152,6 +168,10 @@ export function Composer(
       <ErrorLine error={act.error} />
       <div className="row wrap">
         <Button variant="primary" type="submit" disabled={act.busy || !value.trim()}><span className="kbd">[<Key k="enter" />] </span>send</Button>
+        {interrupt && (
+          <Button variant="danger" disabled={act.busy || !value.trim()} onClick={() => submit(undefined, interrupt)}
+            title="Stop the running run; your comment then starts the next one">Interrupt</Button>
+        )}
         <span className="muted kbd"><Key k="shift+enter" /> new line</span>
       </div>
     </form>
@@ -230,11 +250,13 @@ export function TaskView({ id }: { id: string }) {
   const { task, comments, runs, agents } = data;
   const names = new Map(agents.map((a) => [a.id, a.name]));
   const people = new Map(data.members.map((m) => [m.user_id, m.name]));
+  const steered = new Set(data.steered ?? []);
   const update = (patch: Record<string, unknown>) => act.run(() => call("PATCH", `/tasks/${id}`, patch), reload);
   const msgs: Msg[] = comments.map((c) => {
     const me = c.author_kind === "human" && c.author_id === data.me;
     const who = c.author_kind === "agent" ? `@${names.get(c.author_id ?? "") ?? "agent"}` : me ? "you" : people.get(c.author_id ?? "") ?? "a person";
-    return { id: c.id, who, agent: c.author_kind === "agent", me, ms: c.created_ms, body: c.body, event: c.author_kind === "system" };
+    const note = steered.has(c.id) ? "taken by the running run" : undefined;
+    return { id: c.id, who, agent: c.author_kind === "agent", me, ms: c.created_ms, body: c.body, event: c.author_kind === "system", note };
   });
   const agent = agents.find((a) => a.id === task.assignee_agent_id);
   const assignee = agent ? `@${agent.name}` : task.assignee_user_id ? people.get(task.assignee_user_id) ?? "a person" : null;
@@ -306,7 +328,8 @@ export function TaskView({ id }: { id: string }) {
         )}
         <Composer value={comment} onChange={setComment} to={closed && !reopens ? null : agent && `@${agent.name}`}
           placeholder={hint}
-          send={(body) => call("POST", `/tasks/${id}/comments`, { body })} onSent={reload} />
+          send={(body) => call("POST", `/tasks/${id}/comments`, { body })} onSent={reload}
+          interrupt={!closed && steersInto(live, task.assignee_agent_id) ? (body) => call("POST", `/tasks/${id}/comments`, { body, interrupt: true }) : undefined} />
       </Pane>
       <div className="col side taskside" role="region" aria-label="Task details">
         <Pane name="details" title="details">

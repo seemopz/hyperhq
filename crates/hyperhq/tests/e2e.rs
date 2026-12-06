@@ -196,11 +196,55 @@ async fn unassigning_a_task_stops_its_running_agent() {
     assert_ne!(view["task"]["status"], "blocked", "{view}");
 }
 
-/// Real CLI smoke test: `cargo test -p hyperhq --test e2e -- --ignored smoke`.
 #[tokio::test]
-#[ignore = "uses the real claude CLI and its login"]
-async fn smoke_real_claude_success() {
+async fn a_comment_steers_into_the_running_run_and_interrupt_stops_it() {
     let s = Stack::start("").await;
+    let a = s.agent("steered", "fake:steer", Value::Null).await;
+    let t = s.task(Some(&a)).await;
+    let (me, tr) = (&s, t.as_str());
+    wait_for("a running run", || async move {
+        me.runs(tr).await.into_iter().find(|r| r["status"] == "running")
+    })
+    .await;
+    let c = s
+        .api("POST", &format!("/tasks/{t}/comments"), json!({"body": "also this"}))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let run = s.wait_run_outcome(&t).await;
+    assert_eq!(run["outcome"], "success", "{run}");
+    assert_eq!(run["report"], "Seen: also this");
+    let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+    assert_eq!(view["steered"], json!([c]), "{view}");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(s.runs(&t).await.len(), 1, "the comment woke no run of its own");
+
+    // Interrupt: the running run stops, the comment starts the next run.
+    let b = s.agent("busy", "fake:tool_call_long", Value::Null).await;
+    let t2 = s.task(Some(&b)).await;
+    let t2r = t2.as_str();
+    wait_for("a running run", || async move {
+        me.runs(t2r).await.into_iter().find(|r| r["status"] == "running")
+    })
+    .await;
+    s.api(
+        "POST",
+        &format!("/tasks/{t2}/comments"),
+        json!({"body": "stop, differently", "interrupt": true}),
+    )
+    .await;
+    let runs = wait_for("the stopped run and the next", || async move {
+        let rs = me.runs(t2r).await;
+        (rs.len() == 2 && rs[0]["outcome"] == "stopped").then_some(rs)
+    })
+    .await;
+    assert_eq!(runs[1]["trigger"], "comment", "{runs:?}");
+}
+
+/// A stack whose worker runs the `claude` CLI on PATH instead of the fake.
+async fn real_claude_stack() -> Stack {
+    let mut s = Stack::start("").await;
     let which = std::process::Command::new("sh")
         .args(["-c", "command -v claude"])
         .output()
@@ -212,10 +256,17 @@ async fn smoke_real_claude_success() {
         .replace(support::fake_bin().to_str().unwrap(), &claude);
     std::fs::write(&s.config, cfg).unwrap();
     // The worker reads claude_bin at start.
-    let mut s = s;
     s.stop_worker();
     s.start_worker();
     s.wait_healthy().await;
+    s
+}
+
+/// Real CLI smoke test: `cargo test -p hyperhq --test e2e -- --ignored smoke`.
+#[tokio::test]
+#[ignore = "uses the real claude CLI and its login"]
+async fn smoke_real_claude_success() {
+    let s = real_claude_stack().await;
     let a = s
         .agent(
             "smoke",
@@ -274,6 +325,81 @@ async fn smoke_real_claude_success() {
         !lines.iter().any(|l| l.contains("\"name\":\"ToolSearch\"")),
         "the tools were deferred: {events}"
     );
+}
+
+/// Steer with the real CLI (spec §6.4): a comment posted while the run works goes into it, the CLI
+/// confirms it by its echo, and no second run follows. Part of `--ignored smoke`.
+#[tokio::test]
+#[ignore = "uses the real claude CLI and its login"]
+async fn smoke_real_claude_steer() {
+    let s = real_claude_stack().await;
+    let a = s
+        .agent(
+            "smoke",
+            "claude-haiku-5-5",
+            json!({"limits": {"silence_timeout_min": 600, "max_run_min": 600}}),
+        )
+        .await;
+    let t = s
+        .api(
+            "POST",
+            "/tasks",
+            json!({"title": "Wait, then answer",
+                   "description": "Run the shell command `sleep 15` with Bash first. Then reply with one short sentence.",
+                   "assignee_agent_id": a}),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Once the CLI is up (its init event), the comment goes into the running run.
+    let (me, tr) = (&s, t.as_str());
+    let run = wait_for("a running run", || async move {
+        me.runs(tr).await.into_iter().find(|r| r["status"] == "running")
+    })
+    .await;
+    let rid = run["id"].as_str().unwrap().to_owned();
+    wait_for("the CLI's init event", || async {
+        let ev = me.api("GET", &format!("/runs/{rid}/events"), Value::Null).await;
+        ev.as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["event"].as_str().is_some_and(|l| l.contains("\"subtype\":\"init\"")))
+            .then_some(())
+    })
+    .await;
+    let c = s
+        .api(
+            "POST",
+            &format!("/tasks/{t}/comments"),
+            json!({"body": "Also end your final message with the word PINEAPPLE."}),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut done = None;
+    for _ in 0..1200 {
+        if let Some(r) = s.runs(&t).await.into_iter().find(|r| r["status"] == "finished") {
+            done = Some(r);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let run = done.expect("the run finished within 2 minutes");
+    let events = s.api("GET", &format!("/runs/{rid}/events"), Value::Null).await;
+    assert_eq!(run["outcome"], "success", "{run}\n{events}");
+    let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+    assert!(
+        view["steered"].as_array().unwrap().contains(&json!(c)),
+        "the CLI confirmed the comment: {view}\n{events}"
+    );
+    assert!(
+        run["report"].as_str().unwrap_or("").contains("PINEAPPLE"),
+        "the run read it: {run}"
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(s.runs(&t).await.len(), 1, "no follow-up run for a comment the run took");
 }
 
 /// The real CLI's permission hooks (background: `docs/spikes/permission-hooks/`):

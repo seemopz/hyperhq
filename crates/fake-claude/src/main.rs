@@ -4,8 +4,15 @@
 //! a script of steps (see `Step`). Before running it, the fake reads stdin to EOF and records its
 //! invocation in `.fake-claude/<pid>.json` in its working directory, so tests can assert on argv,
 //! environment and briefing (size and text).
+//!
+//! With `--input-format stream-json --replay-user-messages` (a task run that takes messages while
+//! it works) the briefing is the first stdin line. Every later line is echoed back at once, as the
+//! CLI confirms it, unless a `no_replay` step came first; after a scenario that emitted a result,
+//! each such message gets a turn of its own ("Seen: <its last line>"), and the fake waits for
+//! stdin to close, like the CLI. The messages go to `.fake-claude/<pid>.steer` (JSON).
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -52,6 +59,8 @@ scenarios!(
     "approval_then_finish",
     "attachments",
     "request_sudo",
+    "steer",
+    "steer_then_exit",
 );
 
 /// What to do when a signal arrives.
@@ -97,7 +106,6 @@ fn emit(line: &str) {
 
 /// Live-chat mode: one answer per user message on stdin, until stdin closes.
 fn chat(args: &[String]) -> ! {
-    use std::io::BufRead;
     let mut seen = Vec::new();
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
@@ -236,11 +244,48 @@ async fn main() {
         std::process::exit(2);
     };
 
-    if arg_value(&args, "--input-format").as_deref() == Some("stream-json") {
+    let steer_mode = args.iter().any(|a| a == "--replay-user-messages");
+    if arg_value(&args, "--input-format").as_deref() == Some("stream-json") && !steer_mode {
         chat(&args);
     }
     let mut stdin = Vec::new();
-    let _ = std::io::stdin().read_to_end(&mut stdin);
+    let steered: Arc<Mutex<Vec<String>>> = Arc::default();
+    let stdin_closed = Arc::new(AtomicBool::new(false));
+    let replay = Arc::new(AtomicBool::new(true));
+    if steer_mode {
+        let mut first = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut first);
+        let brief: Value = serde_json::from_str(&first).unwrap_or(Value::Null);
+        stdin = brief
+            .pointer("/message/content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .as_bytes()
+            .to_vec();
+        let (steered, closed, replay) = (steered.clone(), stdin_closed.clone(), replay.clone());
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                let Ok(mut msg) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let text = msg
+                    .pointer("/message/content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if replay.load(Ordering::SeqCst) {
+                    msg["isReplay"] = true.into();
+                    msg["session_id"] = "fake-session".into();
+                    emit(&msg.to_string());
+                }
+                steered.lock().unwrap().push(text);
+            }
+            closed.store(true, Ordering::SeqCst);
+        });
+    } else {
+        let _ = std::io::stdin().read_to_end(&mut stdin);
+    }
     if let Err(e) = record(&args, &stdin) {
         eprintln!("fake-claude: cannot write record: {e}");
         std::process::exit(2);
@@ -261,10 +306,18 @@ async fn main() {
         }
     });
 
+    let mut emitted_result = false;
     for line in script.lines().filter(|l| !l.trim().is_empty()) {
         let step: Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("bad scenario line {line}: {e}"));
         if let Some(ev) = step.get("emit") {
+            emitted_result |= ev["type"] == "result";
             emit(&ev.to_string());
+        } else if step.get("no_replay").is_some() {
+            replay.store(false, Ordering::SeqCst);
+        } else if let Some(n) = step.get("wait_steer").and_then(Value::as_u64) {
+            while (steered.lock().unwrap().len() as u64) < n {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         } else if let Some(raw) = step.get("emit_raw").and_then(Value::as_str) {
             emit(raw);
         } else if let Some(n) = step.get("emit_big_line").and_then(Value::as_u64) {
@@ -327,6 +380,30 @@ async fn main() {
             }
         } else if step.get("comment").is_none() {
             panic!("unknown scenario step: {line}");
+        }
+    }
+    if steer_mode && emitted_result {
+        // Like the CLI: what came in during the run gets its own turn, until stdin closes.
+        let mut answered = 0;
+        loop {
+            let closed = stdin_closed.load(Ordering::SeqCst);
+            let messages = steered.lock().unwrap().clone();
+            for text in &messages[answered..] {
+                let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+                let reply = format!("Seen: {last}");
+                emit(&json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}, "session_id": "fake-session"}).to_string());
+                emit(&json!({"type": "result", "subtype": "success", "is_error": false, "result": reply, "session_id": "fake-session",
+                             "total_cost_usd": 0.001, "usage": {"input_tokens": 3, "output_tokens": 2}}).to_string());
+            }
+            answered = messages.len();
+            if closed {
+                let _ = std::fs::write(
+                    format!(".fake-claude/{}.steer", std::process::id()),
+                    json!({"steered": messages}).to_string(),
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
     std::process::exit(0);
