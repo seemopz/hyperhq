@@ -22,7 +22,11 @@ All three need `ManageCompany` (a department lead is not enough) and write an au
 - **Archived:** gone from the project list and all pickers (also for agents), no new tasks or
   routines in it. Existing tasks continue. "Show archived" lists it with Unarchive and Delete.
   Unarchive leaves routines paused. The name stays taken.
-- **Delete (both modes):** refused while a run of the project is queued or running.
+- **Delete (both modes):** refused while a run of the project is running. A queued run (never
+  started, no cost) does not refuse: it waits on with a kept task and is dropped with a deleted one
+  (decided 2026-12-06). "Everything" is also refused while a task waits for a gate, holds its
+  credential or has a mail being sent. While the delete runs, no run starts, no task folder is
+  cleaned up and no Nextcloud pass runs.
 - **Keep contents:** a document whose title already exists company-wide gets the suffix
   ` (<project name>)`. Without project rights the contents may become visible to more people; the
   confirm dialog says so.

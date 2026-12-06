@@ -296,7 +296,7 @@ function RemoveProject({ project, close, done }: { project: Project; close: () =
         <Button disabled={act.busy} onClick={() => pick("keep")}>Delete, keep contents</Button>
       </div>
       <div className="row wrap">
-        <span className="fill muted">Removes its tasks, documents, routines, run protocols, task files and attachments. Cost figures stay. Cannot be undone.</span>
+        <span className="fill muted">Removes its tasks, documents, routines, run protocols, queued runs, task files and attachments. Cost figures stay. Cannot be undone.</span>
         <Button variant="danger" disabled={act.busy} onClick={() => pick("delete")}>Delete everything</Button>
       </div>
       {contents && (
