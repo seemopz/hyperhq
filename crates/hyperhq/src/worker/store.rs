@@ -722,15 +722,21 @@ pub fn enqueue_run(
     Ok(Some(id))
 }
 
-/// Deletes up to `limit` protocol lines of runs that ended before `before_ms`; returns how many,
-/// so callers delete in small batches and never hold the database for long.
+/// Deletes up to `limit` protocol lines of runs that ended before `before_ms`, and as many chat
+/// steps seen before it; returns how many, so callers delete in small batches and never hold the database for long.
 pub fn prune_protocols(c: &Connection, before_ms: i64, limit: i64) -> anyhow::Result<usize> {
-    Ok(c.execute(
+    let events = c.execute(
         "DELETE FROM run_events WHERE rowid IN (
            SELECT e.rowid FROM run_events e JOIN runs r ON r.id=e.run_id
            WHERE r.status='finished' AND r.ended_ms<?1 LIMIT ?2)",
         params![before_ms, limit],
-    )?)
+    )?;
+    // A chat's steps go with the protocol they came from; its messages stay.
+    let steps = c.execute(
+        "DELETE FROM chat_steps WHERE rowid IN (SELECT rowid FROM chat_steps WHERE created_ms<?1 LIMIT ?2)",
+        params![before_ms, limit],
+    )?;
+    Ok(events + steps)
 }
 
 /// Claims a queued run and notes the department it runs for (org model §8): its task's, so work

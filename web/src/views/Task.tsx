@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type Reac
 import { apiText, co, type Agent, type Comment, type Department, type DocSummary, type Goal, type InboxItem, type Member, type Project, type Run, type Task } from "../api";
 import { activeProjects } from "./company/model";
 import { label } from "../board";
+import { toolLabel } from "../chat";
 import { describe, type Line } from "../events";
 import { useHotkeys } from "../hotkeys";
 import { href, useRoute } from "../router";
@@ -34,14 +35,37 @@ export function backTo(from: string): { href: string; label: string } {
 }
 
 /// One line of a thread (task comments, chat messages); events are system lines between the bubbles.
-export interface Msg { id: string; who: string; agent: boolean; me: boolean; ms: number; body: string; event?: boolean }
+/// `steps`: what an agent did on its way to an answer (a chat), shown folded; open while it still `working`.
+export interface Msg {
+  id: string; who: string; agent: boolean; me: boolean; ms: number; body: string; event?: boolean;
+  steps?: { id: string; kind: "text" | "tool"; body: string }[]; working?: boolean;
+}
 
 /// A message right after one of the same sender (within 5 min) drops its avatar and name line.
 export const grouped = (msgs: Msg[]) =>
   msgs.map((m, i) => {
     const p = msgs[i - 1];
-    return { ...m, cont: !m.event && !!p && !p.event && p.who === m.who && m.ms - p.ms < 300_000 };
+    const plain = (x: Msg) => !x.event && !x.steps;
+    return { ...m, cont: plain(m) && !!p && plain(p) && p.who === m.who && m.ms - p.ms < 300_000 };
   });
+
+/// An agent's steps: its texts between tool calls and its tool calls, one line each.
+function Steps({ m }: { m: Msg }) {
+  const steps = m.steps ?? [];
+  const summary = `${m.who} ${m.working ? "is working" : "worked"} · ${steps.length} step${steps.length === 1 ? "" : "s"}`;
+  return (
+    <details className="tk-steps" open={m.working}>
+      <summary><span className={m.working ? "sky" : undefined}>{summary}</span></summary>
+      <ol>
+        {steps.map((s) => s.kind === "tool" ? (
+          <li key={s.id} className="tool"><span aria-hidden="true">▸</span><code>{toolLabel(s.body)}</code></li>
+        ) : (
+          <li key={s.id} className="text"><p className="pre">{s.body}</p></li>
+        ))}
+      </ol>
+    </details>
+  );
+}
 
 /// Runs newest first with their number (#1 is the oldest; the API lists them oldest first).
 export const numbered = (runs: Run[]) => runs.map((run, i) => ({ run, n: i + 1 })).reverse();
@@ -66,12 +90,14 @@ const focusComposer = () => document.querySelector<HTMLTextAreaElement>("[data-c
 export function Thread({ msgs, typing, empty }: { msgs: Msg[]; typing?: string | null; empty?: ReactNode }) {
   const box = useRef<HTMLDivElement>(null);
   const last = useRef<{ n: number; h: number; doc: number } | null>(null);
+  // Lines, so that a new step counts like a new message.
+  const size = msgs.reduce((n, m) => n + 1 + (m.steps?.length ?? 0), 0);
   useLayoutEffect(() => {
     const el = box.current;
     if (!el) return;
     const prev = last.current;
-    last.current = { n: msgs.length, h: el.scrollHeight, doc: document.documentElement.scrollHeight };
-    if (prev && msgs.length <= prev.n && !typing) return;
+    last.current = { n: size, h: el.scrollHeight, doc: document.documentElement.scrollHeight };
+    if (prev && size <= prev.n && !typing) return;
     if (el.scrollHeight > el.clientHeight + 1) {
       // Wide screens: the thread is its own scroller.
       if (!prev || prev.h - el.scrollTop - el.clientHeight < 60) el.scrollTop = el.scrollHeight;
@@ -79,11 +105,11 @@ export function Thread({ msgs, typing, empty }: { msgs: Msg[]; typing?: string |
       // Phones: the page scrolls; follow only a reader who is at its end.
       el.lastElementChild?.scrollIntoView({ block: "end" });
     }
-  }, [msgs.length, typing]);
+  }, [size, typing]);
   return (
     <div className="tk-thread" ref={box} role="log" aria-label="Conversation">
       {msgs.length === 0 && empty}
-      {grouped(msgs).map((m) => m.event ? (
+      {grouped(msgs).map((m) => m.steps ? <Steps key={m.id} m={m} /> : m.event ? (
         <div key={m.id} className="ev"><span aria-hidden="true">▸</span><span className="pre">{m.body}</span><span>{when(m.ms)}</span></div>
       ) : (
         <div key={m.id} className={["msg", m.me && "me", m.cont && "cont"].filter(Boolean).join(" ")}>

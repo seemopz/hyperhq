@@ -238,18 +238,66 @@ fn last_tool(line: &[u8]) -> Option<String> {
         .as_array()?
         .iter()
         .rfind(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))?;
+    tool_summary(b, 60)
+}
+
+/// "Bash(df -h)": a tool_use block's name and the first line of its main input, cut at `max` chars.
+fn tool_summary(b: &Value, max: usize) -> Option<String> {
     let name = b.get("name").and_then(Value::as_str)?;
-    let input = ["command", "file_path", "description"]
+    let input = ["command", "file_path", "pattern", "url", "query", "description"]
         .iter()
         .find_map(|k| b.pointer(&format!("/input/{k}")).and_then(Value::as_str))
         .map(|s| s.lines().next().unwrap_or("").trim());
     Some(match input {
         Some(i) if !i.is_empty() => {
-            let cut: String = i.chars().take(60).collect();
+            let cut: String = i.chars().take(max).collect();
             format!("{name}({cut}{})", if cut.len() < i.len() { "…" } else { "" })
         }
         _ => name.to_owned(),
     })
+}
+
+/// One thing an agent did on its way to an answer, as a person reads it in a chat.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    /// Text the agent wrote between tool calls (the last one is usually its answer).
+    Text(String),
+    /// A tool call, summarised like the dashboard's last tool.
+    Tool(String),
+}
+
+/// Longest text step kept; the rest is cut (the answer itself comes whole from `result`).
+const STEP_TEXT_CHARS: usize = 4000;
+
+/// The text and tool_use blocks of an assistant line, in order. Only displayed, never interpreted.
+pub fn steps(line: &[u8]) -> Vec<Step> {
+    let Ok(v) = serde_json::from_slice::<Value>(line) else {
+        return Vec::new();
+    };
+    if v.get("type").and_then(Value::as_str) != Some("assistant") {
+        return Vec::new();
+    }
+    let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    blocks
+        .iter()
+        .filter_map(|b| match b.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                let t = b.get("text").and_then(Value::as_str)?.trim();
+                if t.is_empty() {
+                    return None;
+                }
+                let mut cut: String = t.chars().take(STEP_TEXT_CHARS).collect();
+                if cut.len() < t.len() {
+                    cut.push('…');
+                }
+                Some(Step::Text(cut))
+            }
+            Some("tool_use") => tool_summary(b, 160).map(Step::Tool),
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -277,6 +325,37 @@ mod tests {
         );
         p.see(long.as_bytes(), &parse_line(long.as_bytes()));
         assert_eq!(p.tool.as_deref(), Some("TodoWrite"));
+    }
+
+    #[test]
+    fn steps_are_the_text_and_tool_blocks_of_assistant_lines() {
+        let line = r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"thinking","thinking":"hm"},{"type":"text","text":"  Let me look.  "},{"type":"tool_use","id":"t1","name":"Grep","input":{"pattern":"fn main","path":"src"}},{"type":"text","text":" "}]}}"#;
+        assert_eq!(
+            steps(line.as_bytes()),
+            vec![Step::Text("Let me look.".into()), Step::Tool("Grep(fn main)".into())]
+        );
+        let result = r#"{"type":"result","subtype":"success","result":"done"}"#;
+        assert!(steps(result.as_bytes()).is_empty());
+        assert!(steps(b"not json").is_empty());
+        let long = format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"{}"}}]}}}}"#,
+            "ä".repeat(5000)
+        );
+        let got = steps(long.as_bytes());
+        let [Step::Text(t)] = got.as_slice() else {
+            panic!("one text step: {got:?}")
+        };
+        assert_eq!(t.chars().count(), STEP_TEXT_CHARS + 1);
+        assert!(t.ends_with('…'));
+    }
+
+    #[test]
+    fn steps_read_the_real_cli_stream() {
+        let all: Vec<Step> = include_str!("../../fake-claude/fixtures/real/tool_call.jsonl")
+            .lines()
+            .flat_map(|l| steps(l.as_bytes()))
+            .collect();
+        assert!(all.contains(&Step::Tool("Bash(echo hi)".into())), "{all:?}");
     }
 
     #[test]

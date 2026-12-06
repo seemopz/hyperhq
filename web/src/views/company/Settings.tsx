@@ -19,6 +19,8 @@ const GROUPS: [string, Switch[]][] = [
   ]],
 ];
 
+const NEEDS_VALUE = ["agent_language", "git_author_name", "git_author_email"];
+
 /// Company-wide settings (spec §4, §12), grouped; every change waits for one Save in the save bar. Projects can override some.
 export function Settings(
   { values, error, agents, done }:
@@ -29,8 +31,8 @@ export function Settings(
   if (!values) return <SectionPane title="settings">{error === "not allowed" ? <NotAllowed what="Settings" /> : <ErrorLine error={error} />}</SectionPane>;
   const val = (k: string) => draft[k] ?? values[k] ?? "";
   const put = (k: string, v: string) => setDraft({ ...draft, [k]: v });
-  // An empty language is never saved.
-  const changed = Object.entries(draft).filter(([k, v]) => v !== values[k] && (k !== "agent_language" || v.trim()));
+  // An empty language or git author is never saved.
+  const changed = Object.entries(draft).filter(([k, v]) => v !== values[k] && (!NEEDS_VALUE.includes(k) || v.trim()));
   const save = () => bar.run(async () => { for (const [k, v] of changed) await co("PUT", `/settings/${k}`, { value: v }); }, async () => { await done(); setDraft({}); });
   const gate = val("review_gate");
   const known = agents.some((a) => [`agent:${a.name}`, `agent:${a.name}+human`].includes(gate));
@@ -83,6 +85,18 @@ export function Settings(
           <Field label="Language of agents' texts for people" hint="Tasks, questions and mails that agents write for people.">
             <input value={val("agent_language")} placeholder="en" onChange={(e) => put("agent_language", e.target.value)} autoComplete="off" />
           </Field>
+        </section>
+        <section className="co-line stack">
+          <h2 className="muted">git</h2>
+          <p className="hint co-sethint">Who agents' commits are by. {"{agent}"} becomes the agent's name. Projects can set their own.</p>
+          <div className="grid2">
+            <Field label="Commit author name">
+              <input value={val("git_author_name")} placeholder="{agent}" onChange={(e) => put("git_author_name", e.target.value)} autoComplete="off" />
+            </Field>
+            <Field label="Commit author e-mail">
+              <input value={val("git_author_email")} placeholder="{agent}@hyperhq.invalid" onChange={(e) => put("git_author_email", e.target.value)} autoComplete="off" spellCheck={false} />
+            </Field>
+          </div>
         </section>
       </form>
       {changed.length > 0 && <SaveBar busy={bar.busy} error={bar.error} onSave={save} onDiscard={() => setDraft({})} />}
