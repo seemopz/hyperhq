@@ -980,6 +980,9 @@ worker: mark sent / back off 10 s·2^n up to 1 h; give up after 20 attempts (inb
   dependencies. `children_done` alone is not enough, because a sub-task that is stuck never causes
   it. Every other kind never goes this way: decisions, the review gate's reviews, and whatever
   blocks a task.
+- An agent cannot set a task to `done` while any of its sub-tasks is open (`mcp` `set_status`):
+  a done parent is never woken by `children_done`, so the sub-tasks' results would go unread. It
+  ends the run without a status instead; the run briefings say so. People can still close it.
 - Roll-up (`lead` only): a successful run that owes it (`scheduler::roll_up_due`) sends its report
   as a personal `roll_up` item to the person who created the parent task, unless that task is
   itself a sub-task or no person created it. A run owes it when all sub-tasks were finished before
