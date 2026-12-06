@@ -171,6 +171,78 @@ impl Scheduler {
         super::workspace::Layout { company_dir: company }
     }
 
+    /// While held, no run starts and no task folder is cleaned up: for whoever moves or removes a
+    /// task's files. Taken after the Nextcloud mirror's pass lock, never before it.
+    pub async fn hold_starts(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.tick_lock.lock().await
+    }
+
+    /// Once after migration 042: kept results of tasks moved to another project before moves took
+    /// them along lie in the old project's folder, where nothing looks; they go to the task's
+    /// project now. Folders of projects deleted since go once empty.
+    pub async fn relocate_kept_results(&self) -> anyhow::Result<()> {
+        let owners = self
+            .db
+            .call(|c| {
+                let pending: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM meta WHERE key='results_relocate_pending')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if !pending {
+                    return Ok(None);
+                }
+                let mut q = c.prepare("SELECT id, project_id FROM tasks")?;
+                let tasks = q
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
+                    .collect::<Result<HashMap<_, _>, _>>()?;
+                let projects = c
+                    .prepare("SELECT id FROM projects")?
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<HashSet<_>, _>>()?;
+                Ok(Some((tasks, projects)))
+            })
+            .await?;
+        let Some((tasks, projects)) = owners else { return Ok(()) };
+        let layout = self.layout();
+        let root = layout.company_dir.join("projects");
+        let mut folders = match tokio::fs::read_dir(&root).await {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return self.relocated().await,
+            Err(e) => return Err(e.into()),
+        };
+        let _no_starts = self.hold_starts().await;
+        while let Some(folder) = folders.next_entry().await? {
+            let here = folder.file_name().to_string_lossy().into_owned();
+            let Ok(mut kept) = tokio::fs::read_dir(folder.path().join("results")).await else {
+                continue;
+            };
+            while let Some(entry) = kept.next_entry().await? {
+                let task = entry.file_name().to_string_lossy().into_owned();
+                // A task deleted with its project left nothing behind; whatever is unknown stays.
+                let Some(project) = tasks.get(&task) else { continue };
+                if project.as_deref().unwrap_or("_none") != here {
+                    let from = (here != "_none").then_some(here.as_str());
+                    if let Err(e) = layout.move_kept_results(&task, from, project.as_deref()).await {
+                        tracing::warn!(task, "moving kept results to the task's project: {e:#}");
+                    }
+                }
+            }
+            if here != "_none" && !projects.contains(&here) {
+                let _ = tokio::fs::remove_dir(folder.path().join("results")).await;
+                let _ = tokio::fs::remove_dir(folder.path()).await;
+            }
+        }
+        self.relocated().await
+    }
+
+    async fn relocated(&self) -> anyhow::Result<()> {
+        self.db
+            .call(|c| Ok(c.execute("DELETE FROM meta WHERE key='results_relocate_pending'", [])?))
+            .await?;
+        Ok(())
+    }
+
     /// Removes folders of tasks finished more than `days` ago, results copied first (spec §6.5).
     /// A failing folder is retried every hour and logged at most once a day.
     pub async fn clean_task_folders(&self, days: u32, log_gate: &mut HashMap<String, tokio::time::Instant>) -> usize {

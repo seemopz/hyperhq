@@ -112,6 +112,19 @@ function DepartmentForm(
   );
 }
 
+/// A department's projects; archived ones only as a count (the Projects page lists them).
+export function DepartmentProjects({ projects }: { projects: Project[] }) {
+  const active = activeProjects(projects);
+  const archived = projects.length - active.length;
+  return (
+    <Pane name="projects" title={`projects ${active.length}`} className="full co">
+      {active.length === 0 && <p className="muted">No projects. An admin moves one here on the Projects page.</p>}
+      {active.map((p) => <div key={p.id} className="co-line">{p.name} <span className="muted">{p.description}</span></div>)}
+      {archived > 0 && <p className="muted">{archived} archived: on the Projects page under Show archived.</p>}
+    </Pane>
+  );
+}
+
 /// One department: its lead, limits, inbox (handed-over tasks nobody took yet), people, agents, projects, grants and routines.
 export function DepartmentView({ id }: { id: string }) {
   const { role, leads } = useShell();
@@ -214,10 +227,7 @@ export function DepartmentView({ id }: { id: string }) {
           </div>
         ))}
       </Pane>
-      <Pane name="projects" title={`projects ${projects.length}`} className="full co">
-        {projects.length === 0 && <p className="muted">No projects. An admin moves one here on the Projects page.</p>}
-        {projects.map((p) => <div key={p.id} className="co-line">{p.name} <span className="muted">{p.description}</span></div>)}
-      </Pane>
+      <DepartmentProjects projects={projects} />
       <Pane name="grants" title="secrets and connectors" className="full co"><Grants scope="department" id={id} /></Pane>
       {admin && <DepartmentCredential id={id} />}
       <Routines projects={projects} department={id} edit={runs} />

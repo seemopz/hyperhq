@@ -135,6 +135,9 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
     if let Err(e) = sched.index_existing_results().await {
         tracing::warn!("indexing existing result files for search failed: {e:#}");
     }
+    if let Err(e) = sched.relocate_kept_results().await {
+        tracing::warn!("moving kept results to their tasks' projects failed: {e:#}");
+    }
     let recovered = sched.recover_on_start().await?;
     if recovered > 0 {
         tracing::warn!(recovered, "requeued runs interrupted by the last stop");
