@@ -1,3 +1,11 @@
+/// The version this binary reports (`--version`, the web UI's reload hint). A release build is the
+/// crate version; CI builds of a pull request set `HYPERHQ_VERSION` to `<crate version>+pr<n>.<sha>`,
+/// so `hyperhq-update --pr` and the way back to a release always swap the binary.
+pub const VERSION: &str = match option_env!("HYPERHQ_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 pub mod adapter;
 pub mod auth;
 pub mod cli;
