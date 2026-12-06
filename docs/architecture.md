@@ -359,7 +359,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `poll.ts` | `usePoll`: load now and every N ms while the tab is visible; only the newest answer wins. |
 | `events.ts` | Turns stored stream-json lines into readable lines for the live run view. |
 | `board.ts` | Board columns and sorting. |
-| `markdown.tsx` | Minimal Markdown → React elements (no HTML), for result previews. |
+| `markdown.tsx` | Minimal Markdown → React elements (no HTML): result previews, pages, notes, and with `breaks` the bubbles and steps of threads and chats. |
 | `styles.css` | All styles. |
 | `logic.test.ts` | Vitest unit tests for router, board, events, documents, labels, markdown. |
 | `views/Dashboard.tsx` | The company at a glance: tiles, needs attention, budgets, running and queued runs (`/live` with tokens and last tool, `/queue`), recent audit entries (admins). Reads the Inbox sources through `loadInbox`; "blocks N more" comes from `blocks` in `GET /tasks`. |

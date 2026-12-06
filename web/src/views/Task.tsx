@@ -60,7 +60,7 @@ function Steps({ m }: { m: Msg }) {
         {steps.map((s) => s.kind === "tool" ? (
           <li key={s.id} className="tool"><span aria-hidden="true">▸</span><code>{toolLabel(s.body)}</code></li>
         ) : (
-          <li key={s.id} className="text"><p className="pre">{s.body}</p></li>
+          <li key={s.id} className="text"><Markdown text={s.body} breaks /></li>
         ))}
       </ol>
     </details>
@@ -85,7 +85,7 @@ const TONE: Record<string, string> = { in_progress: "vio", in_review: "vio", blo
 
 const focusComposer = () => document.querySelector<HTMLTextAreaElement>("[data-composer]")?.focus();
 
-/// The conversation: bubbles (mine on the right), events as rules, the typing line with the spinner while an agent works.
+/// The conversation: bubbles in Markdown (mine on the right), events as rules, the typing line with the spinner while an agent works.
 /// Scrolls to the end only when new lines arrive and the reader was already at the end.
 export function Thread({ msgs, typing, empty }: { msgs: Msg[]; typing?: string | null; empty?: ReactNode }) {
   const box = useRef<HTMLDivElement>(null);
@@ -116,7 +116,7 @@ export function Thread({ msgs, typing, empty }: { msgs: Msg[]; typing?: string |
           <Avatar name={m.who} agent={m.agent} size={28} />
           <div className="msg-body">
             <span className={m.cont ? "sr" : "muted"}><span className={m.me ? "vio" : undefined}>{m.who}</span> · {when(m.ms)}</span>
-            <p className="bubble pre">{m.body}</p>
+            <div className="bubble"><Markdown text={m.body} breaks /></div>
           </div>
         </div>
       ))}
@@ -298,7 +298,7 @@ export function TaskView({ id }: { id: string }) {
           empty={<p className="muted">No comments yet.{!closed && " Write one below; @name wakes that agent."}</p>} />
         {data.question?.choices && data.may_write && !closed && (
           <div className="tk-ask" role="group" aria-label="Open question">
-            <p className="pre">{data.question.message}</p>
+            <Markdown text={data.question.message} breaks />
             <Options choices={data.question.choices} disabled={act.busy}
               pick={(label) => act.run(() => answerWith(call, id, label), reload)} />
             <p className="muted">Or answer in your own words below.</p>

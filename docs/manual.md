@@ -650,6 +650,8 @@ Members and admins.
 
 While the agent works, its steps appear between your message and its answer: the text it writes between tool calls and each tool call (for example `▸ Bash(cargo test)`, or `▸ hyperhq · get_task(…)` for a HyperHQ tool). The line reads **@agent is working · 3 steps**. Once the answer is there the steps fold into that line; click it to open them again. Text that the answer repeats is not shown twice. The answer itself still comes whole, not word by word. Steps are kept as long as run protocols (`protocol_keep_days`, 60 days); the messages stay.
 
+Messages, comments and the agent's steps are shown as Markdown: **bold**, `code`, lists, tables, code blocks and links. A single line break stays a line break.
+
 What to know:
 
 - A chat ends after the agent's `chat_idle_min` of quiet (default 10 minutes), or when you click **End chat**. Your next message starts a new process that gets the chat history.
@@ -1220,7 +1222,7 @@ The UI shows some buttons to people who may not use them. The action then fails 
 |---|---|
 | Agent rights | The `may_*` rules match command prefixes. A script can get around them. The real locks for the top risks are in the credentials: no merge token without `may_merge`, no mail without a person. Pushing has no lock of its own: `may_push` is only the command rule, so a script can push if a token or SSH key the run has allows it. |
 | Plan approval | Sub-tasks of an approved plan are created one by one. If one fails midway, the earlier ones stay, and a note goes into the thread. |
-| Result previews | Markdown previews have no tables, nested lists or images. |
+| Markdown | Pages, result previews, comments and chats render headings, lists (nested by indent), tables, code, bold, italic, links and quotes; no images or HTML. |
 | Result listing | If an agent swaps a folder for a link while the list is built, the list may show names from elsewhere. File contents are never read through links. |
 | Worker restart | Left-over CLI processes are killed by process group. In rare cases a reused process id could be hit; under systemd this does not happen. |
 
