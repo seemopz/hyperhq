@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use hyperhq::config::Config;
 
 #[derive(Parser)]
-#[command(name = "hyperhq", version, about = "A workplace for people and Claude agents")]
+#[command(name = "hyperhq", version = hyperhq::VERSION, about = "A workplace for people and Claude agents")]
 struct Cli {
     #[arg(long, global = true, default_value = "/etc/hyperhq/hyperhq.toml")]
     config: PathBuf,

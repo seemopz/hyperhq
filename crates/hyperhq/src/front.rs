@@ -963,7 +963,7 @@ async fn proxy(State(st): S, Path(rest): Path<String>, req: Request) -> Response
             // An open tab compares it with the first one it saw and offers a reload after an update.
             // Only here, behind the login: /health and the login page name no version.
             resp.headers_mut()
-                .insert("x-hyperhq-version", HeaderValue::from_static(env!("CARGO_PKG_VERSION")));
+                .insert("x-hyperhq-version", HeaderValue::from_static(crate::VERSION));
             resp
         }
         Err(e) => {
@@ -2514,7 +2514,7 @@ pub(crate) mod tests {
         .await;
         assert_eq!(
             h.get("x-hyperhq-version").unwrap(),
-            env!("CARGO_PKG_VERSION"),
+            crate::VERSION,
             "the web UI's reload hint reads it"
         );
         let (_, h) = send_with(public_router(st.clone()), "GET", "/health", "", &[]).await;

@@ -197,7 +197,7 @@ Going back works this way only while the newer version ran no migration: otherwi
 
 `hyperhq-update` is `ops/update.sh`, installed by `install.sh`; on a host installed before it existed, run `sudo sh ops/update.sh` once from a checkout. It needs `curl` and `python3` (Debian 13 has both) and, because the repository is private, a GitHub token:
 
-1. On GitHub: Settings → Developer settings → Fine-grained tokens → new token, repository access only `seemopz/hyperhq`, permission **Contents: Read-only**, with an expiry you note down.
+1. On GitHub: Settings → Developer settings → Fine-grained tokens → new token, repository access only `seemopz/hyperhq`, permission **Contents: Read-only** (and **Actions: Read-only** for pull request builds, below), with an expiry you note down.
 2. On the host: `sudo install -m 0600 /dev/stdin /etc/hyperhq/github.token`, paste the token, Ctrl-D.
 
 What it does: downloads the package, checks it against `SHA256SUMS`, refreshes users, units and itself with `install.sh` (sandbox check included; its output shows only on failure), runs `admin update` (below), and only when that succeeds installs the new web UI. If the package has the version already installed, the binary step is skipped, so running it again only reinstalls the UI and units. `sudo hyperhq-update --file <package>` installs a package already on the host (no token needed). A failed release build can be redone from GitHub: Actions → release-please → Run workflow, with the tag.
@@ -213,6 +213,22 @@ sudo sh ops/install.sh --web web/dist    # after pnpm build; also refreshes the 
 The update snapshots every database into `/var/lib/hyperhq/admin-snapshots/before-update-<time>/` (the last 5 updates are kept), keeps the running binary as `hyperhq.previous`, swaps in the new one, restarts the front and the worker, and waits up to 60 s for `/health`. If it does not turn healthy, the previous binary goes back by itself. The worker drains on restart: running runs get `drain_secs` (120 s) to finish.
 
 `admin rollback` returns to the previous binary later. A database the new binary already migrated is refused by the old one; then `admin rollback --restore /var/lib/hyperhq/admin-snapshots/before-update-<time>` stops the units, puts those databases back (owners kept) and starts the old binary. Work done since that snapshot is lost, so prefer fixing forward when possible.
+
+### Pull request builds
+
+CI packages every pull request like a release (the `package` job in `.github/workflows/ci.yml`): built from the merge with main, kept 14 days as the artifact `hyperhq-pr-<n>`. Its version names the pull request and its head commit, e.g. `0.5.0+pr152.1a2b3c4` (shown by `hyperhq --version`; open tabs offer a reload). To try one on a host before merging:
+
+```bash
+sudo hyperhq-update --pr 152                    # the newest build of PR 152
+sudo hyperhq-update --pr 152 --commit 1a2b3c4   # exactly the build of that head commit
+sudo hyperhq-update                             # back to the newest release
+```
+
+The token needs **Actions: Read-only** besides Contents. The rest is the release path: checksum, `install.sh`, `admin update` (snapshot, health check, rollback by itself), web UI.
+
+A build whose pull request adds database migrations is refused unless `--with-migrations` is given. A release cannot open a database that such a build migrated, and if the migration changes before the merge, or another one takes its number, the next release would skip it silently. The way back is therefore `admin rollback --restore` with the `before-update-…` snapshot of that deploy, which loses all work done since (every agent's). Migrations merged into main but not released yet come with the build too; they are not refused, because the next release brings them anyway.
+
+**An agent deploying through HyperGate**: the agent needs `servers: [<this host>]` in its AGENT.md, and HyperGate this host as a target whose user may run `sudo hyperhq-update`. The agent asks with `server_run(target, command: "sudo hyperhq-update --pr <n> --commit <sha>", reason)`; the owner approves it in HyperGate's Telegram bot. HyperGate's command timeout must allow about 5 minutes (worker drain up to 120 s, health check up to 60 s). The update restarts the worker, so the asking run ends during it; the result wakes the agent afterwards (`docs/architecture.md`, §8.11). The `hyperhq-update` with `--pr` arrives with the first release that contains it; before that, run `sudo sh ops/update.sh --pr <n>` from a checkout of main.
 
 ## Backups
 

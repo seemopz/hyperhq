@@ -19,6 +19,10 @@
 
 ## New
 
+- [ ] **Agents deploy pull request builds here** (`hyperhq-update --pr`, ops/README.md, Pull request builds). Left for the owner:
+  - GitHub token on the host: add **Actions: Read-only** to `/etc/hyperhq/github.token`.
+  - HyperGate: this host as a target whose user may run `sudo hyperhq-update`, command timeout ≥ 5 min; then `servers: [<target>]` in Forge's AGENT.md.
+  - First deploy through the gate not tried yet: whether the asking run's end during the worker restart and the wake afterwards go as described.
 - [ ] **Project removal, left open** (design `docs/superpowers/specs/2026-12-02-project-archive-delete-design.md`):
   - A queued run that cannot start (paused agent, used-up budget) blocks deleting; deciding whether delete should drop queued runs.
   - Writes landing right after a delete (mail send, task folder cleanup, Deck pass) can fail or leave rows or folders behind.

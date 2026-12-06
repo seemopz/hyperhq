@@ -1262,8 +1262,9 @@ user `hyperhq` (home `/var/lib/hyperhq`, locked), installs the binary to `/usr/l
 (`--binary`), swaps the whole web UI directory `/usr/local/share/hyperhq/web` (`--web`), creates
 `/var/lib/hyperhq` 0751, `companies/` 0755 root, `/etc/hyperhq` 0750 root:hyperhq-sock, writes the
 example config if missing (0640), installs the two units, the tmpfiles rule and `ops/update.sh` as
-`/usr/local/sbin/hyperhq-update` (download a release package, verify it, `admin update`, then the
-web UI; ops/README.md, Updates). With `--company`:
+`/usr/local/sbin/hyperhq-update` (download a release package, or with `--pr <n>` the CI build of a
+pull request, verify it, `admin update`, then the web UI; ops/README.md, Updates and Pull request
+builds). With `--company`:
 user `hq-<slug>`, added to `hyperhq-sock`, `hyperhq` added to group `hq-<slug>`, directory 0700.
 The front joins a new worker group only on restart.
 
@@ -1373,7 +1374,11 @@ tools (so the CLI accepted their schemas).
 
 **CI** (`.github/workflows/ci.yml`, Ubuntu 24.04): `cargo fmt --check`, `cargo clippy --workspace
 --all-targets -D warnings`, `cargo test --workspace`, release build; web: `pnpm install
---frozen-lockfile`, typecheck, test, build. `release-please.yml` manages versions.
+--frozen-lockfile`, typecheck, test, build. `release-please.yml` manages versions. The `package`
+job builds every pull request (the merge with main) like a release, with `HYPERHQ_VERSION` set to
+`<crate version>+pr<n>.<head sha>` (`hyperhq::VERSION`: `--version` and the UI's reload hint) and a
+`BUILD` file that lists the migrations the pull request adds; the artifact `hyperhq-pr-<n>` is kept
+14 days for `hyperhq-update --pr`.
 
 **Local stack**: `scripts/dev-stack.sh` runs front + worker `lab` against fake-claude with the
 built UI on `http://localhost:8470` (`dev@example.org` / `development password`, data in
