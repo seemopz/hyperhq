@@ -623,6 +623,25 @@ async fn dispatch(st: &WorkerState, caller: &RunCaller, name: &str, args: Value)
             }
             let task = writable_task(st, caller, task_id).await?;
             let done = status == "done";
+            // A parent set to done is never woken when its sub-tasks finish (`children_done`),
+            // so their results would go unread. People may still close it by hand.
+            if done {
+                let id = task.id.clone();
+                let open: i64 = db(st, move |c| {
+                    Ok(c.query_row(
+                        "SELECT COUNT(*) FROM tasks WHERE parent_task_id=?1 AND status NOT IN ('done', 'cancelled')",
+                        [&id],
+                        |r| r.get(0),
+                    )?)
+                })
+                .await?;
+                if open > 0 {
+                    return Err(ApiError::BadRequest(format!(
+                        "This task still has {open} open sub-task(s) (get_task lists them), so it cannot be done yet. \
+                         End this run without a status: you are woken when they are all finished, and set it to done then."
+                    )));
+                }
+            }
             let u = TaskUpdate {
                 status: Some(status),
                 ..Default::default()
@@ -2760,6 +2779,45 @@ pub(crate) mod tests {
             .await
             .unwrap();
         token
+    }
+
+    #[tokio::test]
+    async fn a_task_with_open_sub_tasks_cannot_be_set_to_done() {
+        let fx = fx().await;
+        let mut subs = Vec::new();
+        for title in ["one", "two"] {
+            let (_, v) = call(&fx, &fx.token, "create_subtask", json!({"title": title})).await;
+            let sub: Value = serde_json::from_str(&text(&v)).unwrap();
+            subs.push(sub["task_id"].as_str().unwrap().to_owned());
+        }
+        let (_, v) = call(&fx, &fx.token, "set_status", json!({"status": "done"})).await;
+        assert_eq!(v["isError"], true, "{v}");
+        assert!(
+            text(&v).contains("2 open sub-task(s)") && text(&v).contains("without a status"),
+            "{v}"
+        );
+        assert_ne!(task_status(&fx).await, "done");
+        // Other statuses stay allowed, and finished or cancelled sub-tasks no longer count.
+        let (_, v) = call(&fx, &fx.token, "set_status", json!({"status": "blocked"})).await;
+        assert_eq!(v["isError"], false, "{v}");
+        let (_, v) = call(
+            &fx,
+            &fx.token,
+            "set_status",
+            json!({"status": "done", "task_id": subs[0]}),
+        )
+        .await;
+        assert_eq!(v["isError"], false, "{v}");
+        human(
+            &fx,
+            "PATCH",
+            &format!("/tasks/{}", subs[1]),
+            json!({"status": "cancelled"}),
+        )
+        .await;
+        let (_, v) = call(&fx, &fx.token, "set_status", json!({"status": "done"})).await;
+        assert_eq!(v["isError"], false, "{v}");
+        assert_eq!(task_status(&fx).await, "done");
     }
 
     #[tokio::test]

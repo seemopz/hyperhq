@@ -122,11 +122,13 @@ pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
              or act on it. Comments without an @name on your own task are addressed to you. Where a person's \
              newer comment differs from the task description, the comment wins.\n\n\
              # When you are finished\n\nSet the status to done with the set_status tool. If you end without it, \
-             a person has to check the task before it moves on.\n",
+             a person has to check the task before it moves on. While sub-tasks of this task are open, do not \
+             set it to done: end the run without a status, you are woken when they are all finished.\n",
         ),
         _ => Some(
             "# When you are finished\n\nSet the status to done with the set_status tool. If you end without it, \
-             a person has to check the task before it moves on.\n",
+             a person has to check the task before it moves on. While sub-tasks of this task are open, do not \
+             set it to done: end the run without a status, you are woken when they are all finished.\n",
         ),
     }
 }
@@ -308,7 +310,10 @@ mod tests {
                 "{note}"
             );
             assert!(note.contains("set_status"), "{note}");
+            assert!(note.contains("While sub-tasks of this task are open"), "{note}");
         }
+        let plain = trigger_note("assignment", "open").unwrap();
+        assert!(plain.contains("While sub-tasks of this task are open"), "{plain}");
         assert!(!trigger_note("assignment", "open").unwrap().contains("latest one"));
         assert_eq!(trigger_note("mention", "in_progress"), None);
     }
