@@ -318,7 +318,23 @@ input.kfilter[type="search"] { border-radius: var(--radius-pill); }
 .ktags { gap: 2px 8px; }
 .kempty { padding: 4px 12px; }
 .kjump { display: none; }
+/* Board as a list: one row per task, newest activity first by default; an unread task has a filled dot and a bold title.
+   The title link covers the row; the dot stays clickable above it. */
+.blist .brow { position: relative; align-items: baseline; gap: 10px; padding: 8px 16px; }
+.brow .bread { flex: none; position: relative; z-index: 1; width: 20px; color: var(--fg3); }
+.brow.unread .bread { color: var(--vio); }
+.btext { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.btitle { color: var(--fg); text-decoration: none; overflow-wrap: anywhere; }
+.btitle::after { content: ""; position: absolute; inset: 0; }
+.brow.unread .btitle { font-weight: 700; }
+.bmeta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; font-size: 13px; }
+.bst { color: var(--st); font-family: var(--mono); }
+.bst::before { content: "● "; }
+.bwho { display: inline-flex; align-items: center; gap: 6px; }
+.bwhen { flex: none; white-space: nowrap; font-size: 13px; font-variant-numeric: tabular-nums; }
+.unread-dot { flex: none; align-self: center; width: 7px; height: 7px; border-radius: var(--radius-pill); background: var(--vio); }
 @media (max-width: 720px) {
+  .brow .bread { min-width: 44px; min-height: 44px; margin: -8px 0 -8px -12px; }
   .kfilter { flex-basis: 100%; }
   .kanban { min-width: 0; grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 82%; padding: 8px; gap: 8px; }
   .kscroll { scroll-snap-type: x mandatory; }

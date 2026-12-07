@@ -157,7 +157,7 @@ fn delete_contents(c: &Connection, id: &str, who: Who) -> Result<Leftovers, Refu
         ),
         format!("UPDATE tasks SET parent_task_id=NULL WHERE parent_task_id IN {TASKS}"),
         "UPDATE tasks SET routine_id=NULL WHERE routine_id IN (SELECT id FROM routines WHERE project_id=?1)".into(),
-        // `task_hosts` and `task_runners` go with their task.
+        // `task_hosts`, `task_runners` and `task_reads` go with their task.
         "DELETE FROM tasks WHERE project_id=?1".into(),
         "DELETE FROM routines WHERE project_id=?1".into(),
         format!("DELETE FROM document_comments WHERE document_id IN {docs}"),

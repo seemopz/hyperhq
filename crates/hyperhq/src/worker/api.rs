@@ -355,6 +355,7 @@ pub fn router(state: Arc<WorkerState>) -> Router {
         .route("/agents/{id}/revisions/{rev}/restore", post(restore_revision))
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/{id}", get(get_task).patch(update_task))
+        .route("/tasks/read", post(mark_tasks_read))
         .route("/tasks/{id}/comments", post(create_comment))
         .route("/tasks/{id}/release", post(release_task))
         .route("/tasks/{id}/handover", post(handover_task))
@@ -1594,12 +1595,15 @@ struct TaskQuery {
 }
 
 /// A listed task with the unfinished tasks the reader sees that wait on it (the dashboard's
-/// "blocks N more").
+/// "blocks N more"), its newest activity (edit, status change or comment) and whether the reader,
+/// a person, has not seen that yet.
 #[derive(serde::Serialize)]
 struct ListedTask {
     #[serde(flatten)]
     task: store::Task,
     blocks: Vec<String>,
+    activity_ms: i64,
+    unread: bool,
 }
 
 async fn list_tasks(State(st): S, actor: Actor, Query(q): Query<TaskQuery>) -> ApiResult<Json<Vec<ListedTask>>> {
@@ -1613,11 +1617,18 @@ async fn list_tasks(State(st): S, actor: Actor, Query(q): Query<TaskQuery>) -> A
         }
         let mut all = store::list_tasks(c, q.project_id.as_deref())?;
         all.retain(|t| visible(&actor, &Object::task(t)));
+        let person = (actor.kind == ActorKind::Human).then_some(actor.id.as_str());
+        let activity = store::task_activity(c, person)?;
         Ok(Json(
             all.into_iter()
-                .map(|t| ListedTask {
-                    blocks: blocks.remove(&t.id).unwrap_or_default(),
-                    task: t,
+                .map(|t| {
+                    let (activity_ms, unread) = activity.get(&t.id).copied().unwrap_or((t.updated_ms, false));
+                    ListedTask {
+                        blocks: blocks.remove(&t.id).unwrap_or_default(),
+                        activity_ms,
+                        unread,
+                        task: t,
+                    }
                 })
                 .collect(),
         ))
@@ -1819,6 +1830,9 @@ async fn insert_task_as(
             }
         }
         let waiting = domain::has_open_dependencies(&tx, &t.id)?;
+        if actor.kind == ActorKind::Human {
+            store::mark_read(&tx, &actor.id, &t.id)?;
+        }
         tx.commit()?;
         Ok((t, waiting, lead))
     })
@@ -1910,6 +1924,10 @@ pub(crate) async fn handover_as(
 async fn get_task(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
     db(&st, move |c| {
         let task = seen_task(c, &actor, &id)?;
+        // A person who opens a task has read it.
+        if actor.kind == ActorKind::Human {
+            store::mark_read(c, &actor.id, &id)?;
+        }
         let comments = store::recent_comments(c, &id, 1000)?;
         let deps = domain::dependencies(c, &id)?;
         let children = domain::children(c, &id)?;
@@ -1920,6 +1938,37 @@ async fn get_task(State(st): S, actor: Actor, Path(id): Path<String>) -> ApiResu
             json!({ "task": task, "comments": comments, "depends_on": deps, "children": children,
             "documents": documents, "may_write": may_write }),
         ))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadMarks {
+    ids: Vec<String>,
+    read: bool,
+}
+
+/// A person marks tasks read or unread (the board's list); opening a task marks it read by itself.
+async fn mark_tasks_read(State(st): S, actor: Actor, Json(m): Json<ReadMarks>) -> ApiResult<StatusCode> {
+    if actor.kind != ActorKind::Human {
+        return Err(ApiError::Forbidden);
+    }
+    if m.ids.len() > 1000 {
+        return Err(bad("at most 1000 tasks at once"));
+    }
+    db(&st, move |c| {
+        let tx = c.transaction()?;
+        for id in &m.ids {
+            seen_task(&tx, &actor, id)?;
+            if m.read {
+                store::mark_read(&tx, &actor.id, id)?;
+            } else {
+                store::mark_unread(&tx, &actor.id, id)?;
+            }
+        }
+        tx.commit()?;
+        Ok(StatusCode::NO_CONTENT)
     })
     .await
 }
@@ -2244,6 +2293,8 @@ pub(crate) async fn update_task_as(
     let (before, after, wakes, waiting) = db(st, move |c| {
         let before = task_or_404(c, &id)?;
         check(c, &actor, Permission::WriteTasks, before.project_id.as_deref())?;
+        // A person's own change is no news to them; news they have not seen stays unread.
+        let read_before = actor.kind == ActorKind::Human && !store::is_unread(c, &actor.id, &id)?;
         if u.take_over && before.status != "done" {
             return Err(ApiError::Conflict("Someone else already reopened this task.".into()));
         }
@@ -2426,6 +2477,9 @@ pub(crate) async fn update_task_as(
         });
         audit::record(&tx, actor.who(), "task.update", &id, &detail)?;
         let waiting = domain::has_open_dependencies(&tx, &id)?;
+        if read_before {
+            store::mark_read(&tx, &actor.id, &id)?;
+        }
         tx.commit()?;
         let after = task_or_404(c, &id)?;
         Ok((before, after, wakes, waiting))
@@ -2518,6 +2572,8 @@ async fn comment_via(
     let (task, comment, asker, answered, mentioned) = db(st, move |c| {
         let mut task = task_or_404(c, &id)?;
         check(c, &actor, Permission::WriteTasks, task.project_id.as_deref())?;
+        // Like an edit: their own comment is no news to the writer, older news stays unread.
+        let read_before = actor.kind == ActorKind::Human && !store::is_unread(c, &actor.id, &id)?;
         // The author is whoever is calling; clients cannot claim to be someone else.
         let (kind, author) = match actor.kind {
             ActorKind::Human => ("human", actor.id.clone()),
@@ -2575,6 +2631,9 @@ async fn comment_via(
         {
             store::set_task_status(&tx, actor.who(), &id, "open")?;
             task.status = "open".into();
+        }
+        if read_before {
+            store::mark_read(&tx, &actor.id, &id)?;
         }
         tx.commit()?;
         Ok((task, comment, asker, answered, mentioned))
@@ -6650,6 +6709,60 @@ mod tests {
         call(&app, "PATCH", &uri, json!({"status": "in_progress"})).await;
         let (_, list) = call(&app, "GET", "/agents", json!(null)).await;
         assert_eq!(blocked(list), [("a".into(), false), ("b".into(), false)]);
+    }
+
+    #[tokio::test]
+    async fn tasks_are_unread_until_a_person_opens_them() {
+        let (app, st, _d) = app();
+        member(&app, "bob", "member").await;
+        // Every task counts, not only those after the migration ran.
+        st.sched
+            .db()
+            .call(|c| Ok(c.execute("UPDATE meta SET value='0' WHERE key='task_reads_since'", [])?))
+            .await
+            .unwrap();
+        let bob = Some(("bob", false));
+        let unread = |user: Option<(&'static str, bool)>| {
+            let app = app.clone();
+            async move {
+                let (s, list) = call_as(&app, user, "GET", "/tasks", json!(null)).await;
+                assert_eq!(s, StatusCode::OK);
+                (
+                    list[0]["unread"].as_bool().unwrap(),
+                    list[0]["activity_ms"].as_i64().unwrap(),
+                )
+            }
+        };
+        let (_, task) = call(&app, "POST", "/tasks", json!({"title": "t"})).await;
+        let id = task["id"].as_str().unwrap().to_owned();
+        let uri = format!("/tasks/{id}");
+        // The creator has seen it, the others have not.
+        assert!(!unread(Some((ADMIN, true))).await.0);
+        assert!(unread(bob).await.0);
+        assert_eq!(call_as(&app, bob, "GET", &uri, json!(null)).await.0, StatusCode::OK);
+        assert!(!unread(bob).await.0);
+
+        // A comment is news to everyone but its writer, and the list's activity time.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let (_, comment) = call(&app, "POST", &format!("{uri}/comments"), json!({"body": "hi"})).await;
+        assert!(!unread(Some((ADMIN, true))).await.0);
+        assert_eq!(unread(bob).await, (true, comment["created_ms"].as_i64().unwrap()));
+        // Bob's own change does not hide the comment he has not read.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert_eq!(
+            call_as(&app, bob, "PATCH", &uri, json!({"priority": "high"})).await.0,
+            StatusCode::OK
+        );
+        assert!(unread(bob).await.0);
+
+        // Marked by hand, both ways.
+        let mark = |read: bool| call_as(&app, bob, "POST", "/tasks/read", json!({"ids": [id], "read": read}));
+        assert_eq!(mark(true).await.0, StatusCode::NO_CONTENT);
+        assert!(!unread(bob).await.0);
+        assert_eq!(mark(false).await.0, StatusCode::NO_CONTENT);
+        assert!(unread(bob).await.0);
+        let (s, _) = call_as(&app, bob, "POST", "/tasks/read", json!({"ids": ["nope"], "read": true})).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

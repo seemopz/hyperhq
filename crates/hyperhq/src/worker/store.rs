@@ -399,6 +399,62 @@ pub fn list_tasks(c: &Connection, project_id: Option<&str>) -> anyhow::Result<Ve
     Ok(st.query_map([project_id], task_row)?.collect::<Result<_, _>>()?)
 }
 
+/// A task's newest activity: its last edit or status change (`updated_ms`) or its newest comment.
+const ACTIVITY: &str = "MAX(t.updated_ms, COALESCE((SELECT MAX(created_ms) FROM comments WHERE task_id=t.id), 0))";
+
+/// When `?1` last read task `t`; tasks nobody read count as read when read receipts began.
+const READ: &str = "COALESCE((SELECT read_ms FROM task_reads WHERE task_id=t.id AND user_id=?1),
+    (SELECT CAST(value AS INTEGER) FROM meta WHERE key='task_reads_since'), 0)";
+
+/// Per task: its newest activity and whether `user` has not seen it yet (read receipts,
+/// migration 045). Without a person every task counts as read.
+pub fn task_activity(
+    c: &Connection,
+    user: Option<&str>,
+) -> anyhow::Result<std::collections::HashMap<String, (i64, bool)>> {
+    let mut st = c.prepare(&format!("SELECT t.id, {ACTIVITY}, {ACTIVITY} > {READ} FROM tasks t"))?;
+    let rows = st.query_map([user], |r| {
+        let (id, act, unread): (String, i64, bool) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        Ok((id, (act, user.is_some() && unread)))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Whether `user` has not seen the newest activity on `task` yet.
+pub fn is_unread(c: &Connection, user: &str, task: &str) -> anyhow::Result<bool> {
+    Ok(c.query_row(
+        &format!("SELECT {ACTIVITY} > {READ} FROM tasks t WHERE t.id=?2"),
+        [user, task],
+        |r| r.get(0),
+    )
+    .optional()?
+    .unwrap_or(false))
+}
+
+/// Marks a task read for a person, now. Writes only when something happened since the last read,
+/// so the task page polling it costs no write.
+pub fn mark_read(c: &Connection, user: &str, task: &str) -> anyhow::Result<()> {
+    c.execute(
+        &format!(
+            "INSERT INTO task_reads(user_id, task_id, read_ms) VALUES(?1, ?2, ?3)
+             ON CONFLICT(user_id, task_id) DO UPDATE SET read_ms=excluded.read_ms
+             WHERE read_ms <= (SELECT {ACTIVITY} FROM tasks t WHERE t.id=?2)"
+        ),
+        params![user, task, now_ms()],
+    )?;
+    Ok(())
+}
+
+/// Marks a task unread for a person until their next read.
+pub fn mark_unread(c: &Connection, user: &str, task: &str) -> anyhow::Result<()> {
+    c.execute(
+        "INSERT INTO task_reads(user_id, task_id, read_ms) VALUES(?1, ?2, 0)
+         ON CONFLICT(user_id, task_id) DO UPDATE SET read_ms=0",
+        params![user, task],
+    )?;
+    Ok(())
+}
+
 /// Unfinished tasks that wait on another task, each with the id it waits on.
 pub fn open_dependents(c: &Connection) -> anyhow::Result<Vec<(String, Task)>> {
     let mut st = c.prepare(&format!(
