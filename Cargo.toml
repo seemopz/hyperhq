@@ -12,6 +12,16 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 dbg_macro = "warn"
 
+# Debug info is most of a debug target/: every test binary links all dependencies with theirs. Every
+# task clone of an agent has its own target/, so this decides how much disk a task takes. Our own
+# crates keep line tables (backtraces show file and line), dependencies keep only symbols (names).
+# `cargo test` uses this profile too.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # Password hashing (Argon2 with its default cost) takes about a second per hash unoptimised, and
 # many tests sign in. Optimising these crates in debug builds and tests cuts the test time a lot.
 [profile.dev.package.argon2]
