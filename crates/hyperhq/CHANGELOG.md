@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.6.0](https://github.com/seemopz/hyperhq/compare/v0.5.0...v0.6.0) (2026-12-07)
+
+
+### Features
+
+* agent steps and Markdown in chats, git author per project ([#157](https://github.com/seemopz/hyperhq/issues/157)) ([064cfb3](https://github.com/seemopz/hyperhq/commit/064cfb3012fd6a44bc896db73d5d64b993e0d975))
+* **gates:** server_read and server_run through HyperGate ([#147](https://github.com/seemopz/hyperhq/issues/147)) ([88603f4](https://github.com/seemopz/hyperhq/commit/88603f463e4a21cb03ab440c246f61649f30ea5b))
+* **gates:** server_session through HyperGate ([#149](https://github.com/seemopz/hyperhq/issues/149)) ([310c899](https://github.com/seemopz/hyperhq/commit/310c899deb4f37542ff140e92d88acc4831262d4))
+* **ops:** deploy pull request builds with hyperhq-update --pr ([#154](https://github.com/seemopz/hyperhq/issues/154)) ([240c52f](https://github.com/seemopz/hyperhq/commit/240c52fa74eb335ea0d68828b03cb7f5e6299db7))
+* **runs:** tasks as sessions - one run per agent and task, resume by default ([#159](https://github.com/seemopz/hyperhq/issues/159)) ([a247618](https://github.com/seemopz/hyperhq/commit/a2476187293aa6dd6b2efb796c75ef991b89750f))
+
+
+### Bug Fixes
+
+* **projects:** close what project removal left open ([#150](https://github.com/seemopz/hyperhq/issues/150)) ([f73dc17](https://github.com/seemopz/hyperhq/commit/f73dc17890418b069b9af5baf6a75c8f1bec3a24))
+* **tasks:** agents cannot set a task with open sub-tasks to done ([#152](https://github.com/seemopz/hyperhq/issues/152)) ([c4e6770](https://github.com/seemopz/hyperhq/commit/c4e6770d2850a0cee2a06c53491f6b617537eafa))
+
+
+### Performance Improvements
+
+* **tests:** cut the CI test time ([#156](https://github.com/seemopz/hyperhq/issues/156)) ([82e9b22](https://github.com/seemopz/hyperhq/commit/82e9b2259919358ae94b73a936f1d252fc7bfb00))
+
 ## [0.5.0](https://github.com/seemopz/hyperhq/compare/v0.4.0...v0.5.0) (2026-12-02)
 
 
