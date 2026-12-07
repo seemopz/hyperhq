@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Agent, Member, Run, Task } from "../api";
-import { AddSubtask, backTo, Composer, grouped, numbered, queuedNote, subtaskBody, Thread, type Msg } from "./Task";
+import { AddSubtask, backTo, Composer, grouped, numbered, queuedNote, steersInto, subtaskBody, Thread, type Msg } from "./Task";
 import { when } from "./common";
 
 const msg = (id: string, who: string, ms: number, extra: Partial<Msg> = {}): Msg => ({ id, who, agent: false, me: false, ms, body: id, ...extra });
@@ -67,6 +67,27 @@ describe("task page", () => {
     expect(html).toContain("@coder");
     expect(html).toContain("⇧↵</span><span class=\"sr\">shift+enter</span> new line");
     expect(html).toMatch(/<button[^>]*disabled/);
+  });
+
+  it("says a comment goes to the running run and offers to interrupt it", () => {
+    const props = { value: "x", onChange: () => undefined, send: async () => undefined, placeholder: "Message", to: "@coder" };
+    const plain = renderToStaticMarkup(createElement(Composer, props));
+    expect(plain).not.toContain("Interrupt");
+    const live = renderToStaticMarkup(createElement(Composer, { ...props, interrupt: async () => undefined }));
+    expect(live).toContain("goes to the running run of");
+    expect(live).toContain(">Interrupt</button>");
+    const note = renderToStaticMarkup(createElement(Thread, { msgs: [msg("a", "you", 0, { note: "taken by the running run" })] }));
+    expect(note).toContain("taken by the running run");
+  });
+
+  it("steers only into the assignee's own run, never into a review, triage or answer-only run", () => {
+    const run = (agent_id: string, trigger: string) => ({ agent_id, trigger, status: "running" }) as Run;
+    expect(steersInto(run("a1", "assignment"), "a1")).toBe(true);
+    expect(steersInto(run("a1", "comment"), "a1")).toBe(true);
+    expect(steersInto(run("a2", "assignment"), "a1")).toBe(false);
+    expect(steersInto(undefined, "a1")).toBe(false);
+    expect(steersInto(run("a1", "assignment"), null)).toBe(false);
+    for (const t of ["review", "triage", "mention", "agent_mention", "mention_retry"]) expect(steersInto(run("a1", t), "a1")).toBe(false);
   });
 
   it("builds a sub-task body for an agent, a person or nobody, leaving project and goal to the server", () => {

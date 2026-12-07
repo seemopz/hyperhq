@@ -27,7 +27,7 @@
   - Not tried with the real CLI yet: a resumed run in the bwrap sandbox, with the transcript put back into its fresh `claude-config/` (does `--resume` find it, and does the CLI keep the session id?). Run it on the test VM before relying on it.
   - Runs on a Mac runner always start fresh: the runner would have to upload `claude-config/projects/` with the results and get it back in the next job.
   - Kept transcripts of a reassigned task stay until the task folder is cleaned up.
-  - Step 2: comments straight into the running run ("steer"), task `01a24c32-f117`.
+  - Steer (step 2): the real-CLI test `smoke_real_claude_steer` has not run yet (no CLI login in the developer sandbox); run `cargo test -p hyperhq --test e2e -- --ignored smoke` once. Seen on 2.1.337 without a login: the echo keeps HyperHQ's `uuid`, and a message sent during a turn gets a turn of its own after it.
 - [ ] **Project removal, left open** (design `docs/superpowers/specs/2026-12-02-project-archive-delete-design.md`):
   - Not tried in a running app yet (deleting with a queued run in both modes, moving a task with kept results, the department page with archived projects).
 1. [x] **Decide: subscription or API key for agent runs.** Decided 2026-11-12: company and department level only, no per-person credentials. A company keeps an ordered list of API keys and subscription tokens (drag to reorder); runs move to the next one when a credential's credit is used up or it is rate-limited; a department may have its own list (Admin → Claude access, `worker/credentials.rs`). Source: https://code.claude.com/docs/en/legal-and-compliance
