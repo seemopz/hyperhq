@@ -23,6 +23,7 @@
   - GitHub token on the host: add **Actions: Read-only** to `/etc/hyperhq/github.token`.
   - HyperGate: this host as a target whose user may run `sudo hyperhq-update`, command timeout ≥ 5 min; then `servers: [<target>]` in Forge's AGENT.md.
   - First deploy through the gate not tried yet: whether the asking run's end during the worker restart and the wake afterwards go as described.
+- [ ] **Shared Cargo build dir per agent** (`agents/<id>/cargo-target`): only for local runs. Mac runner jobs still build into the task's `target/`; a runner-side dir would need a Seatbelt write rule and its own size cap. Runs of one agent on several tasks at once wait for each other's Cargo lock.
 - [ ] **Tasks as sessions, left open after step 1** (spec §6.4):
   - Not tried with the real CLI yet: a resumed run in the bwrap sandbox, with the transcript put back into its fresh `claude-config/` (does `--resume` find it, and does the CLI keep the session id?). Run it on the test VM before relying on it.
   - Runs on a Mac runner always start fresh: the runner would have to upload `claude-config/projects/` with the results and get it back in the next job.

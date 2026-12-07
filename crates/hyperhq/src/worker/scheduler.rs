@@ -68,6 +68,23 @@ pub struct SecretSetup {
     pub root: PathBuf,
 }
 
+/// Bytes in the files below `dir`; links are not followed, unreadable parts count as empty.
+fn tree_size(dir: &std::path::Path) -> u64 {
+    let mut total = 0;
+    let mut todo = vec![dir.to_owned()];
+    while let Some(d) = todo.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            match e.metadata() {
+                Ok(m) if m.is_dir() => todo.push(e.path()),
+                Ok(m) => total += m.len(),
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
 /// See [`Scheduler::process_setup`].
 pub(super) struct ProcessSetup {
     pub private: PathBuf,
@@ -87,6 +104,8 @@ pub(super) struct ProcessSetup {
     pub credential: String,
     /// The agent's permission mode as far as this run may use it.
     pub permission_mode: PermissionMode,
+    /// The agent's shared Cargo build directory (`CARGO_TARGET_DIR`), writable in its local runs.
+    pub cargo_target: Option<PathBuf>,
 }
 
 /// The `hyperhq` binary and the worker socket the `mcp-stdio` bridge connects to.
@@ -311,10 +330,68 @@ impl Scheduler {
         cleaned
     }
 
+    /// Empties an agent's Cargo build directory once it holds more than `max_bytes` and none of
+    /// the agent's runs is queued or running: Cargo never removes old build output itself, and
+    /// the next build simply starts from scratch. Returns how many directories were emptied.
+    pub async fn clean_cargo_targets(&self, max_bytes: u64) -> usize {
+        let company = self.cfg.tasks_dir.parent().unwrap_or(&self.cfg.tasks_dir).to_owned();
+        let Ok(mut agents) = tokio::fs::read_dir(company.join("agents")).await else {
+            return 0;
+        };
+        let mut cleaned = 0;
+        while let Ok(Some(entry)) = agents.next_entry().await {
+            let Some(aid) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let dir = self.agent_cargo_target_dir(&aid);
+            let measured = dir.clone();
+            let size = tokio::task::spawn_blocking(move || tree_size(&measured))
+                .await
+                .unwrap_or(0);
+            if size <= max_bytes {
+                continue;
+            }
+            // No run starts while the directory goes; one that runs keeps it.
+            let _no_starts = self.tick_lock.lock().await;
+            let id = aid.clone();
+            let busy = self
+                .db
+                .call(move |c| {
+                    Ok(c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM runs WHERE agent_id=?1 AND status IN ('queued','running'))",
+                        [&id],
+                        |r| r.get::<_, bool>(0),
+                    )?)
+                })
+                .await
+                .unwrap_or(true);
+            if busy {
+                continue;
+            }
+            match tokio::fs::remove_dir_all(&dir).await {
+                Ok(()) => {
+                    tracing::info!(agent = %aid, gb = size / 1_000_000_000, "emptied the agent's Cargo build directory");
+                    cleaned += 1;
+                }
+                Err(e) => tracing::warn!(agent = %aid, "emptying the Cargo build directory failed: {e:#}"),
+            }
+        }
+        cleaned
+    }
+
     /// `data_dir/companies/<slug>/agents/<agent-id>/memory`
     pub fn agent_memory_dir(&self, agent_id: &str) -> PathBuf {
         let company = self.cfg.tasks_dir.parent().unwrap_or(&self.cfg.tasks_dir);
         company.join("agents").join(agent_id).join("memory")
+    }
+
+    /// `data_dir/companies/<slug>/agents/<agent-id>/cargo-target`: one Cargo build directory for
+    /// all local runs of an agent, instead of a `target/` of several GB in every task folder. Per
+    /// agent, not per company: a run builds with what earlier runs left there, and one agent must
+    /// not plant build output another agent's runs use.
+    pub fn agent_cargo_target_dir(&self, agent_id: &str) -> PathBuf {
+        let company = self.cfg.tasks_dir.parent().unwrap_or(&self.cfg.tasks_dir);
+        company.join("agents").join(agent_id).join("cargo-target")
     }
 
     /// True once a stop began (no new runs or chats).
@@ -632,6 +709,15 @@ impl Scheduler {
             super::approvals::add_hooks(&mut settings, permission_mode, decided);
         }
         tokio::fs::write(&settings_file, settings.to_string()).await?;
+        // A runner has no folder of the agent's; a configured CARGO_TARGET_DIR wins.
+        let cargo_target = if place.is_runner() || env.iter().any(|(k, _)| k == "CARGO_TARGET_DIR") {
+            None
+        } else {
+            let dir = self.agent_cargo_target_dir(agent_id);
+            tokio::fs::create_dir_all(&dir).await?;
+            env.push(("CARGO_TARGET_DIR".into(), dir.display().to_string()));
+            Some(dir)
+        };
         Ok(ProcessSetup {
             private,
             env,
@@ -644,6 +730,7 @@ impl Scheduler {
             skills_dir,
             credential,
             permission_mode,
+            cargo_target,
         })
     }
 
@@ -918,9 +1005,10 @@ impl Scheduler {
         setup: &ProcessSetup,
         task_dir: &std::path::Path,
         workdir: &std::path::Path,
-        rw_paths: Vec<PathBuf>,
+        mut rw_paths: Vec<PathBuf>,
     ) -> Option<crate::run::sandbox::SandboxPlan> {
         let sb = self.cfg.sandbox.as_ref()?;
+        rw_paths.extend(setup.cargo_target.clone());
         // `.claude/` where the agent writes is hidden: a planted settings file must never load.
         let mut masks = Vec::new();
         for dir in [task_dir, workdir] {
@@ -5616,6 +5704,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_runs_of_an_agent_share_one_cargo_target() {
+        let mut f = fixture(Limits::default());
+        Arc::get_mut(&mut f.s).unwrap().cfg.sandbox = Some(SandboxSetup {
+            bwrap: "/usr/bin/bwrap".into(),
+            ro_paths: Vec::new(),
+        });
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let b = agent(&f.s, "b", "fake:success", RetryPolicy::default()).await;
+        let local = crate::worker::place::Place::local();
+        let target = f.s.agent_cargo_target_dir(&a);
+        for (run, task) in [("r1", "t1"), ("r2", "t2")] {
+            let task_dir = f.s.cfg.tasks_dir.join(task);
+            std::fs::create_dir_all(&task_dir).unwrap();
+            let setup = f.s.process_setup(run, &a, &local, None).await.unwrap();
+            let env = setup.env.iter().find(|(k, _)| k == "CARGO_TARGET_DIR").map(|(_, v)| v);
+            assert_eq!(env, Some(&target.display().to_string()));
+            let plan = f.s.sandbox_plan(&setup, &task_dir, &task_dir, Vec::new()).unwrap();
+            assert!(plan.rw_paths.contains(&target), "{:?}", plan.rw_paths);
+            f.s.drop_private(run).await;
+        }
+        assert!(target.is_dir() && target.ends_with(format!("agents/{a}/cargo-target")));
+        let other = f.s.process_setup("r3", &b, &local, None).await.unwrap();
+        assert_eq!(
+            other.cargo_target,
+            Some(f.s.agent_cargo_target_dir(&b)),
+            "one per agent"
+        );
+        f.s.drop_private("r3").await;
+    }
+
+    #[tokio::test]
+    async fn an_oversized_cargo_target_is_emptied_unless_its_agent_runs() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let busy = agent(&f.s, "busy", "fake:success", RetryPolicy::default()).await;
+        let small = agent(&f.s, "small", "fake:success", RetryPolicy::default()).await;
+        for (id, bytes) in [(&a, 2_000), (&busy, 2_000), (&small, 500)] {
+            let dir = f.s.agent_cargo_target_dir(id).join("debug/deps");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("lib.rlib"), vec![0u8; bytes]).unwrap();
+        }
+        let t = task(&f.s, &busy).await;
+        f.s.enqueue(&busy, &t, "assignment").await.unwrap();
+        assert_eq!(f.s.clean_cargo_targets(1_000).await, 1);
+        assert!(!f.s.agent_cargo_target_dir(&a).exists());
+        assert!(f.s.agent_cargo_target_dir(&busy).join("debug/deps/lib.rlib").exists());
+        assert!(f.s.agent_cargo_target_dir(&small).join("debug/deps/lib.rlib").exists());
+    }
+
+    #[tokio::test]
     async fn process_setup_for_a_runner_names_runner_paths() {
         let f = fixture(Limits::default());
         let vault = f.s.vault().unwrap().clone();
@@ -5656,6 +5794,7 @@ mod tests {
         let env = |k: &str| setup.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         assert_eq!(env("HOME"), Some(format!("{run_dir}/home")), "set even without bwrap");
         assert_eq!(env("CLAUDE_CONFIG_DIR"), Some(format!("{run_dir}/claude-config")));
+        assert_eq!(env("CARGO_TARGET_DIR"), None, "no folder of the agent's on a runner");
         assert!(
             setup.private.join("secrets").join("api:token").is_file(),
             "files stay on the server"

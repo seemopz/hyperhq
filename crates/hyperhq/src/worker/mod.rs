@@ -49,6 +49,10 @@ use crate::run::sandbox::SandboxMode;
 use crate::uds::{self, Client};
 use scheduler::{Scheduler, SchedulerConfig};
 
+/// An agent's shared Cargo build directory is emptied above this size (checked hourly): Cargo keeps
+/// the output of every branch and dependency version it ever built.
+const CARGO_TARGET_MAX_BYTES: u64 = 20_000_000_000;
+
 /// Variables a run may inherit from the worker's own environment. Everything else is dropped.
 const PASS_ENV: &[&str] = &[
     "PATH",
@@ -166,6 +170,7 @@ pub async fn run(cfg: Config, slug: String, shutdown: impl Future<Output = ()> +
         loop {
             cleaner.clean_task_folders(days, &mut gate).await;
             cleaner.clean_chat_folders(days).await;
+            cleaner.clean_cargo_targets(CARGO_TARGET_MAX_BYTES).await;
             if keep > 0 {
                 let before = crate::db::now_ms() - i64::from(keep) * 86_400_000;
                 loop {
