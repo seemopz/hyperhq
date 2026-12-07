@@ -7,6 +7,7 @@ pub mod artifacts;
 pub mod audit;
 pub mod authz;
 pub mod chat;
+pub mod chat_timings;
 pub mod connectors;
 pub mod credentials;
 pub mod departments;

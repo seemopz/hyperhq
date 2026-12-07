@@ -1319,6 +1319,7 @@ The front joins a new worker group only on restart.
 | `secret-set <company> <name>` | Value from stdin's first line, encrypted with the company's `secret.key`. | `hq-<slug>` |
 | `credential-add <company> --kind subscription\|api_key` | Value from stdin's first line, appended to the company's Claude credentials (`credentials::add`); used by `hyperhq setup`. | `hq-<slug>` |
 | `agent-add <company>` | AGENT.md from stdin, saved with `agents::save`. | `hq-<slug>` |
+| `chat-timings <company> [--days 14] [--each]` | How long people waited for chat answers (`src/worker/chat_timings.rs`): wait, time to the CLI's turn, setup, `ttft_ms` and the rest of the turn, as medians and p90 for all answers, cold and warm starts and per agent with effort and model; `--each` adds one line per answer. Reads the company DB read-only from `chat_messages`, `run_events` and `runs.spawned_ms`/`runs.effort` (migration 044). | `hq-<slug>` |
 | `cli-probe` | Probe the active CLI with the token in the environment. | `hyperhq` |
 | `cli-latest` | Print the newest published version (`cli_latest`); the wizard's suggestion. | `hyperhq` |
 | `cli-install <version>` | Run `cli_installer` (default `npm install -g --prefix {dir} @anthropic-ai/claude-code@{version}`) into `cli/<v>.installing`, rename, probe with `cli_probe_model` (one `-p` run must return a successful `result`), then mark `active` (old one `previous`). Never reinstalls an active/previous version. Workers pick it up within a minute. | `hyperhq` (with a token for the probe) |
