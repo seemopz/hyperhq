@@ -407,7 +407,7 @@ const READ: &str = "COALESCE((SELECT read_ms FROM task_reads WHERE task_id=t.id 
     (SELECT CAST(value AS INTEGER) FROM meta WHERE key='task_reads_since'), 0)";
 
 /// Per task: its newest activity and whether `user` has not seen it yet (read receipts,
-/// migration 045). Without a person every task counts as read.
+/// migration 046). Without a person every task counts as read.
 pub fn task_activity(
     c: &Connection,
     user: Option<&str>,
