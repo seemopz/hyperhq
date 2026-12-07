@@ -1,6 +1,6 @@
-import { describe as suite, expect, it } from "vitest";
+import { describe as suite, expect, it, vi } from "vitest";
 import { ADMIN_SECTIONS, href, parse, type Route } from "./router";
-import { clampCursor, dueState, groupByStatus, matches, moveCursor } from "./board";
+import { clampCursor, dueState, groupByStatus, loadBoardPrefs, matches, moveCursor, saveBoardPrefs, sortList } from "./board";
 import { splitLabels } from "./views/Board";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createElement } from "react";
@@ -87,6 +87,36 @@ suite("board", () => {
     expect(due(new Date(2026, 10, 9, 0, 1))).toBe(null);
     expect(due(new Date(2026, 10, 7), "done")).toBe(null);
     expect(dueState(task("t", "open"), now)).toBe(null);
+  });
+
+  it("lists by newest activity by default; other orders fall back to it", () => {
+    const ts = [
+      { ...task("a", "done", "urgent", 10), activity_ms: 50 },
+      { ...task("b", "open", "low", 40) },
+      { ...task("c", "open", "urgent", 30), activity_ms: 30, due_ms: 5 },
+      { ...task("d", "blocked", "normal", 20), created_ms: 9 },
+    ];
+    const ids = (by: string) => sortList(ts, by).map((t) => t.id);
+    expect(ids("updated")).toEqual(["a", "b", "c", "d"]);
+    expect(ids("nonsense")).toEqual(["a", "b", "c", "d"]);
+    expect(ids("priority")).toEqual(["a", "c", "d", "b"]);
+    expect(ids("status")).toEqual(["b", "c", "d", "a"]);
+    expect(ids("due")).toEqual(["c", "a", "b", "d"]);
+    expect(ids("created")).toEqual(["d", "a", "b", "c"]);
+  });
+
+  it("keeps the view and order a person picked, and survives storage that fails", () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal("localStorage", { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => store.set(k, v) });
+    expect(loadBoardPrefs()).toEqual({ view: "board", sort: "updated" });
+    saveBoardPrefs({ view: "list", sort: "priority" });
+    expect(loadBoardPrefs()).toEqual({ view: "list", sort: "priority" });
+    store.set("board-prefs", JSON.stringify({ view: "grid", sort: "x" }));
+    expect(loadBoardPrefs()).toEqual({ view: "board", sort: "updated" });
+    vi.stubGlobal("localStorage", { getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("blocked"); } });
+    expect(loadBoardPrefs()).toEqual({ view: "board", sort: "updated" });
+    expect(() => saveBoardPrefs({ view: "list", sort: "updated" })).not.toThrow();
+    vi.unstubAllGlobals();
   });
 });
 

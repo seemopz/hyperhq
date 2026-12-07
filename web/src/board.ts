@@ -69,3 +69,40 @@ export const untriaged = (tasks: Task[], department: string) =>
   tasks
     .filter((t) => t.triage && t.department_id === department && !["done", "cancelled"].includes(t.status))
     .sort((a, b) => a.created_ms - b.created_ms);
+
+/// How the board shows its tasks: columns per status, or one list.
+export type BoardView = "board" | "list";
+/// Orders of the list view; "updated" (newest activity first) is the default.
+export const SORTS = [["updated", "updated"], ["priority", "priority"], ["status", "status"], ["due", "due"], ["created", "created"]] as [string, string][];
+
+/// A task's newest activity (edit, status change or comment); `updated_ms` where the server sent none.
+export const activity = (t: Task) => t.activity_ms ?? t.updated_ms;
+
+const STATUS_ORDER = [...COLUMNS, "cancelled"] as readonly string[];
+
+/// The list view's order; ties go to the newest activity.
+export function sortList(tasks: Task[], by: string): Task[] {
+  const newest = (a: Task, b: Task) => activity(b) - activity(a);
+  const cmp: Record<string, (a: Task, b: Task) => number> = {
+    priority: (a, b) => (PRIORITY[a.priority] ?? 2) - (PRIORITY[b.priority] ?? 2),
+    status: (a, b) => STATUS_ORDER.indexOf(a.status) - STATUS_ORDER.indexOf(b.status),
+    due: (a, b) => (a.due_ms ?? Infinity) - (b.due_ms ?? Infinity) || 0,
+    created: (a, b) => b.created_ms - a.created_ms,
+  };
+  const first = cmp[by] ?? (() => 0);
+  return [...tasks].sort((a, b) => first(a, b) || newest(a, b));
+}
+
+/// The view and order a person last picked, kept in the browser; the board and "updated" otherwise.
+export function loadBoardPrefs(): { view: BoardView; sort: string } {
+  try {
+    const p = JSON.parse(localStorage.getItem("board-prefs") ?? "{}") as { view?: string; sort?: string };
+    return { view: p.view === "list" ? "list" : "board", sort: SORTS.some(([s]) => s === p.sort) ? p.sort! : "updated" };
+  } catch {
+    return { view: "board", sort: "updated" };
+  }
+}
+
+export function saveBoardPrefs(p: { view: BoardView; sort: string }) {
+  try { localStorage.setItem("board-prefs", JSON.stringify(p)); } catch { /* no storage: the choice lasts for this page */ }
+}

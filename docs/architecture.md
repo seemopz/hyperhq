@@ -239,6 +239,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `routines` | 009 | Cron/manual/webhook routines: task template, overlap policy, `webhook_hash`, `enabled`, next/last fire; `pass_body` (037). |
 | `chats`, `chat_messages` | 010 | Live chats with an agent and their transcript. |
 | `chat_steps` | 043 | What an agent did on its way to a chat answer: its text between tool calls and its tool calls (`stream::steps`), per run line (`seq`) and block (`part`). Shown in the chat, never part of the history a fresh process gets; pruned with the run protocols. |
+| `task_reads` | 046 | Read receipts: when a person last read a task (`read_ms`, 0 = marked unread). A task is unread for them while its newest activity (`updated_ms` or its newest comment) is later; tasks they never read count as read up to `meta.task_reads_since`, the time the migration ran. Opening a task (`GET /tasks/{id}`) and creating one mark it read; a person's own edit or comment keeps it read only if it was read before. `GET /tasks` returns `activity_ms` and `unread`, `POST /tasks/read` marks by hand. |
 | `settings` | 013 | Company settings; a row with a `project_id` overrides for that project. |
 | `documents`, `document_revisions`, `document_comments`, `task_documents` | 014 | Wiki pages with full revisions, passage comments, task attachments. |
 | `plans` | 015 | A manager agent's proposed sub-tasks awaiting approval. |
@@ -361,14 +362,14 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `router.ts` | Hash routes without a company: `#/dashboard`, `#/inbox`, `#/tasks/<id>`, `#/notes/<id>`, `#/team/agents`, `#/team/people`, `#/company/mission|costs`, `#/admin/<section>` (`ADMIN_SECTIONS`) and `#/me`: `parse`, `href`, `useRoute`. |
 | `poll.ts` | `usePoll`: load now and every N ms while the tab is visible; only the newest answer wins. |
 | `events.ts` | Turns stored stream-json lines into readable lines for the live run view. |
-| `board.ts` | Board columns and sorting. |
+| `board.ts` | Board columns and sorting; the list view's orders (`sortList`, newest activity first by default) and the view and order kept in `localStorage` (`board-prefs`). |
 | `markdown.tsx` | Minimal Markdown → React elements (no HTML): result previews, pages, notes, and with `breaks` the bubbles and steps of threads and chats. |
 | `styles.css` | All styles. |
 | `logic.test.ts` | Vitest unit tests for router, board, events, documents, labels, markdown. |
 | `views/Dashboard.tsx` | The company at a glance: tiles, needs attention, budgets, running and queued runs (`/live` with tokens and last tool, `/queue`), recent audit entries (admins). Reads the Inbox sources through `loadInbox`; "blocks N more" comes from `blocks` in `GET /tasks`. |
 | `views/Timeline.tsx` | The dashboard's timeline: runs, waits for a person and people's decisions of today, 7 or 30 days (`/timeline?from=&to=`, same reading rules as `/live`). |
 | `views/Inbox.tsx` | "Waiting for me": inbox items, approvals, plans, proposals, mails, gate requests, task release. |
-| `views/Board.tsx` | Kanban by status, filters, new task. |
+| `views/Board.tsx` | Kanban by status, or (`v`) a list newest activity first with unread tasks marked (`u` toggles, "Mark all read"); filters, new task. |
 | `views/Task.tsx` | Task detail: thread, edit, dependencies, documents, runs with live protocol (polls `/runs/{id}/events?after=`), stop, artifacts. |
 | `views/Agents.tsx` | Org chart; agent detail with AGENT.md editor, revisions, memory, skills, templates, start chat. |
 | `views/Chat.tsx` | A live chat: messages, close, turn into task. |
@@ -1342,7 +1343,7 @@ The front joins a new worker group only on restart.
 | `secret-set <company> <name>` | Value from stdin's first line, encrypted with the company's `secret.key`. | `hq-<slug>` |
 | `credential-add <company> --kind subscription\|api_key` | Value from stdin's first line, appended to the company's Claude credentials (`credentials::add`); used by `hyperhq setup`. | `hq-<slug>` |
 | `agent-add <company>` | AGENT.md from stdin, saved with `agents::save`. | `hq-<slug>` |
-| `chat-timings <company> [--days 14] [--each]` | How long people waited for chat answers (`src/worker/chat_timings.rs`): wait, time to the CLI's turn, setup, `ttft_ms` and the rest of the turn, as medians and p90 for all answers, cold and warm starts and per agent with effort and model; `--each` adds one line per answer. Reads the company DB read-only from `chat_messages`, `run_events` and `runs.spawned_ms`/`runs.effort` (migration 044). | `hq-<slug>` |
+| `chat-timings <company> [--days 14] [--each]` | How long people waited for chat answers (`src/worker/chat_timings.rs`): wait, time to the CLI's turn, setup, `ttft_ms` and the rest of the turn, as medians and p90 for all answers, cold and warm starts and per agent with effort and model; `--each` adds one line per answer. Reads the company DB read-only from `chat_messages`, `run_events` and `runs.spawned_ms`/`runs.effort` (migration 045). | `hq-<slug>` |
 | `cli-probe` | Probe the active CLI with the token in the environment. | `hyperhq` |
 | `cli-latest` | Print the newest published version (`cli_latest`); the wizard's suggestion. | `hyperhq` |
 | `cli-install <version>` | Run `cli_installer` (default `npm install -g --prefix {dir} @anthropic-ai/claude-code@{version}`) into `cli/<v>.installing`, rename, probe with `cli_probe_model` (one `-p` run must return a successful `result`), then mark `active` (old one `previous`). Never reinstalls an active/previous version. Workers pick it up within a minute. | `hyperhq` (with a token for the probe) |

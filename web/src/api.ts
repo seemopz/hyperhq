@@ -99,6 +99,10 @@ export interface Task {
   triage: boolean;
   /// Unfinished tasks the reader sees that wait on this one; only in the list (`GET /tasks`).
   blocks?: string[];
+  /// Newest activity (edit, status change or comment); only in the list.
+  activity_ms?: number;
+  /// The reader, a person, has not seen the newest activity yet; only in the list.
+  unread?: boolean;
 }
 
 /// One hit of the company-wide search (`GET /search`).
