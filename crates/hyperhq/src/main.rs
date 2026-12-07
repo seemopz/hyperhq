@@ -129,6 +129,17 @@ enum AdminCmd {
     },
     /// Create an agent from an AGENT.md read from stdin (run as hq-<slug>).
     AgentAdd { company: String },
+    /// How long people waited for chat answers: medians per cold/warm start and per agent (run as
+    /// hq-<slug>; reads the company database only).
+    ChatTimings {
+        company: String,
+        /// Answers of chats started in the last this many days.
+        #[arg(long, default_value_t = 14)]
+        days: u32,
+        /// Also one tab-separated line per answer.
+        #[arg(long)]
+        each: bool,
+    },
     /// Install a new hyperhq binary: snapshot, swap, restart, and roll back if /health fails.
     Update {
         binary: PathBuf,
@@ -339,6 +350,12 @@ async fn main() -> anyhow::Result<()> {
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
             let name = hyperhq::setup::agent_add(&cfg, &company, &text)?;
             println!("agent {name} added to {company}");
+            Ok(())
+        }
+        Cmd::Admin {
+            cmd: AdminCmd::ChatTimings { company, days, each },
+        } => {
+            print!("{}", hyperhq::worker::chat_timings::admin(&cfg, &company, days, each)?);
             Ok(())
         }
         Cmd::Admin {

@@ -461,9 +461,9 @@ impl Scheduler {
                 )?;
                 let me = crate::run::briefing::identity(&agent.name, agent.title.as_deref(), &dept);
                 c.execute(
-                    "INSERT INTO runs(id, agent_id, task_id, kind, trigger, status, attempt, not_before_ms, started_ms, created_ms, chat_id, department_id)
-                     VALUES(?1, ?2, NULL, 'chat', 'chat', 'running', 1, 0, ?3, ?3, ?4, ?5)",
-                    params![rid, aid, now_ms(), cid, agent.department_id],
+                    "INSERT INTO runs(id, agent_id, task_id, kind, trigger, status, attempt, not_before_ms, started_ms, created_ms, chat_id, department_id, effort)
+                     VALUES(?1, ?2, NULL, 'chat', 'chat', 'running', 1, 0, ?3, ?3, ?4, ?5, ?6)",
+                    params![rid, aid, now_ms(), cid, agent.department_id, agent.effort],
                 )?;
                 Ok((agent, history, rid, me))
             })
@@ -566,6 +566,18 @@ impl Scheduler {
                 .map(|job| self.runners.start_remote(&run_id, r, job)),
             None => crate::run::supervisor::spawn_local(self.adapter.as_ref(), &spec),
         };
+        if process.is_ok() {
+            // The end of the setup, for `chat-timings`; on a runner, when the job was handed over.
+            // Only a figure: a failure must not keep the started process from being supervised.
+            let (rid, at) = (run_id.clone(), now_ms());
+            if let Err(e) = self
+                .db()
+                .call(move |c| Ok(c.execute("UPDATE runs SET spawned_ms=?2 WHERE id=?1", params![rid, at])?))
+                .await
+            {
+                tracing::warn!("noting when chat run {run_id} started failed: {e:#}");
+            }
+        }
         tokio::spawn(async move {
             let db = this.db().clone();
             let (cid2, rid2, this2) = (cid.clone(), rid.clone(), this.clone());
