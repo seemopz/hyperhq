@@ -145,6 +145,33 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  # TEMPORARY (removed before review): disk used by one task clone's target/ for what an agent
+  # runs (clippy, the test build, a debug build), with this branch's profiles and with main's.
+  target-size:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: rustup show active-toolchain
+      - name: Measure
+        run: |
+          measure() {
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/target-$1"
+            cargo clippy -q --workspace --all-targets
+            cargo test -q --workspace --no-run 2>/dev/null
+            cargo build -q --workspace
+            echo "== $1"
+            du -sh "$CARGO_TARGET_DIR" "$CARGO_TARGET_DIR"/debug "$CARGO_TARGET_DIR"/debug/* | sort -h | tail -n 8
+            ls -lS "$CARGO_TARGET_DIR"/debug/deps | grep -E '^-rwx' | head -n 12
+            rm -rf "$CARGO_TARGET_DIR"
+          }
+          df -h /
+          measure branch
+          git checkout origin/main -- Cargo.toml
+          measure main
+
   audit:
     # Known advisories in Rust dependencies; accepted ones are listed in .cargo/audit.toml.
     if: github.event_name == 'pull_request'
