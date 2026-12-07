@@ -114,7 +114,7 @@ uid, or `hq-<slug>` for company `<slug>` only.
 | Approval-gate polling + credential housekeeping | worker | 10 s | `src/worker/gates.rs:409` |
 | Remote host probes (`ssh <host> true`, §8.9) | worker | 30 s, and at once after a host is saved | `src/worker/hosts.rs` (`probe_loop`) |
 | Nextcloud mirror | worker | 60 s | `src/worker/nextcloud.rs:856` |
-| Task/chat folder cleanup, protocol pruning | worker | 1 h | `src/worker/mod.rs:136` |
+| Task/chat folder cleanup, oversized Cargo build dirs, protocol pruning | worker | 1 h | `src/worker/mod.rs:136` |
 | Company DB snapshot | worker | 6 h | `src/db/mod.rs:150` |
 | Instance DB snapshot | front | 6 h | `src/front.rs:674` |
 | Telegram poll (`getUpdates` long poll, replies and answers to open questions → task comments, buttons → decisions, messages → the open chat with an agent, §8.1) | front | continuous (25 s long poll; 5 → 60 s backoff on errors; 30 s sleep without a token) | `src/telegram.rs` |
@@ -159,6 +159,7 @@ data_dir/                                  0751 hyperhq            ── front
         ├── projects/<project-id>/results/<task-id>/   results kept after cleanup ("_none" without project)
         ├── chats/<chat-id>/               working folder of a live chat
         ├── agents/<agent-id>/memory/      Claude Code auto-memory of one agent (rw in its runs)
+        ├── agents/<agent-id>/cargo-target/ CARGO_TARGET_DIR of all the agent's local runs (rw in them; emptied above 20 GB)
         ├── sessions/<task-id>/<agent-id>/ 0700  CLI transcripts kept between sandboxed runs for resume (never mounted)
         └── templates/<source-id>.git      bare clones of agent template sources
 ```
@@ -715,6 +716,7 @@ name); with the fallback key the subscription stays first.
 | `repos/<project>.git` | read-only | Objects of the task clone (`project_ro_paths`) |
 | `tasks/<task>` | read-write | The task folder |
 | `agents/<agent>/memory` | read-write | The agent's memory |
+| `agents/<agent>/cargo-target` | read-write | The agent's Cargo build dir (`CARGO_TARGET_DIR`), shared by its local runs |
 | `run-secrets/<run>` | read-write | Prompt, settings, token, secrets, copies of the task's attached files, CLI config/home |
 | project folder (folder projects) | read-write | `project_paths`, refused if inside or above `data_dir` |
 | `<slug>.mcp.sock` | bind | The only HyperHQ socket visible |
@@ -816,7 +818,9 @@ between the question and the answer (`web/src/chat.ts`). The chat closes after `
 - Hourly loop (`src/worker/mod.rs:136`): `clean_task_folders` removes folders of tasks finished
   more than `task_cleanup_days` (14) ago — re-checked under `tick_lock`, results copied to
   `projects/<p>/results/<task>/` first, never following links (`Layout::clean`,
-  `src/worker/workspace.rs:231`); `clean_chat_folders` removes quiet chats' folders; protocol lines
+  `src/worker/workspace.rs:231`); `clean_chat_folders` removes quiet chats' folders;
+  `clean_cargo_targets` empties an agent's `cargo-target/` above `CARGO_TARGET_MAX_BYTES` (20 GB)
+  while none of its runs is queued or running (Cargo never drops old build output); protocol lines
   of runs ended more than `protocol_keep_days` (60) ago are deleted in batches of 5000
   (`store::prune_protocols`). Reports, outcomes and usage stay.
 
@@ -847,7 +851,7 @@ between the question and the answer (`web/src/chat.ts`). The chat closes after `
 | Can | Cannot |
 |---|---|
 | Its task folder, its clone, the project's bare repo (read), a folder project's folder | Other tasks' folders, the originals of attached files, `company.db`, `secret.key`, snapshots, other runs' private dirs |
-| Its agent's memory dir | Other agents' memory |
+| Its agent's memory dir and Cargo build dir (`CARGO_TARGET_DIR`, shared by the agent's local runs, so one task's build can leave output another task of the same agent uses) | Other agents' memory and Cargo build dirs |
 | Its run's private dir (token, its own secret files) | `<slug>.sock` (people API), `front.sock`, `instance.db`, `front.secret` |
 | `<slug>.mcp.sock` with its run token | Worker-only secrets (`MAIL_SMTP_URL`, `MAIL_FROM`, `NEXTCLOUD_MIRROR_PASSWORD`, Claude credentials by name, gate tokens) |
 | The network (filtered by nftables outside HyperHQ) | The merge-capable `GITHUB_TOKEN` without `may_merge` |
