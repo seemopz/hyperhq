@@ -30,8 +30,11 @@ impl RuntimeAdapter for ClaudeCli {
         if let Some(session) = &spec.resume {
             cmd.arg("--resume").arg(session);
         }
-        if spec.chat {
+        if spec.chat || spec.steer {
             cmd.args(["--input-format", "stream-json"]);
+        }
+        if spec.steer {
+            cmd.arg("--replay-user-messages");
         }
         if let Some(dir) = &spec.skills_dir {
             cmd.arg("--add-dir").arg(dir);
@@ -107,6 +110,7 @@ mod tests {
             sandbox: None,
             skills_dir: Some("/p/skills".into()),
             chat: false,
+            steer: false,
             resume: None,
             permission_mode: PermissionMode::Auto,
         };
@@ -148,6 +152,11 @@ mod tests {
             args.windows(2)
                 .any(|w| w == ["--permission-prompt-tool", "mcp__hyperhq__approve"])
         );
+        assert!(!args.iter().any(|a| a == "--input-format"), "plain text in");
+        spec.steer = true;
+        let args = args_of(&spec);
+        assert!(args.windows(2).any(|w| w == ["--input-format", "stream-json"]));
+        assert!(args.iter().any(|a| a == "--replay-user-messages"), "echo as receipt");
     }
 
     #[test]

@@ -109,6 +109,115 @@ fn signal_group(pgid: i32, sig: Signal) {
 
 const STDERR_TAIL: usize = 16 * 1024;
 
+/// How long a run waits, after a turn ended, for the CLI to confirm messages it was sent during
+/// that turn. Past it, stdin closes and those messages count as not delivered.
+pub const STEER_ACK_GRACE: Duration = Duration::from_secs(30);
+
+/// One stream-json user message for the CLI's stdin (`--input-format stream-json`).
+pub fn user_line(text: &str, uuid: Option<&str>) -> Vec<u8> {
+    let mut v = serde_json::json!({"type": "user", "message": {"role": "user", "content": text}});
+    if let Some(id) = uuid {
+        v["uuid"] = id.into();
+    }
+    let mut line = v.to_string().into_bytes();
+    line.push(b'\n');
+    line
+}
+
+/// A message for a running task run (steer, spec §6.4). `ack` gets true once the CLI echoed it
+/// back (`--replay-user-messages`), false if it never did before stdin closed or the run ended.
+#[derive(Debug)]
+pub struct Steer {
+    pub text: String,
+    pub ack: tokio::sync::oneshot::Sender<bool>,
+}
+
+/// What goes to the run's stdin besides the briefing.
+pub enum Input {
+    /// Nothing: stdin closes after the briefing (plain text).
+    None,
+    /// Live chat: every line sent is forwarded; dropping the sender closes stdin.
+    Chat(tokio::sync::mpsc::Receiver<Vec<u8>>),
+    /// A task run in stream-json: the briefing is the first user message, steered messages
+    /// follow. Stdin closes once a turn ended with every message confirmed (the CLI then exits),
+    /// when the run is stopping, or `STEER_ACK_GRACE` after a turn ended with some unconfirmed.
+    Steer(tokio::sync::mpsc::Receiver<Steer>),
+}
+
+/// The steer side of a task run's stdin, driven by the supervisor's loop.
+struct Steering {
+    rx: Option<tokio::sync::mpsc::Receiver<Steer>>,
+    /// Lines for the stdin writer; `None` once stdin is closed.
+    writer: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    /// Written, not yet echoed: (uuid, text, ack).
+    pending: Vec<(String, String, tokio::sync::oneshot::Sender<bool>)>,
+    /// A turn ended with messages unconfirmed: stdin closes at this time.
+    close_at: Option<Instant>,
+}
+
+impl Steering {
+    fn send(&mut self, m: Steer, stopping: bool) {
+        let Some(w) = self.writer.as_ref().filter(|_| !stopping) else {
+            let _ = m.ack.send(false);
+            return;
+        };
+        let uuid = crate::db::new_id();
+        if w.try_send(user_line(&m.text, Some(&uuid))).is_err() {
+            let _ = m.ack.send(false);
+            return;
+        }
+        self.pending.push((uuid, m.text, m.ack));
+    }
+
+    fn see(&mut self, ev: &StreamEvent) {
+        match ev {
+            StreamEvent::UserText { uuid, text } => {
+                let hit = self
+                    .pending
+                    .iter()
+                    .position(|(u, t, _)| uuid.as_deref() == Some(u.as_str()) || text.as_deref() == Some(t.as_str()));
+                if let Some(i) = hit {
+                    let (_, _, ack) = self.pending.remove(i);
+                    let _ = ack.send(true);
+                    if self.pending.is_empty() {
+                        self.close_at = None;
+                    }
+                }
+            }
+            // A turn ended. With nothing unconfirmed the run is done: closing stdin ends the CLI
+            // after it finished what it read. Otherwise the CLI gets a moment to confirm.
+            StreamEvent::Result(_) => {
+                if self.pending.is_empty() {
+                    self.close();
+                } else if self.close_at.is_none() {
+                    self.close_at = Some(Instant::now() + STEER_ACK_GRACE);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Closes stdin; whatever was not confirmed by now counts as not delivered.
+    fn close(&mut self) {
+        self.writer = None;
+        self.close_at = None;
+        for (_, _, ack) in self.pending.drain(..) {
+            let _ = ack.send(false);
+        }
+    }
+
+    /// The run ended: also refuse whatever is still waiting in the channel.
+    fn end(&mut self) {
+        self.close();
+        if let Some(mut rx) = self.rx.take() {
+            rx.close();
+            while let Ok(m) = rx.try_recv() {
+                let _ = m.ack.send(false);
+            }
+        }
+    }
+}
+
 /// Runs the process to completion. `on_start` gets the pid; `on_event` gets every stdout line
 /// (truncated to `MAX_EVENT_BYTES + 1`) with its sequence number and parsed form.
 pub async fn supervise(
@@ -119,7 +228,7 @@ pub async fn supervise(
     on_start: impl FnOnce(u32) + Send,
     on_event: impl FnMut(u64, &[u8], &StreamEvent) + Send,
 ) -> anyhow::Result<RunReport> {
-    supervise_with_input(adapter, spec, t, stop_rx, None, on_start, on_event).await
+    supervise_with_input(adapter, spec, t, stop_rx, Input::None, on_start, on_event).await
 }
 
 /// How a run ended: its exit code, or the signal that killed it.
@@ -194,14 +303,14 @@ pub fn spawn_local(adapter: &dyn RuntimeAdapter, spec: &RunSpec) -> anyhow::Resu
     })
 }
 
-/// Like `supervise`, but keeps stdin open after the briefing and forwards everything `input`
-/// sends (live chat, spec §6.8). Dropping the sender closes stdin, and the CLI finishes.
+/// Like `supervise`, with `input` going to stdin after the briefing (live chat, spec §6.8; steered
+/// task runs, spec §6.4).
 pub async fn supervise_with_input(
     adapter: &dyn RuntimeAdapter,
     spec: &RunSpec,
     t: Timeouts,
     stop_rx: watch::Receiver<Option<StopReason>>,
-    input: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+    input: Input,
     on_start: impl FnOnce(u32) + Send,
     on_event: impl FnMut(u64, &[u8], &StreamEvent) + Send,
 ) -> anyhow::Result<RunReport> {
@@ -209,15 +318,15 @@ pub async fn supervise_with_input(
     supervise_process(p, spec.briefing.clone(), t, stop_rx, input, on_start, on_event, |_| {}).await
 }
 
-/// Watches a started run to its end: feeds it the briefing (and chat input), reads its stream,
-/// enforces the timeouts and runs the stop sequence through `p.signal`.
+/// Watches a started run to its end: feeds it the briefing (and chat or steered input), reads its
+/// stream, enforces the timeouts and runs the stop sequence through `p.signal`.
 #[allow(clippy::too_many_arguments)] // one per hook into the run; a struct would only rename them
 pub async fn supervise_process(
     p: Process,
     briefing: Vec<u8>,
     t: Timeouts,
     mut stop_rx: watch::Receiver<Option<StopReason>>,
-    input: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+    input: Input,
     on_start: impl FnOnce(u32) + Send,
     mut on_event: impl FnMut(u64, &[u8], &StreamEvent) + Send,
     on_stop: impl Fn(StopReason) + Send + Sync,
@@ -234,13 +343,29 @@ pub async fn supervise_process(
     let mut exit = exit;
     on_start(pid.unwrap_or(0));
 
+    let mut steering = Steering {
+        rx: None,
+        writer: None,
+        pending: Vec::new(),
+        close_at: None,
+    };
+    let (briefing, forward) = match input {
+        Input::None => (briefing, None),
+        Input::Chat(rx) => (briefing, Some(rx)),
+        Input::Steer(rx) => {
+            let (w, r) = tokio::sync::mpsc::channel(64);
+            steering.rx = Some(rx);
+            steering.writer = Some(w);
+            (user_line(&String::from_utf8_lossy(&briefing), None), Some(r))
+        }
+    };
     let mut stdin = stdin;
     tokio::spawn(async move {
         // A CLI that exits without reading its stdin is reported through its stream, not here.
-        if stdin.write_all(&briefing).await.is_err() {
+        if stdin.write_all(&briefing).await.is_err() || stdin.flush().await.is_err() {
             return;
         }
-        if let Some(mut input) = input {
+        if let Some(mut input) = forward {
             while let Some(msg) = input.recv().await {
                 if stdin.write_all(&msg).await.is_err() || stdin.flush().await.is_err() {
                     break;
@@ -299,6 +424,7 @@ pub async fn supervise_process(
         }
         on_event(*seq, line, &ev);
         *seq += 1;
+        ev
     };
 
     let begin_stop =
@@ -323,6 +449,11 @@ pub async fn supervise_process(
         if report.rate_limit.is_some() {
             begin_stop(StopReason::RateLimited, &mut report, &mut escalation);
         }
+        // A stopping run takes nothing more: what it did not confirm goes back to the queue.
+        if report.stop.is_some() {
+            steering.close();
+        }
+        let close_at = steering.close_at;
         let deadline = if report.stop.is_none() {
             watchdog.deadline()
         } else {
@@ -332,13 +463,23 @@ pub async fn supervise_process(
             read = read_line_capped(&mut stdout, &mut buf, MAX_EVENT_BYTES + 1), if stdout_open => {
                 match read {
                     Ok(true) => {
-                        handle(&buf, &mut report, &mut watchdog, &mut seq);
+                        let ev = handle(&buf, &mut report, &mut watchdog, &mut seq);
+                        steering.see(&ev);
                         buf.clear();
                     }
                     _ => stdout_open = false,
                 }
             }
             status = &mut exit => break status?,
+            msg = async { match steering.rx.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } } => {
+                match msg {
+                    Some(m) => steering.send(m, report.stop.is_some()),
+                    None => steering.rx = None,
+                }
+            }
+            _ = async { match close_at { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => {
+                steering.close();
+            }
             _ = async { match deadline { Some((d, _)) => tokio::time::sleep_until(d).await, None => std::future::pending().await } } => {
                 if let Some((_, reason)) = deadline {
                     begin_stop(reason, &mut report, &mut escalation);
@@ -375,12 +516,14 @@ pub async fn supervise_process(
     if stdout_open {
         let drain = async {
             while let Ok(true) = read_line_capped(&mut stdout, &mut buf, MAX_EVENT_BYTES + 1).await {
-                handle(&buf, &mut report, &mut watchdog, &mut seq);
+                let ev = handle(&buf, &mut report, &mut watchdog, &mut seq);
+                steering.see(&ev);
                 buf.clear();
             }
         };
         let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
     }
+    steering.end();
     report.exit_code = status.code;
     report.signal = status.signal;
     // A daemonised tool can hold stderr open forever; do not wait for it, and do not leak the reader.
@@ -429,6 +572,7 @@ pub(crate) mod tests {
             sandbox: None,
             skills_dir: None,
             chat: false,
+            steer: false,
             resume: None,
             permission_mode: Default::default(),
         }
@@ -685,7 +829,7 @@ pub(crate) mod tests {
             b"do it".to_vec(),
             fast(None, None),
             rx,
-            None,
+            Input::None,
             |_| {},
             move |_, _, _| *n.lock().unwrap() += 1,
             |_| {},
@@ -722,7 +866,7 @@ pub(crate) mod tests {
             Vec::new(),
             fast(None, None),
             rx,
-            None,
+            Input::None,
             |_| {},
             |_, _, _| {},
             |_| {},
@@ -771,7 +915,17 @@ pub(crate) mod tests {
                 })
                 .unwrap();
             drop(s.stdout);
-            let r = supervise_process(p, Vec::new(), fast(None, None), rx, None, |_| {}, |_, _, _| {}, |_| {}).await;
+            let r = supervise_process(
+                p,
+                Vec::new(),
+                fast(None, None),
+                rx,
+                Input::None,
+                |_| {},
+                |_, _, _| {},
+                |_| {},
+            )
+            .await;
             assert_eq!(r.unwrap().stop, Some(StopReason::User));
         }
     }
@@ -788,7 +942,7 @@ pub(crate) mod tests {
             Vec::new(),
             t,
             rx,
-            None,
+            Input::None,
             |_| {},
             |_, _, _| {},
             |_| {},
@@ -811,5 +965,151 @@ pub(crate) mod tests {
             [Signal::SIGINT, Signal::SIGTERM, Signal::SIGKILL],
             "{sigs:?}"
         );
+    }
+
+    /// Reads one stdin line of a scripted run; `None` at EOF.
+    async fn stdin_line(r: &mut tokio::io::BufReader<tokio::io::DuplexStream>) -> Option<serde_json::Value> {
+        let mut line = String::new();
+        let n = r.read_line(&mut line).await.unwrap();
+        (n > 0).then(|| serde_json::from_str(&line).unwrap())
+    }
+
+    async fn steer(tx: &tokio::sync::mpsc::Sender<Steer>, text: &str) -> tokio::sync::oneshot::Receiver<bool> {
+        let (ack, acked) = tokio::sync::oneshot::channel();
+        tx.send(Steer { text: text.into(), ack }).await.unwrap();
+        acked
+    }
+
+    const RESULT: &str = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}\n";
+
+    #[tokio::test]
+    async fn a_steered_message_is_confirmed_by_its_echo_and_stdin_closes_after_the_last_turn() {
+        let (p, mut s) = scripted();
+        let (_stop, rx) = watch::channel(None);
+        let (tx, steer_rx) = tokio::sync::mpsc::channel(4);
+        let run = tokio::spawn(supervise_process(
+            p,
+            b"do it".to_vec(),
+            fast(None, None),
+            rx,
+            Input::Steer(steer_rx),
+            |_| {},
+            |_, _, _| {},
+            |_| {},
+        ));
+        let mut stdin = tokio::io::BufReader::new(s.stdin);
+        let brief = stdin_line(&mut stdin).await.unwrap();
+        assert_eq!(brief["type"], "user");
+        assert_eq!(
+            brief["message"]["content"], "do it",
+            "the briefing is the first user message"
+        );
+
+        // Echoed during the turn: confirmed, and the turn's end closes stdin.
+        let acked = steer(&tx, "also this").await;
+        let line = stdin_line(&mut stdin).await.unwrap();
+        assert_eq!(line["message"]["content"], "also this");
+        let uuid = line["uuid"].as_str().unwrap().to_owned();
+        let echo = serde_json::json!({"type": "user", "message": {"role": "user", "content": "also this"}, "uuid": uuid, "isReplay": true});
+        s.stdout.write_all(format!("{echo}\n").as_bytes()).await.unwrap();
+        assert!(acked.await.unwrap());
+        s.stdout.write_all(RESULT.as_bytes()).await.unwrap();
+        assert!(stdin_line(&mut stdin).await.is_none(), "stdin closes after the turn");
+
+        // Once stdin is closed, nothing more goes in.
+        assert!(!steer(&tx, "too late").await.await.unwrap());
+        drop(s.stdout);
+        s.exit.send(Exit::default()).unwrap();
+        assert_eq!(decide(&run.await.unwrap().unwrap()), Outcome::Success);
+    }
+
+    #[tokio::test]
+    async fn a_message_echoed_after_the_turn_keeps_stdin_open_for_its_own_turn() {
+        let (p, mut s) = scripted();
+        let (_stop, rx) = watch::channel(None);
+        let (tx, steer_rx) = tokio::sync::mpsc::channel(4);
+        let run = tokio::spawn(supervise_process(
+            p,
+            b"do it".to_vec(),
+            fast(None, None),
+            rx,
+            Input::Steer(steer_rx),
+            |_| {},
+            |_, _, _| {},
+            |_| {},
+        ));
+        let mut stdin = tokio::io::BufReader::new(s.stdin);
+        stdin_line(&mut stdin).await.unwrap();
+        let acked = steer(&tx, "next").await;
+        stdin_line(&mut stdin).await.unwrap();
+        s.stdout.write_all(RESULT.as_bytes()).await.unwrap();
+        // The CLI takes the message up after the turn, echoing its text (without a uuid).
+        let echo = serde_json::json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "next"}]}});
+        s.stdout.write_all(format!("{echo}\n").as_bytes()).await.unwrap();
+        assert!(acked.await.unwrap());
+        s.stdout.write_all(RESULT.as_bytes()).await.unwrap();
+        assert!(
+            stdin_line(&mut stdin).await.is_none(),
+            "closed after the message's own turn"
+        );
+        drop(s.stdout);
+        s.exit.send(Exit::default()).unwrap();
+        run.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_message_counts_as_not_delivered_when_the_run_ends() {
+        let (p, s) = scripted();
+        let (_stop, rx) = watch::channel(None);
+        let (tx, steer_rx) = tokio::sync::mpsc::channel(4);
+        let run = tokio::spawn(supervise_process(
+            p,
+            b"do it".to_vec(),
+            fast(None, None),
+            rx,
+            Input::Steer(steer_rx),
+            |_| {},
+            |_, _, _| {},
+            |_| {},
+        ));
+        let mut stdin = tokio::io::BufReader::new(s.stdin);
+        stdin_line(&mut stdin).await.unwrap();
+        let acked = steer(&tx, "lost").await;
+        stdin_line(&mut stdin).await.unwrap();
+        drop(s.stdout);
+        s.exit.send(Exit::default()).unwrap();
+        assert!(!acked.await.unwrap());
+        run.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stopping_run_takes_no_message() {
+        let (p, s) = scripted();
+        let (stop, rx) = watch::channel(None);
+        let (tx, steer_rx) = tokio::sync::mpsc::channel(4);
+        let run = tokio::spawn(supervise_process(
+            p,
+            b"do it".to_vec(),
+            fast(None, None),
+            rx,
+            Input::Steer(steer_rx),
+            |_| {},
+            |_, _, _| {},
+            |_| {},
+        ));
+        let mut stdin = tokio::io::BufReader::new(s.stdin);
+        stdin_line(&mut stdin).await.unwrap();
+        stop.send(Some(StopReason::User)).unwrap();
+        while s.signals.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!steer(&tx, "now").await.await.unwrap());
+        assert!(
+            stdin_line(&mut stdin).await.is_none(),
+            "a stopping run's stdin is closed"
+        );
+        drop(s.stdout);
+        s.exit.send(Exit::default()).unwrap();
+        run.await.unwrap().unwrap();
     }
 }

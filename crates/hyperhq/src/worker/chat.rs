@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
-use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
@@ -16,7 +15,7 @@ use super::store::{self, Finish};
 use crate::adapter::RunSpec;
 use crate::db::{new_id, now_ms};
 use crate::run::outcome::{Outcome, RunReport, StopReason, decide};
-use crate::run::supervisor::{Timeouts, supervise_process};
+use crate::run::supervisor::{Input, Timeouts, supervise_process};
 use crate::stream::StreamEvent;
 
 /// History lines carried into a fresh process.
@@ -239,11 +238,7 @@ fn history_briefing(me: &str, history: &[Message]) -> String {
 }
 
 fn user_line(text: &str) -> Vec<u8> {
-    let mut v = json!({"type": "user", "message": {"role": "user", "content": text}})
-        .to_string()
-        .into_bytes();
-    v.push(b'\n');
-    v
+    crate::run::supervisor::user_line(text, None)
 }
 
 impl Scheduler {
@@ -539,6 +534,7 @@ impl Scheduler {
             mcp_config,
             settings_file: Some(setup.settings_file.clone()),
             chat: true,
+            steer: false,
             resume: None,
             sandbox: if remote.is_some() {
                 None
@@ -594,7 +590,7 @@ impl Scheduler {
                             sigterm_grace: this.cfg.sigterm_grace,
                         },
                         stop_rx,
-                        Some(rx),
+                        Input::Chat(rx),
                         |_| {},
                         move |seq, line, ev| {
                             *last2.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();

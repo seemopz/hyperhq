@@ -540,7 +540,8 @@ pub fn recent_comments(c: &Connection, task_id: &str, limit: usize) -> anyhow::R
 }
 
 /// The comments posted on a task since `since_ms`, chronological, without `agent`'s own: what a
-/// resumed session has not seen (spec §6.4). At most the newest `limit`.
+/// resumed session has not seen (spec §6.4). At most the newest `limit`. A comment a run took
+/// while it worked (steer) is left out once that run succeeded: its session already has it.
 pub fn comments_since(
     c: &Connection,
     task_id: &str,
@@ -551,6 +552,8 @@ pub fn comments_since(
     let mut st = c.prepare(
         "SELECT id,task_id,author_kind,author_id,body,created_ms FROM comments
          WHERE task_id=?1 AND created_ms>=?2 AND NOT (author_kind='agent' AND author_id IS ?3)
+           AND NOT EXISTS(SELECT 1 FROM steered_comments sc JOIN runs r ON r.id=sc.run_id
+                          WHERE sc.comment_id=comments.id AND r.outcome='success')
          ORDER BY created_ms DESC, id DESC LIMIT ?4",
     )?;
     let mut rows: Vec<Comment> = st
@@ -760,6 +763,20 @@ pub fn enqueue_run(
     attempt: i64,
     not_before_ms: i64,
 ) -> anyhow::Result<Option<String>> {
+    enqueue_run_at(c, agent_id, task_id, trigger, attempt, not_before_ms, now_ms())
+}
+
+/// `enqueue_run` for a wake that happened at `created_ms` (a comment a running run did not take):
+/// the run counts as queued from then on (`closed_since`).
+pub fn enqueue_run_at(
+    c: &Connection,
+    agent_id: &str,
+    task_id: &str,
+    trigger: &str,
+    attempt: i64,
+    not_before_ms: i64,
+    created_ms: i64,
+) -> anyhow::Result<Option<String>> {
     let exists: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM runs WHERE agent_id=?1 AND task_id=?2 AND status='queued')",
         params![agent_id, task_id],
@@ -803,7 +820,7 @@ pub fn enqueue_run(
     c.execute(
         "INSERT INTO runs(id,agent_id,task_id,kind,trigger,status,attempt,not_before_ms,created_ms)
          VALUES(?1,?2,?3,'task',?4,'queued',?5,?6,?7)",
-        params![id, agent_id, task_id, trigger, attempt, not_before_ms, now_ms()],
+        params![id, agent_id, task_id, trigger, attempt, not_before_ms, created_ms],
     )?;
     Ok(Some(id))
 }

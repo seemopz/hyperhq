@@ -114,7 +114,7 @@ uid, or `hq-<slug>` for company `<slug>` only.
 | Approval-gate polling + credential housekeeping | worker | 10 s | `src/worker/gates.rs:409` |
 | Remote host probes (`ssh <host> true`, §8.9) | worker | 30 s, and at once after a host is saved | `src/worker/hosts.rs` (`probe_loop`) |
 | Nextcloud mirror | worker | 60 s | `src/worker/nextcloud.rs:856` |
-| Task/chat folder cleanup, protocol pruning | worker | 1 h | `src/worker/mod.rs:136` |
+| Task/chat folder cleanup, oversized Cargo build dirs, protocol pruning | worker | 1 h | `src/worker/mod.rs:136` |
 | Company DB snapshot | worker | 6 h | `src/db/mod.rs:150` |
 | Instance DB snapshot | front | 6 h | `src/front.rs:674` |
 | Telegram poll (`getUpdates` long poll, replies and answers to open questions → task comments, buttons → decisions, messages → the open chat with an agent, §8.1) | front | continuous (25 s long poll; 5 → 60 s backoff on errors; 30 s sleep without a token) | `src/telegram.rs` |
@@ -159,6 +159,7 @@ data_dir/                                  0751 hyperhq            ── front
         ├── projects/<project-id>/results/<task-id>/   results kept after cleanup ("_none" without project)
         ├── chats/<chat-id>/               working folder of a live chat
         ├── agents/<agent-id>/memory/      Claude Code auto-memory of one agent (rw in its runs)
+        ├── agents/<agent-id>/cargo-target/ CARGO_TARGET_DIR of all the agent's local runs (rw in them; emptied above 20 GB)
         ├── sessions/<task-id>/<agent-id>/ 0700  CLI transcripts kept between sandboxed runs for resume (never mounted)
         └── templates/<source-id>.git      bare clones of agent template sources
 ```
@@ -219,6 +220,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `tasks` | 001, 002, 006, 009, 012 | Work items: status (fixed list), assignee agent or person, project, goal, parent, labels, priority, due date, `held` (review before delivery), creator, routine, `department_id`, `triage` (1 = waits in its department's inbox). |
 | `task_deps` | 003 | Task → task dependencies. |
 | `comments` | 001 | Task thread (human, agent or system). |
+| `steered_comments` | 043 | A comment a running run took while it worked (steer, §6.4): comment, run, when the CLI confirmed it. |
 | `runs` | 001, 006, 008, 010, 011 | One row per CLI process: kind `task`/`chat`, trigger, `queued`/`running`/`finished`, attempt, `not_before_ms`, pid, outcome, usage, report, `token_hash` (MCP token while running), `agent_report`, tokens/cost/model, `department_id` (set at start: the task's department, a chat: the agent's; what budgets, costs by department and the run limit count), `session_id`, `resumed_from`, `chat_id`. |
 | `run_events` | 001 | The run's protocol: every stdout line with sequence number. Pruned after `protocol_keep_days`. |
 | `inbox` | 001, 012, 036 | Items for people: shared (`user_id` NULL) or personal, coalesced with a `count`; `choices` holds a question's options and the recommended one (JSON, `store::Choices`; NULL: open-ended); `escalated` marks approvals the admins were told about after a day. |
@@ -531,6 +533,22 @@ recommended one, else it is the first. Otherwise only its text is asked.
   follow-up run that sees all three. If the running run closed the task (`done` by the agent
   itself) while a person's `comment` wake waited, the waiting run opens the task again with a
   system comment instead of being skipped (`closed_since`); a task a person closed stays closed.
+- **Steer** (spec §6.4): a comment or @mention wake goes through `Scheduler::wake_for_comment`
+  first. If the agent has a running, not stopping run on the task that may take it (`steerable`:
+  not a review, triage or answer-only run, and a plain comment never into a mention run), the
+  comment is written to that run's stdin (`briefing::steer_message`) and the wake waits for the
+  CLI's echo (`--replay-user-messages`, matched by the `uuid` HyperHQ sent, else by text). Echoed:
+  a `steered_comments` row (migration 043), no queued run, and a resumed run's follow-up prompt
+  leaves the comment out once that run succeeded (`store::comments_since`). Not echoed before the
+  run's stdin closed: the usual queued run, created as of the comment (`store::enqueue_run_at`).
+  The supervisor (`Input::Steer`, `src/run/supervisor.rs`) sends the briefing as the first user
+  message and closes stdin when a turn ends with every message confirmed, so the CLI exits; with
+  messages still unconfirmed it waits up to `STEER_ACK_GRACE` (30 s) for their own turn. A
+  stopping run takes nothing. `POST /tasks/{id}/comments` with `interrupt: true` (right: the
+  run's stop button's) stops the assignee's run (`stop_task_runs`, outcome `stopped`; unlike the
+  stop button it does not block the task) and queues the comment's run, which starts once the
+  stopped run ended. That run resumes the last successful session, so it does not see what the
+  stopped run did, only the thread.
 - `not_runnable` (`src/worker/scheduler.rs:1185`) is checked when the run starts: done/cancelled
   tasks run only for `review` (done ones also for a person's `mention`, whose agent may then
   `take_over`); a non-assignee runs only for mention/review/triage triggers; a blocked
@@ -677,8 +695,10 @@ name); with the fallback key the subscription stays first.
 8. **Command** (`src/adapter/claude.rs:12`):
    `claude -p --output-format stream-json --verbose --model M --effort E --permission-mode P
    --setting-sources project --strict-mcp-config --append-system-prompt-file P [--resume S]
+   --input-format stream-json --replay-user-messages
    [--add-dir SKILLS] --settings S --mcp-config C --permission-prompt-tool mcp__hyperhq__approve`,
-   run in the work directory (the clone or the task folder). The binary is the company's pinned CLI
+   run in the work directory (the clone or the task folder). Task runs take stream-json on stdin
+   (the briefing first, steered comments later); chats use `--input-format stream-json` alone. The binary is the company's pinned CLI
    (`PinnedCli`).
    `P` is the agent's `permission_mode` (`manual`, `auto`, `bypassPermissions`), capped by
    `process_setup`: `bypass` runs as `auto` in chats, in mention, review and triage runs, and
@@ -697,6 +717,7 @@ name); with the fallback key the subscription stays first.
 | `repos/<project>.git` | read-only | Objects of the task clone (`project_ro_paths`) |
 | `tasks/<task>` | read-write | The task folder |
 | `agents/<agent>/memory` | read-write | The agent's memory |
+| `agents/<agent>/cargo-target` | read-write | The agent's Cargo build dir (`CARGO_TARGET_DIR`), shared by its local runs |
 | `run-secrets/<run>` | read-write | Prompt, settings, token, secrets, copies of the task's attached files, CLI config/home |
 | project folder (folder projects) | read-write | `project_paths`, refused if inside or above `data_dir` |
 | `<slug>.mcp.sock` | bind | The only HyperHQ socket visible |
@@ -798,7 +819,9 @@ between the question and the answer (`web/src/chat.ts`). The chat closes after `
 - Hourly loop (`src/worker/mod.rs:136`): `clean_task_folders` removes folders of tasks finished
   more than `task_cleanup_days` (14) ago — re-checked under `tick_lock`, results copied to
   `projects/<p>/results/<task>/` first, never following links (`Layout::clean`,
-  `src/worker/workspace.rs:231`); `clean_chat_folders` removes quiet chats' folders; protocol lines
+  `src/worker/workspace.rs:231`); `clean_chat_folders` removes quiet chats' folders;
+  `clean_cargo_targets` empties an agent's `cargo-target/` above `CARGO_TARGET_MAX_BYTES` (20 GB)
+  while none of its runs is queued or running (Cargo never drops old build output); protocol lines
   of runs ended more than `protocol_keep_days` (60) ago are deleted in batches of 5000
   (`store::prune_protocols`). Reports, outcomes and usage stay.
 
@@ -829,7 +852,7 @@ between the question and the answer (`web/src/chat.ts`). The chat closes after `
 | Can | Cannot |
 |---|---|
 | Its task folder, its clone, the project's bare repo (read), a folder project's folder | Other tasks' folders, the originals of attached files, `company.db`, `secret.key`, snapshots, other runs' private dirs |
-| Its agent's memory dir | Other agents' memory |
+| Its agent's memory dir and Cargo build dir (`CARGO_TARGET_DIR`, shared by the agent's local runs, so one task's build can leave output another task of the same agent uses) | Other agents' memory and Cargo build dirs |
 | Its run's private dir (token, its own secret files) | `<slug>.sock` (people API), `front.sock`, `instance.db`, `front.secret` |
 | `<slug>.mcp.sock` with its run token | Worker-only secrets (`MAIL_SMTP_URL`, `MAIL_FROM`, `NEXTCLOUD_MIRROR_PASSWORD`, Claude credentials by name, gate tokens) |
 | The network (filtered by nftables outside HyperHQ) | The merge-capable `GITHUB_TOKEN` without `may_merge` |

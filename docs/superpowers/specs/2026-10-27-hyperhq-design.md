@@ -235,7 +235,15 @@ A task behaves like one ongoing conversation (as in Claude Desktop), not like a 
 
 - **One run per agent and task.** A wake that arrives while the agent works on the task (a comment,
   an answer, a decision) starts no second run. It waits, and every wake until the running run ends
-  is folded into exactly one follow-up run, which sees all new comments. Two runs on one task used
+  is folded into exactly one follow-up run, which sees all new comments.
+- **Steer** (step 2, task "Tasks wie Sessions, Schritt 2"): a comment or @mention posted while the
+  agent works on the task goes straight into the running run, as in a live chat. Task runs read
+  stream-json user messages on stdin, and the CLI confirms each message by echoing it back. Only a
+  confirmed comment skips the follow-up run; one the run did not confirm (it ended first, it was
+  stopping) still wakes it, queued as of the comment. Review, triage and answer-only runs take no
+  comments, so a wake never gets more rights than it would have. **Interrupt** is the other choice
+  while a run works: the run is stopped (no `blocked`, unlike the stop button) and the comment
+  starts the follow-up run. Modelled on Paperclip's steer/interrupt. Two runs on one task used
   to share the task's clone at the same time and could disturb each other's git work.
 - **Resume is the default for task runs.** The follow-up run continues the agent's last successful
   session on that task and is given only what is new (the comments since that session's last run),

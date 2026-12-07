@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
-use tokio::sync::{Mutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use anyhow::Context;
@@ -21,7 +21,7 @@ use crate::db::{Db, now_ms};
 use crate::run::briefing::{self, BRIEFING_CAP, CommentView, LAST_COMMENTS, TaskView};
 use crate::run::outcome::{Outcome, RunReport, StopReason, decide};
 use crate::run::retry::{self, Next};
-use crate::run::supervisor::Timeouts;
+use crate::run::supervisor::{Input, Steer, Timeouts};
 use crate::stream::{Progress, StreamEvent};
 
 /// How the briefing names a comment's author: `you` for the agent's own, else by name.
@@ -68,6 +68,23 @@ pub struct SecretSetup {
     pub root: PathBuf,
 }
 
+/// Bytes in the files below `dir`; links are not followed, unreadable parts count as empty.
+fn tree_size(dir: &std::path::Path) -> u64 {
+    let mut total = 0;
+    let mut todo = vec![dir.to_owned()];
+    while let Some(d) = todo.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            match e.metadata() {
+                Ok(m) if m.is_dir() => todo.push(e.path()),
+                Ok(m) => total += m.len(),
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
 /// See [`Scheduler::process_setup`].
 pub(super) struct ProcessSetup {
     pub private: PathBuf,
@@ -87,6 +104,8 @@ pub(super) struct ProcessSetup {
     pub credential: String,
     /// The agent's permission mode as far as this run may use it.
     pub permission_mode: PermissionMode,
+    /// The agent's shared Cargo build directory (`CARGO_TARGET_DIR`), writable in its local runs.
+    pub cargo_target: Option<PathBuf>,
 }
 
 /// The `hyperhq` binary and the worker socket the `mcp-stdio` bridge connects to.
@@ -98,6 +117,8 @@ pub struct McpSetup {
 
 pub(super) struct Running {
     stop: watch::Sender<Option<StopReason>>,
+    /// Messages for the run's stdin while it works (steer, spec §6.4).
+    steer: mpsc::Sender<Steer>,
     handle: JoinHandle<()>,
     agent_id: String,
     task_id: Option<String>,
@@ -309,10 +330,68 @@ impl Scheduler {
         cleaned
     }
 
+    /// Empties an agent's Cargo build directory once it holds more than `max_bytes` and none of
+    /// the agent's runs is queued or running: Cargo never removes old build output itself, and
+    /// the next build simply starts from scratch. Returns how many directories were emptied.
+    pub async fn clean_cargo_targets(&self, max_bytes: u64) -> usize {
+        let company = self.cfg.tasks_dir.parent().unwrap_or(&self.cfg.tasks_dir).to_owned();
+        let Ok(mut agents) = tokio::fs::read_dir(company.join("agents")).await else {
+            return 0;
+        };
+        let mut cleaned = 0;
+        while let Ok(Some(entry)) = agents.next_entry().await {
+            let Some(aid) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let dir = self.agent_cargo_target_dir(&aid);
+            let measured = dir.clone();
+            let size = tokio::task::spawn_blocking(move || tree_size(&measured))
+                .await
+                .unwrap_or(0);
+            if size <= max_bytes {
+                continue;
+            }
+            // No run starts while the directory goes; one that runs keeps it.
+            let _no_starts = self.tick_lock.lock().await;
+            let id = aid.clone();
+            let busy = self
+                .db
+                .call(move |c| {
+                    Ok(c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM runs WHERE agent_id=?1 AND status IN ('queued','running'))",
+                        [&id],
+                        |r| r.get::<_, bool>(0),
+                    )?)
+                })
+                .await
+                .unwrap_or(true);
+            if busy {
+                continue;
+            }
+            match tokio::fs::remove_dir_all(&dir).await {
+                Ok(()) => {
+                    tracing::info!(agent = %aid, gb = size / 1_000_000_000, "emptied the agent's Cargo build directory");
+                    cleaned += 1;
+                }
+                Err(e) => tracing::warn!(agent = %aid, "emptying the Cargo build directory failed: {e:#}"),
+            }
+        }
+        cleaned
+    }
+
     /// `data_dir/companies/<slug>/agents/<agent-id>/memory`
     pub fn agent_memory_dir(&self, agent_id: &str) -> PathBuf {
         let company = self.cfg.tasks_dir.parent().unwrap_or(&self.cfg.tasks_dir);
         company.join("agents").join(agent_id).join("memory")
+    }
+
+    /// `data_dir/companies/<slug>/agents/<agent-id>/cargo-target`: one Cargo build directory for
+    /// all local runs of an agent, instead of a `target/` of several GB in every task folder. Per
+    /// agent, not per company: a run builds with what earlier runs left there, and one agent must
+    /// not plant build output another agent's runs use.
+    pub fn agent_cargo_target_dir(&self, agent_id: &str) -> PathBuf {
+        let company = self.cfg.tasks_dir.parent().unwrap_or(&self.cfg.tasks_dir);
+        company.join("agents").join(agent_id).join("cargo-target")
     }
 
     /// True once a stop began (no new runs or chats).
@@ -630,6 +709,15 @@ impl Scheduler {
             super::approvals::add_hooks(&mut settings, permission_mode, decided);
         }
         tokio::fs::write(&settings_file, settings.to_string()).await?;
+        // A runner has no folder of the agent's; a configured CARGO_TARGET_DIR wins.
+        let cargo_target = if place.is_runner() || env.iter().any(|(k, _)| k == "CARGO_TARGET_DIR") {
+            None
+        } else {
+            let dir = self.agent_cargo_target_dir(agent_id);
+            tokio::fs::create_dir_all(&dir).await?;
+            env.push(("CARGO_TARGET_DIR".into(), dir.display().to_string()));
+            Some(dir)
+        };
         Ok(ProcessSetup {
             private,
             env,
@@ -642,6 +730,7 @@ impl Scheduler {
             skills_dir,
             credential,
             permission_mode,
+            cargo_target,
         })
     }
 
@@ -916,9 +1005,10 @@ impl Scheduler {
         setup: &ProcessSetup,
         task_dir: &std::path::Path,
         workdir: &std::path::Path,
-        rw_paths: Vec<PathBuf>,
+        mut rw_paths: Vec<PathBuf>,
     ) -> Option<crate::run::sandbox::SandboxPlan> {
         let sb = self.cfg.sandbox.as_ref()?;
+        rw_paths.extend(setup.cargo_target.clone());
         // `.claude/` where the agent writes is hidden: a planted settings file must never load.
         let mut masks = Vec::new();
         for dir in [task_dir, workdir] {
@@ -985,6 +1075,88 @@ impl Scheduler {
             .await?;
         self.poke();
         Ok(id)
+    }
+
+    /// Hands `text` to the agent's running run on the task, if it has one that may take this wake
+    /// (`steerable`) and is not stopping. Returns that run and whether the CLI confirmed it.
+    async fn steer_into(
+        &self,
+        agent_id: &str,
+        task_id: &str,
+        trigger: &str,
+        text: String,
+    ) -> Option<(String, oneshot::Receiver<bool>)> {
+        let map = self.running.lock().await;
+        // A run that has ended keeps its entry a moment longer; its channel is closed by then.
+        let (id, r) = map
+            .iter()
+            .find(|(_, r)| r.agent_id == agent_id && r.task_id.as_deref() == Some(task_id) && !r.steer.is_closed())?;
+        if self.is_stopping(id) || !steerable(&r.trigger, trigger) {
+            return None;
+        }
+        let (ack, acked) = oneshot::channel();
+        r.steer.try_send(Steer { text, ack }).ok()?;
+        Some((id.clone(), acked))
+    }
+
+    /// Wakes an agent for a comment (spec §6.4, steer): straight into its running run on the
+    /// task when that run takes it, else a queued run as for any wake. The queued run is left out
+    /// only once the CLI confirmed the message; until then (or the run's end) the wake waits, so
+    /// a comment the run never got still gets its run, queued as of the comment.
+    pub async fn wake_for_comment(
+        self: &Arc<Self>,
+        agent_id: &str,
+        trigger: &str,
+        comment: &store::Comment,
+        author: &str,
+    ) -> anyhow::Result<()> {
+        let view = CommentView {
+            author: author.to_owned(),
+            body: comment.body.clone(),
+            created_ms: comment.created_ms,
+        };
+        let steered = self
+            .steer_into(agent_id, &comment.task_id, trigger, briefing::steer_message(&view))
+            .await;
+        let Some((run, acked)) = steered else {
+            self.enqueue(agent_id, &comment.task_id, trigger).await?;
+            return Ok(());
+        };
+        let this = self.clone();
+        let (agent, task, trigger, cid, since) = (
+            agent_id.to_owned(),
+            comment.task_id.clone(),
+            trigger.to_owned(),
+            comment.id.clone(),
+            comment.created_ms,
+        );
+        tokio::spawn(async move {
+            let delivered = acked.await.unwrap_or(false);
+            let rid = run.clone();
+            let res = this
+                .db
+                .call(move |c| {
+                    if delivered {
+                        c.execute(
+                            "INSERT OR IGNORE INTO steered_comments(comment_id, run_id, delivered_ms) VALUES(?1, ?2, ?3)",
+                            rusqlite::params![cid, rid, now_ms()],
+                        )?;
+                    } else {
+                        store::enqueue_run_at(c, &agent, &task, &trigger, 1, now_ms(), since)?;
+                    }
+                    Ok(())
+                })
+                .await;
+            match res {
+                Ok(()) if !delivered => {
+                    tracing::info!(run = %run, "a comment did not reach the running run; queued a run for it")
+                }
+                Ok(()) => {}
+                Err(e) => tracing::error!(run = %run, "recording a steered comment failed: {e:#}"),
+            }
+            this.poke();
+        });
+        Ok(())
     }
 
     /// Runs that were `running` when the process died are closed as interrupted and queued again.
@@ -1288,6 +1460,7 @@ impl Scheduler {
     async fn start(self: &Arc<Self>, run: Run) {
         let (tx, rx) = watch::channel(None);
         let rx2 = tx.subscribe();
+        let (steer, steer_rx) = mpsc::channel(16);
         let this = self.clone();
         let entry_ids = (
             run.id.clone(),
@@ -1299,7 +1472,7 @@ impl Scheduler {
         let mut map = self.running.lock().await;
         let handle = tokio::spawn(async move {
             let id = run.id.clone();
-            if let Err(e) = this.execute(run.clone(), rx).await {
+            if let Err(e) = this.execute(run.clone(), rx, steer_rx).await {
                 tracing::error!(run = %id, "run failed to execute: {e:#}");
                 if let Err(e2) = this.fail_setup(&run, format!("{e:#}")).await {
                     tracing::error!(run = %id, "recording the failure failed too: {e2:#}; retrying every minute");
@@ -1330,6 +1503,7 @@ impl Scheduler {
             id,
             Running {
                 stop: tx,
+                steer,
                 handle,
                 agent_id,
                 task_id,
@@ -1359,7 +1533,12 @@ impl Scheduler {
             .await
     }
 
-    async fn execute(self: &Arc<Self>, run: Run, stop_rx: watch::Receiver<Option<StopReason>>) -> anyhow::Result<()> {
+    async fn execute(
+        self: &Arc<Self>,
+        run: Run,
+        stop_rx: watch::Receiver<Option<StopReason>>,
+        steer_rx: mpsc::Receiver<Steer>,
+    ) -> anyhow::Result<()> {
         let task_id = run
             .task_id
             .clone()
@@ -1661,6 +1840,7 @@ impl Scheduler {
             mcp_config,
             settings_file: Some(setup.settings_file.clone()),
             chat: false,
+            steer: true,
             resume: resume.map(|s| s.id),
             skills_dir: setup.skills_dir.clone(),
             permission_mode: setup.permission_mode,
@@ -1736,7 +1916,7 @@ impl Scheduler {
                     spec.briefing.clone(),
                     timeouts,
                     stop_rx,
-                    None,
+                    Input::Steer(steer_rx),
                     move |pid| {
                         tokio::spawn(async move {
                             let _ = db.call(move |c| store::set_run_pid(c, &rid, pid, blen)).await;
@@ -2199,6 +2379,7 @@ impl Scheduler {
         let (stop, stopped) = watch::channel(None);
         let running = Running {
             stop,
+            steer: mpsc::channel(1).0,
             handle: tokio::spawn(async {}),
             agent_id: String::new(),
             task_id: None,
@@ -2417,6 +2598,19 @@ fn closed_since(c: &rusqlite::Connection, task: &str, agent: &str, since_ms: i64
         rusqlite::params![task, agent, since_ms],
         |r| r.get(0),
     )?)
+}
+
+/// Whether a comment's wake (`wake`) may go into the agent's running run (`running` trigger)
+/// instead of a run of its own: only comments and mentions, and only into a run with at least the
+/// rights that wake would get. Reviews and triage runs take nothing.
+fn steerable(running: &str, wake: &str) -> bool {
+    let answer_only = matches!(running, "mention" | "agent_mention" | "mention_retry");
+    let limited = matches!(running, "review" | "triage");
+    match wake {
+        "comment" | "agent_comment" => !answer_only && !limited,
+        "mention" | "agent_mention" => !limited,
+        _ => false,
+    }
 }
 
 /// Why a queued run must not start any more, if it must not.
@@ -4476,6 +4670,189 @@ mod tests {
         assert_eq!(rs[2].outcome.as_deref(), Some("stopped"));
     }
 
+    /// A person's comment while the agent may be running, woken as the API does (steer first).
+    async fn steer_comment(s: &Arc<Scheduler>, agent: &str, task: &str, body: &str) -> store::Comment {
+        let (t, b) = (task.to_owned(), body.to_owned());
+        let c =
+            s.db.call(move |c| store::insert_comment(c, &t, "human", Some("u1"), &b))
+                .await
+                .unwrap();
+        s.wake_for_comment(agent, "comment", &c, "Ada").await.unwrap();
+        c
+    }
+
+    /// Waits until the comment's steer has an answer: taken by the run, or a run queued for it.
+    async fn wait_steer_settled(s: &Scheduler, task: &str, comment: &str) -> bool {
+        for _ in 0..400 {
+            let (t, c) = (task.to_owned(), comment.to_owned());
+            let (taken, queued): (bool, bool) =
+                s.db.call(move |db| {
+                    Ok((
+                        db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM steered_comments WHERE comment_id=?1)",
+                            [&c],
+                            |r| r.get(0),
+                        )?,
+                        db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM runs WHERE task_id=?1 AND status='queued')",
+                            [&t],
+                            |r| r.get(0),
+                        )?,
+                    ))
+                })
+                .await
+                .unwrap();
+            if taken || queued {
+                return taken;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the steered comment was neither taken nor queued");
+    }
+
+    /// What the fake CLI was sent while it worked, per run of the task.
+    fn steered_into(s: &Scheduler, task: &str) -> Vec<String> {
+        let dir = s.cfg.tasks_dir.join(task).join(".fake-claude");
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "steer"))
+            .flat_map(|e| {
+                let v: serde_json::Value = serde_json::from_slice(&std::fs::read(e.path()).unwrap()).unwrap();
+                v["steered"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| m.as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_comment_during_a_run_goes_into_it_and_wakes_no_run_of_its_own() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:steer", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_started(&f.s, &t).await;
+        let c = steer_comment(&f.s, &a, &t, "also check the logs").await;
+        assert!(wait_steer_settled(&f.s, &t, &c.id).await, "the CLI confirmed it");
+        wait_idle(&f.s).await;
+        assert_eq!(f.s.tick().await.unwrap(), 0, "no run for a comment the run took");
+        let rs = runs(&f.s, &t).await;
+        assert_eq!(rs.len(), 1);
+        assert_eq!(rs[0].outcome.as_deref(), Some("success"));
+        assert_eq!(
+            rs[0].report.as_deref(),
+            Some("Seen: also check the logs"),
+            "the last turn's answer is the report"
+        );
+        let sent = steered_into(&f.s, &t);
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0].contains("### Ada (") && sent[0].contains("also check the logs"),
+            "{sent:?}"
+        );
+        let recs = recorded(&f.s, &t);
+        assert!(argv_has(&recs[0], "--replay-user-messages"));
+        assert!(
+            recs[0]["stdin"].as_str().unwrap().contains("# Task"),
+            "the briefing is the first message"
+        );
+
+        // A later comment resumes the session without handing it the steered one again.
+        f.s.db
+            .call(move |c| Ok(c.execute("UPDATE agents SET model='fake:success'", [])?))
+            .await
+            .unwrap();
+        steer_comment(&f.s, &a, &t, "thanks, one more").await;
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
+        let recs = recorded(&f.s, &t);
+        assert_eq!(recs.len(), 2);
+        assert!(argv_has(&recs[1], "--resume"));
+        let prompt = recs[1]["stdin"].as_str().unwrap();
+        assert!(prompt.contains("thanks, one more"), "{prompt}");
+        assert!(!prompt.contains("also check the logs"), "its session has it: {prompt}");
+    }
+
+    #[tokio::test]
+    async fn a_comment_the_cli_never_confirms_gets_a_run_of_its_own() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:steer_then_exit", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_started(&f.s, &t).await;
+        let c = steer_comment(&f.s, &a, &t, "did you see this?").await;
+        assert!(!wait_steer_settled(&f.s, &t, &c.id).await, "not confirmed: queued");
+        wait_idle(&f.s).await;
+        f.s.db
+            .call(move |c| Ok(c.execute("UPDATE agents SET model='fake:success'", [])?))
+            .await
+            .unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        wait_idle(&f.s).await;
+        let rs = runs(&f.s, &t).await;
+        let seen: Vec<_> = rs.iter().map(|r| (r.trigger.as_str(), r.outcome.as_deref())).collect();
+        assert_eq!(seen, [("assignment", Some("success")), ("comment", Some("success"))]);
+        assert_eq!(rs[1].created_ms, c.created_ms, "queued as of the comment");
+        let recs = recorded(&f.s, &t);
+        assert!(recs[1]["stdin"].as_str().unwrap().contains("did you see this?"));
+    }
+
+    #[tokio::test]
+    async fn an_interrupting_comment_stops_the_run_and_starts_the_next() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:tool_call_long", RetryPolicy::default()).await;
+        let t = task(&f.s, &a).await;
+        f.s.enqueue(&a, &t, "assignment").await.unwrap();
+        f.s.tick().await.unwrap();
+        wait_started(&f.s, &t).await;
+        // As the API does for `interrupt`: stop the assignee's run, queue the comment's run.
+        comment(&f.s, &t, "stop, do it differently").await;
+        let aa = a.clone();
+        assert_eq!(f.s.stop_task_runs(&t, |agent, _| agent != aa).await, 1);
+        f.s.enqueue(&a, &t, "comment").await.unwrap();
+        wait_idle(&f.s).await;
+        f.s.db
+            .call(move |c| Ok(c.execute("UPDATE agents SET model='fake:success'", [])?))
+            .await
+            .unwrap();
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        wait_idle(&f.s).await;
+        let rs = runs(&f.s, &t).await;
+        let seen: Vec<_> = rs.iter().map(|r| (r.trigger.as_str(), r.outcome.as_deref())).collect();
+        assert_eq!(seen, [("assignment", Some("stopped")), ("comment", Some("success"))]);
+        let recs = recorded(&f.s, &t);
+        assert!(recs[1]["stdin"].as_str().unwrap().contains("stop, do it differently"));
+        let t2 = t.clone();
+        let status =
+            f.s.db
+                .call(move |c| Ok(store::get_task(c, &t2)?.unwrap().status))
+                .await
+                .unwrap();
+        assert_ne!(status, "blocked", "an interrupt is no stop button");
+    }
+
+    #[test]
+    fn only_comments_and_mentions_steer_and_only_into_runs_with_the_rights() {
+        assert!(steerable("assignment", "comment"));
+        assert!(steerable("comment", "agent_comment"));
+        assert!(steerable("assignment", "mention"));
+        assert!(
+            steerable("mention", "agent_mention"),
+            "an answer-only run takes a mention"
+        );
+        assert!(!steerable("mention", "comment"), "but not a comment, which grants more");
+        assert!(!steerable("review", "comment"));
+        assert!(!steerable("triage", "mention"));
+        assert!(!steerable("assignment", "assignment"));
+        assert!(!steerable("assignment", "approval"));
+    }
+
     #[tokio::test]
     async fn resume_passes_last_session_and_falls_back_on_error() {
         let f = fixture(Limits::default());
@@ -5327,6 +5704,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_runs_of_an_agent_share_one_cargo_target() {
+        let mut f = fixture(Limits::default());
+        Arc::get_mut(&mut f.s).unwrap().cfg.sandbox = Some(SandboxSetup {
+            bwrap: "/usr/bin/bwrap".into(),
+            ro_paths: Vec::new(),
+        });
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let b = agent(&f.s, "b", "fake:success", RetryPolicy::default()).await;
+        let local = crate::worker::place::Place::local();
+        let target = f.s.agent_cargo_target_dir(&a);
+        for (run, task) in [("r1", "t1"), ("r2", "t2")] {
+            let task_dir = f.s.cfg.tasks_dir.join(task);
+            std::fs::create_dir_all(&task_dir).unwrap();
+            let setup = f.s.process_setup(run, &a, &local, None).await.unwrap();
+            let env = setup.env.iter().find(|(k, _)| k == "CARGO_TARGET_DIR").map(|(_, v)| v);
+            assert_eq!(env, Some(&target.display().to_string()));
+            let plan = f.s.sandbox_plan(&setup, &task_dir, &task_dir, Vec::new()).unwrap();
+            assert!(plan.rw_paths.contains(&target), "{:?}", plan.rw_paths);
+            f.s.drop_private(run).await;
+        }
+        assert!(target.is_dir() && target.ends_with(format!("agents/{a}/cargo-target")));
+        let other = f.s.process_setup("r3", &b, &local, None).await.unwrap();
+        assert_eq!(
+            other.cargo_target,
+            Some(f.s.agent_cargo_target_dir(&b)),
+            "one per agent"
+        );
+        f.s.drop_private("r3").await;
+    }
+
+    #[tokio::test]
+    async fn an_oversized_cargo_target_is_emptied_unless_its_agent_runs() {
+        let f = fixture(Limits::default());
+        let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
+        let busy = agent(&f.s, "busy", "fake:success", RetryPolicy::default()).await;
+        let small = agent(&f.s, "small", "fake:success", RetryPolicy::default()).await;
+        for (id, bytes) in [(&a, 2_000), (&busy, 2_000), (&small, 500)] {
+            let dir = f.s.agent_cargo_target_dir(id).join("debug/deps");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("lib.rlib"), vec![0u8; bytes]).unwrap();
+        }
+        let t = task(&f.s, &busy).await;
+        f.s.enqueue(&busy, &t, "assignment").await.unwrap();
+        assert_eq!(f.s.clean_cargo_targets(1_000).await, 1);
+        assert!(!f.s.agent_cargo_target_dir(&a).exists());
+        assert!(f.s.agent_cargo_target_dir(&busy).join("debug/deps/lib.rlib").exists());
+        assert!(f.s.agent_cargo_target_dir(&small).join("debug/deps/lib.rlib").exists());
+    }
+
+    #[tokio::test]
     async fn process_setup_for_a_runner_names_runner_paths() {
         let f = fixture(Limits::default());
         let vault = f.s.vault().unwrap().clone();
@@ -5367,6 +5794,7 @@ mod tests {
         let env = |k: &str| setup.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         assert_eq!(env("HOME"), Some(format!("{run_dir}/home")), "set even without bwrap");
         assert_eq!(env("CLAUDE_CONFIG_DIR"), Some(format!("{run_dir}/claude-config")));
+        assert_eq!(env("CARGO_TARGET_DIR"), None, "no folder of the agent's on a runner");
         assert!(
             setup.private.join("secrets").join("api:token").is_file(),
             "files stay on the server"
@@ -5850,6 +6278,8 @@ mod tests {
             "the task waits for its runner"
         );
         set_last_poll(&f.s, "mac", now_ms()).await;
+        // The lost run's end of stdin (a task run keeps it open for steered comments).
+        f.s.runners.take("mac", Duration::ZERO).await;
         f.s.tick().await.unwrap();
         assert!(next_job(&f.s, "mac").await.is_some(), "back: the task goes on there");
     }
