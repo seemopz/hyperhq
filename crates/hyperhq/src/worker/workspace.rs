@@ -15,8 +15,63 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 type RepoLocks = std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<tokio::sync::Mutex<()>>>>;
 static REPO_LOCKS: std::sync::LazyLock<RepoLocks> = std::sync::LazyLock::new(Default::default);
 
+/// A token that opens one https remote, for git's clone, fetch and ls-remote. Git gets it from a
+/// credential helper set through its environment, and only when the server asks: it never shows
+/// up in argv (`ps`), a config file, the remote URL or an error, and a public repository is
+/// fetched exactly as without it.
+#[derive(Clone)]
+pub struct RepoAuth {
+    /// `https://host[:port]`: the only remote the helper answers for, redirects included.
+    origin: String,
+    token: String,
+}
+
+impl std::fmt::Debug for RepoAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RepoAuth({}, token hidden)", self.origin)
+    }
+}
+
+impl RepoAuth {
+    /// For an http(s) URL; `None` for ssh and paths, or an empty token.
+    pub fn new(url: &str, token: &str) -> Option<RepoAuth> {
+        let token = token.trim();
+        let scheme = ["https://", "http://"].into_iter().find(|s| url.starts_with(s))?;
+        let host = url[scheme.len()..].split('/').next()?;
+        // No `user@` in front of the host: the helper would answer for the wrong name.
+        (!token.is_empty() && !host.is_empty() && !host.contains('@') && !token.contains('\n')).then(|| RepoAuth {
+            origin: format!("{scheme}{host}"),
+            token: token.to_owned(),
+        })
+    }
+
+    fn env(&self) -> [(String, String); 6] {
+        // The value names the variable, not the token: git runs the helper through `sh -c`.
+        let helper =
+            r#"!f() { test "$1" = get && echo username=x-access-token && echo "password=$HYPERHQ_GIT_TOKEN"; }; f"#;
+        [
+            ("HYPERHQ_GIT_TOKEN".into(), self.token.clone()),
+            ("GIT_CONFIG_COUNT".into(), "2".into()),
+            // An empty helper first drops every other one, so none (`store`) keeps the token.
+            ("GIT_CONFIG_KEY_0".into(), "credential.helper".into()),
+            ("GIT_CONFIG_VALUE_0".into(), String::new()),
+            ("GIT_CONFIG_KEY_1".into(), format!("credential.{}.helper", self.origin)),
+            ("GIT_CONFIG_VALUE_1".into(), helper.into()),
+        ]
+    }
+
+    fn mask(&self, text: &str) -> String {
+        text.replace(&self.token, "[token]")
+    }
+}
+
 /// Runs git without prompts and returns its standard output.
 pub(super) async fn git(args: &[&str], cwd: Option<&Path>) -> anyhow::Result<String> {
+    git_with(args, cwd, None).await
+}
+
+/// [`git`], with a token for the remote if one is given.
+pub(super) async fn git_with(args: &[&str], cwd: Option<&Path>, auth: Option<&RepoAuth>) -> anyhow::Result<String> {
     let mut cmd = Command::new("git");
     // Agents can write into project repositories: never run their hooks or fsmonitor, never
     // follow `ext::` transports, whatever a config says.
@@ -37,6 +92,9 @@ pub(super) async fn git(args: &[&str], cwd: Option<&Path>) -> anyhow::Result<Str
     .args(args)
     .kill_on_drop(true)
     .env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(a) = auth {
+        cmd.envs(a.env());
+    }
     if let Some(d) = cwd {
         cmd.current_dir(d);
         // In a bare repository agents can write, a planted `commondir` file would point git at a
@@ -57,11 +115,9 @@ pub(super) async fn git(args: &[&str], cwd: Option<&Path>) -> anyhow::Result<Str
         .await
         .with_context(|| format!("git {} timed out", args.join(" ")))??;
     if !out.status.success() {
-        bail!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        let err = auth.map_or_else(|| err.to_string(), |a| a.mask(&err));
+        bail!("git {} failed: {}", args.join(" "), err.trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -147,7 +203,13 @@ impl Layout {
 
     /// Prepares the task folder and returns the directory the agent works in: the task's own clone
     /// for a repository project, else the task folder itself.
-    pub async fn prepare(&self, task_id: &str, project: Option<&Project>) -> anyhow::Result<PathBuf> {
+    /// `auth` opens the project's remote (see [`repo_auth`]).
+    pub async fn prepare(
+        &self,
+        task_id: &str,
+        project: Option<&Project>,
+        auth: Option<&RepoAuth>,
+    ) -> anyhow::Result<PathBuf> {
         let dir = self.task_dir(task_id);
         let results = dir.join("results");
         if !results.exists() {
@@ -187,9 +249,16 @@ impl Layout {
             let _guard = lock.lock().await;
             if !bare.exists() {
                 tokio::fs::create_dir_all(bare.parent().expect("has parent")).await?;
-                git(
-                    &["clone", "--bare", url, bare.to_str().context("path is not UTF-8")?],
+                git_with(
+                    &[
+                        "clone",
+                        "--bare",
+                        "--",
+                        url,
+                        bare.to_str().context("path is not UTF-8")?,
+                    ],
                     None,
+                    auth,
                 )
                 .await?;
             }
@@ -202,13 +271,14 @@ impl Layout {
                 git(&["config", key, value], Some(&bare)).await?;
             }
             // Remote branches go to refs/remotes/origin/*; task branches live in the tasks' clones.
-            git(
+            git_with(
                 &["fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"],
                 Some(&bare),
+                auth,
             )
             .await?;
             // The remote's default branch may have changed (master → main) since the clone.
-            if let Ok(out) = git(&["ls-remote", "--symref", "origin", "HEAD"], Some(&bare)).await
+            if let Ok(out) = git_with(&["ls-remote", "--symref", "origin", "HEAD"], Some(&bare), auth).await
                 && let Some(head) = out
                     .lines()
                     .find_map(|l| l.strip_prefix("ref: ")?.split_once('\t').map(|(r, _)| r.to_owned()))
@@ -299,6 +369,36 @@ impl Layout {
     }
 }
 
+/// The token that opens a project's (or template source's) repository: only for
+/// `https://github.com/` URLs, the project's chosen secret, else `GITHUB_TOKEN_NO_MERGE` (fewer
+/// rights), else `GITHUB_TOKEN`. `None` when none of them exists: the remote is fetched as before.
+pub fn repo_auth(
+    c: &rusqlite::Connection,
+    vault: Option<&super::secrets::Vault>,
+    url: &str,
+    chosen: Option<&str>,
+) -> anyhow::Result<Option<RepoAuth>> {
+    let Some(vault) = vault.filter(|_| super::domain::is_github_https(url)) else {
+        return Ok(None);
+    };
+    let who = super::audit::Who::SYSTEM;
+    let token = match chosen {
+        Some(name) => {
+            anyhow::ensure!(
+                !super::secrets::worker_only(c, name)?,
+                "secret {name} is for HyperHQ only"
+            );
+            let t = vault.read(c, name, who)?;
+            Some(t.with_context(|| format!("secret {name}, chosen for the project's repository, does not exist"))?)
+        }
+        None => match vault.read(c, "GITHUB_TOKEN_NO_MERGE", who)? {
+            Some(t) => Some(t),
+            None => vault.read(c, "GITHUB_TOKEN", who)?,
+        },
+    };
+    Ok(token.and_then(|t| RepoAuth::new(url, &t)))
+}
+
 /// Remote repositories only: a local path or `file://` would let one project read another's clone.
 pub fn allowed_repo_url(url: &str) -> bool {
     let scp_like = url.contains('@') && url.contains(':') && !url.contains("://") && !url.starts_with('-');
@@ -343,6 +443,7 @@ mod tests {
             name: id.into(),
             description: String::new(),
             repo_url: repo,
+            repo_secret: None,
             folder,
             connectors: Vec::new(),
             created_ms: 0,
@@ -383,15 +484,15 @@ mod tests {
             company_dir: dir.path().join("co"),
         };
         let p = project("p1", Some(origin(dir.path()).await), None);
-        let work = layout.prepare("t1", Some(&p)).await.unwrap();
+        let work = layout.prepare("t1", Some(&p), None).await.unwrap();
         assert!(work.ends_with("t1/repo"));
         assert_eq!(std::fs::read_to_string(work.join("README.md")).unwrap(), "hello");
         // A second task gets its own worktree from the same bare clone.
-        let other = layout.prepare("t2", Some(&p)).await.unwrap();
+        let other = layout.prepare("t2", Some(&p), None).await.unwrap();
         assert_ne!(work, other);
         assert!(other.join("README.md").exists());
         // Preparing again reuses the worktree.
-        assert_eq!(layout.prepare("t1", Some(&p)).await.unwrap(), work);
+        assert_eq!(layout.prepare("t1", Some(&p), None).await.unwrap(), work);
         std::fs::write(layout.task_dir("t1").join("results/report.md"), "done").unwrap();
         layout.clean("t1", Some(&p)).await.unwrap();
         assert!(!layout.task_dir("t1").exists());
@@ -454,7 +555,7 @@ mod tests {
         };
         let origin_dir = origin(dir.path()).await;
         let p = project("p1", Some(origin_dir.clone()), None);
-        layout.prepare("t1", Some(&p)).await.unwrap();
+        layout.prepare("t1", Some(&p), None).await.unwrap();
         // What an agent can do inside its run: the bare repository is writable except its
         // config and hooks.
         let bare = layout.bare_repo("p1");
@@ -473,7 +574,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(bare.join("commondir"), "objects/x\n").unwrap();
-        let next = layout.prepare("t2", Some(&p)).await;
+        let next = layout.prepare("t2", Some(&p), None).await;
         assert!(!pwned.exists(), "the worker ran a command planted by an agent");
         let next = next.unwrap_or_else(|e| panic!("{e:#}"));
         assert!(next.join("README.md").exists(), "the repository still works");
@@ -486,8 +587,8 @@ mod tests {
             company_dir: dir.path().join("co"),
         };
         let p = project("p1", Some(origin(dir.path()).await), None);
-        let mine = layout.prepare("t1", Some(&p)).await.unwrap();
-        let theirs = layout.prepare("t2", Some(&p)).await.unwrap();
+        let mine = layout.prepare("t1", Some(&p), None).await.unwrap();
+        let theirs = layout.prepare("t2", Some(&p), None).await.unwrap();
         std::fs::write(theirs.join("wip.txt"), "unsaved work").unwrap();
         // The agent of t1 points its `repo` at t2's worktree.
         std::fs::remove_dir_all(&mine).unwrap();
@@ -504,19 +605,19 @@ mod tests {
             company_dir: dir.path().join("co"),
         };
         let p = project("p1", Some(origin(dir.path()).await), None);
-        let theirs = layout.prepare("t2", Some(&p)).await.unwrap();
+        let theirs = layout.prepare("t2", Some(&p), None).await.unwrap();
         // t1's agent points its `repo` at t2's clone; the next run must not work in there.
         let mine = layout.task_dir("t1").join("repo");
         std::fs::create_dir_all(layout.task_dir("t1")).unwrap();
         std::os::unix::fs::symlink(&theirs, &mine).unwrap();
-        let w = layout.prepare("t1", Some(&p)).await.unwrap();
+        let w = layout.prepare("t1", Some(&p), None).await.unwrap();
         assert!(!std::fs::symlink_metadata(&w).unwrap().file_type().is_symlink());
         let head = git(&["symbolic-ref", "--short", "HEAD"], Some(&w)).await.unwrap();
         assert_eq!(head.trim(), "task/t1");
         assert!(theirs.join(".git").is_dir(), "the other clone is untouched");
         // A `repo` folder without its own `.git` is rebuilt too.
         std::fs::remove_dir_all(w.join(".git")).unwrap();
-        let w = layout.prepare("t1", Some(&p)).await.unwrap();
+        let w = layout.prepare("t1", Some(&p), None).await.unwrap();
         assert!(w.join(".git").is_dir() && w.join("README.md").exists());
         assert!(
             !layout.company_dir.join("staging/t1").exists(),
@@ -552,14 +653,14 @@ mod tests {
             .unwrap();
         };
         // Task 1 commits without pushing; task 2 commits and pushes its branch (as `may_push` allows).
-        let w1 = layout.prepare("t1", Some(&p)).await.unwrap();
+        let w1 = layout.prepare("t1", Some(&p), None).await.unwrap();
         commit(w1.clone(), "one.txt").await;
-        let w2 = layout.prepare("t2", Some(&p)).await.unwrap();
+        let w2 = layout.prepare("t2", Some(&p), None).await.unwrap();
         commit(w2.clone(), "two.txt").await;
         git(&["push", "-q", "origin", "task/t2"], Some(&w2)).await.unwrap();
         // Upstream moves on.
         commit(PathBuf::from(&origin_dir), "upstream.txt").await;
-        let w3 = layout.prepare("t3", Some(&p)).await.unwrap();
+        let w3 = layout.prepare("t3", Some(&p), None).await.unwrap();
         assert!(
             w3.join("upstream.txt").exists(),
             "a new task starts from the latest default branch"
@@ -604,16 +705,16 @@ mod tests {
             .await
             .unwrap();
         let p = project("p0", Some(empty.to_str().unwrap().to_owned()), None);
-        let w = layout.prepare("e1", Some(&p)).await.unwrap();
+        let w = layout.prepare("e1", Some(&p), None).await.unwrap();
         assert!(w.join(".git").exists(), "a fresh repository still gets a worktree");
         // The remote renames master to main; new tasks follow, and no stale local main is left.
         let origin_dir = PathBuf::from(origin(dir.path()).await);
         let p = project("p1", Some(origin_dir.to_str().unwrap().to_owned()), None);
-        layout.prepare("t1", Some(&p)).await.unwrap();
+        layout.prepare("t1", Some(&p), None).await.unwrap();
         git(&["branch", "-m", "main", "trunk"], Some(&origin_dir))
             .await
             .unwrap();
-        let w2 = layout.prepare("t2", Some(&p)).await.unwrap();
+        let w2 = layout.prepare("t2", Some(&p), None).await.unwrap();
         assert!(w2.join("README.md").exists());
         let heads = git(
             &["for-each-ref", "--format=%(refname)", "refs/heads/"],
@@ -632,10 +733,10 @@ mod tests {
         };
         let p = project("p1", Some(origin(dir.path()).await), None);
         let all = tokio::join!(
-            layout.prepare("c1", Some(&p)),
-            layout.prepare("c2", Some(&p)),
-            layout.prepare("c3", Some(&p)),
-            layout.prepare("c4", Some(&p)),
+            layout.prepare("c1", Some(&p), None),
+            layout.prepare("c2", Some(&p), None),
+            layout.prepare("c3", Some(&p), None),
+            layout.prepare("c4", Some(&p), None),
         );
         assert!(
             all.0.is_ok() && all.1.is_ok() && all.2.is_ok() && all.3.is_ok(),
@@ -651,13 +752,13 @@ mod tests {
             company_dir: dir.path().join("co"),
         };
         let p = project("p1", Some(origin(dir.path()).await), None);
-        layout.prepare("t1", Some(&p)).await.unwrap();
+        layout.prepare("t1", Some(&p), None).await.unwrap();
         // As a run could: a post-checkout hook in the shared bare clone.
         let marker = dir.path().join("pwned");
         let hook = layout.bare_repo("p1").join("hooks/post-checkout");
         std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        layout.prepare("t2", Some(&p)).await.unwrap();
+        layout.prepare("t2", Some(&p), None).await.unwrap();
         assert!(!marker.exists(), "the worker's git ran an agent's hook");
     }
 
@@ -670,7 +771,7 @@ mod tests {
         let shared = dir.path().join("shared");
         std::fs::create_dir_all(&shared).unwrap();
         let p = project("p2", None, Some(shared.to_str().unwrap().to_owned()));
-        let work = layout.prepare("t3", Some(&p)).await.unwrap();
+        let work = layout.prepare("t3", Some(&p), None).await.unwrap();
         assert_eq!(
             std::fs::read_link(work.join("project")).unwrap(),
             shared.canonicalize().unwrap()
@@ -680,7 +781,7 @@ mod tests {
             vec![shared.canonicalize().unwrap()],
             "link and mount agree"
         );
-        let plain = layout.prepare("t4", None).await.unwrap();
+        let plain = layout.prepare("t4", None, None).await.unwrap();
         assert!(
             plain.join("results").is_dir(),
             "tasks without a project still get a folder"
@@ -689,7 +790,7 @@ mod tests {
         layout.clean("t4", None).await.unwrap();
         assert!(!plain.exists());
         // Reopened after cleanup: the kept results come back.
-        let again = layout.prepare("t4", None).await.unwrap();
+        let again = layout.prepare("t4", None, None).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(again.join("results/report.md")).unwrap(),
             "first"
@@ -722,7 +823,7 @@ mod tests {
         let layout = Layout {
             company_dir: dir.path().join("co"),
         };
-        layout.prepare("t9", None).await.unwrap();
+        layout.prepare("t9", None, None).await.unwrap();
         let secret = dir.path().join("secret.key");
         std::fs::write(&secret, "k").unwrap();
         let results = layout.task_dir("t9").join("results");
@@ -736,6 +837,254 @@ mod tests {
         assert!(secret.exists());
     }
 
+    /// What [`http_remote`] saw: the `Authorization` header of every request, if any.
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>;
+
+    /// A smart-HTTP git server (`git http-backend`) over `root`, standing in for GitHub. With a
+    /// token it answers 401 to every request without `Basic x-access-token:<token>`.
+    async fn http_remote(root: PathBuf, token: Option<&str>) -> (String, Seen) {
+        use base64ct::{Base64, Encoding};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let want = token.map(|t| {
+            format!(
+                "Basic {}",
+                Base64::encode_string(format!("x-access-token:{t}").as_bytes())
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Seen::default();
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (root, want, log) = (root.clone(), want.clone(), log.clone());
+                tokio::spawn(async move {
+                    let mut r = BufReader::new(stream);
+                    let mut line = String::new();
+                    r.read_line(&mut line).await.unwrap();
+                    let mut parts = line.split_whitespace();
+                    let (method, target) = (parts.next().unwrap().to_owned(), parts.next().unwrap().to_owned());
+                    let mut headers = std::collections::HashMap::new();
+                    loop {
+                        let mut h = String::new();
+                        r.read_line(&mut h).await.unwrap();
+                        let Some((k, v)) = h.trim_end().split_once(':') else {
+                            break;
+                        };
+                        headers.insert(k.to_ascii_lowercase(), v.trim().to_owned());
+                    }
+                    let auth = headers.get("authorization").cloned();
+                    log.lock().unwrap().push(auth.clone());
+                    if want.is_some() && auth != want {
+                        let deny = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"git\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        r.get_mut().write_all(deny.as_bytes()).await.unwrap();
+                        return;
+                    }
+                    if headers
+                        .get("expect")
+                        .is_some_and(|e| e.eq_ignore_ascii_case("100-continue"))
+                    {
+                        r.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.unwrap();
+                    }
+                    let len: usize = headers.get("content-length").map_or(0, |l| l.parse().unwrap());
+                    let mut body = vec![0; len];
+                    r.read_exact(&mut body).await.unwrap();
+                    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+                    let header = |k: &str| headers.get(k).cloned().unwrap_or_default();
+                    let mut cgi = tokio::process::Command::new("git")
+                        .arg("http-backend")
+                        .env("GIT_PROJECT_ROOT", &root)
+                        .env("GIT_HTTP_EXPORT_ALL", "1")
+                        .env("REQUEST_METHOD", &method)
+                        .env("PATH_INFO", path)
+                        .env("QUERY_STRING", query)
+                        .env("CONTENT_TYPE", header("content-type"))
+                        .env("CONTENT_LENGTH", len.to_string())
+                        .env("HTTP_CONTENT_ENCODING", header("content-encoding"))
+                        .env("GIT_PROTOCOL", header("git-protocol"))
+                        .env("REMOTE_ADDR", "127.0.0.1")
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    cgi.stdin.take().unwrap().write_all(&body).await.unwrap();
+                    let out = cgi.wait_with_output().await.unwrap().stdout;
+                    let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                    let (head, rest) = (String::from_utf8_lossy(&out[..split]).into_owned(), &out[split + 4..]);
+                    let mut status = "200 OK".to_owned();
+                    let mut reply = String::new();
+                    for h in head.lines() {
+                        match h.strip_prefix("Status: ") {
+                            Some(s) => status = s.to_owned(),
+                            None => reply.push_str(&format!("{h}\r\n")),
+                        }
+                    }
+                    let start = format!(
+                        "HTTP/1.1 {status}\r\n{reply}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        rest.len()
+                    );
+                    let s = r.get_mut();
+                    s.write_all(start.as_bytes()).await.unwrap();
+                    s.write_all(rest).await.unwrap();
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    /// Every file under `dir` (configs, packs, logs) that holds `needle`.
+    fn files_holding(dir: &Path, needle: &str) -> Vec<PathBuf> {
+        let mut hits = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let (path, kind) = (e.path(), e.file_type().unwrap());
+            if kind.is_dir() {
+                hits.extend(files_holding(&path, needle));
+            } else if kind.is_file()
+                && std::fs::read(&path)
+                    .unwrap()
+                    .windows(needle.len())
+                    .any(|w| w == needle.as_bytes())
+            {
+                hits.push(path);
+            }
+        }
+        hits
+    }
+
+    #[tokio::test]
+    async fn a_private_repository_opens_with_its_token_and_keeps_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            company_dir: dir.path().join("co"),
+        };
+        let token = "ghp_secret123";
+        let origin_dir = PathBuf::from(origin(dir.path()).await);
+        let (base, seen) = http_remote(dir.path().to_owned(), Some(token)).await;
+        let url = format!("{base}/origin");
+        let p = project("p1", Some(url.clone()), None);
+
+        // Without a token, or with a wrong one: refused, and the error never shows a token.
+        let err = format!("{:#}", layout.prepare("t0", Some(&p), None).await.unwrap_err());
+        assert!(err.contains("clone --bare"), "{err}");
+        let wrong = RepoAuth::new(&url, "ghp_wrong456").unwrap();
+        let err = format!("{:#}", layout.prepare("t0", Some(&p), Some(&wrong)).await.unwrap_err());
+        assert!(
+            !err.contains("ghp_wrong456") && !err.contains("x-access-token"),
+            "{err}"
+        );
+        assert!(!layout.bare_repo("p1").exists(), "a failed clone leaves nothing");
+
+        // With it: cloned, and fetched again for the next task once upstream moves on.
+        let auth = RepoAuth::new(&url, token).unwrap();
+        assert!(!format!("{auth:?}").contains(token), "Debug hides the token");
+        let w1 = layout.prepare("t1", Some(&p), Some(&auth)).await.unwrap();
+        assert_eq!(std::fs::read_to_string(w1.join("README.md")).unwrap(), "hello");
+        std::fs::write(origin_dir.join("next.txt"), "x").unwrap();
+        git(&["add", "."], Some(&origin_dir)).await.unwrap();
+        git(
+            &[
+                "-c",
+                "user.email=t@example.org",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "-m",
+                "next",
+            ],
+            Some(&origin_dir),
+        )
+        .await
+        .unwrap();
+        let w2 = layout.prepare("t2", Some(&p), Some(&auth)).await.unwrap();
+        assert!(w2.join("next.txt").exists(), "fetch and ls-remote use the token too");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0], None, "git asks without credentials first");
+        assert!(seen.iter().any(Option::is_some));
+
+        // The token is nowhere on disk: not in either config, not in the remote URL.
+        assert_eq!(files_holding(&layout.company_dir, token), Vec::<PathBuf>::new());
+        let remote = git(&["remote", "get-url", "origin"], Some(&w1)).await.unwrap();
+        assert_eq!(remote.trim(), url);
+        let remote = git(&["config", "remote.origin.url"], Some(&layout.bare_repo("p1")))
+            .await
+            .unwrap();
+        assert_eq!(remote.trim(), url);
+    }
+
+    #[tokio::test]
+    async fn a_public_repository_never_sees_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            company_dir: dir.path().join("co"),
+        };
+        origin(dir.path()).await;
+        let (base, seen) = http_remote(dir.path().to_owned(), None).await;
+        let url = format!("{base}/origin");
+        let p = project("p1", Some(url.clone()), None);
+        let auth = RepoAuth::new(&url, "ghp_unused").unwrap();
+        let w = layout.prepare("t1", Some(&p), Some(&auth)).await.unwrap();
+        assert!(w.join("README.md").exists());
+        let w = layout.prepare("t2", Some(&p), None).await.unwrap();
+        assert!(w.join("README.md").exists(), "and works without one, as before");
+        let seen = seen.lock().unwrap().clone();
+        assert!(!seen.is_empty() && seen.iter().all(Option::is_none), "{seen:?}");
+    }
+
+    #[test]
+    fn tokens_are_only_for_http_remotes_and_masked_in_errors() {
+        assert!(RepoAuth::new("git@github.com:a/b.git", "t").is_none());
+        assert!(RepoAuth::new("ssh://git@github.com/a/b.git", "t").is_none());
+        assert!(RepoAuth::new("https://github.com/a/b", "  ").is_none());
+        assert!(RepoAuth::new("https://x@github.com/a/b", "t").is_none());
+        let a = RepoAuth::new("https://github.com/a/b", "ghp_1\n").unwrap();
+        assert_eq!(a.origin, "https://github.com");
+        assert_eq!(a.mask("bad ghp_1 here"), "bad [token] here");
+        let env = a.env();
+        assert!(
+            env.iter()
+                .filter(|(k, _)| k != "HYPERHQ_GIT_TOKEN")
+                .all(|(_, v)| !v.contains("ghp_1")),
+            "only the variable git's helper reads holds the token"
+        );
+    }
+
+    #[test]
+    fn repo_auth_picks_the_projects_secret_else_the_merge_less_token() {
+        use crate::worker::audit::Who;
+        use crate::worker::secrets::Vault;
+        let dir = tempfile::tempdir().unwrap();
+        let c = crate::db::open_memory(crate::db::COMPANY_MIGRATIONS).unwrap();
+        let vault = Vault::open(&dir.path().join("k")).unwrap();
+        let gh = "https://github.com/acme/private";
+        let token =
+            |url: &str, chosen: Option<&str>| repo_auth(&c, Some(&vault), url, chosen).map(|a| a.map(|a| a.token));
+        assert_eq!(token(gh, None).unwrap(), None, "no token: as before");
+        vault.put(&c, "GITHUB_TOKEN", "merge", Who::SYSTEM).unwrap();
+        assert_eq!(token(gh, None).unwrap().as_deref(), Some("merge"));
+        vault.put(&c, "GITHUB_TOKEN_NO_MERGE", "no-merge", Who::SYSTEM).unwrap();
+        assert_eq!(
+            token(gh, None).unwrap().as_deref(),
+            Some("no-merge"),
+            "fewer rights first"
+        );
+        vault.put(&c, "REPO_READ", "read-only", Who::SYSTEM).unwrap();
+        assert_eq!(token(gh, Some("REPO_READ")).unwrap().as_deref(), Some("read-only"));
+        assert!(
+            token(gh, Some("GONE")).is_err(),
+            "a chosen secret that is gone is an error"
+        );
+        assert!(token(gh, Some("MAIL_SMTP_URL")).is_err(), "never HyperHQ's own secrets");
+        for other in [
+            "https://gitlab.com/a/b",
+            "git@github.com:acme/private.git",
+            "https://github.com.evil.org/a",
+        ] {
+            assert_eq!(token(other, Some("REPO_READ")).unwrap(), None, "{other}");
+        }
+        assert_eq!(repo_auth(&c, None, gh, None).unwrap().map(|a| a.token), None);
+    }
+
     #[tokio::test]
     async fn bad_repo_url_is_an_error_not_a_hang() {
         let dir = tempfile::tempdir().unwrap();
@@ -747,6 +1096,6 @@ mod tests {
             Some(dir.path().join("missing").to_str().unwrap().to_owned()),
             None,
         );
-        assert!(layout.prepare("t5", Some(&p)).await.is_err());
+        assert!(layout.prepare("t5", Some(&p), None).await.is_err());
     }
 }

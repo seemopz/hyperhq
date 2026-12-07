@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { co, type Department, type Goal, type Project } from "../../api";
 import { useHotkeys } from "../../hotkeys";
 import { Button, Empty, ErrorLine, Field, Modal, useAction, useDraft, useShell } from "../common";
-import { activeProjects, descendants, GOAL_STATES, goalTree, type CompanySettings, type Member } from "./model";
+import { activeProjects, descendants, GOAL_STATES, goalTree, grantable, type CompanySettings, type Gate, type Member, type Secret } from "./model";
 import { Grants } from "./Grants";
 import { FormActions, SectionPane, useCursor } from "./parts";
 
@@ -188,12 +188,16 @@ function NewProject({ close, done }: { close: () => void; done: () => unknown })
 
 const RIGHTS = ["read", "write", "manage"];
 
+/// Remotes the worker hands a GitHub token to (as `domain::is_github_https`).
+const isGithubHttps = (url: string | null | undefined) => !!url?.startsWith("https://github.com/");
+
 /// Name, description, repository or folder, connectors, and per-project rights (spec §14). Rights save on change.
 function ProjectEdit({ project, members, close, done }: { project: Project; members: Member[]; close: () => void; done: () => unknown }) {
   const [f, setF] = useState(project);
   const [rights, setRights] = useState<{ user_id: string; right: string }[] | null>(null);
   const [library, setLibrary] = useState<string[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
+  const [secrets, setSecrets] = useState<string[]>([]);
   const admin = useShell().role === "admin";
   const act = useAction();
   const call = co;
@@ -203,12 +207,20 @@ function ProjectEdit({ project, members, close, done }: { project: Project; memb
     act.run(loadRights);
     (call("GET", "/connectors") as Promise<{ name: string }[]>).then((l) => setLibrary(l.map((x) => x.name))).catch(() => setLibrary([]));
     (call("GET", "/departments") as Promise<Department[]>).then(setDepartments).catch(() => setDepartments([]));
+    // Only an admin can pick the repository's secret (and list secrets).
+    if (admin)
+      Promise.all([call("GET", "/secrets") as Promise<Secret[]>, (call("GET", "/gates") as Promise<Gate[]>).catch(() => [] as Gate[])])
+        .then(([s, g]) => setSecrets(s.map((x) => x.name).filter((n) => grantable(n, g))))
+        .catch(() => setSecrets([]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  const github = isGithubHttps(f.repo_url);
   const changed = (k: keyof Project) => (f[k] ?? "") !== (project[k] ?? "");
   const save = () => {
     const patch: Record<string, unknown> = {};
-    for (const k of ["name", "description", "repo_url", "folder", "department_id"] as const) if (changed(k)) patch[k] = f[k] ?? "";
+    for (const k of ["name", "description", "repo_url", "repo_secret", "folder", "department_id"] as const) if (changed(k)) patch[k] = f[k] ?? "";
+    // A secret only serves a GitHub repository: moving elsewhere drops it.
+    if (f.repo_secret && !github) patch.repo_secret = "";
     if (f.connectors.join() !== project.connectors.join()) patch.connectors = f.connectors;
     act.run(() => call("PATCH", `/projects/${project.id}`, patch), async () => { await done(); close(); });
   };
@@ -224,6 +236,14 @@ function ProjectEdit({ project, members, close, done }: { project: Project; memb
         <Field label="Name"><input value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} required autoComplete="off" /></Field>
         <Field label="Description"><textarea className="prose" rows={2} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} /></Field>
         <Field label="Repository" hint="git URL; each task gets its own clone"><input value={f.repo_url ?? ""} onChange={(e) => setF({ ...f, repo_url: e.target.value })} autoComplete="off" /></Field>
+        {admin && github && (
+          <Field label="Repository token" hint="opens a private repository for HyperHQ's clone; read access is enough">
+            <select value={f.repo_secret ?? ""} onChange={(e) => setF({ ...f, repo_secret: e.target.value || null })}>
+              <option value="">company GitHub token (GITHUB_TOKEN_NO_MERGE, else GITHUB_TOKEN)</option>
+              {[...new Set([...secrets, ...(f.repo_secret ? [f.repo_secret] : [])])].map((n) => <option key={n} value={n}>{n}</option>)}
+            </select>
+          </Field>
+        )}
         <Field label="Folder on the server" hint="linked into each task"><input value={f.folder ?? ""} onChange={(e) => setF({ ...f, folder: e.target.value })} autoComplete="off" /></Field>
         {admin && departments.length > 1 && (
           <Field label="Department" hint="moving the project takes its open tasks along">

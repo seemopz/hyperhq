@@ -35,7 +35,7 @@ suite("company goals", () => {
   });
 });
 
-const project = (id: string, archived_ms: number | null = null): Project => ({ id, name: `proj-${id}`, description: "", repo_url: null, folder: null, connectors: [], department_id: "general", archived_ms });
+const project = (id: string, archived_ms: number | null = null): Project => ({ id, name: `proj-${id}`, description: "", repo_url: null, repo_secret: null, folder: null, connectors: [], department_id: "general", archived_ms });
 
 suite("archived projects", () => {
   it("are offered in no picker, except where one is already set", () => {

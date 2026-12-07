@@ -54,6 +54,7 @@ pub const COMPANY_MIGRATIONS: &[&str] = &[
     include_str!("migrations/company/043_chat_steps.sql"),
     include_str!("migrations/company/044_chat_timings.sql"),
     include_str!("migrations/company/045_steered_comments.sql"),
+    include_str!("migrations/company/046_project_repo_secret.sql"),
 ];
 pub const INSTANCE_MIGRATIONS: &[&str] = &[
     include_str!("migrations/instance/001_init.sql"),
