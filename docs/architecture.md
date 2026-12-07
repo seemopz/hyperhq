@@ -219,6 +219,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `tasks` | 001, 002, 006, 009, 012 | Work items: status (fixed list), assignee agent or person, project, goal, parent, labels, priority, due date, `held` (review before delivery), creator, routine, `department_id`, `triage` (1 = waits in its department's inbox). |
 | `task_deps` | 003 | Task → task dependencies. |
 | `comments` | 001 | Task thread (human, agent or system). |
+| `steered_comments` | 043 | A comment a running run took while it worked (steer, §6.4): comment, run, when the CLI confirmed it. |
 | `runs` | 001, 006, 008, 010, 011 | One row per CLI process: kind `task`/`chat`, trigger, `queued`/`running`/`finished`, attempt, `not_before_ms`, pid, outcome, usage, report, `token_hash` (MCP token while running), `agent_report`, tokens/cost/model, `department_id` (set at start: the task's department, a chat: the agent's; what budgets, costs by department and the run limit count), `session_id`, `resumed_from`, `chat_id`. |
 | `run_events` | 001 | The run's protocol: every stdout line with sequence number. Pruned after `protocol_keep_days`. |
 | `inbox` | 001, 012, 036 | Items for people: shared (`user_id` NULL) or personal, coalesced with a `count`; `choices` holds a question's options and the recommended one (JSON, `store::Choices`; NULL: open-ended); `escalated` marks approvals the admins were told about after a day. |
@@ -529,6 +530,22 @@ recommended one, else it is the first. Otherwise only its text is asked.
   follow-up run that sees all three. If the running run closed the task (`done` by the agent
   itself) while a person's `comment` wake waited, the waiting run opens the task again with a
   system comment instead of being skipped (`closed_since`); a task a person closed stays closed.
+- **Steer** (spec §6.4): a comment or @mention wake goes through `Scheduler::wake_for_comment`
+  first. If the agent has a running, not stopping run on the task that may take it (`steerable`:
+  not a review, triage or answer-only run, and a plain comment never into a mention run), the
+  comment is written to that run's stdin (`briefing::steer_message`) and the wake waits for the
+  CLI's echo (`--replay-user-messages`, matched by the `uuid` HyperHQ sent, else by text). Echoed:
+  a `steered_comments` row (migration 043), no queued run, and a resumed run's follow-up prompt
+  leaves the comment out once that run succeeded (`store::comments_since`). Not echoed before the
+  run's stdin closed: the usual queued run, created as of the comment (`store::enqueue_run_at`).
+  The supervisor (`Input::Steer`, `src/run/supervisor.rs`) sends the briefing as the first user
+  message and closes stdin when a turn ends with every message confirmed, so the CLI exits; with
+  messages still unconfirmed it waits up to `STEER_ACK_GRACE` (30 s) for their own turn. A
+  stopping run takes nothing. `POST /tasks/{id}/comments` with `interrupt: true` (right: the
+  run's stop button's) stops the assignee's run (`stop_task_runs`, outcome `stopped`; unlike the
+  stop button it does not block the task) and queues the comment's run, which starts once the
+  stopped run ended. That run resumes the last successful session, so it does not see what the
+  stopped run did, only the thread.
 - `not_runnable` (`src/worker/scheduler.rs:1185`) is checked when the run starts: done/cancelled
   tasks run only for `review` (done ones also for a person's `mention`, whose agent may then
   `take_over`); a non-assignee runs only for mention/review/triage triggers; a blocked
@@ -672,8 +689,10 @@ name); with the fallback key the subscription stays first.
 8. **Command** (`src/adapter/claude.rs:12`):
    `claude -p --output-format stream-json --verbose --model M --effort E --permission-mode P
    --setting-sources project --strict-mcp-config --append-system-prompt-file P [--resume S]
+   --input-format stream-json --replay-user-messages
    [--add-dir SKILLS] --settings S --mcp-config C --permission-prompt-tool mcp__hyperhq__approve`,
-   run in the work directory (the clone or the task folder). The binary is the company's pinned CLI
+   run in the work directory (the clone or the task folder). Task runs take stream-json on stdin
+   (the briefing first, steered comments later); chats use `--input-format stream-json` alone. The binary is the company's pinned CLI
    (`PinnedCli`).
    `P` is the agent's `permission_mode` (`manual`, `auto`, `bypassPermissions`), capped by
    `process_setup`: `bypass` runs as `auto` in chats, in mention, review and triage runs, and

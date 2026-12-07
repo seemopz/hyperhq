@@ -27,6 +27,12 @@ pub enum StreamEvent {
     User {
         tool_results: Vec<String>,
     },
+    /// A user message without tool results: with `--replay-user-messages`, the CLI's echo of a
+    /// message HyperHQ wrote to its stdin (`uuid` as sent, if the CLI keeps it; `text` its content).
+    UserText {
+        uuid: Option<String>,
+        text: Option<String>,
+    },
     RateLimit {
         limited: bool,
         resets_at_ms: Option<i64>,
@@ -100,6 +106,22 @@ fn content_ids(v: &Value, block_type: &str, id_key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The text of a user message: a plain string, or its text blocks joined.
+fn user_text(v: &Value) -> Option<String> {
+    match v.pointer("/message/content")? {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(blocks) => {
+            let texts: Vec<&str> = blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect();
+            (!texts.is_empty()).then(|| texts.concat())
+        }
+        _ => None,
+    }
+}
+
 /// Parse one stdout line. Never panics; anything unexpected is `Unknown`.
 pub fn parse_line(line: &[u8]) -> StreamEvent {
     if line.len() > MAX_EVENT_BYTES {
@@ -149,9 +171,17 @@ pub fn parse_line(line: &[u8]) -> StreamEvent {
                     )
                 }),
         },
-        (Some("user"), _) => StreamEvent::User {
-            tool_results: content_ids(&v, "tool_result", "tool_use_id"),
-        },
+        (Some("user"), _) => {
+            let tool_results = content_ids(&v, "tool_result", "tool_use_id");
+            if tool_results.is_empty() {
+                StreamEvent::UserText {
+                    uuid: str_field(&v, "uuid"),
+                    text: user_text(&v),
+                }
+            } else {
+                StreamEvent::User { tool_results }
+            }
+        }
         (Some("result"), _) => StreamEvent::Result(ResultEvent {
             subtype: str_field(&v, "subtype").unwrap_or_default(),
             is_error: v.get("is_error").and_then(Value::as_bool).unwrap_or(true),
@@ -368,6 +398,30 @@ mod tests {
         )));
         assert_eq!(r.subtype, "error_during_execution");
         assert!(r.is_error);
+    }
+
+    #[test]
+    fn a_replayed_user_message_keeps_its_uuid_and_text() {
+        let ev = parse_line(
+            br#"{"type":"user","message":{"role":"user","content":"hi"},"uuid":"u1","isReplay":true,"session_id":"s"}"#,
+        );
+        assert_eq!(
+            ev,
+            StreamEvent::UserText {
+                uuid: Some("u1".into()),
+                text: Some("hi".into())
+            }
+        );
+        let blocks = parse_line(
+            br#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}}"#,
+        );
+        assert_eq!(
+            blocks,
+            StreamEvent::UserText {
+                uuid: None,
+                text: Some("ab".into())
+            }
+        );
     }
 
     #[test]
