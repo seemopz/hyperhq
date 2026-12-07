@@ -1066,29 +1066,29 @@ mod tests {
             .await
             .unwrap();
         fx.st.sched.tick().await.unwrap();
-        // The tick only spawns the run; the refusal is recorded once it has ended.
-        for _ in 0..400 {
-            if fx.st.sched.running_count().await == 0 {
-                break;
+        // The run is checked in its own spawned task: wait until it has been refused.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let (why, started) = loop {
+            let task = fx.task.clone();
+            let (why, started): (Option<String>, bool) = fx
+                .st
+                .sched
+                .db()
+                .call(move |c| {
+                    Ok(c.query_row(
+                        "SELECT outcome_detail, pid IS NOT NULL FROM runs WHERE task_id=?1 AND trigger='approval'",
+                        [task],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?)
+                })
+                .await
+                .unwrap();
+            if why.is_some() || std::time::Instant::now() > deadline {
+                break (why, started);
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert_eq!(fx.st.sched.running_count().await, 0, "the refused run ended");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         assert_eq!(task_status(&fx).await, "cancelled");
-        let task = fx.task.clone();
-        let (why, started): (Option<String>, bool) = fx
-            .st
-            .sched
-            .db()
-            .call(move |c| {
-                Ok(c.query_row(
-                    "SELECT outcome_detail, pid IS NOT NULL FROM runs WHERE task_id=?1 AND trigger='approval'",
-                    [task],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?)
-            })
-            .await
-            .unwrap();
         assert_eq!(why.as_deref(), Some("task is done or cancelled"));
         assert!(!started, "the CLI never started");
     }

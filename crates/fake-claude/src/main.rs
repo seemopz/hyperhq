@@ -3,7 +3,7 @@
 //! Invoked exactly like the real CLI. `--model fake:<name>` selects `scenarios/<name>.jsonl`,
 //! a script of steps (see `Step`). Before running it, the fake reads stdin to EOF and records its
 //! invocation in `.fake-claude/<pid>.json` in its working directory, so tests can assert on argv,
-//! environment and briefing size.
+//! environment and briefing (size and text).
 
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
@@ -203,6 +203,7 @@ fn record(args: &[String], stdin: &[u8]) -> std::io::Result<()> {
         "argv": args,
         "env": env,
         "stdin_bytes": stdin.len(),
+        "stdin": String::from_utf8_lossy(stdin),
         "stdin_sha256": hex,
     });
     std::fs::write(format!(".fake-claude/{}.json", std::process::id()), rec.to_string())
