@@ -1,13 +1,13 @@
 import { co, type Agent, type Member } from "../api";
+import { chatItems, type ChatMsg, type ChatStep } from "../chat";
 import { useHotkeys } from "../hotkeys";
 import { href } from "../router";
 import { usePoll } from "../poll";
 import { Avatar, Button, Empty, ErrorLine, Key, Leader, Pane, useAction, useDraft, when } from "./common";
 import { Composer, Fold, Thread, type Msg } from "./Task";
 
-interface ChatMsg { id: string; role: string; author_id: string | null; body: string; created_ms: number }
 interface Chat { id: string; agent_id: string; created_by: string; title: string; task_id: string | null; created_ms: number; updated_ms: number }
-interface ChatData { chat: Chat; messages: ChatMsg[]; live: boolean }
+interface ChatData { chat: Chat; messages: ChatMsg[]; steps?: ChatStep[]; live: boolean }
 interface Usage { key: string | null; tokens: number }
 
 const STARTERS = ["What are you working on?", "What would you do next?"];
@@ -50,13 +50,19 @@ export function ChatView({ id }: { id: string }) {
   const agent = agents.find((a) => a.id === chat.agent_id);
   const name = agent?.name ?? "agent";
   const people = new Map(side.data?.members.map((m) => [m.user_id, m.name]));
-  const msgs: Msg[] = data.messages.map((m) => {
+  const items = chatItems(data.messages, data.steps ?? [], live);
+  const msgs: Msg[] = items.map((x) => {
+    if ("steps" in x) {
+      return { id: x.id, who: `@${name}`, agent: true, me: false, ms: x.steps[0].created_ms, body: "", steps: x.steps, working: x.working };
+    }
+    const m = x.msg;
     const me = m.role !== "agent" && m.author_id === side.data?.me;
     const who = m.role === "agent" ? `@${name}` : me ? "you" : people.get(m.author_id ?? "") ?? "a person";
     return { id: m.id, who, agent: m.role === "agent", me, ms: m.created_ms, body: m.body };
   });
   const last = data.messages[data.messages.length - 1];
   const answering = live && last && last.role !== "agent";
+  const working = answering && "steps" in (items[items.length - 1] ?? {});
   const paused = !!agent?.paused;
   const go = (c: { id: string }) => (location.hash = href({ view: "chat", id: c.id }));
   const open = (to: string) => act.run(async () => {
@@ -104,8 +110,8 @@ export function ChatView({ id }: { id: string }) {
       <Pane name="chat" title={`chat · @${name}`} className="flush grow chatpane">
         {head}
         <ErrorLine error={error ?? act.error} />
-        <Thread msgs={msgs} typing={answering ? `@${name} is answering…` : null}
-          empty={<p className="muted">Ask @{name} anything about its work, or describe a task. The whole answer appears once it is done; it does not stream.</p>} />
+        <Thread msgs={msgs} typing={answering ? `@${name} is ${working ? "working" : "answering"}…` : null}
+          empty={<p className="muted">Ask @{name} anything about its work, or describe a task. You see its steps while it works; the answer comes once it is done.</p>} />
         {note}
         {starters}
         <Composer value={text} onChange={setText} placeholder="Message" send={(body) => call("POST", `/chats/${id}/messages`, { body })} onSent={reload} />

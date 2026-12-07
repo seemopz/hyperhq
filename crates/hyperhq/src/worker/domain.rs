@@ -375,6 +375,9 @@ pub const SETTINGS: &[(&str, &str, &[&str])] = &[
     ("personal_agents", "off", &["on", "off"]),
     ("personal_agents_per_person", "2", &[]),
     ("personal_agent_monthly_tokens", "2000000", &[]),
+    // Who an agent's git commits are by; `{agent}` is the agent's name. Projects can set their own.
+    ("git_author_name", "{agent}", &[]),
+    ("git_author_email", "{agent}@hyperhq.invalid", &[]),
 ];
 
 pub fn check_setting(key: &str, value: &str) -> anyhow::Result<()> {
@@ -406,7 +409,34 @@ pub fn check_setting(key: &str, value: &str) -> anyhow::Result<()> {
             "agent_language is a language code like en or de"
         );
     }
+    if key == "git_author_name" {
+        anyhow::ensure!(
+            !value.trim().is_empty()
+                && value.chars().count() <= 100
+                && !value.chars().any(|c| c.is_control() || matches!(c, '<' | '>')),
+            "git_author_name is a name of up to 100 characters without < or >"
+        );
+    }
+    if key == "git_author_email" {
+        anyhow::ensure!(
+            value.chars().count() <= 200
+                && value
+                    .split_once('@')
+                    .is_some_and(|(l, d)| !l.is_empty() && !d.is_empty())
+                && !value
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>')),
+            "git_author_email is an address like name@example.org, without spaces, < or >"
+        );
+    }
     Ok(())
+}
+
+/// Who the git commits of an agent's run are by (name, e-mail): the settings `git_author_name` and
+/// `git_author_email` for the run's project (a chat: the company's), `{agent}` replaced by its name.
+pub fn git_identity(c: &Connection, project: Option<&str>, agent: &str) -> anyhow::Result<(String, String)> {
+    let fill = |key: &str| -> anyhow::Result<String> { Ok(setting(c, key, project)?.replace("{agent}", agent)) };
+    Ok((fill("git_author_name")?, fill("git_author_email")?))
 }
 
 /// The value for `key`: the project's override, else the company's, else the default.
@@ -761,6 +791,48 @@ mod tests {
         assert_eq!(items.len(), 1, "one open reminder item, updated");
         assert_eq!(items[0].count, 2);
         assert_eq!(items[0].user_id.as_deref(), Some("u1"), "personal");
+    }
+
+    #[test]
+    fn git_identity_follows_the_project_and_names_the_agent() {
+        let c = open_memory(COMPANY_MIGRATIONS).unwrap();
+        assert_eq!(
+            git_identity(&c, None, "forge").unwrap(),
+            ("forge".into(), "forge@hyperhq.invalid".into())
+        );
+        c.execute_batch(
+            "INSERT INTO settings(key, project_id, value) VALUES('git_author_email', '', 'bots+{agent}@acme.test');
+             INSERT INTO settings(key, project_id, value) VALUES('git_author_name', 'p1', 'Acme Bot');
+             INSERT INTO settings(key, project_id, value) VALUES('git_author_email', 'p1', 'bot@acme.test');",
+        )
+        .unwrap();
+        assert_eq!(
+            git_identity(&c, Some("p2"), "forge").unwrap(),
+            ("forge".into(), "bots+forge@acme.test".into())
+        );
+        assert_eq!(
+            git_identity(&c, Some("p1"), "forge").unwrap(),
+            ("Acme Bot".into(), "bot@acme.test".into())
+        );
+        for (k, v) in [
+            ("git_author_name", "Ada Lovelace"),
+            ("git_author_name", "{agent} (HyperHQ)"),
+            ("git_author_email", "{agent}@example.org"),
+            ("git_author_email", "123+bot@users.noreply.github.com"),
+        ] {
+            assert!(check_setting(k, v).is_ok(), "{k}={v}");
+        }
+        for (k, v) in [
+            ("git_author_name", " "),
+            ("git_author_name", "Eve <eve@x>"),
+            ("git_author_name", "line\nbreak"),
+            ("git_author_email", "no-at-sign"),
+            ("git_author_email", "a b@c"),
+            ("git_author_email", "@example.org"),
+            ("git_author_email", "a@"),
+        ] {
+            assert!(check_setting(k, v).is_err(), "{k}={v}");
+        }
     }
 
     #[test]

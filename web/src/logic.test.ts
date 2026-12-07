@@ -135,8 +135,27 @@ suite("markdown", () => {
         + "<ul><li>one</li><li>two</li></ul><pre><code>raw &lt;b&gt;</code></pre></div>",
     );
   });
+  it("renders tables with alignment and escaped pipes", () => {
+    expect(html("| Run | Result |\n|---|--:|\n| 1 | `a\\|b` |\n| 2 |\n\nafter")).toBe(
+      '<div class="markdown"><div class="md-table"><table><thead><tr><th>Run</th><th style="text-align:right">Result</th></tr></thead>'
+        + '<tbody><tr><td>1</td><td style="text-align:right"><code>a|b</code></td></tr><tr><td>2</td><td style="text-align:right"></td></tr></tbody></table></div>'
+        + "<p>after</p></div>",
+    );
+    // A pipe in prose is no table without a separator row.
+    expect(html("a | b\nc")).toBe('<div class="markdown"><p>a | b c</p></div>');
+  });
+  it("nests indented list items", () => {
+    expect(html("- a\n  - b\n  - c\n- d\n1. e")).toBe(
+      '<div class="markdown"><ul><li>a<ul><li>b</li><li>c</li></ul></li><li>d</li></ul><ol><li>e</li></ol></div>',
+    );
+  });
+  it("keeps single line breaks only when asked", () => {
+    const breaks = renderToStaticMarkup(createElement(Markdown, { text: "one\ntwo", breaks: true }));
+    expect(breaks).toBe('<div class="markdown"><p>one<br/>two</p></div>');
+    expect(html("one\ntwo")).toBe('<div class="markdown"><p>one two</p></div>');
+  });
   it("stays fast on hostile input", () => {
-    for (const evil of ["# a" + " ".repeat(20000) + "x", "_a ".repeat(40000), "[a".repeat(60000), "*a ".repeat(40000), "`a".repeat(60000)]) {
+    for (const evil of ["# a" + " ".repeat(20000) + "x", "_a ".repeat(40000), "[a".repeat(60000), "*a ".repeat(40000), "`a".repeat(60000), "|-\n".repeat(40000), "- a\n".repeat(20000)]) {
       const t = performance.now();
       html(evil);
       expect(performance.now() - t, evil.slice(0, 8)).toBeLessThan(1000);

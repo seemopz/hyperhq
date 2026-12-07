@@ -1,17 +1,18 @@
-import type { ReactNode } from "react";
+import { Fragment, type CSSProperties, type ReactNode } from "react";
 
-/// A small Markdown preview for result files agents write (spec §12). It builds React elements, never
-/// HTML, so nothing in the file can run script; links only for http(s) and mailto.
-/// shortcut: no tables, nested lists or images; switch to a full parser if reports need them.
-export function Markdown({ text }: { text: string }) {
+/// A small Markdown renderer for what agents write: result files (spec §12), pages, comments and chat
+/// messages. It builds React elements, never HTML, so nothing in the text can run script; links only
+/// for http(s) and mailto. `breaks`: a single newline is a line break, as people type in a chat.
+/// shortcut: no images or HTML; switch to a full parser if reports need them.
+export function Markdown({ text, breaks = false }: { text: string; breaks?: boolean }) {
   if (text.length > MAX_PREVIEW) return <pre className="doc">{text}</pre>;
-  return <div className="markdown">{blocks(text)}</div>;
+  return <div className="markdown">{blocks(text, breaks)}</div>;
 }
 
 /// Larger files are shown as plain text.
 const MAX_PREVIEW = 200_000;
 
-function blocks(text: string): ReactNode[] {
+function blocks(text: string, breaks: boolean): ReactNode[] {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const out: ReactNode[] = [];
   let i = 0;
@@ -40,19 +41,39 @@ function blocks(text: string): ReactNode[] {
       i++;
       continue;
     }
-    const item = /^\s*([-*+]|\d+[.)])\s+/;
-    if (item.test(line)) {
-      const ordered = /^\s*\d/.test(line);
-      const items: string[] = [];
-      for (; i < lines.length && item.test(lines[i]); i++) items.push(lines[i].replace(item, ""));
-      const children = items.map((t, n) => <li key={n}>{inline(t)}</li>);
-      out.push(ordered ? <ol key={out.length}>{children}</ol> : <ul key={out.length}>{children}</ul>);
+    if (ITEM.test(line)) {
+      const items: Item[] = [];
+      for (; i < lines.length && ITEM.test(lines[i]); i++) {
+        const indent = lines[i].length - lines[i].trimStart().length;
+        items.push({ indent, ordered: /^\s*\d/.test(lines[i]), text: lines[i].replace(ITEM, "") });
+      }
+      for (let at = 0; at < items.length;) {
+        const [node, next] = list(items, at, out.length);
+        out.push(node);
+        at = next;
+      }
+      continue;
+    }
+    if (tableAt(lines, i)) {
+      const head = cells(lines[i]);
+      const align = cells(lines[i + 1]).map(alignOf);
+      const rows: string[][] = [];
+      for (i += 2; i < lines.length && lines[i].includes("|") && lines[i].trim() !== ""; i++) rows.push(cells(lines[i]));
+      const style = (n: number): CSSProperties | undefined => (align[n] ? { textAlign: align[n] } : undefined);
+      out.push(
+        <div key={out.length} className="md-table">
+          <table>
+            <thead><tr>{head.map((c, n) => <th key={n} style={style(n)}>{inline(c)}</th>)}</tr></thead>
+            <tbody>{rows.map((r, k) => <tr key={k}>{head.map((_, n) => <td key={n} style={style(n)}>{inline(r[n] ?? "")}</td>)}</tr>)}</tbody>
+          </table>
+        </div>,
+      );
       continue;
     }
     if (line.startsWith(">")) {
       const quote: string[] = [];
       for (; i < lines.length && lines[i].startsWith(">"); i++) quote.push(lines[i].replace(/^>\s?/, ""));
-      out.push(<blockquote key={out.length}>{blocks(quote.join("\n"))}</blockquote>);
+      out.push(<blockquote key={out.length}>{blocks(quote.join("\n"), breaks)}</blockquote>);
       continue;
     }
     if (line.trim() === "") {
@@ -60,13 +81,58 @@ function blocks(text: string): ReactNode[] {
       continue;
     }
     const para: string[] = [];
-    for (; i < lines.length && lines[i].trim() !== "" && !/^(\s*(```|~~~)|#{1,6}\s|>|\s*([-*+]|\d+[.)])\s)/.test(lines[i]); i++) {
+    for (; i < lines.length && lines[i].trim() !== "" && !/^(\s*(```|~~~)|#{1,6}\s|>|\s*([-*+]|\d+[.)])\s)/.test(lines[i]) && !tableAt(lines, i); i++) {
       para.push(lines[i]);
     }
     if (para.length === 0) para.push(lines[i++]);
-    out.push(<p key={out.length}>{inline(para.join(" "))}</p>);
+    out.push(<p key={out.length}>{breaks ? para.map((l, n) => <Fragment key={n}>{n > 0 && <br />}{inline(l)}</Fragment>) : inline(para.join(" "))}</p>);
   }
   return out;
+}
+
+const ITEM = /^\s*([-*+]|\d+[.)])\s+/;
+
+interface Item { indent: number; ordered: boolean; text: string }
+
+/// One list from `items[from]` on: deeper items nest below the item before them; a shallower item or
+/// one of the other kind (`-` vs `1.`) ends it.
+function list(items: Item[], from: number, key: number): [ReactNode, number] {
+  const base = items[from].indent;
+  const entries: { text: string; nested: ReactNode[] }[] = [];
+  let i = from;
+  const ordered = items[from].ordered;
+  while (i < items.length && items[i].indent >= base) {
+    if (items[i].indent === base && entries.length > 0 && items[i].ordered !== ordered) break;
+    if (items[i].indent === base || entries.length === 0) {
+      entries.push({ text: items[i].text, nested: [] });
+      i++;
+    } else {
+      const [node, next] = list(items, i, entries[entries.length - 1].nested.length);
+      entries[entries.length - 1].nested.push(node);
+      i = next;
+    }
+  }
+  const children = entries.map((e, n) => <li key={n}>{inline(e.text)}{e.nested}</li>);
+  return [ordered ? <ol key={key}>{children}</ol> : <ul key={key}>{children}</ul>, i];
+}
+
+/// The cells of a table row: outer pipes are optional, `\|` is a pipe inside a cell.
+function cells(line: string): string[] {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+  return s.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
+}
+
+const alignOf = (sep: string): CSSProperties["textAlign"] =>
+  sep.endsWith(":") ? (sep.startsWith(":") ? "center" : "right") : sep.startsWith(":") ? "left" : undefined;
+
+/// A table starts at a row with pipes followed by a separator row (`| --- | :-: |`) with as many cells.
+function tableAt(lines: string[], i: number): boolean {
+  const sep = lines[i + 1];
+  if (!lines[i].includes("|") || sep === undefined || !sep.includes("-")) return false;
+  const marks = cells(sep);
+  return marks.every((c) => /^:?-+:?$/.test(c)) && marks.length === cells(lines[i]).length;
 }
 
 const SAFE_URL = /^(https?:|mailto:)/i;

@@ -26,8 +26,18 @@
 .msg.cont > .avatar { visibility: hidden; }
 .msg-body { position: relative; max-width: 72%; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .msg.me .msg-body { align-items: flex-end; }
-.msg .bubble { margin: 0; padding: 9px 13px; background: var(--raised); border: 1px solid var(--line-soft); border-radius: var(--radius); font-family: var(--sans); font-size: 15px; line-height: 1.55; }
+.msg .bubble { max-width: 100%; min-width: 0; margin: 0; padding: 9px 13px; background: var(--raised); border: 1px solid var(--line-soft); border-radius: var(--radius); font-family: var(--sans); font-size: 15px; line-height: 1.55; }
 .msg.me .bubble { background: var(--vio-bg); border-color: var(--vio-line); }
+/* Markdown in bubbles, steps and the open question: compact, in the text's own size. */
+:is(.bubble, .tk-steps, .tk-ask) .markdown { display: flex; flex-direction: column; gap: 6px; min-width: 0; font-size: inherit; line-height: inherit; }
+:is(.bubble, .tk-steps, .tk-ask) .markdown :is(h3, h4, h5, h6) { margin: 4px 0 0; color: var(--fg); font-size: inherit; }
+:is(.bubble, .tk-steps, .tk-ask) .markdown :is(ul, ol) { margin: 0; padding-left: 20px; }
+:is(.bubble, .tk-steps, .tk-ask) .markdown li :is(ul, ol) { margin-top: 2px; }
+:is(.bubble, .tk-steps, .tk-ask) .markdown hr { border: none; border-top: 1px solid var(--line-soft); width: 100%; margin: 0; }
+:is(.bubble, .tk-steps, .tk-ask) .markdown pre { white-space: pre; overflow-x: auto; overflow-wrap: normal; font-family: var(--mono); }
+.md-table { overflow-x: auto; max-width: 100%; }
+.md-table table { width: auto; }
+.md-table th, .md-table td { padding: 4px 10px; }
 .msg-body > .muted { font-family: var(--mono); font-size: 12px; }
 .ev { display: flex; gap: 10px; align-items: center; color: var(--fg3); font-family: var(--mono); font-size: 12px; }
 .ev::before, .ev::after { content: ""; flex: 1; border-top: 1px solid var(--line-soft); }
@@ -84,6 +94,8 @@
   .tk-link, .tk-run > summary, .tk-fold > summary { min-height: 44px; }
   .tk-fold > summary, .tk-run > summary { display: flex; align-items: center; }
   .msg-body { max-width: 85%; }
+  .tk-steps { max-width: none; }
+  .tk-steps > summary { min-height: 44px; display: flex; align-items: center; }
 }
 
 /* Chat page: one-row header with the actions on the right. */
@@ -91,3 +103,14 @@
 .chatacts { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-left: auto; }
 .chatacts .back { color: var(--fg3); text-decoration: none; white-space: nowrap; font-family: var(--mono); font-size: 12px; }
 .chatacts .back:hover { color: var(--fg); }
+
+/* A chat's steps: what the agent wrote and called on its way to an answer, folded once the answer is there. */
+.tk-steps { margin-left: 38px; max-width: calc(72% + 38px); font-family: var(--mono); font-size: 12px; color: var(--fg3); }
+.tk-steps > summary { cursor: pointer; list-style: none; padding: 2px 0; }
+.tk-steps > summary::-webkit-details-marker { display: none; }
+.tk-steps > summary::before { content: "▸ "; }
+.tk-steps[open] > summary::before { content: "▾ "; }
+.tk-steps > ol { list-style: none; margin: 4px 0 0; padding: 0 0 0 10px; border-left: 1px solid var(--line-soft); display: flex; flex-direction: column; gap: 4px; }
+.tk-steps li { display: flex; gap: 8px; min-width: 0; }
+.tk-steps li.tool code { overflow-wrap: anywhere; color: var(--fg2); }
+.tk-steps li.text .markdown { flex: 1; font-family: var(--sans); font-size: 14px; line-height: 1.5; color: var(--fg2); }

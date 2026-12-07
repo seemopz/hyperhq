@@ -56,6 +56,11 @@ describe("task page", () => {
     expect(html).toContain("@coder is working on it…");
   });
 
+  it("renders Markdown in bubbles and keeps single line breaks", () => {
+    const html = renderToStaticMarkup(createElement(Thread, { msgs: [msg("**done**\nsee `x`\n\n- a\n- b", "@coder", 1, { agent: true })] }));
+    expect(html).toContain('<div class="bubble"><div class="markdown"><p><strong>done</strong><br/>see <code>x</code></p><ul><li>a</li><li>b</li></ul></div></div>');
+  });
+
   it("shows the empty hint without messages and names the assignee in the composer", () => {
     expect(renderToStaticMarkup(createElement(Thread, { msgs: [], empty: "No comments yet." }))).toContain("No comments yet.");
     const html = renderToStaticMarkup(createElement(Composer, { value: "", onChange: () => undefined, send: async () => undefined, placeholder: "Message", to: "@coder" }));
