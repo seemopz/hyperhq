@@ -1,0 +1,7 @@
+# cargo-nextest runs every test in its own process and all test binaries at once; `cargo test`
+# runs the binaries one after another. CI uses the `ci` profile (.github/workflows/ci.yml).
+# Locally `cargo test --workspace` keeps working; `cargo nextest run --workspace` is the fast way.
+
+[profile.ci]
+# Report every failing test, not only the first one.
+fail-fast = false

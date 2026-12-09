@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # A pull request that only touches web/, docs/ or Markdown skips the Rust job (about 6 minutes).
+  # A pull request that only touches web/, docs/ or Markdown skips the Rust job.
   # The macOS job costs more per minute, so it runs only for the paths listed below.
   changes:
     if: github.event_name == 'pull_request'
@@ -55,6 +55,10 @@ jobs:
       - uses: actions/checkout@v7
       # rustup installs the toolchain pinned in rust-toolchain.toml.
       - run: rustup show active-toolchain
+      # Prebuilt binary. nextest runs all test binaries at once, `cargo test` one after another.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       # After the toolchain step: the cache key includes the installed rustc.
       # shared-key: the package job restores this cache too (its release build is the same).
       - uses: Swatinem/rust-cache@v2
@@ -63,12 +67,18 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - run: cargo build --release -p hyperhq
+      # Profile `ci` in .config/nextest.toml.
+      - run: cargo nextest run --workspace --profile ci
+      # nextest leaves out doc tests.
+      - run: cargo test --workspace --doc
+      # In a pull request the package job builds the release binary next to this one. On main it
+      # is built here, so the cache saved on main has it for the package job.
+      - if: github.event_name != 'pull_request'
+        run: cargo build --release -p hyperhq
 
   # The remote runner's Seatbelt sandbox for real: `sandbox-exec` exists on macOS only. Not on
   # main: there the changes job is skipped, and so is this one. The pull request's run already
-  # tested the merge with main. No Rust cache: only runs on main would save it.
+  # tested the merge with main.
   macos:
     needs: changes
     if: needs.changes.outputs.macos == 'true'
@@ -76,14 +86,24 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup show active-toolchain
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      # Saved by the pull request's own run (no run on main saves one): the first push of a pull
+      # request builds everything, later pushes to it start from that cache.
+      - uses: Swatinem/rust-cache@v2
       # CI lints macOS-only code only here, so not in pull requests that touch none of the paths
       # in the changes job.
       - run: cargo clippy -p hyperhq --all-targets -- -D warnings
       # The runner tests start fake-claude and the real front and worker.
-      - run: cargo build -p fake-claude -p hyperhq
-      - run: "cargo test -p hyperhq --lib -- sandbox:: runner:: mac::"
-      # tests/mac.rs runs `hyperhq mac` against fake tart, ssh, security and sudo.
-      - run: cargo test -p hyperhq --test runner --test launcher --test ui --test mac
+      - run: cargo build -p fake-claude
+      # One build and one parallel run: the lib tests of the sandbox, the runner and `hyperhq mac`,
+      # and the runner, launcher, ui and mac test binaries (tests/mac.rs runs `hyperhq mac` against
+      # fake tart, ssh, security and sudo).
+      - run: >-
+          cargo nextest run -p hyperhq --profile ci -E
+          '(kind(lib) & (test(sandbox::) | test(runner::) | test(mac::)))
+          | binary(=runner) | binary(=launcher) | binary(=ui) | binary(=mac)'
 
   # A package of every pull request, laid out like the release one, so `hyperhq-update --pr <n>`
   # can install it on a host to try (ops/README.md, Pull request builds). Built from the merge with
