@@ -53,8 +53,8 @@ pub const COMPANY_MIGRATIONS: &[&str] = &[
     include_str!("migrations/company/042_results_follow_tasks.sql"),
     include_str!("migrations/company/043_chat_steps.sql"),
     include_str!("migrations/company/044_chat_timings.sql"),
-    include_str!("migrations/company/046_task_reads.sql"),
     include_str!("migrations/company/045_steered_comments.sql"),
+    include_str!("migrations/company/046_task_reads.sql"),
 ];
 pub const INSTANCE_MIGRATIONS: &[&str] = &[
     include_str!("migrations/instance/001_init.sql"),
@@ -265,6 +265,31 @@ pub fn new_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `user_version` is the position in the list, so file `NNN_` must sit at position NNN.
+    /// Two branches that each add a migration can merge into the wrong order without a conflict.
+    #[test]
+    fn migration_files_are_listed_in_number_order() {
+        let src = include_str!("mod.rs");
+        for dir in ["company", "instance"] {
+            let marker = format!("include_str!(\"migrations/{dir}/");
+            let numbers: Vec<usize> = src
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix(marker.as_str()))
+                .map(|rest| rest[..3].parse().unwrap())
+                .collect();
+            let expected: Vec<usize> = (1..=numbers.len()).collect();
+            assert_eq!(numbers, expected, "{dir} migrations out of order");
+        }
+        assert_eq!(
+            src.matches("include_str!(\"migrations/company/").count(),
+            COMPANY_MIGRATIONS.len()
+        );
+        assert_eq!(
+            src.matches("include_str!(\"migrations/instance/").count(),
+            INSTANCE_MIGRATIONS.len()
+        );
+    }
 
     #[test]
     fn company_migrations_apply_and_are_idempotent() {
