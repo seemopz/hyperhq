@@ -990,7 +990,12 @@ async fn update_project(
         check(c, &actor, Permission::ManageProject, Some(&id))?;
         // Where runs read and write (repository, folder) and which connectors (with their
         // secrets) they get is the company's call, not a project's.
-        if f.repo_url.is_some() || f.folder.is_some() || f.connectors.is_some() || f.department_id.is_some() {
+        if f.repo_url.is_some()
+            || f.repo_secret.is_some()
+            || f.folder.is_some()
+            || f.connectors.is_some()
+            || f.department_id.is_some()
+        {
             check(c, &actor, Permission::ManageCompany, None)?;
         }
         check_folder(&company_dir, f.folder.as_deref())?;
@@ -1003,7 +1008,7 @@ async fn update_project(
             actor.who(),
             "project.update",
             &id,
-            &json!({"name": f.name, "description": f.description, "repo_url": f.repo_url, "folder": f.folder, "connectors": f.connectors, "department": f.department_id}),
+            &json!({"name": f.name, "description": f.description, "repo_url": f.repo_url, "repo_secret": f.repo_secret, "folder": f.folder, "connectors": f.connectors, "department": f.department_id}),
         )?;
         tx.commit()?;
         Ok(Json(p))
@@ -3316,7 +3321,8 @@ async fn add_template_source(
     let a = actor.clone();
     db(&st, move |c| check(c, &a, Permission::ManageCompany, None)).await?;
     let id = templates::new_source_id();
-    templates::fetch(&st.sched.layout(), &id, &n.url, &n.commit)
+    let auth = source_auth(&st, &n.url).await?;
+    templates::fetch(&st.sched.layout(), &id, &n.url, &n.commit, auth.as_ref())
         .await
         .map_err(|e| bad(format!("{e:#}")))?;
     db(&st, move |c| {
@@ -3355,7 +3361,8 @@ async fn preview_template_source(
     .await?;
     let layout = st.sched.layout();
     let fail = |e: anyhow::Error| bad(format!("{e:#}"));
-    templates::fetch(&layout, &source.id, &source.url, &p.commit)
+    let auth = source_auth(&st, &source.url).await?;
+    templates::fetch(&layout, &source.id, &source.url, &p.commit, auth.as_ref())
         .await
         .map_err(fail)?;
     let diff = templates::diff(&layout, &source.id, &source.commit, &p.commit)
@@ -3380,7 +3387,8 @@ async fn pin_template_source(
         source_or_404(c, &id)
     })
     .await?;
-    templates::fetch(&st.sched.layout(), &source.id, &source.url, &p.commit)
+    let auth = source_auth(&st, &source.url).await?;
+    templates::fetch(&st.sched.layout(), &source.id, &source.url, &p.commit, auth.as_ref())
         .await
         .map_err(|e| bad(format!("{e:#}")))?;
     db(&st, move |c| {
@@ -3399,13 +3407,24 @@ async fn pin_template_source(
     .await
 }
 
+/// The company's GitHub token for a template source on `https://github.com/` (sources have no
+/// secret of their own), so a private source can be fetched.
+async fn source_auth(st: &WorkerState, url: &str) -> ApiResult<Option<super::workspace::RepoAuth>> {
+    let (vault, url) = (st.sched.vault().cloned(), url.to_owned());
+    db(st, move |c| {
+        Ok(super::workspace::repo_auth(c, vault.as_deref(), &url, None)?)
+    })
+    .await
+}
+
 /// The template's text; fetches the source only if this worker has no copy of it yet (reading is
 /// open to every member; a network fetch is not something they can trigger at will).
 async fn template_text(st: &WorkerState, source: &templates::Source, path: &str) -> ApiResult<String> {
     let layout = st.sched.layout();
     let fail = |e: anyhow::Error| bad(format!("{e:#}"));
     if !templates::has_copy(&layout, &source.id) {
-        templates::fetch(&layout, &source.id, &source.url, &source.commit)
+        let auth = source_auth(st, &source.url).await?;
+        templates::fetch(&layout, &source.id, &source.url, &source.commit, auth.as_ref())
             .await
             .map_err(fail)?;
     }

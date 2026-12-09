@@ -136,6 +136,9 @@ export interface Project {
   name: string;
   description: string;
   repo_url: string | null;
+  /// Secret whose token the worker uses to clone a private https://github.com/ repository;
+  /// null: GITHUB_TOKEN_NO_MERGE, else GITHUB_TOKEN.
+  repo_secret: string | null;
   folder: string | null;
   connectors: string[];
   department_id: string;

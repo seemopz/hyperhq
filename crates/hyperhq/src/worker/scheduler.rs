@@ -1682,11 +1682,26 @@ impl Scheduler {
                 };
                 (work, place, repo)
             }
-            None => (
-                self.layout().prepare(&task.id, project.as_ref()).await?,
-                super::place::Place::local(),
-                None,
-            ),
+            None => {
+                // A private GitHub repository opens with the project's (or the company's) token.
+                let auth = match project
+                    .as_ref()
+                    .and_then(|p| p.repo_url.clone().map(|u| (u, p.repo_secret.clone())))
+                {
+                    Some((url, chosen)) => {
+                        let vault = self.vault().cloned();
+                        self.db
+                            .call(move |c| super::workspace::repo_auth(c, vault.as_deref(), &url, chosen.as_deref()))
+                            .await?
+                    }
+                    None => None,
+                };
+                (
+                    self.layout().prepare(&task.id, project.as_ref(), auth.as_ref()).await?,
+                    super::place::Place::local(),
+                    None,
+                )
+            }
         };
         let mention = super::mcp::mentioned(&run.trigger);
         let setup = self
@@ -3122,7 +3137,7 @@ mod tests {
         let f = fixture(Limits::default());
         let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
         let t = task(&f.s, &a).await;
-        f.s.layout().prepare(&t, None).await.unwrap();
+        f.s.layout().prepare(&t, None, None).await.unwrap();
         std::fs::write(f.s.layout().task_dir(&t).join("results/quarterly_figures.csv"), "1,2").unwrap();
         f.s.enqueue(&a, &t, "assignment").await.unwrap();
         f.s.tick().await.unwrap();
@@ -4108,7 +4123,7 @@ mod tests {
         let a = agent(&f.s, "a", "fake:success", RetryPolicy::default()).await;
         let (old, fresh) = (task(&f.s, &a).await, task(&f.s, &a).await);
         for t in [&old, &fresh] {
-            f.s.layout().prepare(t, None).await.unwrap();
+            f.s.layout().prepare(t, None, None).await.unwrap();
         }
         std::fs::write(f.s.layout().task_dir(&old).join("results/out.md"), "kept").unwrap();
         let o = old.clone();
@@ -4121,7 +4136,7 @@ mod tests {
             .unwrap();
         // Finished long ago, but woken again (a mention): its run will need the folder.
         let (woken, w) = (task(&f.s, &a).await, a.clone());
-        f.s.layout().prepare(&woken, None).await.unwrap();
+        f.s.layout().prepare(&woken, None, None).await.unwrap();
         let wt = woken.clone();
         f.s.db
             .call(move |c| {

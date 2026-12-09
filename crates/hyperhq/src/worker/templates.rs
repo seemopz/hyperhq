@@ -7,7 +7,7 @@ use anyhow::{Context, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
-use super::workspace::{Layout, allowed_repo_url, git};
+use super::workspace::{Layout, RepoAuth, allowed_repo_url, git, git_with};
 use crate::db::{new_id, now_ms};
 
 /// Largest template file or diff returned.
@@ -42,8 +42,9 @@ fn repo(layout: &Layout, id: &str) -> PathBuf {
     layout.company_dir.join("templates").join(format!("{id}.git"))
 }
 
-/// Clones the source (bare) or fetches it, then checks that `commit` exists there.
-pub async fn fetch(layout: &Layout, id: &str, url: &str, commit: &str) -> anyhow::Result<()> {
+/// Clones the source (bare) or fetches it, then checks that `commit` exists there. `auth` opens a
+/// private repository (see `workspace::repo_auth`).
+pub async fn fetch(layout: &Layout, id: &str, url: &str, commit: &str, auth: Option<&RepoAuth>) -> anyhow::Result<()> {
     if !is_commit(commit) {
         bail!("pin a full commit hash (40 hex characters), not a branch or tag");
     }
@@ -56,9 +57,10 @@ pub async fn fetch(layout: &Layout, id: &str, url: &str, commit: &str) -> anyhow
     let _fetching = FETCHING.lock().await;
     let dir = repo(layout, id);
     if dir.exists() {
-        git(
+        git_with(
             &["fetch", "--prune", "--tags", "origin", "+refs/heads/*:refs/heads/*"],
             Some(&dir),
+            auth,
         )
         .await?;
     } else {
@@ -66,9 +68,10 @@ pub async fn fetch(layout: &Layout, id: &str, url: &str, commit: &str) -> anyhow
         let tmp = dir.with_extension("git.partial");
         tokio::fs::create_dir_all(dir.parent().expect("has parent")).await?;
         let _ = tokio::fs::remove_dir_all(&tmp).await;
-        git(
+        git_with(
             &["clone", "--bare", "--", url, tmp.to_str().context("path is not UTF-8")?],
             None,
+            auth,
         )
         .await?;
         tokio::fs::rename(&tmp, &dir).await?;
@@ -259,7 +262,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(src.join("prüfer")).unwrap();
         std::fs::write(src.join("prüfer/AGENT.md"), "---\nname: pruefer\nmodel: m\n---\np").unwrap();
         let (_, head) = sample_repo(dir.path(), "---\nname: reviewer\nmodel: m\n---\nv2");
-        fetch(&layout, "s1", src.to_str().unwrap(), &head).await.unwrap();
+        fetch(&layout, "s1", src.to_str().unwrap(), &head, None).await.unwrap();
         let found = files(&layout, "s1", &head).await.unwrap();
         assert!(found.iter().any(|p| p == "prüfer/AGENT.md"), "{found:?}");
         assert!(
@@ -288,11 +291,14 @@ pub(crate) mod tests {
         // Local paths pass only in tests (as for project repositories).
         let url = src.to_str().unwrap();
         assert!(
-            fetch(&layout, "s1", url, "main").await.is_err(),
+            fetch(&layout, "s1", url, "main", None).await.is_err(),
             "branches are not pins"
         );
         // Two first fetches at once (two people opening the template list): both succeed.
-        let (one, two) = tokio::join!(fetch(&layout, "s1", url, &first), fetch(&layout, "s1", url, &first));
+        let (one, two) = tokio::join!(
+            fetch(&layout, "s1", url, &first, None),
+            fetch(&layout, "s1", url, &first, None)
+        );
         one.unwrap();
         two.unwrap();
         assert!(!layout.company_dir.join("templates/s1.git.partial").exists());

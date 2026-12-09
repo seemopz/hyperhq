@@ -174,7 +174,7 @@ mod tests {
     #[tokio::test]
     async fn files_survive_cleanup_and_are_copied_for_a_run() {
         let (d, l) = layout();
-        l.prepare("t", None).await.unwrap();
+        l.prepare("t", None, None).await.unwrap();
         add(&l, "t", "b.txt", b"b").unwrap();
         add(&l, "t", "a.txt", b"a").unwrap();
         l.clean("t", None).await.unwrap();

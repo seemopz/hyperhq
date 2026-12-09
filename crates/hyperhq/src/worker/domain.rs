@@ -11,6 +11,9 @@ pub struct Project {
     pub name: String,
     pub description: String,
     pub repo_url: Option<String>,
+    /// The secret whose token opens a private `https://github.com/` repository for the worker's
+    /// clone and fetches; `None`: `GITHUB_TOKEN_NO_MERGE`, else `GITHUB_TOKEN` (see `repo_token`).
+    pub repo_secret: Option<String>,
     pub folder: Option<String>,
     /// Connectors every run on the project's tasks gets besides the agent's own (spec §4).
     pub connectors: Vec<String>,
@@ -26,6 +29,8 @@ pub struct ProjectFields {
     pub name: Option<String>,
     pub description: Option<String>,
     pub repo_url: Option<String>,
+    /// `""` goes back to the company's GitHub token.
+    pub repo_secret: Option<String>,
     pub folder: Option<String>,
     pub connectors: Option<Vec<String>>,
     /// Moving a project takes its open tasks along (org model spec §4).
@@ -43,6 +48,7 @@ fn project_row(r: &rusqlite::Row) -> rusqlite::Result<Project> {
         connectors: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
         department_id: r.get(7)?,
         archived_ms: r.get(8)?,
+        repo_secret: r.get(9)?,
     })
 }
 
@@ -78,9 +84,10 @@ pub fn insert_project(c: &Connection, f: &ProjectFields) -> anyhow::Result<Proje
             department
         ],
     )?;
-    if f.connectors.is_some() {
+    if f.connectors.is_some() || f.repo_secret.is_some() {
         let only = ProjectFields {
             connectors: f.connectors.clone(),
+            repo_secret: f.repo_secret.clone(),
             ..Default::default()
         };
         update_project(c, &id, &only)?;
@@ -103,6 +110,12 @@ pub fn update_project(c: &Connection, id: &str, f: &ProjectFields) -> anyhow::Re
     if let Some(r) = &f.repo_url {
         c.execute("UPDATE projects SET repo_url=NULLIF(?2,'') WHERE id=?1", params![id, r])?;
     }
+    if let Some(s) = &f.repo_secret {
+        c.execute(
+            "UPDATE projects SET repo_secret=NULLIF(?2,'') WHERE id=?1",
+            params![id, s],
+        )?;
+    }
     if let Some(r) = &f.folder {
         c.execute("UPDATE projects SET folder=NULLIF(?2,'') WHERE id=?1", params![id, r])?;
     }
@@ -124,12 +137,39 @@ pub fn update_project(c: &Connection, id: &str, f: &ProjectFields) -> anyhow::Re
             params![id, serde_json::to_string(list)?],
         )?;
     }
-    get_project(c, id)
+    let p = get_project(c, id)?.expect("checked above");
+    // Checked when either changes: renaming a project whose secret is gone still works.
+    if f.repo_secret.is_some() || f.repo_url.is_some() {
+        check_repo_secret(c, &p)?;
+    }
+    Ok(Some(p))
+}
+
+/// A chosen repository secret must exist, be one a run could hold (never HyperHQ's own) and serve
+/// an `https://github.com/` repository: other remotes never get it.
+fn check_repo_secret(c: &Connection, p: &Project) -> anyhow::Result<()> {
+    let Some(name) = p.repo_secret.as_deref() else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        super::secrets::exists(c, name)? && !super::secrets::worker_only(c, name)?,
+        "no secret named {name:?} that a repository may use"
+    );
+    anyhow::ensure!(
+        p.repo_url.as_deref().is_some_and(is_github_https),
+        "a repository secret needs a https://github.com/ repository"
+    );
+    Ok(())
+}
+
+/// Remotes the worker may send a GitHub token to.
+pub fn is_github_https(url: &str) -> bool {
+    url.starts_with("https://github.com/")
 }
 
 pub fn get_project(c: &Connection, id: &str) -> anyhow::Result<Option<Project>> {
     Ok(c.query_row(
-        "SELECT id,name,description,repo_url,folder,created_ms,connectors,department_id,archived_ms FROM projects WHERE id=?1",
+        "SELECT id,name,description,repo_url,folder,created_ms,connectors,department_id,archived_ms,repo_secret FROM projects WHERE id=?1",
         [id],
         project_row,
     )
@@ -138,7 +178,7 @@ pub fn get_project(c: &Connection, id: &str) -> anyhow::Result<Option<Project>> 
 
 pub fn list_projects(c: &Connection) -> anyhow::Result<Vec<Project>> {
     let mut st = c.prepare(
-        "SELECT id,name,description,repo_url,folder,created_ms,connectors,department_id,archived_ms FROM projects ORDER BY name",
+        "SELECT id,name,description,repo_url,folder,created_ms,connectors,department_id,archived_ms,repo_secret FROM projects ORDER BY name",
     )?;
     Ok(st.query_map([], project_row)?.collect::<Result<_, _>>()?)
 }

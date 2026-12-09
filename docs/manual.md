@@ -790,10 +790,25 @@ Click **edit** next to a project:
 |---|---|---|
 | **Name**, **Description** | | Admins, project managers |
 | **Repository (git URL; a worktree per task)** | `https://`, `ssh://` or `user@host:path`. Each task gets its own clone on a branch `task/<task id>`. Agents push their branch; they must never push the default branch. | Admins |
+| **Repository token** | Only for `https://github.com/` repositories: the secret whose token HyperHQ uses to clone and fetch a private repository. **company GitHub token** takes `GITHUB_TOKEN_NO_MERGE`, else `GITHUB_TOKEN`. See [Private GitHub repositories](#private-github-repositories). | Admins |
 | **Folder on the server (linked into each task)** | An absolute path to an existing directory outside HyperHQ's data. Runs can write in it. | Admins |
 | Connectors | Connectors every run in this project gets, besides the agent's own. | Admins |
 
 Click **Save**.
+
+#### Private GitHub repositories
+
+HyperHQ clones a project's repository once on the server, before the first run, and fetches it before every new task. For a private repository on `https://github.com/` it needs a token that can read it:
+
+1. On GitHub: Settings → Developer settings → Fine-grained tokens → new token, repository access only the project's repository, permission **Contents: Read-only**.
+2. In HyperHQ, under [Secrets](#secrets), add the token under a name of your choice (for example `REPO_READ_WORKBENCH`).
+3. Edit the project, enter the `https://github.com/…` URL as **Repository**, pick the secret as **Repository token**, click **Save**.
+
+Without a chosen secret HyperHQ uses the company's GitHub connector token: `GITHUB_TOKEN_NO_MERGE`, else `GITHUB_TOKEN`. A token of its own per project has the fewest rights. The token goes to git through its environment and only to `https://github.com/`: it is not written into the repository's config, the remote URL or an error message, and a public repository is fetched as before. `ssh://` and `user@host:path` URLs use the server's SSH setup instead.
+
+The token is only for HyperHQ's clone. Agents push and open pull requests with their own GitHub connector.
+
+Template sources on `https://github.com/` are fetched with the company's GitHub connector token in the same way.
 
 Under **Rights in this project**, pick a right per member, or **company role** to remove the override.
 
