@@ -1429,8 +1429,10 @@ built.
 tools (so the CLI accepted their schemas).
 
 **CI** (`.github/workflows/ci.yml`, Ubuntu 24.04): `cargo fmt --check`, `cargo clippy --workspace
---all-targets -D warnings`, `cargo test --workspace`, release build; web: `pnpm install
---frozen-lockfile`, typecheck, test, build. `release-please.yml` manages versions. The `package`
+--all-targets -D warnings`, the tests with `cargo nextest run --workspace --profile ci` (all test
+binaries at once; profile in `.config/nextest.toml`) plus `cargo test --doc`, release build on main
+(in pull requests the `package` job builds it in parallel); web: `pnpm install --frozen-lockfile`,
+typecheck, test, build. `release-please.yml` manages versions. The `package`
 job builds every pull request (the merge with main) like a release, with `HYPERHQ_VERSION` set to
 `<crate version>+pr<n>.<head sha>` (`hyperhq::VERSION`: `--version` and the UI's reload hint) and a
 `BUILD` file that lists the migrations the pull request adds; the artifact `hyperhq-pr-<n>` is kept
