@@ -3236,7 +3236,10 @@ mod tests {
                 .map(|r| (r.agent_id.clone(), r.trigger.clone()))
                 .collect()
         };
-        assert_eq!(queued(&runs(&f.s, &t).await), [(worker, "agent_comment".to_owned())]);
+        assert_eq!(
+            queued(&runs(&f.s, &t).await),
+            [(worker.clone(), "agent_comment".to_owned())]
+        );
         // The assignee's own report wakes nobody; it ended without a status, so it is only
         // nudged to finish.
         f.s.tick().await.unwrap();
