@@ -90,6 +90,7 @@
 - [x] **Dashboard** (step 1; the timeline is item 6 above): one page with what runs now, what waits or hangs, what finished today and the budget state, plus a timeline of runs and status changes. Overlaps the ideas "Agent wall" and "Morning standup". ~2 days.
 - [x] **Create a sub-task by hand** in the task view (today only agents create them via `create_subtask`).
 - [x] File upload on tasks (2026-12-02, design `docs/superpowers/specs/2026-12-02-task-file-upload-design.md`)
+- [ ] **Tool proxies** (design draft `docs/superpowers/specs/2026-12-15-tool-proxy-design.md`, open questions there): strong credentials (first `GITHUB_TOKEN`) stay in the vault, runs reach the service through HyperHQ, rules per call (allow, ask first, deny) with an audit row each. Step 1 the MCP proxy for `http` connectors (`github` first), step 2 `git push` through HyperHQ with ref rules. ~2 weeks for both. Would supersede the per-tool connector permissions below and the `GITHUB_TOKEN_NO_MERGE` twin.
 - [ ] *Low priority (dropped for now, 2026-11-17):* **Per-tool connector permissions**: each connector tool is allowed, ask first or off. Covers the `github` toolset point above (`delete_repository`). ~1–2 days. Brainstormed so far:
   - Tool names: a curated list for the `github` preset plus names learned from runs (the CLI's `init` event, else `tool_use` calls; check whether `init` lists deferred MCP tools).
   - Tools without an entry behave as today (no rule, auto mode decides).
