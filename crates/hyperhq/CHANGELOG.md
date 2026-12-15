@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.7.0](https://github.com/seemopz/hyperhq/compare/v0.6.0...v0.7.0) (2026-12-09)
+
+
+### Features
+
+* **board:** list view, newest activity first, with read receipts ([#166](https://github.com/seemopz/hyperhq/issues/166)) ([869e4a9](https://github.com/seemopz/hyperhq/commit/869e4a9781ce965f05324190382b4272ef1243b3))
+* **chat:** measure how long people wait for chat answers ([#163](https://github.com/seemopz/hyperhq/issues/163)) ([779dc94](https://github.com/seemopz/hyperhq/commit/779dc94b700d3949016dc3a47cc240afb7eae8f9))
+* **projects:** clone private GitHub repositories with a token from the vault ([#168](https://github.com/seemopz/hyperhq/issues/168)) ([44705dc](https://github.com/seemopz/hyperhq/commit/44705dce71487077b881f59dbbf41d482dc03b25))
+* **runs:** one shared Cargo build dir per agent ([#167](https://github.com/seemopz/hyperhq/issues/167)) ([e90083c](https://github.com/seemopz/hyperhq/commit/e90083c02fa7cb3e75c87621e76f52f54e3bdd7c))
+* **runs:** steer comments into the running task run, or interrupt it ([#165](https://github.com/seemopz/hyperhq/issues/165)) ([d9690a9](https://github.com/seemopz/hyperhq/commit/d9690a9f1ec94e50d50fd56d0c0a4be3652b104d))
+
+
+### Bug Fixes
+
+* **db:** list the migrations in number order, renumber repo_secret to 047 ([#172](https://github.com/seemopz/hyperhq/issues/172)) ([498c1ec](https://github.com/seemopz/hyperhq/commit/498c1ecbb93cd0691b48511c07400966256e5f35))
+
 ## [0.6.0](https://github.com/seemopz/hyperhq/compare/v0.5.0...v0.6.0) (2026-12-07)
 
 
