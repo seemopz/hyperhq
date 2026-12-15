@@ -11,8 +11,9 @@ use crate::run::retry::RetryPolicy;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AskHuman {
-    #[default]
     Block,
+    /// The default: an agent that waits for every answer gets little done on its own.
+    #[default]
     Assume,
 }
 

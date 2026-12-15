@@ -98,6 +98,8 @@ pub(super) struct ProcessSetup {
     pub connectors: Vec<String>,
     /// Whether the agent may merge (decides which GitHub token it gets).
     pub may_merge: bool,
+    /// Whether the agent may push; without it `git push` is denied, and its prompt must say so.
+    pub may_push: bool,
     /// The agent's skills, for `--add-dir` (spec §9).
     pub skills_dir: Option<PathBuf>,
     /// The Claude credential the run uses (a secret name, or `login`): see `credentials`.
@@ -492,6 +494,7 @@ impl Scheduler {
             }
         }
         let may_merge = perms.get("may_merge").copied().unwrap_or(false);
+        let may_push = perms.get("may_push").copied().unwrap_or(false);
         let mut env = self.cfg.env.clone();
         let mut prompt_note = String::new();
         // Exactly one Claude credential per run: the CLI would take a set ANTHROPIC_API_KEY over
@@ -727,6 +730,7 @@ impl Scheduler {
             session_mode,
             connectors,
             may_merge,
+            may_push,
             skills_dir,
             credential,
             permission_mode,
@@ -1823,8 +1827,13 @@ impl Scheduler {
             place.see(&task_dir.join("results")).display()
         ));
         if workdir.join(".git").exists() || repo.is_some() {
+            let push = if setup.may_push {
+                "`git push` publishes your branch; never push the default one."
+            } else {
+                "You may not push: commit your work on this branch and say in your report that it is ready, a person publishes it."
+            };
             prompt.push_str(&format!(
-                "\n\nYou work in your own clone on the branch task/{}, started from the repository's default branch. The remote's branches are origin/<name> as of the task's start (there is no local main); `git push` publishes your branch; never push the default one.",
+                "\n\nYou work in your own clone on the branch task/{}, started from the repository's default branch. The remote's branches are origin/<name> as of the task's start (there is no local main); {push}",
                 task.id
             ));
         }
@@ -2094,6 +2103,15 @@ impl Scheduler {
                             [tid, &run.agent_id],
                             |r| Ok((r.get(0)?, r.get(1)?)),
                         ))?;
+                        // The first such stop wakes the agent once more to finish or say why it
+                        // cannot; only a second one in a row goes to a person.
+                        let left = match left {
+                            Some(_) if run.trigger != CONTINUE => {
+                                store::enqueue_run(&tx, &run.agent_id, tid, CONTINUE, 1, now_ms())?;
+                                None
+                            }
+                            left => left,
+                        };
                         // What the person who created a parent task hears of its sub-tasks. A
                         // sub-task's own roll-up is for the agent coordinating it.
                         let roll_up = if roll_up_due(&tx, tid, &run.id)? {
@@ -2513,6 +2531,9 @@ fn mountable_program(p: &std::path::Path, data_dir: Option<&std::path::Path>) ->
 /// Wakes a person caused; they may start a run on a blocked task. Automatic wakes may not.
 /// A lead's triage counts: a person handed the task over, or answered the lead's question.
 const HUMAN_WAKES: &[&str] = &["assignment", "comment", "mention", "reopened", "approval", "triage"];
+
+/// The wake after a run that ended without a status: the agent finishes or says why it cannot.
+const CONTINUE: &str = "continue";
 
 /// Whether a person answered the agent's question on the task and no run of it has used the
 /// answer yet (a run cut off by a rate limit, crash or restart did not).

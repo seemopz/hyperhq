@@ -38,7 +38,7 @@ The list is fixed. Labels are free-form on top.
 |---|---|
 | `open` | Not started. Moving a task back to `open` wakes its agent. |
 | `in_progress` | Being worked on. A run sets this when it starts. |
-| `in_review` | Finished by an agent, waiting for a reviewer (see [Review gates](#6-reviews-and-approvals)). Also where a task lands when its agent's run ended without setting a status. |
+| `in_review` | Finished by an agent, waiting for a reviewer (see [Review gates](#6-reviews-and-approvals)). Also where a task lands when its agent ended two runs in a row without setting a status (after the first, the agent is woken once more to finish). |
 | `blocked` | Waiting for a person: a question, an approval, a failing run or a cancelled dependency. |
 | `done` | Finished. Running runs stop. |
 | `cancelled` | Dropped. Running runs stop. Tasks that depend on it become `blocked`. |
@@ -239,7 +239,7 @@ Notices show a kind, a message, a count if it happened several times, **Open tas
 | **delivery review** | An agent wants to give a task to a person (see [Review before delivery](#review-before-delivery)). | Click **Let through** or **Reject**. Rejecting cancels the task. |
 | **task assigned** | Someone gave you a task. | Open it. |
 | **reminder** | A task of yours is due within a day, or due now. | Open it. |
-| **review** | A task waits for your review: the review gate asks for it, or the agent's run ended without setting a status. | Set it to `done`, or back to `open` with a comment. |
+| **review** | A task waits for your review: the review gate asks for it, or the agent ended two runs in a row without setting a status. | Set it to `done`, or back to `open` with a comment. |
 | **roll up** | All sub-tasks of a task you created are finished, and its agent sums them up (only with [Notices about sub-tasks](#notices-about-sub-tasks) set to the coordinating agent). | Read it; the full report is in the task thread. |
 | **run failing** | An agent's run failed several times in a row. Retries continue. | Look at the run protocol. Fix the cause or stop the work. |
 | **run failed** | The runs failed as often as the agent's retry rule allows. The task is `blocked`. | Fix the cause, then set the task to `open` or comment to wake the agent. |
@@ -477,7 +477,7 @@ Report what you changed and why.
 | `limits.max_run_min` | no | minutes, default `60`, `0` = off | Longest run. |
 | `limits.chat_idle_min` | no | minutes, default `10` (`0` means 10) | A live chat closes after this much quiet. |
 | `retry` | no | `{ mode: backoff, notify_after: 3 }` (default) or `{ mode: fixed, attempts: N }` | What happens after a failed run, see below. |
-| `ask_human` | no | `block` (default) or `assume` | `block`: a question ends the run, blocks the task and waits for a person. `assume`: the question is recorded as an assumption and the agent goes on, with its recommended option if it gave options. |
+| `ask_human` | no | `assume` (default) or `block` | `block`: a question ends the run, blocks the task and waits for a person. `assume`: the question is recorded as an assumption and the agent goes on, with its recommended option if it gave options. |
 | `permission_mode` | no | `manual`, `auto` (default) or `bypass` | How much the agent does without a person, see [Permission approvals](#permission-approvals). On the agent's page: **Permission mode** under **allowed without asking**. |
 | `budget.monthly_tokens` | no | number, at least 1 | The agent's monthly token budget. To stop an agent, pause it instead. |
 | `session` | no | `resume` (default) or `fresh` | `resume` continues the agent's previous CLI session on this task: a follow-up run gets only the comments posted since its last run, not the whole briefing again. If resuming fails, or the AGENT.md changed since, the run starts fresh with the full briefing. `fresh` starts every run anew. A comment while the agent works on the task never starts a second run: it goes into the running run (see "Comments and @mentions"), or it waits, and all comments until the run ends go to one follow-up run. |
@@ -594,7 +594,7 @@ When a person sets a task to `done` that an agent created, that agent is woken t
 
 ### Plan approval
 
-Setting **Manager agents propose plans of sub-tasks for approval**. Default on.
+Setting **Manager agents propose plans of sub-tasks for approval**. Default off (on until 0.7).
 
 Agents with `role: manager` cannot create sub-tasks one by one. They propose all of them at once. The task becomes `blocked`, and a plan card appears in the inbox. Approve or reject it there.
 
@@ -847,7 +847,7 @@ With LDAP, the directory decides membership in the company only when `[[ldap.gro
 |---|---|---|
 | **Agents' tasks for people wait for the team lead's approval** | on | [Review before delivery](#review-before-delivery). |
 | **The agent that asked for a task checks it when a person finishes it** | off | [Review after completion](#review-after-completion). |
-| **Manager agents propose plans of sub-tasks for approval** | on | [Plan approval](#plan-approval). |
+| **Manager agents propose plans of sub-tasks for approval** | off | [Plan approval](#plan-approval). |
 | **Notices about sub-tasks** | to people | [Notices about sub-tasks](#notices-about-sub-tasks). |
 | **Documents** | on | Off hides **Docs** and refuses document work. |
 | **Board** | on | Off hides the **Board** link. |
