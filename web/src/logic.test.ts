@@ -179,13 +179,22 @@ suite("markdown", () => {
       '<div class="markdown"><ul><li>a<ul><li>b</li><li>c</li></ul></li><li>d</li></ul><ol><li>e</li></ol></div>',
     );
   });
+  it("keeps the numbering of lists with blank lines between items", () => {
+    expect(html("1. **a** x\n\n2. b\n   - c\n\n3. d\n   more\n\nafter")).toBe(
+      '<div class="markdown"><ol><li><strong>a</strong> x</li><li>b<ul><li>c</li></ul></li><li>d more</li></ol><p>after</p></div>',
+    );
+    // A list interrupted by a paragraph continues from its own number.
+    expect(html("1. a\n\ntext\n\n2. b")).toBe('<div class="markdown"><ol><li>a</li></ol><p>text</p><ol start="2"><li>b</li></ol></div>');
+    const breaks = renderToStaticMarkup(createElement(Markdown, { text: "1. a\n\n2. b", breaks: true }));
+    expect(breaks).toBe('<div class="markdown"><ol><li>a</li><li>b</li></ol></div>');
+  });
   it("keeps single line breaks only when asked", () => {
     const breaks = renderToStaticMarkup(createElement(Markdown, { text: "one\ntwo", breaks: true }));
     expect(breaks).toBe('<div class="markdown"><p>one<br/>two</p></div>');
     expect(html("one\ntwo")).toBe('<div class="markdown"><p>one two</p></div>');
   });
   it("stays fast on hostile input", () => {
-    for (const evil of ["# a" + " ".repeat(20000) + "x", "_a ".repeat(40000), "[a".repeat(60000), "*a ".repeat(40000), "`a".repeat(60000), "|-\n".repeat(40000), "- a\n".repeat(20000)]) {
+    for (const evil of ["# a" + " ".repeat(20000) + "x", "_a ".repeat(40000), "[a".repeat(60000), "*a ".repeat(40000), "`a".repeat(60000), "|-\n".repeat(40000), "- a\n".repeat(20000), "1. a\n\n".repeat(20000), "- a\n  b\n".repeat(20000)]) {
       const t = performance.now();
       html(evil);
       expect(performance.now() - t, evil.slice(0, 8)).toBeLessThan(1000);

@@ -43,9 +43,24 @@ function blocks(text: string, breaks: boolean): ReactNode[] {
     }
     if (ITEM.test(line)) {
       const items: Item[] = [];
-      for (; i < lines.length && ITEM.test(lines[i]); i++) {
-        const indent = lines[i].length - lines[i].trimStart().length;
-        items.push({ indent, ordered: /^\s*\d/.test(lines[i]), text: lines[i].replace(ITEM, "") });
+      while (i < lines.length) {
+        const m = lines[i].match(ITEM);
+        if (m) {
+          const indent = lines[i].length - lines[i].trimStart().length;
+          const num = /\d/.test(m[1]) ? parseInt(m[1], 10) : undefined;
+          items.push({ indent, ordered: num !== undefined, start: num, text: lines[i].slice(m[0].length) });
+          i++;
+        } else if (/^\s+\S/.test(lines[i])) {
+          // An indented line right below an item continues its text.
+          items[items.length - 1].text += " " + lines[i].trim();
+          i++;
+        } else if (lines[i].trim() === "") {
+          // Blank lines between items keep one list (and its numbering); otherwise the list ends.
+          let j = i;
+          while (j < lines.length && lines[j].trim() === "") j++;
+          if (j < lines.length && ITEM.test(lines[j])) i = j;
+          else break;
+        } else break;
       }
       for (let at = 0; at < items.length;) {
         const [node, next] = list(items, at, out.length);
@@ -92,7 +107,8 @@ function blocks(text: string, breaks: boolean): ReactNode[] {
 
 const ITEM = /^\s*([-*+]|\d+[.)])\s+/;
 
-interface Item { indent: number; ordered: boolean; text: string }
+/// `start`: the number of an ordered item, so a list that begins at 3 is shown from 3.
+interface Item { indent: number; ordered: boolean; start?: number; text: string }
 
 /// One list from `items[from]` on: deeper items nest below the item before them; a shallower item or
 /// one of the other kind (`-` vs `1.`) ends it.
@@ -113,7 +129,8 @@ function list(items: Item[], from: number, key: number): [ReactNode, number] {
     }
   }
   const children = entries.map((e, n) => <li key={n}>{inline(e.text)}{e.nested}</li>);
-  return [ordered ? <ol key={key}>{children}</ol> : <ul key={key}>{children}</ul>, i];
+  const start = items[from].start;
+  return [ordered ? <ol key={key} start={start !== 1 ? start : undefined}>{children}</ol> : <ul key={key}>{children}</ul>, i];
 }
 
 /// The cells of a table row: outer pipes are optional, `\|` is a pipe inside a cell.
