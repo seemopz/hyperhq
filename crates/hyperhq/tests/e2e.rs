@@ -218,7 +218,14 @@ async fn a_comment_steers_into_the_running_run_and_interrupt_stops_it() {
     let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
     assert_eq!(view["steered"], json!([c]), "{view}");
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(s.runs(&t).await.len(), 1, "the comment woke no run of its own");
+    // Only its nudge to finish (it set no status) may follow.
+    let woken: Vec<_> = s
+        .runs(&t)
+        .await
+        .into_iter()
+        .filter(|r| r["trigger"] != "continue")
+        .collect();
+    assert_eq!(woken.len(), 1, "the comment woke no run of its own");
 
     // Interrupt: the running run stops, the comment starts the next run.
     let b = s.agent("busy", "fake:tool_call_long", Value::Null).await;
@@ -793,7 +800,8 @@ async fn result_files_are_listed_and_served_only_from_results() {
 
 /// A task in the inbox of a department an agent leads; that lead is woken to triage it.
 async fn inbox_task(s: &Stack, lead_model: &str) -> String {
-    let lead = s.agent("lead", lead_model, Value::Null).await;
+    // A lead's question waits for its answer (`assume`, the default, would go on).
+    let lead = s.agent("lead", lead_model, json!({"ask_human": "block"})).await;
     s.api("PATCH", "/departments/general", json!({"lead_agent_id": lead}))
         .await;
     let t = s
@@ -912,7 +920,9 @@ async fn a_reviewer_asking_a_person_is_woken_by_the_answer() {
     ];
     for (gate, model, status, review) in cases {
         let s = Stack::start("").await;
-        let reviewer = s.agent("reviewer", "fake:ask_then_finish", Value::Null).await;
+        let reviewer = s
+            .agent("reviewer", "fake:ask_then_finish", json!({"ask_human": "block"}))
+            .await;
         s.api("PUT", "/settings/review_gate", json!({"value": gate})).await;
         let worker = s.agent("worker", "fake:set_done", Value::Null).await;
         let t = s.task(Some(&worker)).await;
@@ -994,7 +1004,9 @@ async fn reassigning_keeps_a_mentioned_agents_answer() {
 #[tokio::test]
 async fn question_ends_run_and_answer_wakes_agent() {
     let s = Stack::start("").await;
-    let a = s.agent("asker", "fake:ask_then_finish", Value::Null).await;
+    let a = s
+        .agent("asker", "fake:ask_then_finish", json!({"ask_human": "block"}))
+        .await;
     let t = s.task(Some(&a)).await;
     let run = s.wait_run_outcome(&t).await;
     assert_eq!(run["outcome"], "waiting_human", "{run}");

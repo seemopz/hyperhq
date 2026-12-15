@@ -110,6 +110,13 @@ pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
              set the status to done with the set_status tool when you are finished; while an approved plan's \
              sub-tasks are open, end the run without a status instead.\n",
         ),
+        ("continue", _) => Some(
+            "# Your part\n\nYour previous run on this task ended without setting a status. If work is left, \
+             go on with it. When the task is finished, set the status to done with the set_status tool. If you \
+             cannot go on without a person, ask them with ask_human. If you end without a status again, a person \
+             has to check the task. While sub-tasks of this task are open, end the run without a status \
+             instead: you are woken when they are all finished.\n",
+        ),
         ("mention" | "mention_retry", "done") => Some(
             "# Your part\n\nA person mentioned you on a finished task. Read the latest comment. If it only needs \
              an answer, reply and leave the task as it is. If it asks you to do more work on this task, call \
@@ -122,12 +129,12 @@ pub fn trigger_note(trigger: &str, status: &str) -> Option<&'static str> {
              or act on it. Comments without an @name on your own task are addressed to you. Where a person's \
              newer comment differs from the task description, the comment wins.\n\n\
              # When you are finished\n\nSet the status to done with the set_status tool. If you end without it, \
-             a person has to check the task before it moves on. While sub-tasks of this task are open, do not \
+             you are woken once more to finish; after that a person has to check the task. While sub-tasks of this task are open, do not \
              set it to done: end the run without a status, you are woken when they are all finished.\n",
         ),
         _ => Some(
             "# When you are finished\n\nSet the status to done with the set_status tool. If you end without it, \
-             a person has to check the task before it moves on. While sub-tasks of this task are open, do not \
+             you are woken once more to finish; after that a person has to check the task. While sub-tasks of this task are open, do not \
              set it to done: end the run without a status, you are woken when they are all finished.\n",
         ),
     }

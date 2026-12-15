@@ -95,7 +95,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            per_agent: 1,
+            per_agent: 2,
             global_tasks: 4,
             chat_pool: 2,
         }
@@ -261,7 +261,7 @@ mod tests {
     #[test]
     fn defaults_match_spec() {
         let c: Config = toml::from_str("data_dir = \"/d\"\nrun_dir = \"/r\"").unwrap();
-        assert_eq!(c.limits.per_agent, 1);
+        assert_eq!(c.limits.per_agent, 2);
         assert_eq!(c.limits.global_tasks, 4);
         assert_eq!(c.limits.chat_pool, 2);
         assert_eq!(c.front.listen.to_string(), "127.0.0.1:8470");

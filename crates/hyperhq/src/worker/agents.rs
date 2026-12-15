@@ -881,7 +881,7 @@ You are Heimdall, the server operator… (job description = prompt)
         for md in [
             "---\nname: helper\nmodel: m2\nbudget: {monthly_tokens: 100}\nlimits: {silence_timeout_min: 10, max_run_min: 60}\n---\n",
             "---\nname: helper\nmodel: m\nrole: manager\nbudget: {monthly_tokens: 100}\nlimits: {silence_timeout_min: 10, max_run_min: 60}\n---\n",
-            "---\nname: helper\nmodel: m\nask_human: assume\nbudget: {monthly_tokens: 100}\nlimits: {silence_timeout_min: 10, max_run_min: 60}\n---\n",
+            "---\nname: helper\nmodel: m\nask_human: block\nbudget: {monthly_tokens: 100}\nlimits: {silence_timeout_min: 10, max_run_min: 60}\n---\n",
             "---\nname: helper\nmodel: m\nskills: [x]\nbudget: {monthly_tokens: 100}\nlimits: {silence_timeout_min: 10, max_run_min: 60}\n---\n",
             "---\nname: helper\nmodel: m\nbudget: {monthly_tokens: 100}\nlimits: {silence_timeout_min: 10, max_run_min: 60, chat_idle_min: 600}\n---\n",
         ] {

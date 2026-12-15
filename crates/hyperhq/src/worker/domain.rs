@@ -406,7 +406,7 @@ pub fn send_reminders(c: &Connection, now: i64) -> anyhow::Result<usize> {
 pub const SETTINGS: &[(&str, &str, &[&str])] = &[
     ("review_before_delivery", "on", &["on", "off"]),
     ("review_after_completion", "off", &["on", "off"]),
-    ("plan_approval", "on", &["on", "off"]),
+    ("plan_approval", "off", &["on", "off"]),
     ("review_gate", "none", &[]),
     ("subtask_notices", "all", &["all", "lead"]),
     ("documents", "on", &["on", "off"]),

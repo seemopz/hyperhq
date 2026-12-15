@@ -98,6 +98,8 @@ pub(super) struct ProcessSetup {
     pub connectors: Vec<String>,
     /// Whether the agent may merge (decides which GitHub token it gets).
     pub may_merge: bool,
+    /// Whether the agent may push; without it `git push` is denied, and its prompt must say so.
+    pub may_push: bool,
     /// The agent's skills, for `--add-dir` (spec §9).
     pub skills_dir: Option<PathBuf>,
     /// The Claude credential the run uses (a secret name, or `login`): see `credentials`.
@@ -492,6 +494,7 @@ impl Scheduler {
             }
         }
         let may_merge = perms.get("may_merge").copied().unwrap_or(false);
+        let may_push = perms.get("may_push").copied().unwrap_or(false);
         let mut env = self.cfg.env.clone();
         let mut prompt_note = String::new();
         // Exactly one Claude credential per run: the CLI would take a set ANTHROPIC_API_KEY over
@@ -727,6 +730,7 @@ impl Scheduler {
             session_mode,
             connectors,
             may_merge,
+            may_push,
             skills_dir,
             credential,
             permission_mode,
@@ -1823,8 +1827,13 @@ impl Scheduler {
             place.see(&task_dir.join("results")).display()
         ));
         if workdir.join(".git").exists() || repo.is_some() {
+            let push = if setup.may_push {
+                "`git push` publishes your branch; never push the default one."
+            } else {
+                "You may not push: commit your work on this branch and say in your report that it is ready, a person publishes it."
+            };
             prompt.push_str(&format!(
-                "\n\nYou work in your own clone on the branch task/{}, started from the repository's default branch. The remote's branches are origin/<name> as of the task's start (there is no local main); `git push` publishes your branch; never push the default one.",
+                "\n\nYou work in your own clone on the branch task/{}, started from the repository's default branch. The remote's branches are origin/<name> as of the task's start (there is no local main); {push}",
                 task.id
             ));
         }
@@ -2105,6 +2114,17 @@ impl Scheduler {
                             ))?
                         } else {
                             None
+                        };
+                        // The first such stop wakes the agent once more to finish or say why it
+                        // cannot; only a second one in a row goes to a person. A run that owes a
+                        // roll-up goes to a person at once: the notice carries it, and the next run
+                        // would no longer owe it.
+                        let left = match left {
+                            Some(_) if run.trigger != CONTINUE && roll_up.is_none() => {
+                                store::enqueue_run(&tx, &run.agent_id, tid, CONTINUE, 1, now_ms())?;
+                                None
+                            }
+                            left => left,
                         };
                         let said = text.as_deref().map(|t| crate::notify::cut(t.trim(), 500)).filter(|t| !t.is_empty());
                         let said = said.map(|t| format!("\n\n{t}")).unwrap_or_default();
@@ -2513,6 +2533,9 @@ fn mountable_program(p: &std::path::Path, data_dir: Option<&std::path::Path>) ->
 /// Wakes a person caused; they may start a run on a blocked task. Automatic wakes may not.
 /// A lead's triage counts: a person handed the task over, or answered the lead's question.
 const HUMAN_WAKES: &[&str] = &["assignment", "comment", "mention", "reopened", "approval", "triage"];
+
+/// The wake after a run that ended without a status: the agent finishes or says why it cannot.
+const CONTINUE: &str = "continue";
 
 /// Whether a person answered the agent's question on the task and no run of it has used the
 /// answer yet (a run cut off by a rate limit, crash or restart did not).
@@ -3023,14 +3046,30 @@ mod tests {
         assert!(r.briefing_bytes.unwrap() > 0);
         let tt = t.clone();
         let comments = f.s.db.call(move |c| store::recent_comments(c, &tt, 10)).await.unwrap();
-        assert_eq!(comments[comments.len() - 2].body, "Done.");
-        // The agent set no status: the task goes to a person instead of staying in progress.
+        assert_eq!(comments.last().unwrap().body, "Done.");
+        // The agent set no status: it is woken once more to finish, and nobody is asked yet.
+        let tt = t.clone();
+        let task = f.s.db.call(move |c| store::get_task(c, &tt)).await.unwrap().unwrap();
+        assert_eq!(task.status, "in_progress");
+        assert!(f.s.db.call(|c| store::open_inbox(c)).await.unwrap().is_empty());
+        let queued: Vec<_> = runs(&f.s, &t)
+            .await
+            .into_iter()
+            .map(|r| (r.trigger, r.status))
+            .collect();
+        assert_eq!(queued[1], ("continue".to_owned(), "queued".to_owned()));
+        // A second run without a status in a row goes to a person instead of staying in progress.
+        assert_eq!(f.s.tick().await.unwrap(), 1);
+        wait_idle(&f.s).await;
+        let tt = t.clone();
+        let comments = f.s.db.call(move |c| store::recent_comments(c, &tt, 10)).await.unwrap();
         assert_eq!(comments.last().unwrap().author_kind, "system");
         let tt = t.clone();
         let task = f.s.db.call(move |c| store::get_task(c, &tt)).await.unwrap().unwrap();
         assert_eq!(task.status, "in_review");
         let items = f.s.db.call(|c| store::open_inbox(c)).await.unwrap();
         assert_eq!((items.len(), items[0].kind.as_str()), (1, "review"));
+        assert_eq!(runs(&f.s, &t).await.len(), 2, "no third run");
         let rid = r.id.clone();
         let ev =
             f.s.db
@@ -3080,9 +3119,13 @@ mod tests {
              UPDATE tasks SET parent_task_id='P' WHERE id='C';".into())
         .await;
 
-        // The sub-task ends without a status: its coordinator is woken, nobody is sent anything.
+        // The sub-task ends without a status twice (the second time woken to finish): its
+        // coordinator is woken, nobody is sent anything.
         work(&dev, &child, "assignment").await;
         assert_eq!(sent().await, Vec::<String>::new());
+        assert!(runs(&f.s, &parent).await.is_empty(), "not after the first stop");
+        f.s.tick().await.unwrap();
+        wait_idle(&f.s).await;
         f.s.tick().await.unwrap();
         wait_idle(&f.s).await;
         let r = runs(&f.s, &parent).await;
@@ -3193,12 +3236,17 @@ mod tests {
                 .map(|r| (r.agent_id.clone(), r.trigger.clone()))
                 .collect()
         };
-        assert_eq!(queued(&runs(&f.s, &t).await), [(worker, "agent_comment".to_owned())]);
-        // The assignee's own report wakes nobody.
+        assert_eq!(
+            queued(&runs(&f.s, &t).await),
+            [(worker.clone(), "agent_comment".to_owned())]
+        );
+        // The assignee's own report wakes nobody; it ended without a status, so it is only
+        // nudged to finish.
         f.s.tick().await.unwrap();
         wait_idle(&f.s).await;
         let r = runs(&f.s, &t).await;
-        assert_eq!((r.len(), queued(&r).len()), (2, 0));
+        assert_eq!(r.len(), 3);
+        assert_eq!(queued(&r), [(worker, CONTINUE.to_owned())]);
     }
 
     #[tokio::test]
@@ -3681,7 +3729,9 @@ mod tests {
         let used: Vec<Option<String>> =
             f.s.db
                 .call(|c| {
-                    let mut st = c.prepare("SELECT credential FROM runs ORDER BY created_ms, rowid")?;
+                    // The nudge to finish that the retry left queued has no credential yet.
+                    let mut st =
+                        c.prepare("SELECT credential FROM runs WHERE status='finished' ORDER BY created_ms, rowid")?;
                     Ok(st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
                 })
                 .await
@@ -3817,7 +3867,8 @@ mod tests {
         assert_eq!(runs(&f.s, &t).await[1].outcome.as_deref(), Some("success"));
         let tt = t.clone();
         let task = f.s.db.call(move |c| store::get_task(c, &tt)).await.unwrap().unwrap();
-        assert_eq!(task.status, "in_review", "a person's answer unblocks the task");
+        // Unblocked; it set no status, so it is woken once more to finish.
+        assert_eq!(task.status, "in_progress", "a person's answer unblocks the task");
     }
 
     #[tokio::test]
@@ -3990,7 +4041,8 @@ mod tests {
                 .unwrap();
         assert_eq!(notices.len(), 1, "{notices:?}");
         let (msg, count) = &notices[0];
-        assert_eq!(*count, 2);
+        // The first task's run, its nudge to finish (it set no status) and the second task's run.
+        assert_eq!(*count, 3);
         assert!(
             msg.contains("Agent ops") && msg.contains("not granted to it: other:token."),
             "{msg}"
@@ -4563,13 +4615,20 @@ mod tests {
         wait_idle(&f.s).await;
         assert_eq!(
             f.s.tick().await.unwrap(),
-            1,
-            "the waiting wake starts after the run ended"
+            2,
+            "the waiting wake starts after the run ended (with the other task's nudge to finish)"
         );
         wait_idle(&f.s).await;
         let rs = runs(&f.s, &t).await;
         let seen: Vec<_> = rs.iter().map(|r| (r.trigger.as_str(), r.outcome.as_deref())).collect();
-        assert_eq!(seen, [("assignment", Some("success")), ("comment", Some("success"))]);
+        assert_eq!(
+            seen,
+            [
+                ("assignment", Some("success")),
+                ("comment", Some("success")),
+                (CONTINUE, None)
+            ]
+        );
         assert!(
             rs[1].started_ms.unwrap() >= rs[0].ended_ms.unwrap(),
             "never at the same time"
@@ -4591,9 +4650,14 @@ mod tests {
         wait_idle(&f.s).await;
         f.s.tick().await.unwrap();
         wait_idle(&f.s).await;
-        assert_eq!(f.s.tick().await.unwrap(), 0, "nothing left over");
         let rs = runs(&f.s, &t).await;
-        assert_eq!(rs.len(), 2, "one follow-up run for three comments");
+        let queued: Vec<_> = rs
+            .iter()
+            .filter(|r| r.status == "queued")
+            .map(|r| r.trigger.as_str())
+            .collect();
+        assert_eq!(queued, [CONTINUE], "nothing left over but the nudge to finish");
+        assert_eq!(rs.len(), 3, "one follow-up run for three comments");
         let resumed: Option<String> = {
             let id = rs[1].id.clone();
             f.s.db
@@ -4640,21 +4704,29 @@ mod tests {
         wait_idle(&f.s).await;
         let rs = runs(&f.s, &t).await;
         let seen: Vec<_> = rs.iter().map(|r| (r.trigger.as_str(), r.outcome.as_deref())).collect();
-        assert_eq!(seen, [("assignment", Some("success")), ("comment", Some("success"))]);
+        assert_eq!(
+            seen,
+            [
+                ("assignment", Some("success")),
+                ("comment", Some("success")),
+                (CONTINUE, None)
+            ]
+        );
         let recs = recorded(&f.s, &t);
         assert!(recs[1]["stdin"].as_str().unwrap().contains("also update the docs"));
         assert!(
             recs[1]["stdin"].as_str().unwrap().contains("Opened again"),
             "the thread says why"
         );
-        // The fake set no status, so the task went to review instead of staying closed.
+        // The fake set no status, so the task stays open for its nudge to finish instead of
+        // staying closed.
         let t2 = t.clone();
         let status =
             f.s.db
                 .call(move |c| Ok(store::get_task(c, &t2)?.unwrap().status))
                 .await
                 .unwrap();
-        assert_eq!(status, "in_review");
+        assert_eq!(status, "in_progress");
         let t2 = t.clone();
         f.s.db
             .call(move |c| store::set_task_status(c, Who { kind: "agent", id: "x" }, &t2, "in_progress"))
@@ -4682,6 +4754,8 @@ mod tests {
         f.s.tick().await.unwrap();
         wait_idle(&f.s).await;
         let rs = runs(&f.s, &t).await;
+        // The comment took over the queued nudge.
+        assert_eq!((rs.len(), rs[2].trigger.as_str()), (3, "comment"));
         assert_eq!(rs[2].outcome.as_deref(), Some("stopped"));
     }
 
@@ -4755,9 +4829,10 @@ mod tests {
         let c = steer_comment(&f.s, &a, &t, "also check the logs").await;
         assert!(wait_steer_settled(&f.s, &t, &c.id).await, "the CLI confirmed it");
         wait_idle(&f.s).await;
-        assert_eq!(f.s.tick().await.unwrap(), 0, "no run for a comment the run took");
         let rs = runs(&f.s, &t).await;
-        assert_eq!(rs.len(), 1);
+        let triggers: Vec<_> = rs.iter().map(|r| r.trigger.as_str()).collect();
+        // It set no status: only its nudge to finish is queued.
+        assert_eq!(triggers, ["assignment", CONTINUE], "no run for a comment the run took");
         assert_eq!(rs[0].outcome.as_deref(), Some("success"));
         assert_eq!(
             rs[0].report.as_deref(),
@@ -4812,7 +4887,14 @@ mod tests {
         wait_idle(&f.s).await;
         let rs = runs(&f.s, &t).await;
         let seen: Vec<_> = rs.iter().map(|r| (r.trigger.as_str(), r.outcome.as_deref())).collect();
-        assert_eq!(seen, [("assignment", Some("success")), ("comment", Some("success"))]);
+        assert_eq!(
+            seen,
+            [
+                ("assignment", Some("success")),
+                ("comment", Some("success")),
+                (CONTINUE, None)
+            ]
+        );
         assert_eq!(rs[1].created_ms, c.created_ms, "queued as of the comment");
         let recs = recorded(&f.s, &t);
         assert!(recs[1]["stdin"].as_str().unwrap().contains("did you see this?"));
@@ -4840,7 +4922,14 @@ mod tests {
         wait_idle(&f.s).await;
         let rs = runs(&f.s, &t).await;
         let seen: Vec<_> = rs.iter().map(|r| (r.trigger.as_str(), r.outcome.as_deref())).collect();
-        assert_eq!(seen, [("assignment", Some("stopped")), ("comment", Some("success"))]);
+        assert_eq!(
+            seen,
+            [
+                ("assignment", Some("stopped")),
+                ("comment", Some("success")),
+                (CONTINUE, None)
+            ]
+        );
         let recs = recorded(&f.s, &t);
         assert!(recs[1]["stdin"].as_str().unwrap().contains("stop, do it differently"));
         let t2 = t.clone();
@@ -4906,7 +4995,9 @@ mod tests {
                 ("assignment", Some("success")),
                 ("comment", Some("resume_failed")),
                 // The same wake again, fresh: a mention or review keeps what it may do.
-                ("comment", Some("success"))
+                ("comment", Some("success")),
+                // It set no status: a nudge to finish.
+                (CONTINUE, None)
             ]
         );
         let recs = recorded(&f.s, &t);

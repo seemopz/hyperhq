@@ -138,8 +138,10 @@ pub fn parse_line(line: &[u8]) -> StreamEvent {
             session_id: str_field(&v, "session_id"),
             model: str_field(&v, "model"),
         },
+        // A retry is the CLI riding out a short 429 on its own; a real limit arrives as a
+        // `rate_limit_event` that is not allowed, or as an assistant `error: rate_limit`.
         (Some("system"), Some("api_retry")) => StreamEvent::RateLimit {
-            limited: v.get("error").and_then(Value::as_str) == Some("rate_limit"),
+            limited: false,
             resets_at_ms: None,
         },
         (Some("rate_limit_event"), _) => {
@@ -554,11 +556,13 @@ mod tests {
                 resets_at_ms: Some(1_700_000_000_000)
             }
         );
+        // The CLI retries on its own: stopping the run and pausing the credential for one 429
+        // held up every run of the company for 15 minutes.
         let ev = parse_line(br#"{"type":"system","subtype":"api_retry","error":"rate_limit","error_status":429}"#);
         assert_eq!(
             ev,
             StreamEvent::RateLimit {
-                limited: true,
+                limited: false,
                 resets_at_ms: None
             }
         );
