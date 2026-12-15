@@ -3123,9 +3123,9 @@ mod tests {
         // coordinator is woken, nobody is sent anything.
         work(&dev, &child, "assignment").await;
         assert_eq!(sent().await, Vec::<String>::new());
+        assert!(runs(&f.s, &parent).await.is_empty(), "not after the first stop");
         f.s.tick().await.unwrap();
         wait_idle(&f.s).await;
-        assert!(runs(&f.s, &parent).await.is_empty(), "not after the first stop");
         f.s.tick().await.unwrap();
         wait_idle(&f.s).await;
         let r = runs(&f.s, &parent).await;
