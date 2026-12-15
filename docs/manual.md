@@ -216,6 +216,8 @@ If **Notices about sub-tasks** is set to the coordinating agent, two of them go 
 
 Who may decide a card does not depend on this: anyone with write right on the task, and admins always.
 
+The approvals, plans, mail drafts and gate requests of a task also show in its thread, above the comment box, with the same buttons and the optional reason. Deciding there goes out at once, without the inbox's 6-second undo. Agent changes and notices stay in the inbox. A chat with an agent has no approvals: an agent there gets every tool that needs a yes refused.
+
 ### Cards you decide
 
 | Card | What happened | What you do | Who may decide |
