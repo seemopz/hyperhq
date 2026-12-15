@@ -219,7 +219,12 @@ async fn a_comment_steers_into_the_running_run_and_interrupt_stops_it() {
     assert_eq!(view["steered"], json!([c]), "{view}");
     tokio::time::sleep(Duration::from_secs(2)).await;
     // Only its nudge to finish (it set no status) may follow.
-    let woken: Vec<_> = s.runs(&t).await.into_iter().filter(|r| r["trigger"] != "continue").collect();
+    let woken: Vec<_> = s
+        .runs(&t)
+        .await
+        .into_iter()
+        .filter(|r| r["trigger"] != "continue")
+        .collect();
     assert_eq!(woken.len(), 1, "the comment woke no run of its own");
 
     // Interrupt: the running run stops, the comment starts the next run.

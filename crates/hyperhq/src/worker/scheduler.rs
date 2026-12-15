@@ -3052,7 +3052,11 @@ mod tests {
         let task = f.s.db.call(move |c| store::get_task(c, &tt)).await.unwrap().unwrap();
         assert_eq!(task.status, "in_progress");
         assert!(f.s.db.call(|c| store::open_inbox(c)).await.unwrap().is_empty());
-        let queued: Vec<_> = runs(&f.s, &t).await.into_iter().map(|r| (r.trigger, r.status)).collect();
+        let queued: Vec<_> = runs(&f.s, &t)
+            .await
+            .into_iter()
+            .map(|r| (r.trigger, r.status))
+            .collect();
         assert_eq!(queued[1], ("continue".to_owned(), "queued".to_owned()));
         // A second run without a status in a row goes to a person instead of staying in progress.
         assert_eq!(f.s.tick().await.unwrap(), 1);
@@ -4616,7 +4620,11 @@ mod tests {
         let seen: Vec<_> = rs.iter().map(|r| (r.trigger.as_str(), r.outcome.as_deref())).collect();
         assert_eq!(
             seen,
-            [("assignment", Some("success")), ("comment", Some("success")), (CONTINUE, None)]
+            [
+                ("assignment", Some("success")),
+                ("comment", Some("success")),
+                (CONTINUE, None)
+            ]
         );
         assert!(
             rs[1].started_ms.unwrap() >= rs[0].ended_ms.unwrap(),
@@ -4640,7 +4648,11 @@ mod tests {
         f.s.tick().await.unwrap();
         wait_idle(&f.s).await;
         let rs = runs(&f.s, &t).await;
-        let queued: Vec<_> = rs.iter().filter(|r| r.status == "queued").map(|r| r.trigger.as_str()).collect();
+        let queued: Vec<_> = rs
+            .iter()
+            .filter(|r| r.status == "queued")
+            .map(|r| r.trigger.as_str())
+            .collect();
         assert_eq!(queued, [CONTINUE], "nothing left over but the nudge to finish");
         assert_eq!(rs.len(), 3, "one follow-up run for three comments");
         let resumed: Option<String> = {
@@ -4691,7 +4703,11 @@ mod tests {
         let seen: Vec<_> = rs.iter().map(|r| (r.trigger.as_str(), r.outcome.as_deref())).collect();
         assert_eq!(
             seen,
-            [("assignment", Some("success")), ("comment", Some("success")), (CONTINUE, None)]
+            [
+                ("assignment", Some("success")),
+                ("comment", Some("success")),
+                (CONTINUE, None)
+            ]
         );
         let recs = recorded(&f.s, &t);
         assert!(recs[1]["stdin"].as_str().unwrap().contains("also update the docs"));
@@ -4870,7 +4886,11 @@ mod tests {
         let seen: Vec<_> = rs.iter().map(|r| (r.trigger.as_str(), r.outcome.as_deref())).collect();
         assert_eq!(
             seen,
-            [("assignment", Some("success")), ("comment", Some("success")), (CONTINUE, None)]
+            [
+                ("assignment", Some("success")),
+                ("comment", Some("success")),
+                (CONTINUE, None)
+            ]
         );
         assert_eq!(rs[1].created_ms, c.created_ms, "queued as of the comment");
         let recs = recorded(&f.s, &t);
@@ -4901,7 +4921,11 @@ mod tests {
         let seen: Vec<_> = rs.iter().map(|r| (r.trigger.as_str(), r.outcome.as_deref())).collect();
         assert_eq!(
             seen,
-            [("assignment", Some("stopped")), ("comment", Some("success")), (CONTINUE, None)]
+            [
+                ("assignment", Some("stopped")),
+                ("comment", Some("success")),
+                (CONTINUE, None)
+            ]
         );
         let recs = recorded(&f.s, &t);
         assert!(recs[1]["stdin"].as_str().unwrap().contains("stop, do it differently"));
