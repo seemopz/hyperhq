@@ -24,7 +24,8 @@ async fn e2big_briefing_goes_by_stdin_and_stays_small() {
     let run = s.wait_run_outcome(&t).await;
     assert_eq!(run["outcome"], "success");
     let recs = fake_records(&s.task_dir(&t));
-    assert_eq!(recs.len(), 1);
+    // Its nudge to finish (it set no status) may have run as well; it is the same run again.
+    assert!(!recs.is_empty() && recs.len() <= 2, "{}", recs.len());
     let rec = &recs[0];
     let stdin = rec["stdin_bytes"].as_u64().unwrap();
     assert!(stdin > 0 && stdin <= 32 * 1024, "briefing on stdin, capped: {stdin}");

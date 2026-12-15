@@ -1552,7 +1552,13 @@ pub(crate) mod tests {
             .sched
             .db()
             .call(move |c| {
-                let lead = store::insert_agent(c, "lead", "m", "medium", "p", &Default::default())?;
+                // Waits for answers: most question tests are about the blocking path; the
+                // assume tests switch it.
+                let waits = store::AgentConfig {
+                    ask_human: store::AskHuman::Block,
+                    ..Default::default()
+                };
+                let lead = store::insert_agent(c, "lead", "m", "medium", "p", &waits)?;
                 store::insert_agent(c, "helper", "m", "medium", "p", &Default::default())?;
                 let t = store::insert_simple_task(c, "main", "d", Some(&lead.id))?;
                 let other = store::insert_simple_task(c, "other", "d", None)?;
@@ -3175,6 +3181,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn managers_propose_plans_that_a_person_approves() {
         let fx = fx().await;
+        human(&fx, "PUT", "/settings/plan_approval", json!({"value": "on"})).await;
         fx.st
             .sched
             .db()
@@ -3644,7 +3651,8 @@ pub(crate) mod tests {
         let fx = fx().await;
         let (_, ops) = human(&fx, "POST", "/departments", json!({"name": "Ops"})).await;
         let ops = ops["id"].clone();
-        // Plan approval is on by default: a person sees the handover first, manager or not.
+        // With plan approval on, a person sees the handover first, manager or not.
+        human(&fx, "PUT", "/settings/plan_approval", json!({"value": "on"})).await;
         let (_, v) = call(
             &fx,
             &fx.token,

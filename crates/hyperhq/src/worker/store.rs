@@ -806,6 +806,16 @@ pub fn enqueue_run_at(
                 params![agent_id, task_id, trigger, not_before_ms],
             )?;
         }
+        // A nudge to finish gives way to any real wake: the agent should read the comment, the
+        // finished sub-tasks or the hand-over, not be told only that its last run set no status.
+        // Mentions stay out: their triggers limit the run to answering.
+        if !matches!(trigger, "continue" | "mention" | "agent_mention" | "mention_retry") {
+            c.execute(
+                "UPDATE runs SET trigger=?3, not_before_ms=MIN(not_before_ms, ?4)
+                 WHERE agent_id=?1 AND task_id=?2 AND status='queued' AND trigger='continue'",
+                params![agent_id, task_id, trigger, not_before_ms],
+            )?;
+        }
         // The agent now owns the task: a waiting answer-only run becomes a working run.
         if matches!(trigger, "assignment" | "reopened") {
             c.execute(
