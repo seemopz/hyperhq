@@ -370,7 +370,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `views/Timeline.tsx` | The dashboard's timeline: runs, waits for a person and people's decisions of today, 7 or 30 days (`/timeline?from=&to=`, same reading rules as `/live`). |
 | `views/Inbox.tsx` | "Waiting for me": inbox items, approvals, plans, proposals, mails, gate requests, task release. |
 | `views/Board.tsx` | Kanban by status, or (`v`) a list newest activity first with unread tasks marked (`u` toggles, "Mark all read"); filters, new task. |
-| `views/Task.tsx` | Task detail: thread, edit, dependencies, documents, runs with live protocol (polls `/runs/{id}/events?after=`), stop, artifacts. |
+| `views/Task.tsx` | Task detail: thread (with the task's open question and its pending approvals, plans, mail drafts and gate requests, decided in place), edit, dependencies, documents, runs with live protocol (polls `/runs/{id}/events?after=`), stop, artifacts. |
 | `views/Agents.tsx` | Org chart; agent detail with AGENT.md editor, revisions, memory, skills, templates, start chat. |
 | `views/Chat.tsx` | A live chat: messages, close, turn into task. |
 | `views/Departments.tsx` | Department list with org chart, and one department's page: lead, inbox (triage), people, agents, projects, grants (`company/Grants.tsx`), budget and run limit, routines. |

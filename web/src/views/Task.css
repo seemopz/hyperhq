@@ -16,6 +16,7 @@
 .tk-approve { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 10px 12px; border: 1px solid var(--warn); border-radius: var(--radius-sm); background: var(--warn-bg); }
 .tk-ask { display: flex; flex-direction: column; gap: 10px; max-height: 45%; overflow-y: auto; flex: none; padding: 10px 16px; border-top: 1px solid var(--warn); background: var(--warn-bg); }
 .tk-approve p { flex: 1 1 28ch; min-width: 0; }
+.tk-decision + .tk-decision { padding-top: 10px; border-top: 1px solid var(--line-soft); }
 
 /* Thread: bubbles in Inter, mine on the right in violet; a follow-up of the same sender drops avatar and name. */
 .tk-thread { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; padding: 14px 16px; }

@@ -11,7 +11,7 @@ import { Markdown } from "../markdown";
 import { filePath, filesProblem, startTask, uploadFailure, uploadFiles } from "../files";
 import { splitLabels, STATUSES } from "./Board";
 import { Avatar, Button, Empty, ErrorLine, Key, Leader, Modal, Pane, Spinner, useAction, useDraft, usePhone, when } from "./common";
-import { answerWith, Options, Release } from "./Inbox";
+import { answerWith, DecisionCard, loadTaskDecisions, Options, Release, type Entry } from "./Inbox";
 import { tokens } from "./Agents";
 import "./Task.css";
 
@@ -197,7 +197,7 @@ export function TaskView({ id }: { id: string }) {
   const [back] = useState(() => backTo(cameFrom));
   const { data, error, reload } = usePoll(
     async () => {
-      const [detail, runs, agents, members, tasks, projects, goals, me, departments, inbox] = await Promise.all([
+      const [detail, runs, agents, members, tasks, projects, goals, me, departments, inbox, decisions] = await Promise.all([
         call("GET", `/tasks/${id}`) as Promise<TaskDetail>,
         call("GET", `/tasks/${id}/runs`) as Promise<Run[]>,
         call("GET", "/agents") as Promise<Agent[]>,
@@ -208,9 +208,10 @@ export function TaskView({ id }: { id: string }) {
         (call("GET", "/me") as Promise<{ user_id: string }>).catch(() => null),
         call("GET", "/departments") as Promise<Department[]>,
         (call("GET", "/inbox") as Promise<InboxItem[]>).catch(() => [] as InboxItem[]),
+        loadTaskDecisions(id, call).catch(() => [] as Entry[]),
       ]);
       const question = inbox.find((i) => i.kind === "question" && i.task_id === id);
-      return { ...detail, runs, agents, members, tasks, projects, goals, departments, question, me: me?.user_id ?? null };
+      return { ...detail, runs, agents, members, tasks, projects, goals, departments, question, decisions, me: me?.user_id ?? null };
     },
     5_000,
     [id],
@@ -324,6 +325,11 @@ export function TaskView({ id }: { id: string }) {
             <Options choices={data.question.choices} disabled={act.busy}
               pick={(label) => act.run(() => answerWith(call, id, label), reload)} />
             <p className="muted">Or answer in your own words below.</p>
+          </div>
+        )}
+        {data.decisions.length > 0 && data.may_write && (
+          <div className="tk-ask" role="group" aria-label="Waiting for a decision">
+            {data.decisions.map((e) => <DecisionCard key={e.id} e={e} done={reload} />)}
           </div>
         )}
         <Composer value={comment} onChange={setComment} to={closed && !reopens ? null : agent && `@${agent.name}`}

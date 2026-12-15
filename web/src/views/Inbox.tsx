@@ -183,15 +183,41 @@ export function undoWindow(ms: number) {
   };
 }
 
-/// Loads every source of the inbox (the dashboard reads the same), plus the visible tasks.
-export async function loadInbox(call: Call = co) {
-  const [items, approvals, proposals, plans, mails, gateRequests, me, tasks, agents] = await Promise.all([
-    call("GET", "/inbox") as Promise<InboxItem[]>,
+/// The sources of decisions about a task.
+type Decisions = Pick<Sources, "approvals" | "plans" | "mails" | "gates">;
+
+/// What of `d` still waits for a person; with `task`, only what is about that task.
+export function pending(d: Decisions, task?: string): Decisions {
+  const on = (x: { task_id: string }) => task === undefined || x.task_id === task;
+  return {
+    approvals: d.approvals.filter((a) => a.status === "pending" && on(a)),
+    plans: d.plans.filter((p) => p.status === "pending" && on(p)),
+    mails: d.mails.filter((m) => m.status === "draft" && on(m)),
+    gates: d.gates.filter((g) => g.state === "pending" && on(g)),
+  };
+}
+
+const loadDecisions = async (call: Call): Promise<Decisions> => {
+  const [approvals, plans, mails, gates] = await Promise.all([
     call("GET", "/approvals") as Promise<Approval[]>,
-    call("GET", "/proposals") as Promise<Proposal[]>,
     call("GET", "/plans") as Promise<Plan[]>,
     call("GET", "/mails") as Promise<Mail[]>,
     call("GET", "/gate-requests") as Promise<GateRequest[]>,
+  ]);
+  return { approvals, plans, mails, gates };
+};
+
+/// The approvals, plans, mail drafts and gate requests of one task still waiting for a person: the task thread shows them.
+export async function loadTaskDecisions(task: string, call: Call = co): Promise<Entry[]> {
+  return toEntries({ ...pending(await loadDecisions(call), task), items: [], proposals: [], names: new Map() }, call);
+}
+
+/// Loads every source of the inbox (the dashboard reads the same), plus the visible tasks.
+export async function loadInbox(call: Call = co) {
+  const [items, decisions, proposals, me, tasks, agents] = await Promise.all([
+    call("GET", "/inbox") as Promise<InboxItem[]>,
+    loadDecisions(call),
+    call("GET", "/proposals") as Promise<Proposal[]>,
     call("GET", "/me") as Promise<{ user_id: string }>,
     call("GET", "/tasks") as Promise<Task[]>,
     (call("GET", "/agents") as Promise<Agent[]>).catch(() => [] as Agent[]),
@@ -199,10 +225,7 @@ export async function loadInbox(call: Call = co) {
   const entries = toEntries({
     // A handover notice is the same card as the task in its department's inbox (`triageEntries`).
     items: items.filter((i) => !["approval", "sudo", "agent_change", "plan", "mail", "gate", "handover"].includes(i.kind)),
-    gates: gateRequests.filter((g) => g.state === "pending"),
-    mails: mails.filter((m) => m.status === "draft"),
-    approvals: approvals.filter((a) => a.status === "pending"),
-    plans: plans.filter((p) => p.status === "pending"),
+    ...pending(decisions),
     proposals: proposals.filter((p) => p.status === "pending"),
     names: new Map(agents.map((a) => [a.id, a.name])),
   }, (method, path, body) => call(method, path, body, true)).concat(triageEntries(tasks));
@@ -409,22 +432,7 @@ function Detail(
           <span className="vio" aria-hidden="true">→</span>
         </a>
       )}
-      {e.body && <p className="prose pre">{e.body}</p>}
-      {e.code && <pre className="code">{e.code}</pre>}
-      {e.steps && (
-        <ol className="steps">
-          {e.steps.map((s, i) => (
-            <li key={i}>
-              {s.title}
-              {s.after.length > 0 && <span className="muted"> after {s.after.map((a) => a + 1).join(", ")}</span>}
-              {s.description && <span className="hint pre">{s.description}</span>}
-            </li>
-          ))}
-        </ol>
-      )}
-      {e.warn && <p className="warn">{e.warn}</p>}
-      {e.error && <p className="alert" role="alert">Last attempt failed: {e.error}</p>}
-      {e.md && <details className="more"><summary>Show AGENT.md</summary><pre className="code">{e.md}</pre></details>}
+      <EntryBody e={e} />
       {e.choices && <Options choices={e.choices} pick={answer} />}
       <form className="stack" onSubmit={(ev) => { ev.preventDefault(); decide(true); }}>
         {e.reason && e.yes && (
@@ -441,6 +449,55 @@ function Detail(
         </div>
       </form>
     </div>
+  );
+}
+
+/// What an entry says beyond its title: the inbox detail and the card in the task thread show the same.
+function EntryBody({ e }: { e: Entry }) {
+  return (
+    <>
+      {e.body && <p className="prose pre">{e.body}</p>}
+      {e.code && <pre className="code">{e.code}</pre>}
+      {e.steps && (
+        <ol className="steps">
+          {e.steps.map((s, i) => (
+            <li key={i}>
+              {s.title}
+              {s.after.length > 0 && <span className="muted"> after {s.after.map((a) => a + 1).join(", ")}</span>}
+              {s.description && <span className="hint pre">{s.description}</span>}
+            </li>
+          ))}
+        </ol>
+      )}
+      {e.warn && <p className="warn">{e.warn}</p>}
+      {e.error && <p className="alert" role="alert">Last attempt failed: {e.error}</p>}
+      {e.md && <details className="more"><summary>Show AGENT.md</summary><pre className="code">{e.md}</pre></details>}
+    </>
+  );
+}
+
+/// A decision waiting on a task, decided right in its thread: the same card and verbs as in the inbox.
+export function DecisionCard({ e, done }: { e: Entry; done: () => unknown }) {
+  const act = useAction();
+  const [reason, setReason] = useDraft(`inbox-reason:${e.id}`);
+  const decide = (yes: boolean) =>
+    act.run(() => e.decide!(yes, e.reason ? reason.trim() : ""), done).then((ok) => ok && setReason(""));
+  return (
+    <form className="stack gap6 tk-decision" aria-label={`${e.label}: ${e.title}`} onSubmit={(ev) => { ev.preventDefault(); decide(true); }}>
+      <p><span className={kindColor(e)}>{e.label}</span>{e.ms > 0 && <span className="muted"> · {when(e.ms)}</span>}<br /><strong>{e.title}</strong></p>
+      <EntryBody e={e} />
+      {e.decide && e.reason && e.yes && (
+        <label>Reason (optional)
+          <input value={reason} onChange={(ev) => setReason(ev.target.value)} autoComplete="off" />
+        </label>
+      )}
+      <div className="row wrap">
+        {e.decide && e.yes && <Button variant="primary" size="sm" type="submit" disabled={act.busy}>{e.yes}</Button>}
+        {e.decide && e.no && <Button size="sm" disabled={act.busy} onClick={() => decide(false)}>{e.no}</Button>}
+        {e.note && <span className="muted">{e.note}</span>}
+      </div>
+      <ErrorLine error={act.error} />
+    </form>
   );
 }
 

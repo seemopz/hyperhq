@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { approvalCode, toEntries, undoWindow } from "./Inbox";
+import { approvalCode, loadTaskDecisions, pending, toEntries, undoWindow } from "./Inbox";
 
 describe("approvalCode", () => {
   it("shows what a file tool would change, and a shell prompt only for a command", () => {
@@ -56,6 +56,39 @@ describe("approval entries", () => {
     expect([e.body, e.code]).toEqual(["to test", '{"run_as":"root"}']);
     const [s] = toEntries({ ...none, approvals: [{ ...approval, input: { command: "id" } }] }, (async () => undefined) as never);
     expect(s.code).toBe("$ id");
+  });
+});
+
+describe("decisions of a task", () => {
+  const approval = { id: "a", task_id: "t", agent: "coder", tool_name: "Bash", input: { command: "ls" }, status: "pending", created_ms: 1 };
+  const plan = { id: "p", task_id: "t", task_title: "T", agent: "lead", summary: "s", steps: [], status: "pending", created_ms: 2 };
+  const mail = { id: "m", task_id: "t", to: ["a@b.c"], subject: "Hi", body: "b", status: "draft", error: null, created_ms: 3 };
+  const gate = { id: "g", gate: "ops", task_id: "t", action: "ssh", detail: "", state: "pending", decidable: true, created_ms: 4 };
+  const lists = {
+    approvals: [approval, { ...approval, id: "a2", status: "allowed" }, { ...approval, id: "a3", task_id: "u" }],
+    plans: [plan, { ...plan, id: "p2", status: "approved" }, { ...plan, id: "p3", task_id: "u" }],
+    mails: [mail, { ...mail, id: "m2", status: "sent" }, { ...mail, id: "m3", task_id: "u" }],
+    gates: [gate, { ...gate, id: "g2", state: "approved" }, { ...gate, id: "g3", task_id: "u" }],
+  };
+
+  it("keep only what still waits, and with a task only that task's", () => {
+    const ids = (d: ReturnType<typeof pending>) => Object.values(d).flat().map((x) => x.id).sort();
+    expect(ids(pending(lists))).toEqual(["a", "a3", "g", "g3", "m", "m3", "p", "p3"]);
+    expect(ids(pending(lists, "t"))).toEqual(["a", "g", "m", "p"]);
+  });
+
+  it("load as entries the thread decides with the inbox's verbs", async () => {
+    const sent: unknown[] = [];
+    const call = (async (method: string, path: string, body?: unknown) => {
+      if (method === "POST") return sent.push([path, body]);
+      return ({ "/approvals": lists.approvals, "/plans": lists.plans, "/mails": lists.mails, "/gate-requests": lists.gates } as Record<string, unknown>)[path];
+    }) as never;
+    const entries = await loadTaskDecisions("t", call);
+    expect(entries.map((e) => [e.id, e.yes, e.no])).toEqual([
+      ["approval:a", "Allow", "Deny"], ["plan:p", "Approve", "Reject"], ["mail:m", "Send", "Discard"], ["gate:g", "Approve", "Deny"],
+    ]);
+    await entries[0].decide!(true, "ok");
+    expect(sent).toEqual([["/approvals/a/decide", { allow: true, reason: "ok" }]]);
   });
 });
 
