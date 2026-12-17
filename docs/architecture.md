@@ -360,7 +360,7 @@ SQLite through `rusqlite` (bundled), one file per company plus one small instanc
 | `App.tsx` | Session check (`/auth/me`), login form, re-login overlay on `SESSION_ENDED`, the shell (`navBlocks`: work, team, company and, for admins, admin; keys 1-9), the nav search (`Jump`: title hits on the client, `GET /search` hits grouped by `jumpGroups`) and view selection by route. |
 | `api.ts` | `api()` fetch wrapper (always JSON, raises `ApiError`, fires `SESSION_ENDED` on 401), `apiText()`, `co(method, path)` for company calls (`/api/company/…`), shared types. |
 | `router.ts` | Hash routes without a company: `#/dashboard`, `#/inbox`, `#/tasks/<id>`, `#/notes/<id>`, `#/team/agents`, `#/team/people`, `#/company/mission|costs`, `#/admin/<section>` (`ADMIN_SECTIONS`) and `#/me`: `parse`, `href`, `useRoute`. |
-| `poll.ts` | `usePoll`: load now and every N ms while the tab is visible; only the newest answer wins. |
+| `poll.ts` | `usePoll`: load now and every N ms while the tab is visible; only the newest answer wins. A view opened again shows what the same poll (code and `deps`) loaded last while it reloads: the last 50 answers, dropped when the signed-in user changes (`pollsFor` in `App`). So `deps` must name everything the fetch depends on. |
 | `events.ts` | Turns stored stream-json lines into readable lines for the live run view. |
 | `board.ts` | Board columns and sorting; the list view's orders (`sortList`, newest activity first by default) and the view and order kept in `localStorage` (`board-prefs`). |
 | `markdown.tsx` | Minimal Markdown → React elements (no HTML): result previews, pages, notes, and with `breaks` the bubbles and steps of threads and chats. |
