@@ -5752,7 +5752,10 @@ mod tests {
         };
         let setup = f.s.process_setup(&r, &a, &local, Some((&t, false))).await.unwrap();
         assert_eq!(hooks(&setup), Some(vec!["PermissionDenied".to_owned()]));
-        assert!(setup.prompt_note.contains(BLOCK_NOTE), "the agent learns how a block works");
+        assert!(
+            setup.prompt_note.contains(BLOCK_NOTE),
+            "the agent learns how a block works"
+        );
         let (tid, aid) = (t.clone(), a.clone());
         f.s.db
             .call(move |c| {
