@@ -710,6 +710,9 @@ impl Scheduler {
                 .call(move |c| super::approvals::has_decisions(c, &tid, &aid))
                 .await?;
             super::approvals::add_hooks(&mut settings, permission_mode, decided);
+            if permission_mode == PermissionMode::Auto {
+                prompt_note.push_str(BLOCK_NOTE);
+            }
         }
         tokio::fs::write(&settings_file, settings.to_string()).await?;
         // A runner has no folder of the agent's; a configured CARGO_TARGET_DIR wins.
@@ -2072,6 +2075,11 @@ impl Scheduler {
                 if outcome != Outcome::AuthFailure && report.result.is_some() {
                     super::credentials::passed(&tx, &credential)?;
                 }
+                // The run went on past a block by auto mode: a card it could not do without
+                // makes the task wait for the person (before the checks below see it open).
+                if matches!(outcome, Outcome::Success | Outcome::WaitingHuman) {
+                    super::approvals::settle_blocks(&tx, &run.id, tid)?;
+                }
                 match &outcome {
                     Outcome::Success => {
                         // The agent's short report goes into the thread (spec §6.2).
@@ -2536,6 +2544,8 @@ const HUMAN_WAKES: &[&str] = &["assignment", "comment", "mention", "reopened", "
 
 /// The wake after a run that ended without a status: the agent finishes or says why it cannot.
 const CONTINUE: &str = "continue";
+/// How a block by auto mode works, for an auto run on the agent's own task.
+const BLOCK_NOTE: &str = "\n\nWhen auto mode blocks an action, a person gets a card to allow it. Do not try to reach the same thing another way; go on with the rest of the task. If you cannot finish without it, say so in your report and end the run without setting a status: the task waits for the person, and a yes wakes you and lets exactly that call run.";
 
 /// Whether a person answered the agent's question on the task and no run of it has used the
 /// answer yet (a run cut off by a rate limit, crash or restart did not).
@@ -5742,6 +5752,7 @@ mod tests {
         };
         let setup = f.s.process_setup(&r, &a, &local, Some((&t, false))).await.unwrap();
         assert_eq!(hooks(&setup), Some(vec!["PermissionDenied".to_owned()]));
+        assert!(setup.prompt_note.contains(BLOCK_NOTE), "the agent learns how a block works");
         let (tid, aid) = (t.clone(), a.clone());
         f.s.db
             .call(move |c| {
@@ -5762,6 +5773,7 @@ mod tests {
         for other in [None, Some((t.as_str(), true))] {
             let setup = f.s.process_setup(&r, &a, &local, other).await.unwrap();
             assert_eq!(hooks(&setup), None, "{other:?}");
+            assert!(!setup.prompt_note.contains(BLOCK_NOTE), "{other:?}");
         }
         // A reviewer or a triaging lead is not the assignee: no card and no pass there either.
         for trigger in ["review", "triage"] {

@@ -171,6 +171,9 @@ silence timer during a wait.
 
 - Bypass keeps the `deny` rules (`may_push`, `may_merge`): they are abilities, not questions.
 - The first classifier block ends the run; the agent does not try a way around it first.
+  Changed 2026-12-17 by the owner: the block files the card and the run goes on; the prompt tells
+  the agent not to reach the same thing another way, and an undecided card blocks a task the run
+  left open (`approvals::settle_blocks`). Ending every run on the first block left too much to people.
 - Manual and auto stay available without a sandbox, although a repository hook could lift them there.
   That is `sandbox = "off"` (needs `dev = true`) or a runner with `--no-sandbox` (tests).
 - Allow is offered for every classifier verdict, `Data Exfiltration` included.
