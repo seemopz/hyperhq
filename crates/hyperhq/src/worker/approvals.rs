@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use super::api::{ApiResult, WorkerState, db};
+use super::audit::Who;
 use super::mcp::{RunCaller, ask_human, cli_choices};
 use super::scheduler::Scheduler;
 use super::store::{self, PermissionMode};
@@ -529,13 +530,6 @@ pub fn waiting(c: &Connection, id: &str, sched: &Scheduler) -> anyhow::Result<bo
 
 /// Denials of auto mode that carry no verdict: they file no card.
 const NO_VERDICT: [&str; 2] = ["Auto mode could not evaluate this action", "Classifier unavailable"];
-/// How long `permission_denied` holds its answer, so the run is stopped while the CLI still waits
-/// for the hook instead of telling the agent to try other tools.
-const HOLD: std::time::Duration = if cfg!(test) {
-    std::time::Duration::from_millis(50)
-} else {
-    std::time::Duration::from_secs(5)
-};
 
 /// The hook's call: tool name and input. The CLI sends `tool_input` as a JSON string.
 fn hook_call(args: &Value) -> Option<(String, Value)> {
@@ -580,13 +574,15 @@ pub async fn pre_tool_use(st: &WorkerState, caller: &RunCaller, args: Value) -> 
     Ok(json!({ "hookSpecificOutput": out }))
 }
 
-/// `PermissionDenied`: files a card, blocks the task, stops the run. Answers {}.
+/// `PermissionDenied`: files a card and lets the run go on; the CLI gives the agent the reason.
+/// The task waits for the card only if the run ends without the agent closing it
+/// (`settle_blocks`). Answers {}.
 pub async fn permission_denied(st: &WorkerState, caller: &RunCaller, args: Value) -> ApiResult<Value> {
     let reason = args.get("reason").and_then(Value::as_str).unwrap_or("").to_owned();
     if caller.chat || caller.not_assignee() || NO_VERDICT.iter().any(|p| reason.starts_with(p)) {
         return Ok(json!({}));
     }
-    // Any other block ends the run with a card, even one the CLI sent incomplete.
+    // Any other block files a card, even one the CLI sent incomplete.
     let reason = if reason.trim().is_empty() {
         "Auto mode gave no reason.".to_owned()
     } else {
@@ -600,25 +596,58 @@ pub async fn permission_denied(st: &WorkerState, caller: &RunCaller, args: Value
         }
     };
     let c2 = caller.clone();
-    let filed = db(st, move |c| {
+    db(st, move |c| {
         // A decided call is left alone: this hook hands nothing to the CLI, so delivering here
         // would use up a one-time allowance without running it.
         if readable && find(c, &c2, &tool, &input)?.is_some_and(|r| r.status != "pending") {
-            return Ok(false);
+            return Ok(());
         }
         if let (false, Filed::Pending(id)) = (readable, file(c, &c2, &tool, &input, Some(&reason))?) {
             free_key(c, &id)?;
         }
-        block(c, &c2)?;
-        Ok(true)
+        Ok(())
     })
     .await?;
-    if filed {
-        let (sched, run) = (st.sched.clone(), caller.run_id.clone());
-        tokio::spawn(async move { sched.stop_run(&run, StopReason::WaitingHuman).await });
-        tokio::time::sleep(HOLD).await;
-    }
     Ok(json!({}))
+}
+
+/// The end of a run that went on past a block by auto mode, with its card still pending: a task
+/// the agent left open waits for the person (whose yes wakes it); a task it closed did without,
+/// and the card is withdrawn.
+pub fn settle_blocks(c: &Connection, run_id: &str, task_id: &str) -> anyhow::Result<()> {
+    let left: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM approvals WHERE run_id=?1 AND status='pending' AND blocked_by IS NOT NULL)",
+        [run_id],
+        |r| r.get(0),
+    )?;
+    if !left {
+        return Ok(());
+    }
+    let status: String = c.query_row("SELECT status FROM tasks WHERE id=?1", [task_id], |r| r.get(0))?;
+    match status.as_str() {
+        "in_progress" => store::set_task_status(c, Who::SYSTEM, task_id, "blocked")?,
+        "done" | "cancelled" => {
+            c.execute(
+                "DELETE FROM approvals WHERE run_id=?1 AND status='pending' AND blocked_by IS NOT NULL",
+                [run_id],
+            )?;
+            let pending: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM approvals WHERE task_id=?1 AND status='pending'
+                               AND id NOT IN (SELECT id FROM sudo_commands))",
+                [task_id],
+                |r| r.get(0),
+            )?;
+            if !pending {
+                c.execute(
+                    "UPDATE inbox SET resolved_ms=?2 WHERE task_id=?1 AND kind='approval' AND resolved_ms IS NULL",
+                    params![task_id, now_ms()],
+                )?;
+            }
+        }
+        // The agent set a status itself (blocked, in review): the card stays for the person.
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Adds the hooks a task run needs: `PermissionDenied` turns an auto mode block into a card,
@@ -1019,19 +1048,78 @@ mod tests {
         .await
     }
 
+    /// The run is not stopped: the agent goes on with what it can do without the call.
+    async fn goes_on(fx: &Fx, stopped: &mut tokio::sync::watch::Receiver<Option<StopReason>>) {
+        let end = tokio::time::timeout(Duration::from_millis(300), stopped.wait_for(Option::is_some)).await;
+        assert!(end.is_err(), "the run was stopped");
+        assert_ne!(task_status(fx).await, "blocked");
+    }
+
     #[tokio::test]
-    async fn a_block_files_a_card_and_stops_the_run() {
+    async fn a_block_files_a_card_and_the_run_goes_on() {
         let fx = fx().await;
         let mut stopped = fx.st.sched.watch_stop(&fx.run).await;
         let a = blocked(&fx, &fx.token, "./deploy.sh", "[Production Deploy]").await;
         assert_eq!(a, json!({}));
-        assert_eq!(task_status(&fx).await, "blocked");
         let list = approvals(&fx).await;
         assert_eq!(list.len(), 1, "{list:?}");
         assert_eq!(list[0]["blocked_by"], "[Production Deploy]");
         assert_eq!(list[0]["input"]["command"], "./deploy.sh");
-        let end = tokio::time::timeout(Duration::from_secs(5), stopped.wait_for(Option::is_some)).await;
-        assert_eq!(*end.unwrap().unwrap(), Some(StopReason::WaitingHuman));
+        goes_on(&fx, &mut stopped).await;
+    }
+
+    /// Runs `settle_blocks` for the fixture run with the task at `status`; returns the task's
+    /// status after it and how many cards are pending.
+    async fn settle(fx: &Fx, status: &str) -> (String, i64) {
+        let (run, task, s) = (fx.run.clone(), fx.task.clone(), status.to_owned());
+        fx.st
+            .sched
+            .db()
+            .call(move |c| {
+                c.execute("UPDATE tasks SET status=?2 WHERE id=?1", params![task, s])?;
+                settle_blocks(c, &run, &task)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let list = approvals(fx).await;
+        let open = list.iter().filter(|a| a["status"] == "pending").count();
+        (task_status(fx).await, open as i64)
+    }
+
+    /// An open card at the run's end: the task waits for the person if the agent left it open,
+    /// keeps a status the agent set, and loses the card if the agent closed it.
+    #[tokio::test]
+    async fn the_runs_end_settles_its_blocks() {
+        let fx = fx().await;
+        // Nothing was blocked: nothing changes.
+        assert_eq!(settle(&fx, "in_progress").await, ("in_progress".to_owned(), 0));
+        blocked(&fx, &fx.token, "./deploy.sh", "[Production Deploy]").await;
+        assert_eq!(settle(&fx, "in_review").await, ("in_review".to_owned(), 1));
+        assert_eq!(settle(&fx, "in_progress").await, ("blocked".to_owned(), 1));
+        let unresolved = || async {
+            one::<i64>(
+                &fx,
+                "SELECT COUNT(*) FROM inbox WHERE kind='approval' AND resolved_ms IS NULL",
+            )
+            .await
+        };
+        assert_eq!(unresolved().await, 1);
+        assert_eq!(settle(&fx, "done").await, ("done".to_owned(), 0));
+        assert_eq!(unresolved().await, 0, "the inbox item went with the card");
+        // A card a prompt filed is not the run's block: it stays.
+        ask(&fx, &fx.token, "Bash", json!({"command": "rm -r old"})).await;
+        assert_eq!(settle(&fx, "done").await, ("done".to_owned(), 1));
+    }
+
+    /// A card a person decided while the run went on wakes the agent when the run ends.
+    #[tokio::test]
+    async fn a_yes_during_the_run_wakes_the_agent_after_it() {
+        let fx = fx().await;
+        blocked(&fx, &fx.token, "./deploy.sh", "[Production Deploy]").await;
+        allow(&fx, &pending(&fx).await).await;
+        assert_eq!(queued_triggers(&fx).await, ["approval"]);
+        assert_eq!(settle(&fx, "in_progress").await, ("in_progress".to_owned(), 0));
     }
 
     /// A block or a prompt after the agent closed its task files the card but does not reopen it.
@@ -1112,16 +1200,14 @@ mod tests {
         let fx = fx().await;
         let mut stopped = fx.st.sched.watch_stop(&fx.run).await;
         assert_eq!(blocked(&fx, &fx.token, "./deploy.sh", "").await, json!({}));
-        assert_eq!(task_status(&fx).await, "blocked");
         let list = approvals(&fx).await;
         assert_eq!(list.len(), 1, "{list:?}");
         assert_eq!(list[0]["blocked_by"], "Auto mode gave no reason.");
-        let end = tokio::time::timeout(Duration::from_secs(5), stopped.wait_for(Option::is_some)).await;
-        assert_eq!(*end.unwrap().unwrap(), Some(StopReason::WaitingHuman));
+        goes_on(&fx, &mut stopped).await;
     }
 
-    /// A call that does not parse still stops the run with a card that shows the raw data, and a
-    /// yes on that card lets no call run: the person never saw one.
+    /// A call that does not parse still files a card that shows the raw data, and a yes on that
+    /// card lets no call run: the person never saw one.
     #[tokio::test]
     async fn an_unreadable_block_files_a_card_that_runs_nothing() {
         let fx = fx().await;
@@ -1131,9 +1217,7 @@ mod tests {
             async move {
                 let mut stopped = fx.st.sched.watch_stop(&fx.run).await;
                 assert_eq!(hook(fx, &fx.token, "permission_denied", args).await, json!({}));
-                let end = tokio::time::timeout(Duration::from_secs(5), stopped.wait_for(Option::is_some)).await;
-                assert_eq!(*end.unwrap().unwrap(), Some(StopReason::WaitingHuman));
-                assert_eq!(task_status(fx).await, "blocked");
+                goes_on(fx, &mut stopped).await;
             }
         };
         unreadable(json!({"tool_name": "Bash", "tool_input": raw, "reason": "[Production Deploy]"})).await;
@@ -1148,7 +1232,7 @@ mod tests {
         for input in [json!({"command": "./deploy.sh"}), json!({})] {
             assert_eq!(before(&fx, &token, "Bash", input).await, json!({}));
         }
-        // The same unreadable block again, and one without a tool name: new cards, the run stops.
+        // The same unreadable block again, and one without a tool name: new cards.
         working(&fx).await;
         restart(&fx).await;
         unreadable(json!({"tool_name": "Bash", "tool_input": raw, "reason": "[Production Deploy]"})).await;

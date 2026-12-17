@@ -220,7 +220,7 @@ Who may decide a card does not depend on this: anyone with write right on the ta
 
 | Card | What happened | What you do | Who may decide |
 |---|---|---|---|
-| **… wants to use …** (approval) | An agent wants to use a tool that needs a yes (see [Permission approvals](#permission-approvals)). The card shows the command, or the file and what would change; after a block by auto mode also **Blocked by auto mode: …**. The task is `blocked`, except while a `manual` run waits for the answer. | Optionally enter a **Reason (optional)**. Click **Allow** or **Deny**. The waiting run goes on, or the agent is woken. What a yes covers: [Permission approvals](#permission-approvals). | Write right on the task's project. For a personal agent: its owner or an admin. |
+| **… wants to use …** (approval) | An agent wants to use a tool that needs a yes (see [Permission approvals](#permission-approvals)). The card shows the command, or the file and what would change; after a block by auto mode also **Blocked by auto mode: …**. The task is `blocked`, except while a `manual` run waits for the answer or an `auto` run goes on past a block. | Optionally enter a **Reason (optional)**. Click **Allow** or **Deny**. The waiting run goes on, or the agent is woken. What a yes covers: [Permission approvals](#permission-approvals). | Write right on the task's project. For a personal agent: its owner or an admin. |
 | **… proposes a plan for …** | A manager agent proposes sub-tasks (see [Plan approval](#plan-approval)). The task is `blocked`. | Read the steps. Optionally enter a reason. Click **Approve** or **Reject**. On approval the sub-tasks are created and assigned. The agent is woken either way. | Write right on the task's project; owner or admin for a personal agent. |
 | **Mail to …** | An agent wrote an e-mail draft. Agents can never send mail themselves. | Click **Send** or **Discard**. A failed send stays a draft and shows **Last attempt failed: …**. | Write right on the task's project; owner or admin for a personal agent. |
 | **Gate …: …** | An agent asked an external approval gate for something risky (see [Approval gates](#approval-gates)). | Click **Approve** or **Deny** if the gate allows it here. Otherwise the card says **Decided at the gate itself.** | Company admins. |
@@ -399,7 +399,7 @@ People attach files (a PDF, a spreadsheet, a screenshot, a log) under **files** 
 | Outcome | Meaning | What happens next |
 |---|---|---|
 | `success` | The run finished. Its report goes into the thread. | Nothing, if the agent set a status. If the task is still `in_progress`, it goes to `in_review` with a **review** notice (see below). |
-| `waiting_human` | The agent asked a person, or needs a yes (also after a block by auto mode). | It is woken by the answer. |
+| `waiting_human` | The agent asked a person, or needs a yes. | It is woken by the answer. |
 | `stopped` | Someone stopped it. | Nothing. |
 | `interrupted` | The worker restarted, or the remote host the run worked on stopped answering. | Queued again; does not count as a failure. A run waiting for a remote host shows "waiting for host …". |
 | `rate_limited` | The credential the run used hit its rate limit. | Queued again at once on the next free credential, else after the reset (see [Claude access](#claude-access)). |
@@ -612,7 +612,7 @@ Still sent at once: questions, approvals, plans, mails, gate and sudo requests, 
 
 Each agent has a `permission_mode`. Its [rights](#rights-may_) apply on top. An agent without the field is `auto`.
 
-**After the upgrade** every existing agent is `auto`. A block by auto mode now blocks the task and waits for your card; before, the agent got the reason and tried another way.
+**After the upgrade** every existing agent is `auto`.
 
 | Mode | What runs without a person | When a card appears |
 |---|---|---|
@@ -620,7 +620,7 @@ Each agent has a `permission_mode`. Its [rights](#rights-may_) apply on top. An 
 | `auto` (default) | Whatever Claude's auto mode lets through. | An action the rights mark "needs approval", and a block by auto mode's classifier. |
 | `bypass` | Everything, without questions or classifier. A command that starts with `git push` (without `may_push`), `git merge` or `gh pr merge` (without `may_merge`) is still refused; a script or another spelling of it runs unasked. | Normally none. Plans, mail drafts, gate requests, `request_sudo` and agent questions work as before. |
 
-**A block ends the run (`auto`).** The first blocked action files a card, sets the task to `blocked` and stops the run, so the agent does not look for a way around it. After your decision the agent is woken. A task that is already `done` or `cancelled` stays so (also for a `manual` agent or a rule that needs approval): its card is for your information, and a decision wakes nobody. If the classifier gave no verdict (it was unavailable), there is no card. If HyperHQ cannot read the blocked call, the card shows the raw data and a yes on it lets nothing run.
+**A block files a card; the run goes on (`auto`).** The agent gets the classifier's reason and is told not to reach the same thing another way, but to go on with the rest of the task. When its run ends, an undecided card decides what happens: if the agent left the task open, the task is `blocked` until you decide, and the decision wakes the agent. If it set a status itself (for example `in_review`), the card stays. If it finished the task (`done` or `cancelled`), it managed without, and the card is withdrawn. A yes given while the run still goes wakes the agent after it. After several blocks the CLI may ask instead; that ends the run with a card, like a rule that needs approval. A task that is already `done` or `cancelled` stays so (also for a `manual` agent or a rule that needs approval): its card is for your information, and a decision wakes nobody. (Until 0.7 the first block ended the run.) If the classifier gave no verdict (it was unavailable), there is no card. If HyperHQ cannot read the blocked call, the card shows the raw data and a yes on it lets nothing run.
 
 **`manual` waits.** The run waits 4 minutes for your decision. In time, the same run goes on. After that the task is `blocked`, the run ends and a later decision wakes the agent. While it waits, the run's other HyperHQ tool calls wait too.
 

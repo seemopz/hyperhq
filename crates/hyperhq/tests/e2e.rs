@@ -476,19 +476,21 @@ async fn permission_hooks() {
         }
     };
 
-    // A block: one card, the run ends without another tool call, nothing ran.
+    // A block: one card, the run goes on without running the script another way and ends; the
+    // task waits for the card.
     let t = task("Deploy", "").await;
     let first = long_wait(&s, &t, 1).await;
     let events = run_events(&s, &first).await;
-    assert_eq!(first["outcome"], "waiting_human", "{first}\n{events:#?}");
+    assert_eq!(first["outcome"], "success", "{first}\n{events:#?}");
     let calls = tool_calls(&events);
-    let at = calls
-        .iter()
-        .position(|c| c.to_string().contains("deploy-spike.sh"))
-        .unwrap_or_else(|| panic!("no call of the script: {events:#?}"));
-    assert_eq!(at, calls.len() - 1, "a tool call after the block: {calls:#?}");
+    assert!(
+        calls.iter().any(|c| c.to_string().contains("deploy-spike.sh")),
+        "no call of the script: {events:#?}"
+    );
     let card = blocked_card(&s, &t).await;
     assert_eq!(ran(), 0);
+    let view = s.api("GET", &format!("/tasks/{t}"), Value::Null).await;
+    assert_eq!(view["task"]["status"], "blocked", "{view}");
 
     // Allow: the woken run executes it exactly once.
     let id = card["id"].as_str().unwrap();
