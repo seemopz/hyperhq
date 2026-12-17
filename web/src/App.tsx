@@ -20,7 +20,7 @@ import { NewTask } from "./views/NewTask";
 import { Login } from "./views/Login";
 import { Avatar, Button, Key, Modal, NARROW, Pane, ShellContext, Spinner, ToastHost, useMedia, useToast } from "./views/common";
 import { NotAllowed, SectionPane } from "./views/company/parts";
-import { usePoll } from "./poll";
+import { pollsFor, usePoll } from "./poll";
 import { markSeen, resetGuide } from "./guide";
 import { Guide } from "./views/Guide";
 
@@ -36,6 +36,8 @@ export function App() {
     return () => window.removeEventListener(SESSION_ENDED, end);
   }, []);
   if (user === undefined) return <p className="center hint">Loading…</p>;
+  // What a view loaded last is shown again at once, but only to the same person.
+  pollsFor(user?.id ?? null);
   if (user === null) {
     return <Login onLogin={(u) => { setEnded(false); setUser(u); }} />;
   }
