@@ -277,7 +277,7 @@ suite("inbox entries", () => {
     expect(forMe([mine, theirs, plain], tasks, ["a"], false)).toEqual([mine]);
     // The tool's name alone proves nothing: an agent can ask for any name.
     expect(plain).toMatchObject({ title: "ios wants to use request_sudo", yes: "Allow" });
-    expect([plain.body, plain.note]).toEqual([undefined, undefined]);
+    expect([plain.body, plain.note]).toEqual([undefined, "A yes allows exactly this call, for this agent on this task, for 24 hours."]);
   });
   it("sorts gates, questions and notices by what they let you do", () => {
     const gate = (decidable: boolean) => ({ id: "g", gate: "deploy", task_id: "t", action: "x", detail: "", state: "pending", decidable, created_ms: 1 });

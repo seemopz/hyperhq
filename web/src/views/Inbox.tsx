@@ -72,6 +72,15 @@ export function approvalCode(tool: string, input: Record<string, unknown>): stri
   return JSON.stringify(input);
 }
 
+/// What a yes on an approval card lets through; the server's rule is `approvals::target_key` and
+/// docs/manual.md "What a yes covers" says the same.
+export function yesCovers(tool: string): string {
+  if (tool.includes("(unreadable")) return "HyperHQ could not read this call: a yes lets nothing run.";
+  if (tool === "Bash") return "A yes lets this command run once, within 24 hours. Running it again asks again.";
+  if (["Edit", "Write", "NotebookEdit"].includes(tool)) return "A yes lets this one change to this file through, within 24 hours.";
+  return "A yes allows exactly this call, for this agent on this task, for 24 hours.";
+}
+
 type Call = typeof co;
 /// `names`: agent id → name, for the sender of inbox items.
 interface Sources { items: InboxItem[]; approvals: Approval[]; plans: Plan[]; mails: Mail[]; gates: GateRequest[]; proposals: Proposal[]; names: Map<string, string> }
@@ -86,6 +95,7 @@ export function toEntries(s: Sources, call: Call): Entry[] {
       // A sudo request is not a tool call of the CLI: its input carries the command that runs.
       code: a.sudo && typeof a.input.command === "string" ? `$ ${a.input.command}` : approvalCode(a.tool_name, a.input),
       ...(a.blocked_by && { body: `Blocked by auto mode: ${a.blocked_by}` }),
+      ...(!a.sudo && { note: yesCovers(a.tool_name) }),
       ...(a.sudo && { body: a.sudo.reason, note: a.sudo.decidable ? "Files this command uses can change until it runs." : "Only a company admin can decide this." }),
       ...(a.sudo?.decidable !== false && {
         reason: true, yes: "Allow", no: "Deny",
