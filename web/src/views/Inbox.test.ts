@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { approvalCode, toEntries, undoWindow } from "./Inbox";
+import { approvalCode, toEntries, undoWindow, yesCovers } from "./Inbox";
 
 describe("approvalCode", () => {
   it("shows what a file tool would change, and a shell prompt only for a command", () => {
@@ -38,6 +38,15 @@ describe("approvalCode", () => {
   });
 });
 
+describe("yesCovers", () => {
+  it("says what a yes lets through, per kind of call", () => {
+    expect(yesCovers("Bash")).toContain("once");
+    for (const t of ["Edit", "Write", "NotebookEdit"]) expect(yesCovers(t)).toContain("this file");
+    expect(yesCovers("mcp__github__create_issue")).toContain("exactly this call");
+    expect(yesCovers("Bash (unreadable; a yes runs nothing)")).toContain("lets nothing run");
+  });
+});
+
 describe("approval entries", () => {
   it("say why auto mode blocked the call", () => {
     const approval = { id: "a", task_id: "t", agent: "coder", tool_name: "Bash", input: { command: "ls" }, status: "pending", created_ms: 1 };
@@ -46,6 +55,7 @@ describe("approval entries", () => {
     const [blocked, asked] = toEntries({ ...none, approvals }, (async () => undefined) as never);
     expect(blocked.body).toBe("Blocked by auto mode: [Production Deploy]");
     expect(asked.body).toBeUndefined();
+    expect(asked.note).toBe(yesCovers("Bash"));
   });
 
   it("keep a sudo request's own reason and never print a missing command", () => {

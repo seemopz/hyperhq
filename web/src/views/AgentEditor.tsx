@@ -32,15 +32,24 @@ export interface Doc {
   prompt: string;
 }
 
+/// Right, label, and what it changes: the server's rules are `agents::permission_rules` and, for
+/// may_edit_agents, `mcp::propose_agent_change`; docs/manual.md "Rights" says the same.
 const PERMISSIONS: [string, string, string][] = [
-  ["may_push", "Push to git", "Push branches without asking"],
-  ["may_push_protected", "Push to protected branches", "main, release and other protected branches"],
-  ["may_merge", "Merge pull requests", ""],
-  ["may_send_mail", "Send mail", "Mails go out without a draft review"],
-  ["may_edit_agents", "Edit agents", "Change other agents' AGENT.md"],
-  ["may_delete_data", "Delete data", ""],
-  ["may_restart_servers", "Restart servers", ""],
+  ["may_push", "Push to git", "Off: git push is refused. On: allowed; force pushes still ask."],
+  ["may_push_protected", "Force push", "Off: git push --force asks you. On: allowed (needs Push to git)."],
+  ["may_merge", "Merge pull requests", "Off: git merge and gh pr merge are refused and GITHUB_TOKEN cannot merge. On: allowed, with the full token."],
+  ["may_send_mail", "Mail from the shell", "Off: sendmail, mail and mutt ask you. On: allowed. Mail through HyperHQ is always a draft you send."],
+  ["may_edit_agents", "Edit agents", "Off: agent changes come to you as proposals. On: it may change itself and its direct reports, never beyond its own rights."],
+  ["may_delete_data", "Delete files", "Off: rm -r and rm -rf ask you. On: allowed."],
+  ["may_restart_servers", "Restart servers", "Off: systemctl restart or stop, reboot and shutdown ask you. On: allowed."],
 ];
+
+/// How the permission mode changes what the rights above mean.
+const MODE_NOTE: Record<string, string> = {
+  manual: "Manual: every command that is not read-only asks you anyway; a right only lifts its own rule.",
+  auto: "Rights match how a command starts; a script can get around them. Auto mode's own checks come on top.",
+  bypass: "Bypass: nothing asks. What asks you above runs unasked; refusals stay.",
+};
 
 const MODELS = ["opus", "sonnet", "haiku"];
 export const NAME = /^[a-z0-9-]+$/;
@@ -196,6 +205,7 @@ export function AgentEditor(
               <span>{text}{hint && <span className="hint">{hint}</span>}</span>
             </label>
           ))}
+          <p className="hint">{MODE_NOTE[f.permission_mode ?? "auto"]}</p>
         </Fold>
       </Pane>
 
